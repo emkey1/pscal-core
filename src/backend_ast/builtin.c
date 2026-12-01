@@ -10668,6 +10668,38 @@ static bool vmReadStdinLine(VM *vm, VmLineBuf *line) {
     return ok;
 }
 
+/* Aether's array-slice bounds and @pre/@post guards stop through here with
+ * their coded message ("[ARR-003] slice end 99 is past ...", "[CON-001] Aether
+ * @pre failed in half"), so the stop is a run-time error: it names the file
+ * and line, and under --diagnostics-json its record has them. A write to
+ * stderr and halt(1) gave neither (a model tester, 2026-12-01). The arguments
+ * are the message's pieces: Text, Int or Real. */
+static Value vmBuiltinAetherGuardStop(VM *vm, int arg_count, Value *args) {
+    char msg[1024];
+    size_t used = 0;
+    msg[0] = '\0';
+    for (int i = 0; i < arg_count; i++) {
+        char piece[256];
+        Value v = args[i];
+        if (isPascalStringType(VALUE_TYPE(v))) {
+            snprintf(piece, sizeof(piece), "%s", AS_STRING(v) ? AS_STRING(v) : "");
+        } else if (IS_INTLIKE(v)) {
+            snprintf(piece, sizeof(piece), "%lld", (long long)AS_INTEGER(v));
+        } else if (isRealType(VALUE_TYPE(v))) {
+            snprintf(piece, sizeof(piece), "%.17Lg", (long double)AS_REAL(v));
+        } else {
+            snprintf(piece, sizeof(piece), "?");
+        }
+        size_t n = strlen(piece);
+        if (used + n >= sizeof(msg)) n = sizeof(msg) - 1 - used;
+        memcpy(msg + used, piece, n);
+        used += n;
+        msg[used] = '\0';
+    }
+    runtimeError(vm, "%s", msg[0] ? msg : "a guard failed.");
+    return makeVoid();
+}
+
 static Value vmBuiltinReadLine(VM *vm, int arg_count, Value *args) {
     (void)args;
     fflush(stdout);
@@ -14106,6 +14138,7 @@ static void populateBuiltinRegistry(void) {
     registerVmBuiltin("flush", vmBuiltinFflush, BUILTIN_TYPE_PROCEDURE, "Flush", FX_IO);
     registerVmBuiltin("aether_read_line", vmBuiltinReadLine, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_read_all_stdin", vmBuiltinReadAllStdin, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_guard_stop", vmBuiltinAetherGuardStop, BUILTIN_TYPE_PROCEDURE, NULL, FX_PURE);
     pthread_mutex_unlock(&builtin_registry_mutex);
 }
 void registerAllBuiltins(void) {
