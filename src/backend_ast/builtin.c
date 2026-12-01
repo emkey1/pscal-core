@@ -11628,6 +11628,12 @@ Value vmBuiltinMstreamsavetofile(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
     MStream* ms = AS_MSTREAM(*ms_value_ptr);
+    if (!ms && frontendIsAether()) {
+        runtimeError(vm, "[AETH-RUNTIME-MSTREAM-FREED] mstream_save: this MStream has no stream: it was "
+                         "freed by mstream_free, or never made with mstream_new().\n"
+                         "hint: free a stream once, after its last use.");
+        return makeVoid();
+    }
     if (!ms) {
         runtimeError(vm, "MStreamSaveToFile: MStream variable not initialized.");
         return makeVoid();
@@ -11687,6 +11693,12 @@ Value vmBuiltinMstreamfree(VM* vm, int arg_count, Value* args) {
 Value vmBuiltinMstreambuffer(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
         runtimeError(vm, "MStreamBuffer expects 1 argument (MStream).");
+        return makeVoid();
+    }
+    if (VALUE_TYPE(args[0]) == TYPE_MEMORYSTREAM && AS_MSTREAM(args[0]) == NULL && frontendIsAether()) {
+        runtimeError(vm, "[AETH-RUNTIME-MSTREAM-FREED] mstream_text: this MStream has no stream: it was "
+                         "freed by mstream_free, or never made with mstream_new().\n"
+                         "hint: free a stream once, after its last use.");
         return makeVoid();
     }
     if (VALUE_TYPE(args[0]) != TYPE_MEMORYSTREAM || AS_MSTREAM(args[0]) == NULL) {
@@ -12561,9 +12573,9 @@ static Value threadSpawnOrSubmitCommon(VM* vm, int arg_count, Value* args, bool 
     if (builtin_id < 0 || !builtin_name) {
         if (frontendIsAether()) {
             runtimeError(vm, "[AETH-RUNTIME-TASK-TARGET] %s: '%s' is not a builtin: a task runs "
-                             "sleep, dns_lookup or an http_* builtin, by name.\n"
+                             "sleep or dns_lookup, by name.\n"
                              "hint: to run your own function concurrently, call it inside "
-                             "`par { ... }`.",
+                             "`par { ... }`; for HTTP, use http_request_async and http_await.",
                          aether_op, source_name ? source_name : "?");
             return makeInt(-1);
         }
@@ -12573,9 +12585,9 @@ static Value threadSpawnOrSubmitCommon(VM* vm, int arg_count, Value* args, bool 
         if (!threadBuiltinIsAllowlisted(builtin_id) && frontendIsAether()) {
             const char* shown = source_name ? source_name : builtin_name;
             runtimeError(vm, "[AETH-RUNTIME-TASK-TARGET] %s: '%s' cannot run as a task: a task runs "
-                             "sleep, dns_lookup or an http_* builtin.\n"
+                             "sleep or dns_lookup.\n"
                              "hint: call %s directly, or run your own code concurrently in "
-                             "`par { ... }`.",
+                             "`par { ... }`; for HTTP, use http_request_async and http_await.",
                          aether_op, shown, shown);
             return makeInt(-1);
         }

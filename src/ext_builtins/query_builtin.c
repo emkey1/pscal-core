@@ -172,10 +172,10 @@ static const AetherBuiltinMeta kAetherBuiltinMeta[] = {
      "Ask a task to stop; true when the request reached it. Join it with task_wait afterwards.", "task", true},
     {"task_stats", "thread_stats", "function", "untyped array",
      "task_stats() -> untyped array",
-     "Worker-pool state records with no Aether type, so the result cannot be bound to a variable: count them with len(task_stats()); read their fields through task_stats_json().", "task", true},
+     "The running task_queue workers, as records with no Aether type, so the result cannot be bound to a variable: count them with length(task_stats()); read their fields through task_stats_json(). A task_spawn task is not listed.", "task", true},
     {"task_stats_json", "ThreadStatsJson", "function", "Text",
      "task_stats_json() -> Text",
-     "Worker-pool status encoded as JSON text.", "task", true},
+     "The running task_queue workers as JSON text ([] when none run); a task_spawn task is not listed.", "task", true},
     {"ai_chat", "openaichatcompletions", "function", "Text",
      "ai_chat(model: Text, messages: Text, system: Text = \"\", apiKey: Text = \"\", endpoint: Text = \"\") -> Text",
      "Call the configured AI chat/completions backend; `system` goes first as a system message (JSON object fields there are merged into the request instead). Effectful and runtime-dependent.", "ai", true},
@@ -452,7 +452,7 @@ static const AetherBuiltinMeta kAetherBuiltinMeta[] = {
      "Block until an async request finishes; writes body to out, returns status.", "network", true, "vm_builtin"},
     {"http_try_await", "httptryawait", "function", "Int",
      "http_try_await(id: Int, out: MStream) -> Int",
-     "Non-blocking await; returns status if done, else a pending indicator.", "network", true, "vm_builtin"},
+     "Non-blocking await: -2 while the request is pending, the HTTP status once it is done (the body goes to out), and -1 once its result was collected, by an earlier http_try_await or by http_await.", "network", true, "vm_builtin"},
     {"http_request_async_to_file", "httprequestasynctofile", "function", "Int",
      "http_request_async_to_file(session: Int, method: Text, url: Text, body: Text, out: Text) -> Int",
      "Start an async request writing the body to file path out.", "network", true, "vm_builtin"},
@@ -965,6 +965,18 @@ void pscalAetherForEachBuiltinName(void (*fn)(const char *name, const char *sign
   }
 }
 
+/* A VM builtin whose name an Aether entry already carries (trim, random,
+ * mkdir, builtins_json, ...) was listed a second time as a "core" entry with
+ * no signature (a model tester, 2026-11-30). */
+static bool vmBuiltinListedByAetherMeta(const char *name) {
+  for (size_t i = 0; i < sizeof(kAetherBuiltinMeta) / sizeof(kAetherBuiltinMeta[0]); ++i) {
+    if (kAetherBuiltinMeta[i].aether_name && strcasecmp(kAetherBuiltinMeta[i].aether_name, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool appendAetherBuiltinsJson(JsonText *json, bool detailed) {
   bool first = true;
   if (!jsonTextAppend(json, "[")) {
@@ -980,7 +992,8 @@ static bool appendAetherBuiltinsJson(JsonText *json, bool detailed) {
   size_t builtin_count = getVmBuiltinCount();
   for (size_t i = 0; i < builtin_count; ++i) {
     const char *name = getVmBuiltinNameById((int)i);
-    if (!name || !*name || vmBuiltinHiddenFromAether((int)i, name)) {
+    if (!name || !*name || vmBuiltinHiddenFromAether((int)i, name) ||
+        (frontendIsAether() && vmBuiltinListedByAetherMeta(name))) {
       continue;
     }
     if (!first && !jsonTextAppend(json, ",")) return false;

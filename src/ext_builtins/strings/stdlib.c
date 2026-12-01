@@ -27,6 +27,7 @@
 #include "core/globals.h"
 #include "backend_ast/builtin.h"
 #include "common/path_virtualization.h"
+#include "common/frontend_kind.h"
 
 /* ------------------------------------------------------------------ */
 /* Argument helpers                                                    */
@@ -1371,6 +1372,15 @@ static Value vmBuiltinStdNowText(struct VM_s *vm, int arg_count, Value *args) {
 
 static MStream *stdMStreamArg(VM *vm, Value *v, const char *who) {
     v = stdArg(v);
+    /* mstream_free clears the stream but keeps its type, so a stream used
+     * after its free was told it was not an MStream (a model tester,
+     * 2026-12-01). */
+    if (v && VALUE_TYPE(*v) == TYPE_MEMORYSTREAM && !AS_MSTREAM(*v) && frontendIsAether()) {
+        runtimeError(vm, "[AETH-RUNTIME-MSTREAM-FREED] %s: this MStream has no stream: it was freed "
+                         "by mstream_free, or never made with mstream_new().\n"
+                         "hint: free a stream once, after its last use.", who);
+        return NULL;
+    }
     if (!v || VALUE_TYPE(*v) != TYPE_MEMORYSTREAM || !AS_MSTREAM(*v)) {
         runtimeError(vm, "%s expects an MStream (from mstream_new()).", who);
         return NULL;

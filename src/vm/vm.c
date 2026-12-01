@@ -6440,6 +6440,14 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-EMPTY] %.6s has no value for an empty array.\n"
                  "hint: test length(xs) > 0 first.", message);
+    } else if (strcmp(message, "len expects a string or array argument.") == 0) {
+        /* `length(rootOf(doc))`: a TOON handle returned by a call reaches the
+         * engine's Length, which printed "len", a name Aether does not have,
+         * and no code (a model tester, 2026-12-01). */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-LEN] length takes a Text, an array or a map, and this value is "
+                 "none of them.\n"
+                 "hint: a TOON array's length is toon_len(node) (LEN-001).");
     } else if (strcmp(message, "ord expects an ordinal type argument.") == 0) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-ORD] ord takes a one-character Text.\n"
