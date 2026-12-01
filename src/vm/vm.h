@@ -564,6 +564,7 @@ int vmSpawnBuiltinThread(VM* vm, int builtinId, const char* builtinName, int arg
 void vmThreadStoreResult(VM* vm, const Value* result, bool success);
 bool vmThreadTakeResult(VM* vm, int threadId, Value* outResult, bool takeValue, bool* outStatus, bool takeStatus);
 bool vmJoinThreadById(struct VM_s* vm, int id);
+bool vmJoinThreadByIdWithStatus(struct VM_s* vm, int id, bool* outStatus, bool* outHaveStatus);
 bool vmThreadAssignName(struct VM_s* vm, int threadId, const char* name);
 int vmThreadFindIdByName(struct VM_s* vm, const char* name);
 bool vmThreadPause(struct VM_s* vm, int threadId);

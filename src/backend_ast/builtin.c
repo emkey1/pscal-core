@@ -11695,6 +11695,23 @@ Value vmBuiltinMstreambuffer(VM* vm, int arg_count, Value* args) {
     }
     MStream* mstream = AS_MSTREAM(args[0]);
     const char* buffer_content = mstream->buffer ? (char*)mstream->buffer : "";
+    /* A Text cannot hold a NUL byte, and the buffer was read as a C string:
+     * mstream_text of `a b NUL c d` was "ab" while mstream_length said 5, with
+     * no message (a model tester, 2026-12-01). Under Aether that is a stop
+     * naming the byte, not a silent cut. */
+    if (frontendIsAether() && mstream->buffer && mstream->size > 0) {
+        const void* nul = memchr(mstream->buffer, 0, (size_t)mstream->size);
+        if (nul) {
+            long offset = (long)((const unsigned char*)nul - (const unsigned char*)mstream->buffer);
+            runtimeError(vm,
+                         "[AETH-RUNTIME-MSTREAM-NUL] mstream_text: the stream holds a NUL byte at "
+                         "offset %ld of %d, and a Text cannot hold one.\n"
+                         "hint: the bytes before it are mstream_text of a stream holding only "
+                         "them; binary data stays in the MStream (mstream_save writes it whole).",
+                         offset, mstream->size);
+            return makeString("");
+        }
+    }
     return makeString(buffer_content);
 }
 
@@ -12664,8 +12681,11 @@ Value vmBuiltinWaitForThread(VM* vm, int arg_count, Value* args) {
     }
 
     // Every thread lives in the root VM's pool (thread_vm), whichever VM
-    // spawned it; vmJoinThreadById waits as `vm`.
-    bool joined = vmJoinThreadById(vm, id);
+    // spawned it; vmJoinThreadById waits as `vm`. The join takes the stored
+    // status, and hands it back here.
+    bool joinStatus = true;
+    bool joinHaveStatus = false;
+    bool joined = vmJoinThreadByIdWithStatus(vm, id, &joinStatus, &joinHaveStatus);
     if (!joined) {
         bool aborted = (thread_vm && (thread_vm->abort_requested || thread_vm->exit_requested)) ||
                        (vm && (vm->abort_requested || vm->exit_requested));
@@ -12674,6 +12694,9 @@ Value vmBuiltinWaitForThread(VM* vm, int arg_count, Value* args) {
         }
         runtimeError(vm, "WaitForThread received invalid thread id %d.", id);
         return makeInt(-1);
+    }
+    if (joinHaveStatus) {
+        return makeInt(joinStatus ? 0 : 1);
     }
 
     bool status_flag = true;
@@ -12696,7 +12719,15 @@ Value vmBuiltinThreadPoolSubmit(VM* vm, int arg_count, Value* args) {
  * the VOID placeholder its slot holds used to escape. Bound to a variable it
  * failed with the uncoded "Type mismatch: Cannot assign VOID to string.", and
  * printed it showed `<VOID_TYPE>` and the program carried on (D81). */
-static Value threadResultForFrontend(VM* vm, Value result) {
+static Value threadResultForFrontend(VM* vm, Value result, int threadId) {
+    /* Every read takes the result. A second read before task_wait found the
+     * slot emptied and handed back nil with no code: printed it showed
+     * `nil`, bound to Text it stopped with "Cannot assign NIL to string" (a
+     * model tester, 2026-11-30). No Aether task target returns nil. */
+    if (frontendIsAether() && VALUE_TYPE(result) == TYPE_NIL) {
+        runtimeError(vm, "Thread %d has no stored result.", threadId);
+        return makeNil();
+    }
     if (frontendIsAether() && VALUE_TYPE(result) == TYPE_VOID) {
         runtimeError(vm, "[AETH-RUNTIME-TASK-NO-RESULT] task_result: this task's target returns nothing, "
                          "so there is no result to read.\n"
@@ -12747,7 +12778,7 @@ Value vmBuiltinThreadGetResult(VM* vm, int arg_count, Value* args) {
     bool status = false;
     Value result = makeNil();
     if (thread_vm && vmThreadTakeResult(thread_vm, thread_id, &result, true, &status, consume_status)) {
-        return threadResultForFrontend(vm, result);
+        return threadResultForFrontend(vm, result, thread_id);
     }
 
     if (thread_vm && thread_vm != vm) {
@@ -12758,7 +12789,7 @@ Value vmBuiltinThreadGetResult(VM* vm, int arg_count, Value* args) {
             return makeNil();
         }
         if (vmThreadTakeResult(vm, thread_id, &result, true, &status, consume_status)) {
-            return threadResultForFrontend(vm, result);
+            return threadResultForFrontend(vm, result, thread_id);
         }
     }
 

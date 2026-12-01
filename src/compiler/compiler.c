@@ -5997,7 +5997,12 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
 
     for (int i = 0; i < compilerConstantCount; i++) {
         if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0) {
-            fprintf(stderr, "L%d: Compiler warning: Constant '%s' redefined.\n", line, name_original_case);
+            /* Aether reports a const declared twice itself (NAME-001); two
+             * modules each exporting `shared` is legal, used qualified, and
+             * this uncoded line printed on that valid program, with an `L2`
+             * from neither file (a model tester, 2026-11-30). */
+            if (!frontendIsAether())
+                fprintf(stderr, "L%d: Compiler warning: Constant '%s' redefined.\n", line, name_original_case);
             freeValue(&compilerConstants[i].value);
             
             // <<<< FIX: Pass 'value' directly, not its address. >>>>

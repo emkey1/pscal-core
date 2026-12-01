@@ -4916,14 +4916,27 @@ bool vmChannelIsClosed(ChannelObj* ch) {
 // the wait was interrupted. A slot whose job was already consumed counts as
 // joined, as before.
 bool vmJoinThreadById(VM* vm, int id) {
+    return vmJoinThreadByIdWithStatus(vm, id, NULL, NULL);
+}
+
+/* The join takes the stored status to free the worker. It used to throw it
+ * away, so WaitForThread then found nothing to read and fell back to 0
+ * ("success") for a task whose builtin had failed: task_wait returned 0 for
+ * `task_spawn("sleep", "s", "abc")` (a model tester, 2026-11-30). The status
+ * it takes is handed back here. */
+bool vmJoinThreadByIdWithStatus(VM* vm, int id, bool* outStatus, bool* outHaveStatus) {
     VM* pool = vmThreadPool(vm);
     VmJoinOutcome outcome = joinThreadInternal(pool, vm, id);
+    if (outHaveStatus) *outHaveStatus = false;
     if (outcome == VM_JOIN_INVALID || outcome == VM_JOIN_FAILED) {
         return false;
     }
 
     /* Ensure any pending status/result is consumed so the worker can be reused. */
-    vmThreadTakeResultInPool(pool, vm, id, 0, NULL, false, NULL, true);
+    bool status = true;
+    bool took = vmThreadTakeResultInPool(pool, vm, id, 0, NULL, false, &status, true);
+    if (outHaveStatus) *outHaveStatus = took;
+    if (outStatus) *outStatus = status;
     Thread *thread = vmThreadSlot(pool, id);
     if (thread && atomic_load(&thread->inPool) && thread->syncInitialized) {
         // vmThreadTakeResult already released the slot if nothing is left
@@ -6110,7 +6123,17 @@ static bool vmCheckArrayIndexBounds(VM* vm, Value* array_val_ptr, int* indices) 
          * base the array declares (Aether arrays are 0-based, but Pascal
          * frontends may declare any lower bound, which is why the valid range
          * is printed rather than assumed). */
-        if (frontendIsAether()) {
+        if (frontendIsAether() && idx < lo) {
+            /* A negative index got the past-the-end hint (a model tester,
+             * 2026-12-01): there is no indexing from the end. */
+            runtimeError(vm,
+                         "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
+                         "valid indices are %d..%d.\n"
+                         "hint: indices count from %d, and a negative index does not count from "
+                         "the end: the last element is xs[length(xs) - 1].\n"
+                         "help: see ARR-003 in the Aether guide",
+                         idx, i + 1, a->dimensions, lo, hi, lo);
+        } else if (frontendIsAether()) {
             runtimeError(vm,
                          "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
                          "valid indices are %d..%d.\n"
@@ -6286,10 +6309,153 @@ static void aetherCodeTaskError(char *message, size_t size) {
     }
     snprintf(expect, sizeof(expect), "Thread %d has no stored result.", id);
     if (strcmp(message, expect) == 0) {
+        /* It blamed `consume = true` though no call had passed it: every read
+         * takes the result, and consume only clears the status as well. */
         snprintf(message, size,
-                 "[AETH-RUNTIME-TASK-NO-RESULT] task_result: task %d has no result to read: "
-                 "it was already taken (consume = true), or the handle is not a task.\n"
-                 "hint: read a task's result once and keep it in a variable.", id);
+                 "[AETH-RUNTIME-TASK-NO-RESULT] task_result: task %d has no result to read: a "
+                 "task's result can be read once, and an earlier task_result took it, or the "
+                 "handle is not a task.\n"
+                 "hint: read task_result(t) once and keep the value in a variable.", id);
+    }
+}
+
+/* Run-time stops that reached an Aether program with no code and no hint: a
+ * model tester met them one by one on 1.02-dev (2026-11-30 and 2026-12-01),
+ * and under --diagnostics-json each was a record with "code": null. Each is
+ * matched by shape, after aetherRenameEngineBuiltin has put the Aether name
+ * first, and gets a code and the fix. Already coded messages are left alone. */
+static bool aetherMessageStartsWith(const char *message, const char *prefix) {
+    return strncmp(message, prefix, strlen(prefix)) == 0;
+}
+
+static void aetherCodeRuntimeError(char *message, size_t size) {
+    if (!message || message[0] == '[') {
+        return;
+    }
+    char coded[1024];
+    long long n = 0;
+    int len = 0;
+    char word[64];
+    coded[0] = '\0';
+    if (sscanf(message, "task_wait received invalid thread id %lld.", &n) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TASK-HANDLE] task_wait: %lld is not a task handle.\n"
+                 "hint: pass the Int that task_spawn or task_queue returned; task_lookup(name) "
+                 "finds a named task.", n);
+    } else if (sscanf(message, "%63[a-z_] argument must be a valid thread id.", word) == 1 &&
+               strstr(message, "argument must be a valid thread id.")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TASK-HANDLE] %s: the argument is not a task handle.\n"
+                 "hint: pass the Int that task_spawn or task_queue returned; task_lookup(name) "
+                 "finds a named task.", word);
+    } else if (aetherMessageStartsWith(message, "socket_create family must be 4 (IPv4) or 6 (IPv6).")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SOCKET-FAMILY] socket_create: the family must be 4 (IPv4) or 6 "
+                 "(IPv6).\nhint: the type comes first, `socket_create(type, family)`: type 0 is TCP, "
+                 "1 is UDP.");
+    } else if (strstr(message, "received invalid statement handle ") &&
+               sscanf(strstr(message, "received invalid statement handle "),
+                      "received invalid statement handle %lld.", &n) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-HANDLE] SQLite statement %lld is not open: it was finalized, "
+                 "or never prepared.\nhint: keep the handle sqlite_prepare returned and finalize it "
+                 "last; a finalized handle's number can come back from the next sqlite_prepare. "
+                 "try_sqlite_prepare returns ok = false instead of stopping.", n);
+    } else if (strstr(message, "received invalid database handle ") &&
+               sscanf(strstr(message, "received invalid database handle "),
+                      "received invalid database handle %lld.", &n) == 1) {
+        /* sqlite_errmsg, sqlite_exec, sqlite_close twice and the rest (a model
+         * tester's table, 2026-12-01): handle 0 is a real one, the first open. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-HANDLE] SQLite database %lld is not open: it was closed, or "
+                 "never opened.\nhint: keep the handle sqlite_open returned (the first one is 0) "
+                 "and close it once, last; try_sqlite_exec returns ok = false instead of "
+                 "stopping.", n);
+    } else if (sscanf(message, "SQLite column index %d out of range.", &len) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-COLUMN] SQLite column %d is out of range for this "
+                 "statement.\nhint: columns count from 0; sqlite_column_count(stmt) gives how many "
+                 "there are.", len);
+    } else if (strstr(message, " parameter index must be >= 1.") &&
+               sscanf(message, "sqlite_bind_%63[a-z] parameter index must be >= 1.", word) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-BIND] sqlite_bind_%s: parameter indexes count from 1, in "
+                 "the order their `?` appear.", word);
+    } else if (sscanf(message, "sqlite_bind_%63[a-z] failed (%d).", word, &len) == 2) {
+        const char *why = len == 25 ? " (SQLITE_RANGE: the statement has no parameter at that index)"
+                        : len == 21 ? " (SQLITE_MISUSE: reset the statement before binding again)"
+                        : len == 20 ? " (SQLITE_MISMATCH: the value does not suit the column)" : "";
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-BIND] sqlite_bind_%s failed with SQLite code %d%s.\n"
+                 "hint: parameters count from 1 in the order their `?` appear; call "
+                 "sqlite_reset(stmt) before binding a statement again.", word, len, why);
+    } else if ((aetherMessageStartsWith(message, "read_file: cannot open '") ||
+                aetherMessageStartsWith(message, "read_lines: cannot open '")) &&
+               strstr(message, "no such file or directory")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-FILE] %s\nhint: file_exists(path) tests first, and "
+                 "try_read_file(path) and try_read_lines(path) return ok = false instead of "
+                 "stopping.", message);
+    } else if (aetherMessageStartsWith(message, "read_file: cannot") ||
+               aetherMessageStartsWith(message, "read_lines: cannot")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-FILE] %s\nhint: try_read_file(path) and try_read_lines(path) "
+                 "return ok = false instead of stopping.", message);
+    } else if (aetherMessageStartsWith(message, "write_file: cannot open '") ||
+               aetherMessageStartsWith(message, "append_file: cannot open '")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-FILE] %s\nhint: the directory must exist: create it with "
+                 "mkdir(dir) first.", message);
+    } else if (strcmp(message, "VM Error: Call stack overflow.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-STACK-OVERFLOW] the call stack overflowed: a recursion went too "
+                 "deep or never stops (the limit is %d active calls).\n"
+                 "hint: check the recursion's base case, or rewrite it as a loop.",
+                 VM_CALL_STACK_MAX);
+    } else if (sscanf(message, "Runtime Error: String index %lld out of bounds for UnicodeString "
+                               "length %d.", &n, &len) == 2 ||
+               sscanf(message, "Runtime Error: String index (%lld) out of bounds for string of "
+                               "length %d.", &n, &len) == 2) {
+        if (len <= 0)
+            snprintf(coded, sizeof(coded),
+                     "[ARR-003] text index %lld is out of bounds: the Text is empty.\n"
+                     "hint: test length(s) > 0 before reading s[i].", n);
+        else
+            snprintf(coded, sizeof(coded),
+                     "[ARR-003] text index %lld is out of bounds: valid indices are 0..%d.\n"
+                     "hint: test the index against length(s) first; the last character is "
+                     "s[length(s) - 1].", n, len - 1);
+    } else if (strcmp(message, "VM Error: Cannot assign multi-character or empty string to a "
+                               "single character location.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TEXT-CHAR] s[i] = v replaces one character, and v must be a "
+                 "one-character Text.\nhint: to change several characters, build a new Text from "
+                 "slices: `s = s[..i] + v + s[i + 1..];`.");
+    } else if (strcmp(message, "sqrt expects a non-negative argument.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQRT-NEGATIVE] sqrt of a negative number has no Real value.\n"
+                 "hint: test the argument first, `if x >= 0.0 { ... }`.");
+    } else if (strcmp(message, "min_of of an empty array.") == 0 ||
+               strcmp(message, "max_of of an empty array.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-EMPTY] %.6s has no value for an empty array.\n"
+                 "hint: test length(xs) > 0 first.", message);
+    } else if (strcmp(message, "ord expects an ordinal type argument.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-ORD] ord takes a one-character Text.\n"
+                 "hint: ord(s[i]) reads the code of the character at i.");
+    } else if (aetherMessageStartsWith(message, "Runtime Error: int(") &&
+               strstr(message, "has no 64-bit integer value")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-INT-RANGE] %s\nhint: test the Real against Int's range first, or "
+                 "keep it a Real.", message + strlen("Runtime Error: "));
+    } else if (aetherMessageStartsWith(message, "Runtime Error: key \"") &&
+               strstr(message, "\" is not in the map")) {
+        snprintf(coded, sizeof(coded), "[AETH-RUNTIME-MAP-KEY] %s",
+                 message + strlen("Runtime Error: "));
+    }
+    if (coded[0]) {
+        snprintf(message, size, "%s", coded);
     }
 }
 
@@ -6334,6 +6500,18 @@ void runtimeError(VM* vm, const char* format, ...) {
         aetherCodeMathError(message, sizeof(message));
         aetherCodeTaskError(message, sizeof(message));
         aetherRenameEngineBuiltin(message, sizeof(message));
+        aetherCodeRuntimeError(message, sizeof(message));
+        /* A task's builtin that fails on its worker printed a bare engine line
+         * ("sleep requires an integer argument.") and an "[Error Location]
+         * Offset: 0, Line: 0" (a model tester, 2026-11-30). Say it was a task. */
+        if (vm && vm->owningThread && message[0] != '[') {
+            char coded[1024];
+            snprintf(coded, sizeof(coded),
+                     "[AETH-RUNTIME-TASK-FAILED] a task stopped: %s\n"
+                     "hint: task_wait(t) returns 1 for it, and task_status(t) reads false.",
+                     message);
+            snprintf(message, sizeof(message), "%s", coded);
+        }
     }
 
     size_t instruction_offset = 0;
@@ -6355,7 +6533,9 @@ void runtimeError(VM* vm, const char* format, ...) {
             write(STDERR_FILENO, "\n", 1);
         }
 #if !defined(PSCAL_TARGET_IOS)
-        fprintf(stderr, "[Error Location] Offset: %zu, Line: %d\n", instruction_offset, error_line);
+        /* A task's worker runs a builtin with no program location to give. */
+        if (!(frontendIsAether() && vm->owningThread && error_line <= 0))
+            fprintf(stderr, "[Error Location] Offset: %zu, Line: %d\n", instruction_offset, error_line);
 #endif
         have_runtime_location = true;
     } else {
@@ -7895,8 +8075,16 @@ static Value vmHostWaitThread(VM* vm) {
         // the worker back to the pool (joinThread alone left it parked
         // forever). It joins the root VM's pool, where every thread lives.
         // An id that names no thread is an error, as in the WaitForThread
-        // builtin; this returned 0 ("success") for any id.
-        if (!vmJoinThreadById(vm, id)) {
+        // builtin; this returned 0 ("success") for any id. The status the
+        // join takes decides the result: it returned 0 for a task whose
+        // builtin had failed too (a model tester, 2026-11-30).
+        bool joinStatus = true;
+        bool joinHaveStatus = false;
+        if (vmJoinThreadByIdWithStatus(vm, id, &joinStatus, &joinHaveStatus)) {
+            if (joinHaveStatus && !joinStatus) {
+                result = 1;
+            }
+        } else {
             result = -1;
             VM* root = vmThreadPool(vm);
             bool aborted = vm->abort_requested || vm->exit_requested ||
