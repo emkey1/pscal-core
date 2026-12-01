@@ -130,11 +130,16 @@ static int pscalRecordFieldsDeepEqual(const FieldValue *fa, const FieldValue *fb
         return 1;
     }
     while (fa && fb) {
-        /* Compiler-owned fields (the hidden __vtable) are not data. */
+        /* Compiler-owned fields (the hidden __vtable) are not data. A record's
+         * field names are filled in lazily: a fresh `new T()` carries none, and
+         * the first method call names them. So one side's name decides, and a
+         * named __vtable against an unnamed one is the same hidden slot: `a == b`
+         * was false for two equal records once a method had run on one of them
+         * (a model tester, 2026-12-01). The walk stays in lockstep, so the
+         * slots still pair up by position. */
         bool hiddenA = fa->name && fa->name[0] == '_' && fa->name[1] == '_';
         bool hiddenB = fb->name && fb->name[0] == '_' && fb->name[1] == '_';
-        if (hiddenA != hiddenB) return 0;
-        if (!hiddenA) {
+        if (!hiddenA && !hiddenB) {
             if (fa->name && fb->name && strcasecmp(fa->name, fb->name) != 0) return 0;
             const Value *va = fieldValueStorageConst(fa);
             const Value *vb = fieldValueStorageConst(fb);
