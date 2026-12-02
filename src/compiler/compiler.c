@@ -11064,6 +11064,13 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                          arg_node->var_type == TYPE_UNKNOWN)) {
                         match = true;
                     }
+                    /* The same for `show(if b { mk(1) } else { mk(2) });`: a list picked
+                     * from calls or literals has no declared type either. */
+                    if (!match && frontendIsAether() && arg_node->type == AST_TERNARY &&
+                        param_actual && param_actual->var_type == TYPE_ARRAY &&
+                        arg_node->var_type == TYPE_ARRAY) {
+                        match = true;
+                    }
                     if (!match) {
                         /* Integer-family coercion for arguments (see note above): one
                          * integer type into a param of another is safe and is the common
