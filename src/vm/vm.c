@@ -6513,7 +6513,8 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-INDEX-NOT-ARRAY] this value is not a list, a Text or a map, so it "
                  "has no `[...]`.\n"
-                 "hint: use the value itself; a record's field is read as `p.name`.");
+                 "hint: use the value itself; a record's field is read as `p.name`, and a tuple's part "
+                 "as `t.0`.");
     } else if (strcmp(message, "VM Error: Array index must be an ordinal value.") == 0 ||
                strcmp(message, "VM Error: String/Char index must be an integer.") == 0) {
         /* `xs["a"]`, `s["a"]`, `p["n"]`. */
