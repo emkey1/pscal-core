@@ -181,10 +181,20 @@ static const char *pscalTextForCompare(const Value *v, char *buf /* >= 5 bytes *
     return buf;
 }
 
+static bool pscalAetherListIsEmpty(const ArrayObj *a) {
+    if (!a || a->dimensions <= 0) return true;
+    if (!a->lower_bounds || !a->upper_bounds) return true;
+    return a->upper_bounds[0] < a->lower_bounds[0];
+}
+
 static int pscalArraysDeepEqualD(const Value *a, const Value *b, int depth, PscalEqMemo *memo) {
     ArrayObj *pa = PSCAL_VALUE_PTR(*a, ArrayObj);
     ArrayObj *pb = PSCAL_VALUE_PTR(*b, ArrayObj);
     if (pa == pb) return 1;
+    /* Aether: two empty lists are equal, however each became empty (W5-08). A
+     * list that went through setlength (a slice, a call's copy) has other
+     * bounds than `[]`. */
+    if (frontendIsAether() && pscalAetherListIsEmpty(pa) && pscalAetherListIsEmpty(pb)) return 1;
     if (!pa || !pb) return 0;
     if (pa->dimensions != pb->dimensions) return 0;
     if (pa->dimensions > 0 && (!pa->lower_bounds || !pb->lower_bounds ||
