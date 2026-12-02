@@ -6475,6 +6475,15 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-ORD] ord takes a one-character Text.\n"
                  "hint: ord(s[i]) reads the code of the character at i.");
+    } else if (strcmp(message, "VM Error: Cannot access field on a nil pointer.") == 0) {
+        /* `o.inner.v` after `new Outer()`: a record-typed field starts nil, and
+         * the engine's wording spoke of pointers Aether does not have (an
+         * Aether records battery, 2026-12-02). */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NIL-RECORD] this record was never set: a field whose type is a "
+                 "record starts empty, not as a new record.\n"
+                 "hint: set it before using it, `o.inner = new Inner();`, or in the literal, "
+                 "`new Outer { inner: new Inner() }`.");
     } else if (sscanf(message, "VM Error: Array index %lld is outside the supported range.", &n) == 1) {
         /* An index past 32 bits, read or written: still just out of bounds. */
         snprintf(coded, sizeof(coded),
