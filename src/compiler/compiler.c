@@ -2010,6 +2010,10 @@ static void queueDeferredGlobalInitializer(AST* var_decl) {
     deferred_global_initializers[deferred_global_initializer_count++] = var_decl;
 }
 
+static bool arrayLiteralRequiresRuntimeInit(AST* arrayLiteral);
+static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, BytecodeChunk* chunk,
+                                          int line);
+
 static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, int line) {
     if (!arr_val || VALUE_TYPE(*arr_val) != TYPE_ARRAY || !array_literal ||
         array_literal->type != AST_ARRAY_LITERAL) {
@@ -2077,6 +2081,12 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
             int constIdx = addConstantToChunk(chunk, &arr_val);
             freeValue(&arr_val);
             emitConstant(chunk, constIdx, getLine(var_decl));
+            } else if (frontendIsAether() && dimension_count == 0 && initializer->child_count > 0 &&
+                       arrayLiteralRequiresRuntimeInit(initializer)) {
+                int name_idx = addStringConstant(chunk,
+                                                 topLevelBlockSlotName(varNameNode->token->value, varNameNode));
+                emitGlobalArrayLiteralRuntime(initializer, name_idx, chunk, getLine(initializer));
+                return;
             } else {
                 compileRValue(initializer, chunk, getLine(initializer));
                 maybeAutoBoxInterfaceForType(actual_type_def_node, initializer, chunk, getLine(initializer), true, false);
@@ -4037,6 +4047,38 @@ static bool emitArrayLiteralRuntime(AST* arrayLiteral, BytecodeChunk* chunk, int
     int lower = 0;
     int upper = arrayLiteral->child_count - 1;
     return emitArrayLiteralRuntimeWithType(arrayLiteral, elemType, elemTypeNode, lower, upper, chunk, line);
+}
+
+/* A global's array literal whose elements are not all compile-time values
+ * (`let rs: R[] = [new R { v: 1 }];`, `[[1, 2], [3, 4]]`, `[two(), 3]`). At
+ * global scope there is no function compiler, so compileRValue folded it into a
+ * constant whose such elements were VOID: `rs[0].v` stopped with "Cannot access
+ * field on a non-record/non-pointer type" and `grid[1][0]` with
+ * INDEX-NOT-ARRAY (a model tester, 2026-12-02). Built the way
+ * emitArrayLiteralRuntimeWithType builds a local one, with the global's own
+ * slot as the scratch: store the backing array, then write each element
+ * through the global's element address. Leaves nothing on the stack. */
+static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, BytecodeChunk* chunk,
+                                          int line) {
+    AST* elemTypeNode = NULL;
+    VarType elemType = resolveArrayLiteralElementType(arrayLiteral, &elemTypeNode);
+    int lower = 0;
+    int upper = arrayLiteral->child_count - 1;
+    Value arrVal = makeArrayND(1, &lower, &upper, elemType, elemTypeNode);
+    int constIdx = addConstantToChunk(chunk, &arrVal);
+    freeValue(&arrVal);
+    emitConstant(chunk, constIdx, line);
+    emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, name_idx, line);
+    for (int i = 0; i < arrayLiteral->child_count; i++) {
+        AST* element = arrayLiteral->children[i];
+        int elem_line = element ? getLine(element) : line;
+        emitConstant(chunk, addIntConstant(chunk, i), elem_line);
+        emitGlobalNameIdx(chunk, GET_GSLOT_ADDRESS, GET_GSLOT_ADDRESS, name_idx, elem_line);
+        writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS, elem_line);
+        writeBytecodeChunk(chunk, (uint8_t)1, elem_line);
+        compileRValue(element, chunk, elem_line);
+        writeBytecodeChunk(chunk, SET_INDIRECT, elem_line);
+    }
 }
 
 static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, int line) {
