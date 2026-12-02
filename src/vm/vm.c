@@ -6554,6 +6554,20 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-OPERANDS] two lists are compared with `==` and `!=` only.\n"
                  "hint: to order them, compare their values one by one in a loop.");
+    } else if (strcmp(message, "VM Error: Indirect call requires procedure pointer.") == 0 ||
+               aetherMessageStartsWith(message, "VM Error: No procedure found at address ")) {
+        /* `xs(0)` and `n(0)`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NOT-FUNCTION] this value is not a function, so it cannot be called.\n"
+                 "hint: read a list's element with brackets, `xs[0]`, and a map's value with `m[key]`.");
+    } else if (sscanf(message, "VM Error: '%63[^'.].%63[^']' takes %lld argument(s) but the call passes %d.",
+                      word, word2, &n, &len) == 4 && n > 0 && len > 0) {
+        /* A method called with too few or too many values; its receiver is one
+         * of those counted. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-ARG-COUNT] method '%s' takes %lld value%s, and this call gives %d.\n"
+                 "hint: the record before the dot is not one of them: `x.%s(...)`.",
+                 word2, n - 1, n == 2 ? "" : "s", len - 1, word2);
     } else if (sscanf(message, "Runtime Error: Undefined global variable '%63[^']'.", word) == 1) {
         /* `println(shapes)`, a module's name. */
         snprintf(coded, sizeof(coded),
