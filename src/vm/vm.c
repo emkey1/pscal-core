@@ -9985,6 +9985,18 @@ void vmReportFxDenied(VM* vm, const char* builtin_name, EffectMask fx_mask, Effe
                  shown ? shown : (builtin_name ? builtin_name : "?"), flag, what, hint ? hint : "");
 }
 
+/* A one-character Text that is not ASCII (a literal, or an element of a list of
+ * them) is a wide char; a builtin that takes a Text wants a string, so
+ * toon_has_key(n, "é") or file_exists("é") stopped, though the same Text in a
+ * variable worked. Called before the fx gate, so a policy sees what the handler
+ * sees (an Aether JSON battery, 2026-12-02). */
+static void vmAetherWideCharArgToText(Value* arg) {
+    if (!frontendIsAether()) return;
+    char text[5];
+    size_t len = encodeUtf8Codepoint((uint32_t)AS_CHAR(*arg), text);
+    *arg = makeUnicodeStringLen(text, len);
+}
+
 /* VM 2.0 Phase 6 (Docs/pscal_vm2_plan.md §6.3): shared enforce/replay gate for
  * both builtin-call opcodes (CALL_BUILTIN_PROC and CALL_BUILTIN), called
  * right before the handler would otherwise run. pscalFxPolicyActive() is a
@@ -14525,6 +14537,9 @@ comparison_error_label:
                 }
 
                 Value* args = vm->stackTop - arg_count;
+                for (int i = 0; i < arg_count; i++) {
+                    if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
+                }
                 const char* builtin_name = getVmBuiltinNameById((int)builtin_id);
                 VmBuiltinFn handler = getVmBuiltinHandlerById((int)builtin_id);
                 const char* canonical_name = builtin_name;
@@ -14657,6 +14672,9 @@ comparison_error_label:
                 }
 
                 Value* args = vm->stackTop - arg_count;
+                for (int i = 0; i < arg_count; i++) {
+                    if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
+                }
                 if (!vm->chunk || name_const_idx >= vm->chunk->constants_count) {
                     runtimeError(vm, "VM Error: Invalid built-in name index %u.", name_const_idx);
                     return INTERPRET_RUNTIME_ERROR;
