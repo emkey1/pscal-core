@@ -6353,6 +6353,19 @@ static bool aetherMessageStartsWith(const char *message, const char *prefix) {
     return strncmp(message, prefix, strlen(prefix)) == 0;
 }
 
+/* An engine type name as Aether says it. */
+static const char *aetherTypeWord(const char *name) {
+    if (strcmp(name, "ARRAY") == 0) return "a list";
+    if (strcmp(name, "MAP") == 0) return "a map";
+    if (strcmp(name, "RECORD") == 0 || strcmp(name, "POINTER") == 0) return "a record";
+    if (strcmp(name, "NIL") == 0) return "nil";
+    if (strcmp(name, "BOOLEAN") == 0) return "a Bool";
+    if (strstr(name, "STRING") || strstr(name, "CHAR")) return "a Text";
+    if (strcmp(name, "REAL") == 0 || strcmp(name, "LONG_DOUBLE") == 0) return "a Real";
+    if (strstr(name, "INT") || strcmp(name, "BYTE") == 0 || strcmp(name, "WORD") == 0) return "an Int";
+    return "this value";
+}
+
 static void aetherCodeRuntimeError(char *message, size_t size) {
     if (message && aetherMessageStartsWith(message, "[v; n]: ")) {
         /* Its own bracket is not a code. */
@@ -6369,7 +6382,7 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
     char coded[1024];
     long long n = 0;
     int len = 0;
-    char word[64];
+    char word[64], word2[64], op[8];
     coded[0] = '\0';
     if (sscanf(message, "task_wait received invalid thread id %lld.", &n) == 1) {
         snprintf(coded, sizeof(coded),
@@ -6495,6 +6508,39 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "record starts empty, not as a new record.\n"
                  "hint: set it before using it, `o.inner = new Inner();`, or in the literal, "
                  "`new Outer { inner: new Inner() }`.");
+    } else if (strcmp(message, "VM Error: Pointer does not point to an array for element access.") == 0) {
+        /* `a[0]` on an Int, `p[0]` on a record. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-INDEX-NOT-ARRAY] this value is not a list, a Text or a map, so it "
+                 "has no `[...]`.\n"
+                 "hint: use the value itself; a record's field is read as `p.name`.");
+    } else if (strcmp(message, "VM Error: Array index must be an ordinal value.") == 0 ||
+               strcmp(message, "VM Error: String/Char index must be an integer.") == 0) {
+        /* `xs["a"]`, `s["a"]`, `p["n"]`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-INDEX-KEY] the value in `[...]` must be an Int here.\n"
+                 "hint: a list and a Text are read by place, `xs[0]`; a record's field is read as "
+                 "`p.name`; only a map has Text keys.");
+    } else if (sscanf(message, "Runtime Error: Operands must be numbers for arithmetic operation '%7[^']' "
+                               "(or strings/chars for '+'). Got %63[A-Z0-9_] and %63[A-Z0-9_]",
+                      op, word, word2) == 3) {
+        /* `xs + 4`, `xs - [1]`, `t - "b"`. */
+        const char *left = aetherTypeWord(word), *right = aetherTypeWord(word2);
+        bool list = strcmp(left, "a list") == 0 || strcmp(right, "a list") == 0;
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-OPERANDS] `%s` does not work between %s and %s.\n"
+                 "hint: %s", op, left, right,
+                 list && strcmp(op, "+") == 0 ? "to add one value to a list, write `xs = xs + [v];`."
+                 : list ? "only `+` works on lists, and it joins two of them."
+                 : strcmp(left, "a record") == 0 || strcmp(right, "a record") == 0
+                     ? "work with the record's fields: `p.n + q.n`."
+                     : "only `+` works on Text, and it joins the two sides.");
+    } else if (sscanf(message, "VM Error: Procedure '%63[^.'].%63[^']' not found for CALL_USER_PROC.",
+                      word, word2) == 2 && strcmp(word, word2) == 0) {
+        /* `new P(3, "x")`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NEW-ARGS] `new` takes its values in braces, not in parentheses.\n"
+                 "hint: write `new T { field: value }`.");
     } else if (sscanf(message, "VM Error: Array index %lld is outside the supported range.", &n) == 1) {
         /* An index past 32 bits, read or written: still just out of bounds. */
         snprintf(coded, sizeof(coded),
