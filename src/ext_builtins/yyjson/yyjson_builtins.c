@@ -336,7 +336,15 @@ static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
     yyjson_read_err err;
     yyjson_doc *doc = yyjson_read_opts((char *)json, strlen(json), 0, NULL, &err);
     if (!doc) {
-        runtimeError(vm, "[AETH-RUNTIME-TOON-PARSE] toon_parse could not parse the input at position %zu: %s. hint: the text must be valid JSON; check for unquoted keys, trailing commas, or single quotes.", err.pos, err.msg ? err.msg : "unknown error");
+        /* The hint is its own line, as every other coded stop prints it (a
+         * same-line "hint:" also stayed in the message under --diagnostics-json),
+         * and a number too large for a Real gets its own (an Aether TOON battery,
+         * 2026-12-02). */
+        const char *why = err.msg ? err.msg : "unknown error";
+        runtimeError(vm, "[AETH-RUNTIME-TOON-PARSE] toon_parse could not parse the input at position %zu: %s.\nhint: %s", err.pos, why,
+                     strstr(why, "infinity")
+                         ? "a number too large for a Real (such as 1e400) cannot be read: send it as a JSON string and read it with toon_get_text."
+                         : "the text must be valid JSON; check for unquoted keys, trailing commas, or single quotes.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
     int handle = jsonAllocDocHandle(doc);
@@ -486,7 +494,7 @@ static yyjson_val *jsonResolveKeyPath(yyjson_val *val, const char *key) {
 
 static Value vmBuiltinYyjsonGetKey(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
-        runtimeError(vm, "[AETH-RUNTIME-TOON-KEY-ARGS] toon_key expects (node: ToonNode, key: Text). hint: pass a node from toon_root/toon_at/toon_key, not a ToonDoc -- use toon_root(doc) first.");
+        runtimeError(vm, "[AETH-RUNTIME-TOON-KEY-ARGS] toon_key expects (node: ToonNode, key: Text).\nhint: pass a node from toon_root/toon_at/toon_key, not a ToonDoc -- use toon_root(doc) first.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
     int handle = (int)AS_INTEGER(args[0]);
@@ -542,14 +550,14 @@ static Value vmBuiltinYyjsonGetIndex(struct VM_s *vm, int arg_count, Value *args
         const char *suggestedField = jsonFindSuggestedArrayField(val);
         if (suggestedField && *suggestedField) {
             runtimeError(vm,
-                         "[AETH-RUNTIME-TOON-GET-INDEX-ARRAY] toon_at expects an array ToonNode, but got %s. "
+                         "[AETH-RUNTIME-TOON-GET-INDEX-ARRAY] toon_at expects an array ToonNode, but got %s.\n"
                          "hint: if this is an object root, extract its array field first, for example "
                          "toon_key(root, \"%s\").",
                          actualType,
                          suggestedField);
         } else {
             runtimeError(vm,
-                         "[AETH-RUNTIME-TOON-GET-INDEX-ARRAY] toon_at expects an array ToonNode, but got %s. "
+                         "[AETH-RUNTIME-TOON-GET-INDEX-ARRAY] toon_at expects an array ToonNode, but got %s.\n"
                          "hint: use toon_key(node, \"field\") to reach the array first.",
                          actualType);
         }
@@ -753,7 +761,7 @@ cleanup:
 
 static Value vmBuiltinYyjsonGetInt(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
-        runtimeError(vm, "[AETH-RUNTIME-TOON-GET-INT-ARITY] toon_int_value expects a single ToonNode. hint: to read a keyed field use toon_get_int(node, key).");
+        runtimeError(vm, "[AETH-RUNTIME-TOON-GET-INT-ARITY] toon_int_value expects a single ToonNode.\nhint: to read a keyed field use toon_get_int(node, key).");
         return makeInt64(0);
     }
     int handle = (int)AS_INTEGER(args[0]);
