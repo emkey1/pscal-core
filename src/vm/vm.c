@@ -15442,6 +15442,14 @@ comparison_error_label:
                     int width_int = width;
                     if (precision >= 0) {
                         buf = vmFormatAlloc("%*.*Lf", width_int, precision, rv);
+                    } else if (frontendIsAether()) {
+                        /* D33: a width is a minimum and changes no value's
+                         * form, so a Real with a width alone prints as println
+                         * prints it, padded: `1.5:8` was `1.500000E+00` (a model
+                         * tester, 2026-12-02). */
+                        char repr[64];
+                        pscalFormatRealRepr((double)rv, repr, sizeof(repr));
+                        buf = vmFormatAlloc("%*s", width_int, repr);
                     } else {
                         buf = vmFormatAlloc("%*.*LE", width_int,
                                  (int)PASCAL_DEFAULT_FLOAT_PRECISION, rv);
