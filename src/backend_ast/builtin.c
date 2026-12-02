@@ -10696,6 +10696,25 @@ static Value vmBuiltinAetherGuardStop(VM *vm, int arg_count, Value *args) {
         used += n;
         msg[used] = '\0';
     }
+    /* A failed @pre is the caller's mistake, and the error's own line is the
+     * function's: name the line of the call (2026-12-02). The frame on top is
+     * the guarded function's; a task's first frame has no caller. */
+    static const char kAnyCall[] = "\nhint: a call passed ";
+    char *hint = strstr(msg, kAnyCall);
+    if (hint && vm && vm->chunk && vm->chunk->code && vm->chunk->lines && vm->frameCount > 0) {
+        const uint8_t *back = vm->frames[vm->frameCount - 1].return_address;
+        const uint8_t *code = vm->chunk->code;
+        int line = 0;
+        if (back && back > code && back <= code + vm->chunk->count)
+            line = vm->chunk->lines[back - code - 1];
+        if (line > 0) {
+            char withLine[1100];
+            snprintf(withLine, sizeof(withLine), "%.*s\nhint: the call on line %d passed %s",
+                     (int)(hint - msg), msg, line, hint + strlen(kAnyCall));
+            runtimeError(vm, "%s", withLine);
+            return makeVoid();
+        }
+    }
     runtimeError(vm, "%s", msg[0] ? msg : "a guard failed.");
     return makeVoid();
 }
