@@ -1200,12 +1200,23 @@ static bool vmStoreUnicodeChar(VM* vm, PointerObj* po, const Value* value) {
     return true;
 }
 
+/* A list literal of plain letters has TYPE_STRING cells, and `xs[0][3] = emoji;`
+ * stopped with "Cannot assign multi-byte character"; a smaller
+ * accent became one raw byte (2026-12-02). An Aether Text counts characters. */
+static void aetherTextCell(Value* cell) {
+    if (!frontendIsAether() || VALUE_TYPE(*cell) != TYPE_STRING || STRING_MAX_LENGTH(*cell) > 0) return;
+    StringObj* text = PSCAL_VALUE_PTR(*cell, StringObj);
+    SET_VALUE_TYPE(cell, TYPE_UNICODE_STRING);
+    pscalValueSetHeapPtrBits(cell, text);
+}
+
 // Character `raw_index` (as the program wrote it) of the string in
 // *string_val, as a pinned char pointer (makeStringCharPointer): bounds-
 // checked by byte, or by code point for a UnicodeString. Pushes it, or a
 // STRING_LENGTH_SENTINEL pointer for Pascal's s[0], and returns false after
 // reporting an out-of-range index. The string must already be unique.
 static bool vmPushStringCharAddress(VM* vm, Value* string_val, long long raw_index, bool allow_length_query) {
+    aetherTextCell(string_val);
     const char* str = AS_STRING(*string_val) ? AS_STRING(*string_val) : "";
     size_t byte_len = strlen(str);
     bool unicode = VALUE_TYPE(*string_val) == TYPE_UNICODE_STRING;
@@ -12544,6 +12555,7 @@ comparison_error_label:
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
                     Value* base_val = (Value*)AS_POINTER(operand);
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
+                        aetherTextCell(base_val);
                         const char* str = AS_STRING(*base_val) ? AS_STRING(*base_val) : "";
                         size_t byte_len = strlen(str);
                         bool unicode = VALUE_TYPE(*base_val) == TYPE_UNICODE_STRING;
