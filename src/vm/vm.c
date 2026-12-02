@@ -15437,10 +15437,46 @@ comparison_error_label:
                         buf = vmFormatAlloc("%*.*LE", width_int,
                                  (int)PASCAL_DEFAULT_FLOAT_PRECISION, rv);
                     }
+                } else if (frontendIsAether() &&
+                           (isPascalStringType(VALUE_TYPE(raw_val)) ||
+                            VALUE_TYPE(raw_val) == TYPE_CHAR ||
+                            VALUE_TYPE(raw_val) == TYPE_WIDECHAR)) {
+                    /* D33: an Aether width is a minimum, counted in code points:
+                     * a Text pads on the left to `width` characters and a longer
+                     * one prints whole. The byte-wise path printed `"é":3` as
+                     * `233` (a one-character Text is a wide char, which took the
+                     * Int branch), `"naïve":7` as six spaces and `?` (a non-ASCII
+                     * Text is TYPE_UNICODE_STRING, which reached the fallback),
+                     * and cut a longer Text, inside a character if need be (W5-13;
+                     * an Aether printing battery, 2026-12-02). */
+                    char one[5];
+                    const char *s;
+                    size_t blen;
+                    if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
+                        blen = encodePascalCharUtf8(AS_CHAR(raw_val), one);
+                        s = one;
+                    } else if (VALUE_TYPE(raw_val) == TYPE_WIDECHAR) {
+                        blen = encodeUtf8Codepoint((uint32_t)AS_CHAR(raw_val), one);
+                        s = one;
+                    } else {
+                        s = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
+                        blen = strlen(s);
+                    }
+                    size_t total = 0;
+                    for (size_t i = 0; i < blen; i++) {
+                        if (((unsigned char)s[i] & 0xC0) != 0x80) total++;
+                    }
+                    int pad = (width > 0 && (size_t)width > total) ? (int)((size_t)width - total) : 0;
+                    buf = vmFormatAlloc("%*s%.*s", pad, "", (int)blen, s);
                 } else if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
                     buf = vmFormatAlloc("%*c", width, AS_CHAR(raw_val));
                 } else if (VALUE_TYPE(raw_val) == TYPE_BOOLEAN) {
-                    const char* bool_str = VAL_INT(raw_val) ? "TRUE" : "FALSE";
+                    /* D33: a Bool with a width is spelled as without one, by
+                     * gUppercaseBooleans (Pascal sets it): Aether's `b:6`
+                     * printed "  TRUE" beside `println(b)`'s "true". */
+                    const char* bool_str = gUppercaseBooleans
+                        ? (VAL_INT(raw_val) ? "TRUE" : "FALSE")
+                        : (VAL_INT(raw_val) ? "true" : "false");
                     buf = vmFormatAlloc("%*s", width, bool_str);
                 } else if (isIntlikeType(VALUE_TYPE(raw_val))) {
                     if (VALUE_TYPE(raw_val) == TYPE_UINT64 || VALUE_TYPE(raw_val) == TYPE_UINT32 ||
@@ -15457,7 +15493,8 @@ comparison_error_label:
                         if (VALUE_TYPE(raw_val) == TYPE_INT16) s = (int16_t)s;
                         buf = vmFormatAlloc("%*lld", width, s);
                     }
-                } else if (VALUE_TYPE(raw_val) == TYPE_STRING) {
+                } else if (isPascalStringType(VALUE_TYPE(raw_val))) {
+                    /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. */
                     const char* source_str = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
                     size_t len = strlen(source_str);
                     int prec = (width > 0 && (size_t)width < len) ? width : (int)len;
