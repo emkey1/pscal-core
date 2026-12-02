@@ -11053,6 +11053,17 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         pascalWarnConstantArgRange(param_type, arg_node, line);
                     }
                     bool match = typesMatch(param_type, arg_node, callee_is_builtin);
+                    /* Aether: `show(quarter(p));` and `show(split(t, ","));`. A list
+                     * from another call carries no declared type here, so the statement
+                     * call was refused, "expects type ARRAY but got ARRAY". The front
+                     * end's typed pass has judged the argument already. */
+                    if (!match && frontendIsAether() && arg_node->type == AST_PROCEDURE_CALL &&
+                        param_actual && param_actual->var_type == TYPE_ARRAY &&
+                        !resolveTypeAlias(arg_node->type_def) &&
+                        (arg_node->var_type == TYPE_ARRAY || arg_node->var_type == TYPE_VOID ||
+                         arg_node->var_type == TYPE_UNKNOWN)) {
+                        match = true;
+                    }
                     if (!match) {
                         /* Integer-family coercion for arguments (see note above): one
                          * integer type into a param of another is safe and is the common

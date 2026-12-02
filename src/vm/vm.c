@@ -6530,11 +6530,35 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-OPERANDS] `%s` does not work between %s and %s.\n"
                  "hint: %s", op, left, right,
-                 list && strcmp(op, "+") == 0 ? "to add one value to a list, write `xs = xs + [v];`."
+                 strcmp(left, "a map") == 0 || strcmp(right, "a map") == 0
+                     ? "to add to a map, write `m[key] = value;`."
+                 : list && strcmp(op, "+") == 0 ? "to add one value to a list, write `xs = xs + [v];`."
                  : list ? "only `+` works on lists, and it joins two of them."
                  : strcmp(left, "a record") == 0 || strcmp(right, "a record") == 0
                      ? "work with the record's fields: `p.n + q.n`."
                      : "only `+` works on Text, and it joins the two sides.");
+    } else if ((len = 0, sscanf(message, "%63[a-z_] expects an array.%n", word, &len) == 1 && message[len] == '\0' && len > 0) ||
+               (len = 0, sscanf(message, "%63[a-z_] expects (Text, Text) or (array, value).%n", word, &len) == 1 && len > 0) ||
+               (len = 0, sscanf(message, "%63[a-z_] expects an array or Text.%n", word, &len) == 1 && len > 0)) {
+        /* `contains(m, "a")`, `sorted(m)`, `sum(m)` on a map. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-ARG-TYPE] %s works on a list%s, and this value is something else.\n"
+                 "hint: for a map, use `has(m, key)`, `keys(m)` or `values(m)`.",
+                 word, strstr(message, "Text") ? " or a Text" : "");
+    } else if (strcmp(message, "VM Error: IF condition must be a Boolean or numeric value.") == 0) {
+        /* `"a" & "b"`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-OPERANDS] `&`, `|` and a condition need a Bool or an Int.\n"
+                 "hint: join two Texts with `+`.");
+    } else if (aetherMessageStartsWith(message, "Runtime Error: Invalid operator for array comparison.")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-OPERANDS] two lists are compared with `==` and `!=` only.\n"
+                 "hint: to order them, compare their values one by one in a loop.");
+    } else if (sscanf(message, "Runtime Error: Undefined global variable '%63[^']'.", word) == 1) {
+        /* `println(shapes)`, a module's name. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NO-VALUE] '%s' is a name with no value of its own.\n"
+                 "hint: a module's exports are used as `Name.export(...)`.", word);
     } else if (sscanf(message, "VM Error: Procedure '%63[^.'].%63[^']' not found for CALL_USER_PROC.",
                       word, word2) == 2 && strcmp(word, word2) == 0) {
         /* `new P(3, "x")`. */
