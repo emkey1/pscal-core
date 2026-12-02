@@ -10014,7 +10014,12 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
     // otherwise retain the StringObj just freed here.
     if (isPascalStringType(VALUE_TYPE(*target_lvalue_ptr)) && STRING_MAX_LENGTH(*target_lvalue_ptr) <= 0) {
         if (VALUE_TYPE(*value_to_set) == TYPE_CHAR || VALUE_TYPE(*value_to_set) == TYPE_WIDECHAR) {
-            VarType destType = VALUE_TYPE(*target_lvalue_ptr) == TYPE_UNICODE_STRING
+            /* An Aether Text counts characters, whatever the cell held before:
+             * a list literal of plain letters has TYPE_STRING cells, and a
+             * value with an accent or an emoji stored into one was then
+             * indexed, measured and sliced by bytes (2026-12-02). */
+            VarType destType = (frontendIsAether() ||
+                                VALUE_TYPE(*target_lvalue_ptr) == TYPE_UNICODE_STRING)
                                    ? TYPE_UNICODE_STRING
                                    : TYPE_STRING;
             char encoded[5] = {0};
@@ -10030,7 +10035,8 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
                                     : makeStringLen(encoded, encoded_len);
             replaceValueCell(target_lvalue_ptr, replacement, NULL);
         } else if (isPascalStringType(VALUE_TYPE(*value_to_set)) && AS_STRING(*value_to_set)) {
-            VarType destType = VALUE_TYPE(*target_lvalue_ptr);
+            VarType destType = frontendIsAether() ? TYPE_UNICODE_STRING
+                                                  : VALUE_TYPE(*target_lvalue_ptr);
             StringObj *src_s = PSCAL_VALUE_PTR((*value_to_set), StringObj);
             Value replacement;
             if (src_s->max_length > 0) {
@@ -14653,6 +14659,16 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
 
+                    /* An Aether Text counts characters. Many builtins return a
+                     * TYPE_STRING, so `length(trim(s))`, a TOON getter or
+                     * sqlite_column_text used directly was measured by bytes
+                     * (2026-12-02); a variable in between hid it. */
+                    if (frontendIsAether() && VALUE_TYPE(result) == TYPE_STRING) {
+                        /* Setting the type clears the payload: put the same string back. */
+                        StringObj *text = PSCAL_VALUE_PTR(result, StringObj);
+                        SET_VALUE_TYPE(&result, TYPE_UNICODE_STRING);
+                        pscalValueSetHeapPtrBits(&result, text);
+                    }
                     const char* type_name = canonical_name ? canonical_name : context_name;
                     if (vmBuiltinTypeCached(mapped_builtin_id, type_name) == BUILTIN_TYPE_FUNCTION) {
                         push(vm, result);

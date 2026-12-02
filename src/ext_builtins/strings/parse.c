@@ -79,6 +79,12 @@ static Value vmBuiltinParseBool(struct VM_s* vm, int arg_count, Value* args) {
     return makeBoolean(0);
 }
 
+/* One piece of a split. An Aether Text counts characters; a TYPE_STRING piece
+ * with an accent in it was measured and indexed by bytes (2026-12-02). */
+static Value splitPiece(const char* s, size_t len) {
+    return frontendIsAether() ? makeUnicodeStringLen(s, len) : makeStringLen(s, len);
+}
+
 // split(text, separator) -> Text[]  (0-based, always at least one element)
 static Value vmBuiltinSplit(struct VM_s* vm, int arg_count, Value* args) {
     if (arg_count != 2) {
@@ -98,7 +104,7 @@ static Value vmBuiltinSplit(struct VM_s* vm, int arg_count, Value* args) {
         Value arr = makeArrayND(1, &lo, &hi, TYPE_STRING, NULL);
         if (AS_ARRAY(arr)) {
             freeValue(&AS_ARRAY(arr)[0]);
-            AS_ARRAY(arr)[0] = makeString(s);
+            AS_ARRAY(arr)[0] = splitPiece(s, strlen(s));
         }
         return arr;
     }
@@ -116,12 +122,12 @@ static Value vmBuiltinSplit(struct VM_s* vm, int arg_count, Value* args) {
     const char* hit;
     while ((hit = strstr(start, sep)) != NULL) {
         freeValue(&AS_ARRAY(arr)[idx]);
-        AS_ARRAY(arr)[idx] = makeStringLen(start, (size_t)(hit - start));
+        AS_ARRAY(arr)[idx] = splitPiece(start, (size_t)(hit - start));
         idx++;
         start = hit + seplen;
     }
     freeValue(&AS_ARRAY(arr)[idx]);
-    AS_ARRAY(arr)[idx] = makeString(start);
+    AS_ARRAY(arr)[idx] = splitPiece(start, strlen(start));
     return arr;
 }
 
