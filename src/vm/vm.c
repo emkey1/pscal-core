@@ -6235,6 +6235,20 @@ static const struct {
     {"Runtime Error: Shift amount cannot be negative.",
      "[AETH-RUNTIME-SHIFT-NEGATIVE] Shift amount cannot be negative (`<<`, `>>`).\n"
      "hint: check the count first, e.g. `if k >= 0 { x = a << k; }`; shift the other way with the opposite operator."},
+    /* Builtins that stopped with a bare engine line and no code (an arithmetic
+     * battery, 2026-12-02). */
+    {"ln expects a positive argument.",
+     "[AETH-RUNTIME-LN-DOMAIN] ln of zero or a negative number has no Real value.\n"
+     "hint: test the argument first, `if x > 0.0 { ... }`."},
+    {"Factorial argument must be non-negative.",
+     "[AETH-RUNTIME-ARG-NEGATIVE] factorial(n) needs n >= 0.\n"
+     "hint: test n >= 0 first."},
+    {"Fibonacci argument must be non-negative.",
+     "[AETH-RUNTIME-ARG-NEGATIVE] fibonacci(n) needs n >= 0.\n"
+     "hint: test n >= 0 first."},
+    {"Random argument must be > 0.",
+     "[AETH-RUNTIME-RANDOM-BOUND] random(n) needs n > 0: it returns an Int in 0..n - 1.\n"
+     "hint: test n > 0 first; random() with no argument is a Real in [0, 1)."},
 };
 
 static void aetherCodeMathError(char *message, size_t size) {
@@ -6329,6 +6343,15 @@ static bool aetherMessageStartsWith(const char *message, const char *prefix) {
 }
 
 static void aetherCodeRuntimeError(char *message, size_t size) {
+    if (message && aetherMessageStartsWith(message, "[v; n]: ")) {
+        /* Its own bracket is not a code. */
+        char fill[1024];
+        snprintf(fill, sizeof(fill),
+                 "[AETH-RUNTIME-TOO-LARGE] %s\nhint: check the count before building the array.",
+                 message);
+        snprintf(message, size, "%s", fill);
+        return;
+    }
     if (!message || message[0] == '[') {
         return;
     }
@@ -6452,8 +6475,21 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-ORD] ord takes a one-character Text.\n"
                  "hint: ord(s[i]) reads the code of the character at i.");
-    } else if (aetherMessageStartsWith(message, "Runtime Error: int(") &&
+    } else if (sscanf(message, "VM Error: Array index %lld is outside the supported range.", &n) == 1) {
+        /* An index past 32 bits, read or written: still just out of bounds. */
+        snprintf(coded, sizeof(coded),
+                 "[ARR-003] array index %lld is out of bounds.\n"
+                 "hint: test the index against length(xs) first; the last element is "
+                 "xs[length(xs) - 1].", n);
+    } else if (aetherMessageStartsWith(message, "repeat: result is too large") ||
+               strcmp(message, "replace: result is too large.") == 0 ||
+               strcmp(message, "join: result is too large.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TOO-LARGE] %s\nhint: check the count before building the Text.",
+                 message);
+    } else if (aetherMessageStartsWith(message, "Runtime Error: ") &&
                strstr(message, "has no 64-bit integer value")) {
+        /* int, and round, trunc, floor and ceil, which printed it uncoded. */
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-INT-RANGE] %s\nhint: test the Real against Int's range first, or "
                  "keep it a Real.", message + strlen("Runtime Error: "));

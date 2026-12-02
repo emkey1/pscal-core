@@ -1088,6 +1088,17 @@ static Value vmBuiltinStdRoundTo(struct VM_s *vm, int arg_count, Value *args) {
     double frac = ay - whole;
     double ulp = nextafter(ay, INFINITY) - ay;
     double tol = 4.0 * ulp;
+    /* Past 2^43 the scaled value's fraction sits on a grid of 1/512 or
+     * coarser, so four ulps reached whole grid steps below the half, and past
+     * 2^49 the half itself: round_to(7000000000000.0, 2) was
+     * 7000000000000.01 and round_to(1.0, 15) 1.000000000000001 (an arithmetic
+     * battery, 2026-12-02). There two ulps (the error of a decimal stored and
+     * scaled) count as the half while that is at most 1/16, and past that the
+     * half is compared as stored. */
+    if (tol > 1.0 / 256.0) {
+        tol = 2.0 * ulp;
+        if (tol > 1.0 / 16.0) tol = 0.0;
+    }
     if (frac >= 0.5 - tol) whole += 1.0;
     double r = d >= 0 ? whole / scale : whole * scale;
     if (y < 0) r = -r;
