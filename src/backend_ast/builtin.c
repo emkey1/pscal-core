@@ -5340,7 +5340,11 @@ Value vmBuiltinSetlength(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinRealtostr(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 1 || !isRealType(VALUE_TYPE(args[0]))) {
+    /* An Aether Int widens to Real; `real_to_text(n)` stopped here, though every
+     * other builtin with a Real parameter takes one (2026-12-02). */
+    if (arg_count != 1 ||
+        !(isRealType(VALUE_TYPE(args[0])) ||
+          (frontendIsAether() && isIntegerFamilyType(VALUE_TYPE(args[0]))))) {
         runtimeError(vm, "RealToStr expects 1 real argument.");
         return makeString("");
     }
