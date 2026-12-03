@@ -4888,6 +4888,46 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
     return pvt;
 }
 
+/* Aether: an argument of a call that stands alone as a statement, whose annotation
+ * says nothing about its type: an element of a Text, of a call's result or of a
+ * literal (`put(t[i]);` was refused, "expects type UNICODESTRING but got POINTER"),
+ * an if-expression of such elements, and a builtin with no declared result
+ * (`put(parse_float(s));`, "expects type REAL but got VOID"). The same call was
+ * accepted wherever its value was used: the front end's typed pass has judged the
+ * argument, and it refuses a Void one. */
+static bool aetherArgTypeIsUnknown(AST* node) {
+    if (!node) return false;
+    if (node->type == AST_ARRAY_ACCESS && node->left) {
+        /* A character of a Text: annotated as a pointer to a class named `str`. */
+        AST* base = resolveTypeAlias(node->left->type_def);
+        if (isPascalStringType(base ? base->var_type : node->left->var_type)) return true;
+    }
+    /* An if-expression takes one branch's annotation. */
+    if (node->type == AST_TERNARY && (aetherArgTypeIsUnknown(node->right) || aetherArgTypeIsUnknown(node->extra)))
+        return true;
+    if (resolveTypeAlias(node->type_def)) return false;
+    bool untyped = node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN;
+    switch (node->type) {
+        case AST_ARRAY_ACCESS:
+            return untyped || node->var_type == TYPE_POINTER;
+        case AST_TERNARY:
+        case AST_PROCEDURE_CALL:
+            return untyped;
+        default:
+            return false;
+    }
+}
+
+/* A Real for an Int parameter is cut to its whole part, which NARROW-001 warns of and
+ * nothing refuses; `max`, `min` and `clamp` of Ints are annotated REAL as well. */
+static bool aetherStatementArgPasses(AST* param_actual, AST* arg_node) {
+    if (!param_actual || !arg_node) return false;
+    if (aetherArgTypeIsUnknown(arg_node)) return true;
+    AST* arg_actual = resolveTypeAlias(arg_node->type_def);
+    return isIntlikeType(param_actual->var_type) &&
+           isRealType(arg_actual ? arg_actual->var_type : arg_node->var_type);
+}
+
 static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
     if (!param_type || !arg_node) return false;
 
@@ -11069,6 +11109,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     if (!match && frontendIsAether() && arg_node->type == AST_TERNARY &&
                         param_actual && param_actual->var_type == TYPE_ARRAY &&
                         arg_node->var_type == TYPE_ARRAY) {
+                        match = true;
+                    }
+                    if (!match && frontendIsAether() && aetherStatementArgPasses(param_actual, arg_node)) {
                         match = true;
                     }
                     if (!match) {
