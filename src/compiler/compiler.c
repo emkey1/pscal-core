@@ -1664,6 +1664,15 @@ static void emitVTables(BytecodeChunk* chunk) {
             Symbol* base = sym->is_alias ? sym->real_symbol : sym;
             if (base && base->type_def && base->type_def->is_virtual && sym->name) {
                 const char* dot = strchr(sym->name, '.');
+                /* A module registers a copy of each of its methods under its own name
+                 * ("stack.stack.push" beside "stack.push"), and the copy is never compiled.
+                 * In `mod stack { type Stack { ... } }` the copies counted as methods of the
+                 * class `stack`, so its table had holes and was not written: the first
+                 * `new Stack` stopped with "Global 'stack_vtable' not found". */
+                if (dot && frontendIsAether() && strchr(dot + 1, '.')) {
+                    sym = sym->next;
+                    continue;
+                }
                 if (dot) {
                     size_t cls_len = (size_t)(dot - sym->name);
                     char cls[256];
