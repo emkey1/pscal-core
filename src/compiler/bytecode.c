@@ -102,6 +102,9 @@ void initBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     chunk->code_is_mapped = false;
     chunk->code_map_size = 0;
     chunk->source_path = NULL;
+    chunk->file_spans = NULL;
+    chunk->file_span_count = 0;
+    chunk->emit_file = NULL;
   //  chunk->lines = 0;
 }
 
@@ -130,6 +133,8 @@ void freeBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     pscalReleaseChunkCode(chunk);
     free(chunk->lines);
     free(chunk->source_path);
+    for (int i = 0; i < chunk->file_span_count; i++) free(chunk->file_spans[i].path);
+    free(chunk->file_spans);
     for (int i = 0; i < chunk->constants_count; i++) {
         freeValue(&chunk->constants[i]);
     }
@@ -241,7 +246,33 @@ void setBytecodeChunkSourcePath(BytecodeChunk* chunk, const char* path) {
     chunk->source_path = copy;
 }
 
+static PSCAL_THREAD_LOCAL const char* g_emitFile = NULL;
+
+void bytecodeSetEmitFile(const char* path) {
+    g_emitFile = path;
+}
+
+static void startFileSpan(BytecodeChunk* chunk) {
+    chunk->emit_file = g_emitFile;
+    struct BytecodeFileSpan* grown = (struct BytecodeFileSpan*)realloc(
+        chunk->file_spans, sizeof(*grown) * (size_t)(chunk->file_span_count + 1));
+    if (!grown) return;
+    chunk->file_spans = grown;
+    grown[chunk->file_span_count].start = chunk->count;
+    grown[chunk->file_span_count].path = g_emitFile ? strdup(g_emitFile) : NULL;
+    chunk->file_span_count++;
+}
+
+const char* bytecodeFileAt(const BytecodeChunk* chunk, size_t offset) {
+    if (!chunk) return NULL;
+    const char* path = NULL;
+    for (int i = 0; i < chunk->file_span_count && (size_t)chunk->file_spans[i].start <= offset; i++)
+        path = chunk->file_spans[i].path;
+    return path ? path : chunk->source_path;
+}
+
 void writeBytecodeChunk(BytecodeChunk* chunk, uint8_t byte, int line) { // From all.txt
+    if (chunk->emit_file != g_emitFile) startFileSpan(chunk);
     if (aetherHasRewriteLineMap()) {
         line = aetherMapRewrittenLineToSource(line);
     }

@@ -6940,9 +6940,10 @@ void runtimeError(VM* vm, const char* format, ...) {
         // diagnostics print it. bytecodeDisplayNameForPath shortens test paths
         // for disassembly goldens; here it turned "/tmp/p.aether" into
         // "tmp/p.aether" and ".../Tests/sub/p.aether" into "sub/p.aether".
-        if (vm->chunk && vm->chunk->source_path && error_line > 0) {
+        const char* error_path = bytecodeFileAt(vm->chunk, instruction_offset);
+        if (error_path && error_line > 0) {
             fprintf(stderr, "%s:%d: %s\n",
-                    vm->chunk->source_path,
+                    error_path,
                     error_line,
                     message);
         } else {

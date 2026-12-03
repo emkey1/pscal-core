@@ -5505,6 +5505,7 @@ static PSCAL_THREAD_LOCAL char* compilerConstantScope = NULL;
 
 void compilerSetConstantScope(const char* scope) {
     char* copy = scope ? strdup(scope) : NULL;
+    bytecodeSetEmitFile(copy);
     free(compilerConstantScope);
     compilerConstantScope = copy;
 }
@@ -8046,6 +8047,11 @@ static void applyPeepholeOptimizations(BytecodeChunk* chunk) {
     chunk->lines = optimized_lines;
     chunk->count = write_index;
     chunk->capacity = write_index;
+    for (int i = 0; i < chunk->file_span_count; ++i) {
+        int at = chunk->file_spans[i].start;
+        while (at < original_count && offset_map[at] < 0) at++;
+        chunk->file_spans[i].start = at < original_count ? offset_map[at] : write_index;
+    }
 
     if (procedure_table) {
         for (int bucket = 0; bucket < HASHTABLE_SIZE; ++bucket) {

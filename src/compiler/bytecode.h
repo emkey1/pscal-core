@@ -216,11 +216,21 @@ typedef struct {
 
     // Optional: For debugging runtime errors
     char* source_path;     // Owning source path label for human-facing diagnostics
+    // Where the code of another source file (a module) starts, in order; a NULL
+    // path is the chunk's own. Empty for a program of one file.
+    struct BytecodeFileSpan { int start; char* path; }* file_spans;
+    int file_span_count;
+    const char* emit_file; // what writeBytecodeChunk last saw (not owned)
     int* lines;         // Array storing the source line number for each byte of code
 } BytecodeChunk;
 
 // --- Function Prototypes for BytecodeChunk ---
 void initBytecodeChunk(BytecodeChunk* chunk);
+// The file that the code written from now on comes from; NULL is the chunk's
+// own. The string must live until the next call.
+void bytecodeSetEmitFile(const char* path);
+// The file that the code at `offset` comes from: a module's, else source_path.
+const char* bytecodeFileAt(const BytecodeChunk* chunk, size_t offset);
 void writeBytecodeChunk(BytecodeChunk* chunk, uint8_t byte, int line); // Add byte to chunk
 void freeBytecodeChunk(BytecodeChunk* chunk);
 int addConstantToChunk(BytecodeChunk* chunk, const Value* value); // Add a value to constant pool, return index

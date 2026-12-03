@@ -138,6 +138,7 @@
 #define PSB3_SEC_TYPE  PSB3_FOURCC('T', 'Y', 'P', 'E')
 #define PSB3_SEC_BMAP  PSB3_FOURCC('B', 'M', 'A', 'P')
 #define PSB3_SEC_META  PSB3_FOURCC('M', 'E', 'T', 'A')
+#define PSB3_SEC_FILE  PSB3_FOURCC('F', 'I', 'L', 'E') /* optional, cache only */
 #define PSB3_SECTION_ALIGN 8u
 
 static PSCAL_THREAD_LOCAL uint32_t g_astCacheVersion = 0;
@@ -760,6 +761,8 @@ static void resetChunk(BytecodeChunk* chunk, int read_consts) {
     }
     pscalReleaseChunkCode(chunk);
     free(chunk->lines);
+    for (int i = 0; i < chunk->file_span_count; ++i) free(chunk->file_spans[i].path);
+    free(chunk->file_spans);
     free(chunk->constants);
     free(chunk->builtin_lowercase_indices);
     free(chunk->builtin_resolved_ids); // pre-existing leak, fixed alongside the field this function is being touched for
@@ -1380,6 +1383,41 @@ static bool readLinesSection(Cursor* in, BytecodeChunk* chunk) {
     return true;
 }
 
+/* FILE: where the code of each module starts, and its path (empty: the
+ * program's own file). */
+static void writeFileSection(ByteBuf* out, const BytecodeChunk* chunk) {
+    bufVarint(out, (uint64_t)chunk->file_span_count);
+    for (int i = 0; i < chunk->file_span_count; ++i) {
+        const char* path = chunk->file_spans[i].path ? chunk->file_spans[i].path : "";
+        bufVarint(out, (uint64_t)chunk->file_spans[i].start);
+        bufLenPrefixedBytes(out, path, strlen(path));
+    }
+}
+
+static void readFileSection(Cursor* in, BytecodeChunk* chunk) {
+    uint64_t n = curVarint(in);
+    if (in->error || n > (uint64_t)chunk->count) return;
+    struct BytecodeFileSpan* spans = (struct BytecodeFileSpan*)calloc((size_t)n + 1, sizeof(*spans));
+    if (!spans) return;
+    int got = 0;
+    for (; (uint64_t)got < n; ++got) {
+        uint64_t start = curVarint(in);
+        char* path = curLenPrefixedString(in, NULL);
+        if (in->error || !path || start > (uint64_t)chunk->count) {
+            free(path);
+            break;
+        }
+        if (!path[0]) {
+            free(path);
+            path = NULL;
+        }
+        spans[got].start = (int)start;
+        spans[got].path = path;
+    }
+    chunk->file_spans = spans;
+    chunk->file_span_count = got;
+}
+
 // False when a constant has no encoding. writeValue has already emitted its
 // type tag by then, so the section is unreadable and must not be written.
 static bool writeConstSection(ByteBuf* out, const BytecodeChunk* chunk) {
@@ -1595,6 +1633,9 @@ static bool writeChunkCoreInline(ByteBuf* out, const BytecodeChunk* chunk) {
 static bool readChunkCoreInline(Cursor* in, BytecodeChunk* chunk, uint32_t version) {
     chunk->code = NULL;
     chunk->lines = NULL;
+    chunk->file_spans = NULL;
+    chunk->file_span_count = 0;
+    chunk->emit_file = NULL;
     chunk->constants = NULL;
     chunk->builtin_lowercase_indices = NULL;
     chunk->builtin_resolved_ids = NULL;
@@ -2788,6 +2829,9 @@ static bool psb3ReadChunk(const Psb3File* pf, BytecodeChunk* chunk) {
     chunk->frontend_kind = pf->frontend_kind;
     chunk->code = NULL;
     chunk->lines = NULL;
+    chunk->file_spans = NULL;
+    chunk->file_span_count = 0;
+    chunk->emit_file = NULL;
     chunk->constants = NULL;
     chunk->builtin_lowercase_indices = NULL;
     chunk->builtin_resolved_ids = NULL;
@@ -2816,7 +2860,11 @@ static bool psb3ReadChunk(const Psb3File* pf, BytecodeChunk* chunk) {
     else if (!readBmapSection(&bmap_c, chunk)) { failed = "BMAP"; at = &bmap_c; }
     else if (!readProcsSection(&procs_c, chunk)) { failed = "PROC"; at = &procs_c; }
     else if (!readTypesSection(&types_c)) { failed = "TYPE"; at = &types_c; }
-    if (!failed) return true;
+    if (!failed) {
+        Cursor file_c;
+        if (psb3FindSection(pf, PSB3_SEC_FILE, &file_c)) readFileSection(&file_c, chunk);
+        return true;
+    }
 
     resetChunk(chunk, read_consts);
     if (at->too_deep) {
@@ -2849,9 +2897,10 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
                       const char* source_path,
                       uint64_t source_hash, uint64_t combined_hash,
                       bool include_meta) {
-    ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf;
+    ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf, file_buf;
     bufInit(&code_buf); bufInit(&lines_buf); bufInit(&const_buf);
     bufInit(&bmap_buf); bufInit(&procs_buf); bufInit(&types_buf); bufInit(&meta_buf);
+    bufInit(&file_buf);
 
     uint32_t prev_version = g_astCacheVersion;
     g_astCacheVersion = chunk->version;
@@ -2864,9 +2913,10 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     g_astCacheVersion = prev_version;
     if (include_meta) {
         writeMetaSection(&meta_buf, source_path, source_hash, combined_hash);
+        if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk);
     }
 
-    struct { uint32_t id; ByteBuf* buf; } sections[7];
+    struct { uint32_t id; ByteBuf* buf; } sections[8];
     int n = 0;
     sections[n].id = PSB3_SEC_CODE; sections[n++].buf = &code_buf;
     sections[n].id = PSB3_SEC_LINE; sections[n++].buf = &lines_buf;
@@ -2876,6 +2926,9 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     sections[n].id = PSB3_SEC_TYPE; sections[n++].buf = &types_buf;
     if (include_meta) {
         sections[n].id = PSB3_SEC_META; sections[n++].buf = &meta_buf;
+        if (chunk->file_span_count > 0) {
+            sections[n].id = PSB3_SEC_FILE; sections[n++].buf = &file_buf;
+        }
     }
 
     ByteBuf header;
@@ -2893,7 +2946,7 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     size_t running_offset = header.len + (size_t)n * dir_entry_size;
     running_offset = (running_offset + (PSB3_SECTION_ALIGN - 1)) & ~((size_t)PSB3_SECTION_ALIGN - 1);
 
-    uint32_t offsets[7];
+    uint32_t offsets[8];
     for (int i = 0; i < n; ++i) {
         offsets[i] = (uint32_t)running_offset;
         running_offset += sections[i].buf->len;
@@ -2938,7 +2991,7 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     }
 
     bufFree(&code_buf); bufFree(&lines_buf); bufFree(&const_buf);
-    bufFree(&bmap_buf); bufFree(&procs_buf); bufFree(&types_buf); bufFree(&meta_buf);
+    bufFree(&bmap_buf); bufFree(&procs_buf); bufFree(&types_buf); bufFree(&meta_buf); bufFree(&file_buf);
     bufFree(&header); bufFree(&directory);
     return ok;
 }
