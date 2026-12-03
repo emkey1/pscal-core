@@ -4905,6 +4905,9 @@ static bool aetherArgTypeIsUnknown(AST* node) {
     /* An if-expression takes one branch's annotation. */
     if (node->type == AST_TERNARY && (aetherArgTypeIsUnknown(node->right) || aetherArgTypeIsUnknown(node->extra)))
         return true;
+    /* t[0] + t[1], two characters joined: annotated INTEGER. */
+    if (node->type == AST_BINARY_OP && (aetherArgTypeIsUnknown(node->left) || aetherArgTypeIsUnknown(node->right)))
+        return true;
     if (resolveTypeAlias(node->type_def)) return false;
     bool untyped = node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN;
     switch (node->type) {
