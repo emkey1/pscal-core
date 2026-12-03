@@ -12364,7 +12364,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             }
 
             // If this field is a compile-time constant, embed its value directly.
-            if (node->token && node->token->value) {
+            // An Aether record has no constants: there a field of a constant's name
+            // is the field (D108). `const n = 5;` made every `p.n` 5.
+            if (node->token && node->token->value && !frontendIsAether()) {
                 Value* const_ptr = findCompilerConstant(node->token->value);
                 if (const_ptr) {
                     if (node->left) {
