@@ -2037,6 +2037,14 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
         } else {
             freeValue(&AS_ARRAY(*arr_val)[j]);
             AS_ARRAY(*arr_val)[j] = makeCopyOfValue(&ev);
+            /* Aether has no character type: "é" in a list of Texts is a Text. */
+            if (frontendIsAether() && isPascalCharType(VALUE_TYPE(ev)) &&
+                isPascalStringType(ARRAY_ELEMENT_TYPE(*arr_val))) {
+                char utf8[5] = {0};
+                size_t n = encodeUtf8Codepoint((uint32_t)AS_CHAR(ev), utf8);
+                freeValue(&AS_ARRAY(*arr_val)[j]);
+                AS_ARRAY(*arr_val)[j] = makeUnicodeStringLen(utf8, n);
+            }
         }
         freeValue(&ev);
     }
@@ -3948,6 +3956,13 @@ static VarType resolveArrayLiteralElementType(AST* arrayLiteral, AST** out_type_
             break;
         }
     }
+    /* Aether has no character type: a list that starts with one character ("é", t[0]) is
+     * a list of Texts. As a list of characters it stopped on a longer Text ("Cannot
+     * assign multi-character string to WIDECHAR"). */
+    if (frontendIsAether() && elemType == TYPE_WIDECHAR) {
+        elemType = TYPE_UNICODE_STRING;
+        if (out_type_node) *out_type_node = NULL;
+    }
     if (elemType == TYPE_VOID) {
         // Best effort: object literals always lower to pointers.
         elemType = TYPE_POINTER;
@@ -4105,6 +4120,7 @@ static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, in
     int upper = arrayLiteral->child_count - 1;
     Value first = evaluateCompileTimeValue(arrayLiteral->children[0]);
     VarType elementType = first.type;
+    if (frontendIsAether() && elementType == TYPE_WIDECHAR) elementType = TYPE_UNICODE_STRING;
     Value arrVal = makeArrayND(1, &lower, &upper, elementType, NULL);
 
     if (!populateCompileTimeArrayLiteral(&arrVal, arrayLiteral, line)) {
