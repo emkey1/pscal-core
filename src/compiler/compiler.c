@@ -3957,10 +3957,11 @@ static VarType resolveArrayLiteralElementType(AST* arrayLiteral, AST** out_type_
             break;
         }
     }
-    /* Aether has no character type: a list that starts with one character ("é", t[0]) is
-     * a list of Texts. As a list of characters it stopped on a longer Text ("Cannot
-     * assign multi-character string to WIDECHAR"). */
-    if (frontendIsAether() && elemType == TYPE_WIDECHAR) {
+    /* Aether has no character type: a list that starts with one character ("é", t[0],
+     * chr(65)) is a list of Texts. As a list of characters it stopped on a longer Text
+     * ("Cannot assign multi-character string to WIDECHAR"), and after a chr it held
+     * another character for a non-ASCII one. */
+    if (frontendIsAether() && isPascalCharType(elemType)) {
         elemType = TYPE_UNICODE_STRING;
         if (out_type_node) *out_type_node = NULL;
     }
@@ -4121,7 +4122,7 @@ static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, in
     int upper = arrayLiteral->child_count - 1;
     Value first = evaluateCompileTimeValue(arrayLiteral->children[0]);
     VarType elementType = first.type;
-    if (frontendIsAether() && elementType == TYPE_WIDECHAR) elementType = TYPE_UNICODE_STRING;
+    if (frontendIsAether() && isPascalCharType(elementType)) elementType = TYPE_UNICODE_STRING;
     Value arrVal = makeArrayND(1, &lower, &upper, elementType, NULL);
 
     if (!populateCompileTimeArrayLiteral(&arrVal, arrayLiteral, line)) {
