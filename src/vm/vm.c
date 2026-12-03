@@ -6376,6 +6376,201 @@ static const char *aetherTypeWord(const char *name) {
     return "this value";
 }
 
+/* Replace the first `from` in text by `to`. */
+static void aetherReplaceWords(char *text, size_t size, const char *from, const char *to) {
+    char *at = strstr(text, from);
+    if (!at) {
+        return;
+    }
+    char joined[1024];
+    snprintf(joined, sizeof(joined), "%.*s%s%s", (int)(at - text), text, to, at + strlen(from));
+    snprintf(text, size, "%s", joined);
+}
+
+/* What to write instead, by the builtin that refused its value. */
+static const char *aetherArgumentHint(const char *name, const char *message) {
+    static const char *const textHint =
+        "turn a number into a Text first, int_to_text(n) or real_to_text(x); a list's elements "
+        "are handled one by one in a loop.";
+    static const char *const numberHint =
+        "turn a Text into a number first, parse_int(t) or parse_float(t); a list's elements are "
+        "handled one by one in a loop.";
+    static const struct {
+        const char *name;
+        const char *hint;
+    } rows[] = {
+        { "join", "convert numbers first with int_to_text or format_float. `loop x in xs { parts = "
+                  "parts + [int_to_text(x)]; }`." },
+        { "sum", "turn the Texts into numbers first: `loop t in ts { nums = nums + [parse_int(t)]; }`." },
+        { "int_to_text", "a Real is converted with real_to_text(x) or format_float(x, 2), and a list's "
+                         "elements one by one in a loop." },
+        { "parse_int", "parse_int reads a Text; int(x) converts a Real or a Bool." },
+        { "parse_float", "parse_float reads a Text; real(n) converts an Int or a Bool." },
+        { "parse_bool", "parse_bool reads a Text." },
+        { "toon_parse", "toon_parse reads a Text of JSON or TOON; toon_parse_file(path) reads a file." },
+        { "toon_parse_file", "the path is a Text, `toon_parse_file(\"data.json\")`." },
+        { "toon_root", "toon_root takes the ToonDoc that toon_parse or toon_parse_file returned." },
+        { "toon_type", "pass one ToonNode: toon_root(doc), toon_key(node, key) or toon_at(node, i)." },
+        { "toon_len", "pass one ToonNode: toon_root(doc), toon_key(node, key) or toon_at(node, i)." },
+        { "toon_null_value", "pass one ToonNode: toon_root(doc), toon_key(node, key) or toon_at(node, i)." },
+        { "toon_has_key", "the ToonNode comes first, and the key is a Text: toon_has_key(node, \"name\")." },
+        { "toon_get_text_or", "toon_root(doc) gives the first ToonNode of a ToonDoc." },
+        { "toon_get_int_or", "toon_root(doc) gives the first ToonNode of a ToonDoc." },
+        { "toon_get_real_or", "toon_root(doc) gives the first ToonNode of a ToonDoc." },
+        { "toon_get_bool_or", "toon_root(doc) gives the first ToonNode of a ToonDoc." },
+    };
+    size_t i;
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        if (strcmp(rows[i].name, name) == 0) {
+            return rows[i].hint;
+        }
+    }
+    if (strstr(message, "MStream")) {
+        return "mstream_new(), mstream_from_text(t) and mstream_load(path) give an MStream.";
+    }
+    if (strstr(message, " path")) {
+        return "the path is a Text.";
+    }
+    if (strstr(message, "compares Int, Real, Text or Bool values only")) {
+        return "compare lists and records in a loop.";
+    }
+    if (strstr(message, "a number") || strstr(message, "(number") || strstr(message, "an Int") ||
+        strstr(message, "one Int") || strstr(message, "one Real") || strstr(message, "(Real")) {
+        return numberHint;
+    }
+    if (strstr(message, "Text")) {
+        return textHint;
+    }
+    return NULL;
+}
+
+/* "upper expects a Text argument.", "Trim expects 1 string argument.",
+ * "parse_int argument must be a string.": a builtin's plain refusal of a value.
+ * A scan that called each builtin with wrong values met 92 of them (2026-12-03).
+ * All get one code, and the engine's words ("string", "integer-compatible",
+ * "value handle") become Aether's. A wrong number of values has its own code. */
+static void aetherCodeArgumentError(const char *message, char *coded, size_t codedSize) {
+    static const struct {
+        const char *from;
+        const char *to;
+    } words[] = {
+        { "a single string argument", "one Text" },
+        { "one string argument", "one Text" },
+        { "1 string argument", "one Text" },
+        { "string arguments", "Text arguments" },
+        { "must be a string", "must be a Text" },
+        { "requires a string argument", "requires a Text" },
+        { "an integer-compatible argument", "an Int" },
+        { "1 integer-compatible argument", "one Int" },
+        { "1 integer argument", "one Int" },
+        { "an integer argument", "an Int" },
+        { "must be an integer handle", "must be an Int handle" },
+        { "must be an integer", "must be an Int" },
+        { "must be boolean-like", "must be a Bool" },
+        { "boolean argument", "Bool argument" },
+        { "1 real argument", "one Real" },
+        { "a numeric argument", "a number" },
+        { "(numeric [, integer precision])", "(number, places)" },
+        { "(int, string)", "(Int, Text)" },
+        { "(value_handle:int, key:string)", "(node: ToonNode, key: Text)" },
+        { "(db_handle:int, sql:string)", "(db: Int, sql: Text)" },
+        { "a single value handle", "one ToonNode" },
+        { "a single document handle", "one ToonDoc" },
+        { "argument must be an Integer, Ordinal, or Real type", "takes an Int, a Bool or a Real" },
+    };
+    char text[1024];
+    char name[64];
+    size_t n = 0;
+    size_t after;
+    size_t i;
+    const char *rest;
+    const char *hint;
+    const char *number;
+    char *got;
+    bool count = false;
+
+    while (message[n] && (isalnum((unsigned char)message[n]) || message[n] == '_')) {
+        n++;
+    }
+    if (n == 0 || n >= sizeof(name)) {
+        return;
+    }
+    memcpy(name, message, n);
+    name[n] = '\0';
+    after = n;
+    /* `bool(x) expects ...`, `Real() expects ...` */
+    if (message[after] == '(') {
+        const char *close = strchr(message + after, ')');
+        if (!close || close - (message + after) > 4) {
+            return;
+        }
+        after = (size_t)(close - message) + 1;
+    }
+    if (message[after] != ' ') {
+        return;
+    }
+    rest = message + after + 1;
+    /* "requires an API key" and "argument must be positive" are not about a type. */
+    if (!(aetherMessageStartsWith(rest, "expects ") ||
+          (aetherMessageStartsWith(rest, "requires ") &&
+           (isdigit((unsigned char)rest[strlen("requires ")]) ||
+            aetherMessageStartsWith(rest, "requires exactly ") ||
+            aetherMessageStartsWith(rest, "requires a string") ||
+            aetherMessageStartsWith(rest, "requires an integer"))) ||
+          aetherMessageStartsWith(rest, "argument must be a string") ||
+          aetherMessageStartsWith(rest, "argument must be an integer") ||
+          aetherMessageStartsWith(rest, "argument must be an Integer") ||
+          aetherMessageStartsWith(rest, "argument must be boolean") ||
+          aetherMessageStartsWith(rest, "argument must be numeric") ||
+          aetherMessageStartsWith(rest, "argument types are ") ||
+          aetherMessageStartsWith(rest, "optional argument must be ") ||
+          aetherMessageStartsWith(rest, "precision must be ") ||
+          aetherMessageStartsWith(rest, "compares Int, Real, Text or Bool values only"))) {
+        return;
+    }
+    if (strcmp(name, "VM") == 0 || strcmp(name, "Runtime") == 0) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        name[i] = (char)tolower((unsigned char)name[i]);
+    }
+    snprintf(text, sizeof(text), "%s %s", name, rest);
+    /* "expects 1 argument.", "expects exactly 2 arguments.", "expects no arguments." */
+    number = NULL;
+    if (aetherMessageStartsWith(rest, "expects ") || aetherMessageStartsWith(rest, "requires ")) {
+        number = strchr(rest, ' ') + 1;
+        if (aetherMessageStartsWith(number, "exactly ")) number += strlen("exactly ");
+        if (isdigit((unsigned char)*number)) {
+            while (isdigit((unsigned char)*number)) number++;
+            if (aetherMessageStartsWith(number, " or ") && isdigit((unsigned char)number[4])) {
+                number += 4;
+                while (isdigit((unsigned char)*number)) number++;
+            }
+            count = aetherMessageStartsWith(number, " argument");
+        } else {
+            count = aetherMessageStartsWith(number, "no arguments");
+        }
+    }
+    if (count) {
+        snprintf(coded, codedSize, "[AETH-RUNTIME-ARG-COUNT] %s", text);
+        return;
+    }
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        aetherReplaceWords(text, sizeof(text), words[i].from, words[i].to);
+    }
+    got = strstr(text, ". Got ");
+    if (got) {
+        got[1] = '\0';
+    }
+    hint = aetherArgumentHint(name, text);
+    /* The fix that the engine's own line of join holds goes into its hint. */
+    if (strcmp(name, "join") == 0 && strchr(text, ';')) {
+        *strchr(text, ';') = '\0';
+        snprintf(text + strlen(text), sizeof(text) - strlen(text), ", and this list holds other values.");
+    }
+    snprintf(coded, codedSize, "[AETH-RUNTIME-ARG-TYPE] %s%s%s", text, hint ? "\nhint: " : "", hint ? hint : "");
+}
+
 static void aetherCodeRuntimeError(char *message, size_t size) {
     if (message && aetherMessageStartsWith(message, "[v; n]: ")) {
         /* Its own bracket is not a code. */
@@ -6638,6 +6833,31 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                strstr(message, "\" is not in the map")) {
         snprintf(coded, sizeof(coded), "[AETH-RUNTIME-MAP-KEY] %s",
                  message + strlen("Runtime Error: "));
+    } else if (strcmp(message, "SQLite statement handle must be an integer.") == 0 ||
+               strcmp(message, "SQLite database handle must be an integer.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-SQLITE-HANDLE] a SQLite %s handle is an Int, and this value is not.\n"
+                 "hint: pass the handle that %s returned.",
+                 strstr(message, "statement") ? "statement" : "database",
+                 strstr(message, "statement") ? "sqlite_prepare" : "sqlite_open");
+    } else if (sscanf(message, "toon_root received an invalid document handle (%lld).", &n) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TOON-HANDLE] toon_root: %lld is not an open ToonDoc.\n"
+                 "hint: pass what toon_parse(text) or toon_parse_file(path) returned, before "
+                 "toon_close(doc).", n);
+    } else if (aetherMessageStartsWith(message, "toon_parse_file failed at position ") &&
+               strstr(message, "file opening failed")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-FILE] toon_parse_file: the file cannot be opened.\n"
+                 "hint: file_exists(path) tests first, and try_toon_parse_file(path) returns "
+                 "ok = false instead of stopping.");
+    } else if (aetherMessageStartsWith(message, "mstream_load: cannot open ")) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-FILE] %s\nhint: file_exists(path) tests first.", message);
+    } else if (strcmp(message, "MStreamBuffer: Argument is not a valid MStream.") == 0) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-ARG-TYPE] mstream_text takes an MStream, and this value is something "
+                 "else.\nhint: mstream_new(), mstream_from_text(t) and mstream_load(path) give one.");
     }
     if (coded[0]) {
         snprintf(message, size, "%s", coded);
@@ -6696,6 +6916,13 @@ void runtimeError(VM* vm, const char* format, ...) {
                      "hint: task_wait(t) returns 1 for it, and task_status(t) reads false.",
                      message);
             snprintf(message, sizeof(message), "%s", coded);
+        } else if (message[0] != '[') {
+            char coded[1024];
+            coded[0] = '\0';
+            aetherCodeArgumentError(message, coded, sizeof(coded));
+            if (coded[0]) {
+                snprintf(message, sizeof(message), "%s", coded);
+            }
         }
     }
 
