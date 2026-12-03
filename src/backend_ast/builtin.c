@@ -10709,12 +10709,21 @@ static Value vmBuiltinAetherGuardStop(VM *vm, int arg_count, Value *args) {
         const uint8_t *back = vm->frames[vm->frameCount - 1].return_address;
         const uint8_t *code = vm->chunk->code;
         int line = 0;
-        if (back && back > code && back <= code + vm->chunk->count)
+        const char *callFile = NULL;
+        const char *here = NULL;
+        if (back && back > code && back <= code + vm->chunk->count) {
             line = vm->chunk->lines[back - code - 1];
+            callFile = bytecodeFileAt(vm->chunk, (size_t)(back - code - 1));
+            if (vm->lastInstruction && vm->lastInstruction >= code)
+                here = bytecodeFileAt(vm->chunk, (size_t)(vm->lastInstruction - code));
+        }
         if (line > 0) {
             char withLine[1100];
-            snprintf(withLine, sizeof(withLine), "%.*s\nhint: the call on line %d passed %s",
-                     (int)(hint - msg), msg, line, hint + strlen(kAnyCall));
+            /* The error names the function's file: name the call's when it is another. */
+            bool other = callFile && here && strcmp(callFile, here) != 0;
+            snprintf(withLine, sizeof(withLine), "%.*s\nhint: the call on line %d%s%s passed %s",
+                     (int)(hint - msg), msg, line, other ? " of " : "", other ? callFile : "",
+                     hint + strlen(kAnyCall));
             runtimeError(vm, "%s", withLine);
             return makeVoid();
         }
