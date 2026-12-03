@@ -6469,6 +6469,13 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "deep or never stops (the limit is %d active calls).\n"
                  "hint: check the recursion's base case, or rewrite it as a loop.",
                  VM_CALL_STACK_MAX);
+    } else if (strcmp(message, "VM Error: Stack overflow.") == 0) {
+        /* The other ceiling: calls with many variables fill it before the call limit. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-STACK-OVERFLOW] the stack overflowed: a recursion went too deep "
+                 "or never stops (the variables of its calls fill the limit of %d values).\n"
+                 "hint: check the recursion's base case, or rewrite it as a loop.",
+                 VM_STACK_MAX);
     } else if (sscanf(message, "Runtime Error: String index %lld out of bounds for UnicodeString "
                                "length %d.", &n, &len) == 2 ||
                sscanf(message, "Runtime Error: String index (%lld) out of bounds for string of "
@@ -6932,7 +6939,10 @@ static Value copyValueForStack(const Value* src) {
 static void push(VM* vm, Value value) { // Using your original name 'push'
     size_t used = (size_t)(vm->stackTop - vm->stack);
     if (used >= vm->stackCommittedValues && !vmGrowStackStorage(vm, used + 1)) {
-        runtimeError(vm, "VM Error: Stack overflow.");
+        /* A push cannot stop its instruction, and the ones after it reported the same
+         * again: seven times for one runaway recursion under Aether. */
+        if (!(frontendIsAether() && vm->runtime_error_raised))
+            runtimeError(vm, "VM Error: Stack overflow.");
         return;
     }
     *vm->stackTop = value;
@@ -9302,7 +9312,10 @@ static inline uint32_t READ_UINT32(VM* vm_param) {
 static inline void vmFastPushUnchecked(VM* vm, Value value) {
     size_t used = (size_t)(vm->stackTop - vm->stack);
     if (used >= vm->stackCommittedValues && !vmGrowStackStorage(vm, used + 1)) {
-        runtimeError(vm, "VM Error: Stack overflow.");
+        /* A push cannot stop its instruction, and the ones after it reported the same
+         * again: seven times for one runaway recursion under Aether. */
+        if (!(frontendIsAether() && vm->runtime_error_raised))
+            runtimeError(vm, "VM Error: Stack overflow.");
         return;
     }
     *vm->stackTop = value;
