@@ -6495,6 +6495,12 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "[AETH-RUNTIME-TEXT-CHAR] s[i] = v replaces one character, and v must be a "
                  "one-character Text.\nhint: to change several characters, build a new Text from "
                  "slices: `s = s[..i] + v + s[i + 1..];`.");
+    } else if (strcmp(message, "VM Error: Failed to decode UnicodeString character.") == 0) {
+        /* `t[i]` where a file's bytes are not UTF-8 (a model tester, 2026-12-02). */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NOT-UTF8] there is no character to read at this index: the Text "
+                 "holds bytes that are not UTF-8.\n"
+                 "hint: save the file it was read from as UTF-8 and read it again.");
     } else if (strcmp(message, "sqrt expects a non-negative argument.") == 0) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-SQRT-NEGATIVE] sqrt of a negative number has no Real value.\n"
