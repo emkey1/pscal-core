@@ -13193,6 +13193,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 
             if (!func_symbol) {
                 AST* castType = lookupType(functionName);
+                /* Aether has no casts to a program's type, and its names keep their case:
+                 * beside a `type Round`, `round(2.6)` is the builtin (it gave 2.6). */
+                if (castType && frontendIsAether() && isBuiltin(functionName)) castType = NULL;
                 if (castType) {
                     AST* resolvedCast = resolveTypeAlias(castType);
                     if (resolvedCast && resolvedCast->var_type == TYPE_INTERFACE) {
