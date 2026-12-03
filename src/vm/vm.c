@@ -6845,6 +6845,11 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "[AETH-RUNTIME-TOON-HANDLE] toon_root: %lld is not an open ToonDoc.\n"
                  "hint: pass what toon_parse(text) or toon_parse_file(path) returned, before "
                  "toon_close(doc).", n);
+    } else if (sscanf(message, "toon_close received an invalid document handle (%lld).", &n) == 1) {
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TOON-HANDLE] toon_close: %lld is not an open ToonDoc.\n"
+                 "hint: close what toon_parse(text) or toon_parse_file(path) returned, and once; a "
+                 "ToonNode is freed with toon_free(node).", n);
     } else if (aetherMessageStartsWith(message, "toon_parse_file failed at position ") &&
                strstr(message, "file opening failed")) {
         snprintf(coded, sizeof(coded),

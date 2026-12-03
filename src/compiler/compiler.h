@@ -9,6 +9,7 @@
 typedef struct {
     char* name;
     Value value;
+    char* scope; /* the file it belongs to; NULL: the main program's, or every file's */
 } CompilerConstant;
 
 #define MAX_COMPILER_CONSTANTS 128 // Adjust as needed
@@ -16,6 +17,9 @@ typedef struct {
 void resetCompilerConstants(void);
 void addCompilerConstant(const char* name_original_case, const Value* value, int line);
 Value* findCompilerConstant(const char* name_original_case);
+/* The file whose constants are declared and read from here on; NULL is the main program. */
+void compilerSetConstantScope(const char* scope);
+const char* compilerGetConstantScope(void);
 Value evaluateCompileTimeValue(AST* node); // For parser to evaluate const expressions
 
 bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk);

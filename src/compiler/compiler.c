@@ -5497,6 +5497,26 @@ static PSCAL_THREAD_LOCAL CompilerGlobalVarInfo compilerGlobals[MAX_GLOBALS];
 static PSCAL_THREAD_LOCAL CompilerConstant compilerConstants[MAX_COMPILER_CONSTANTS];
 static PSCAL_THREAD_LOCAL int compilerConstantCount = 0;
 
+/* The source file whose constants are being declared or read. Two modules, or a
+ * module and the main program, may each have a constant of one name: they were
+ * one constant, so `K + 1` in one file read the other's K (D107). A front end
+ * that never names a file keeps one set of names. */
+static PSCAL_THREAD_LOCAL char* compilerConstantScope = NULL;
+
+void compilerSetConstantScope(const char* scope) {
+    char* copy = scope ? strdup(scope) : NULL;
+    free(compilerConstantScope);
+    compilerConstantScope = copy;
+}
+
+const char* compilerGetConstantScope(void) {
+    return compilerConstantScope;
+}
+
+static bool sameConstantScope(const char* a, const char* b) {
+    return (!a && !b) || (a && b && strcmp(a, b) == 0);
+}
+
 static void initFunctionCompiler(FunctionCompilerState* fc) {
     fc->local_count = 0;
     fc->max_local_count = 0;
@@ -6140,8 +6160,11 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
     canonical_name[sizeof(canonical_name) - 1] = '\0';
     toLowerString(canonical_name);
 
+    /* `shapes.UNIT` is one constant, whichever file reads it. */
+    const char* scope = strchr(canonical_name, '.') ? NULL : compilerConstantScope;
     for (int i = 0; i < compilerConstantCount; i++) {
-        if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0) {
+        if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0 &&
+            sameConstantScope(compilerConstants[i].scope, scope)) {
             /* Aether reports a const declared twice itself (NAME-001); two
              * modules each exporting `shared` is legal, used qualified, and
              * this uncoded line printed on that valid program, with an `L2`
@@ -6161,6 +6184,7 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
 
     // This block handles adding a NEW constant.
     compilerConstants[compilerConstantCount].name = strdup(canonical_name);
+    compilerConstants[compilerConstantCount].scope = scope ? strdup(scope) : NULL;
     
     // <<<< FIX: Pass 'value' directly, not its address. >>>>
     compilerConstants[compilerConstantCount].value = makeCopyOfValue(value);
@@ -6183,12 +6207,19 @@ Value* findCompilerConstant(const char* name_original_case) {
             return sym->value;
         }
     }
+    /* This file's own, then one that belongs to every file, then any file's: the
+     * last keeps what a name meant before constants had a file. */
+    Value* any = NULL;
+    Value* shared = NULL;
     for (int i = 0; i < compilerConstantCount; ++i) {
-        if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0) {
+        if (!compilerConstants[i].name || strcmp(compilerConstants[i].name, canonical_name) != 0) continue;
+        if (sameConstantScope(compilerConstants[i].scope, compilerConstantScope)) {
             return &compilerConstants[i].value;
         }
+        if (!compilerConstants[i].scope) shared = &compilerConstants[i].value;
+        any = &compilerConstants[i].value;
     }
-    return NULL;
+    return shared ? shared : any;
 }
 
 // New function for parser/compiler to evaluate simple constant expressions
@@ -6561,6 +6592,8 @@ void resetCompilerConstants(void) {
             free(compilerConstants[i].name);
             compilerConstants[i].name = NULL;
         }
+        free(compilerConstants[i].scope);
+        compilerConstants[i].scope = NULL;
         freeValue(&compilerConstants[i].value);
     }
     compilerConstantCount = 0;
@@ -8266,6 +8299,7 @@ void compilerResetState(void) {
     compiler_myself_global_name_idx = -1;
     compilerGlobalCount = 0;
     resetCompilerConstants();
+    compilerSetConstantScope(NULL);
     compiler_had_error = false;
     postpone_global_initializers = false;
     resetAddressConstantTracking();

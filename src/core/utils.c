@@ -3394,6 +3394,10 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
             v.bits = pscalTagVoid();
             break;
         default:
+            /* An Aether list that was empty when it was read from a map has no element
+             * type, and its slots are written at once (setLengthSlotValue): the program
+             * cannot act on this. */
+            if (type == TYPE_UNKNOWN && frontendIsAether()) break;
             fprintf(stderr, "Warning: makeValueForType called with unhandled type %d (%s)\n", type, varTypeToString(type));
             break;
     }
