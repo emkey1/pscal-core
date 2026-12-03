@@ -4098,6 +4098,26 @@ static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, Bytec
     }
 }
 
+/* The same literal as a value at global scope, not a global's initializer (`f([n])`,
+ * `[n] == [4]` in a top-level `fx`): folded into a constant its elements were VOID, so
+ * `f([n])` printed <VOID_TYPE> and `f([new K { n: 4 }])` stopped. The scratch is a
+ * hidden global, named by its place in the code. */
+static bool emitTopLevelArrayLiteral(AST* arrayLiteral, BytecodeChunk* chunk, int line) {
+    AST* elemTypeNode = NULL;
+    VarType elemType = resolveArrayLiteralElementType(arrayLiteral, &elemTypeNode);
+    char name[64];
+    snprintf(name, sizeof(name), "__array_literal_%d", chunk->count);
+    int name_idx = addStringConstant(chunk, name);
+    emitDefineGlobal(chunk, name_idx, line);
+    writeBytecodeChunk(chunk, (uint8_t)TYPE_ARRAY, line);
+    writeBytecodeChunk(chunk, 0, line); /* a list: no fixed bounds */
+    writeBytecodeChunk(chunk, (uint8_t)elemType, line);
+    emitConstantIndex16(chunk, addStringConstant(chunk, ensureSerializableTypeName(elemTypeNode)), line);
+    emitGlobalArrayLiteralRuntime(arrayLiteral, name_idx, chunk, line);
+    emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, name_idx, line);
+    return true;
+}
+
 static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, int line) {
     if (!arrayLiteral || arrayLiteral->type != AST_ARRAY_LITERAL) {
         return false;
@@ -4116,6 +4136,9 @@ static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, in
     // path can only hold values it can evaluate now, which objects are not).
     if (current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
         return emitArrayLiteralRuntime(arrayLiteral, chunk, line);
+    }
+    if (frontendIsAether() && !current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
+        return emitTopLevelArrayLiteral(arrayLiteral, chunk, line);
     }
 
     int lower = 0;
@@ -11137,8 +11160,10 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         match = true;
                     }
                     /* The same for `show(if b { mk(1) } else { mk(2) });`: a list picked
-                     * from calls or literals has no declared type either. */
-                    if (!match && frontendIsAether() && arg_node->type == AST_TERNARY &&
+                     * from calls or literals has no declared type either, and for
+                     * `show([t[0], t]);`, whose first element has none. */
+                    if (!match && frontendIsAether() &&
+                        (arg_node->type == AST_TERNARY || arg_node->type == AST_ARRAY_LITERAL) &&
                         param_actual && param_actual->var_type == TYPE_ARRAY &&
                         arg_node->var_type == TYPE_ARRAY) {
                         match = true;
