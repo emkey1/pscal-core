@@ -6567,8 +6567,21 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         /* `contains(m, "a")`, `sorted(m)`, `sum(m)` on a map. */
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-ARG-TYPE] %s works on a list%s, and this value is something else.\n"
-                 "hint: for a map, use `has(m, key)`, `keys(m)` or `values(m)`.",
-                 word, strstr(message, "Text") ? " or a Text" : "");
+                 "hint: %s%s%sfor a map, use `has(m, key)`, `keys(m)` or `values(m)`.",
+                 word, strstr(message, "Text") ? " or a Text" : "",
+                 strstr(message, "(array, value)") ? "the list or Text to search comes first, `" : "",
+                 strstr(message, "(array, value)") ? word : "",
+                 strstr(message, "(array, value)") ? "(xs, v)`; " : "");
+    } else if (strcmp(message, "join expects a Text separator.") == 0) {
+        /* `join(",", xs)`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-ARG-TYPE] join needs a Text separator as its second value.\n"
+                 "hint: the list comes first: `join(xs, \", \")`.");
+    } else if (strcmp(message, "VM Error: CreateThread requires a procedure pointer or closure.") == 0) {
+        /* `par { sleep(1); f(); }`. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NOT-FUNCTION] a branch of `par` calls a function of the program, and "
+                 "this one is a builtin.\nhint: put the builtin's call in a `fn` and call that.");
     } else if (strcmp(message, "VM Error: IF condition must be a Boolean or numeric value.") == 0) {
         /* `"a" & "b"`. */
         snprintf(coded, sizeof(coded),
