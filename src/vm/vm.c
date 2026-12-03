@@ -10364,6 +10364,42 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
 }
 
 // --- Main Interpretation Loop ---
+/* Aether: character `index` of a Text that an element read found where the compiler
+ * knew no type (`split(t, ",")[0][0]`, `[["ab"]][0][0][1]`). Pushes it and returns true,
+ * or reports the bounds error GET_CHAR_FROM_STRING reports and returns false. */
+static bool vmPushTextCharacter(VM* vm, const Value* text, long long index) {
+    if (isPascalCharType(VALUE_TYPE(*text))) {
+        if (index != 0) {
+            runtimeError(vm, "Runtime Error: String index %lld out of bounds for UnicodeString length %zu.",
+                         index, (size_t)1);
+            return false;
+        }
+        push(vm, makeWideChar(VALUE_TYPE(*text) == TYPE_CHAR ? (int)(unsigned char)AS_CHAR(*text) : (int)AS_CHAR(*text)));
+        return true;
+    }
+    const char* str = AS_STRING(*text) ? AS_STRING(*text) : "";
+    size_t len = strlen(str);
+    bool ascii = utf8IsAscii(str, len);
+    size_t count = ascii ? len : utf8CodepointCount(str, len);
+    if (index < 0 || (size_t)index >= count) {
+        runtimeError(vm, "Runtime Error: String index %lld out of bounds for UnicodeString length %zu.", index, count);
+        return false;
+    }
+    if (ascii) {
+        push(vm, makeWideChar((int)(unsigned char)str[index]));
+        return true;
+    }
+    size_t offset = utf8ByteOffsetForCodepointIndex(str, len, (size_t)index);
+    uint32_t codepoint = 0;
+    size_t advance = 0;
+    if (!decodeUtf8Codepoint(str + offset, len - offset, &codepoint, &advance)) {
+        runtimeError(vm, "VM Error: Failed to decode UnicodeString character.");
+        return false;
+    }
+    push(vm, makeWideChar((int)codepoint));
+    return true;
+}
+
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
     if (!vm || !chunk) return INTERPRET_RUNTIME_ERROR;
 
@@ -13040,6 +13076,14 @@ comparison_error_label:
                     }
                 } else if (VALUE_TYPE(operand) == TYPE_ARRAY) {
                     array_val_ptr = &operand;
+                } else if (frontendIsAether() && dimension_count == 1 &&
+                           (isPascalStringType(VALUE_TYPE(operand)) || isPascalCharType(VALUE_TYPE(operand)))) {
+                    long long text_index = indices[0];
+                    if (indices != indices_inline) free(indices);
+                    bool pushed = vmPushTextCharacter(vm, &operand, text_index);
+                    freeValue(&operand);
+                    if (!pushed) return INTERPRET_RUNTIME_ERROR;
+                    break;
                 } else {
                     runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
                     if (indices != indices_inline) free(indices);
@@ -13269,6 +13313,12 @@ comparison_error_label:
                     }
                 } else if (VALUE_TYPE(operand) == TYPE_ARRAY) {
                     array_val_ptr = &operand;
+                } else if (frontendIsAether() &&
+                           (isPascalStringType(VALUE_TYPE(operand)) || isPascalCharType(VALUE_TYPE(operand)))) {
+                    bool pushed = vmPushTextCharacter(vm, &operand, (long long)(int32_t)flat_offset);
+                    freeValue(&operand);
+                    if (!pushed) return INTERPRET_RUNTIME_ERROR;
+                    break;
                 } else {
                     runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
                     freeValue(&operand);
