@@ -424,6 +424,7 @@ typedef struct FunctionCompilerState {
     CompilerUpvalue upvalues[MAX_UPVALUES];
     int upvalue_count;
     bool returns_value;
+    bool locals_full; // "Too many local variables" was said for this routine
 } FunctionCompilerState;
 
 static PSCAL_THREAD_LOCAL FunctionCompilerState* current_function_compiler = NULL;
@@ -5473,6 +5474,7 @@ static void initFunctionCompiler(FunctionCompilerState* fc) {
     fc->function_symbol = NULL;
     fc->upvalue_count = 0;
     fc->returns_value = false;
+    fc->locals_full = false;
 }
 
 static void compilerBeginScope(FunctionCompilerState* fc) {
@@ -5520,7 +5522,7 @@ static void registerVarDeclLocals(AST* varDecl, bool emitError) {
             if (existing->decl_node == varDecl) {
                 continue;
             }
-            if (emitError) {
+            if (emitError && !(frontendIsAether() && current_function_compiler->locals_full)) {
                 fprintf(stderr, "L%d: duplicate variable '%s' in this scope.\n",
                         getLine(varNameNode), name);
                 compiler_had_error = true;
@@ -5967,7 +5969,16 @@ static bool validateLoopBodyReadOnlyWrites(AST* node, AST* target) {
 
 static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool is_ref) {
     if (fc->local_count >= MAX_GLOBALS) {
-        fprintf(stderr, "L%d: Compiler error: Too many local variables in one function.\n", line);
+        /* Every further variable would say the same, and a variable of the
+         * routine's own block is added twice, so Aether says it once. */
+        if (!frontendIsAether()) {
+            fprintf(stderr, "L%d: Compiler error: Too many local variables in one function.\n", line);
+        } else if (!fc->locals_full) {
+            fprintf(stderr, "L%d: Compiler error: Too many variables in one function: it can hold about %d.\n"
+                            "hint: move a part of its work into a function of its own, or keep the values in a list\n",
+                    line, MAX_GLOBALS / 2);
+        }
+        fc->locals_full = true;
         compiler_had_error = true;
         return;
     }
@@ -8498,7 +8509,8 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     if (!varNameNode || !varNameNode->token) continue;
                     int slot = resolveLocal(current_function_compiler, varNameNode->token->value);
                     if (slot < 0) {
-                        fprintf(stderr, "L%d: Compiler error: Local variable '%s' not found in scope.\n", getLine(varNameNode), varNameNode->token->value);
+                        if (!current_function_compiler || !frontendIsAether() || !current_function_compiler->locals_full)
+                            fprintf(stderr, "L%d: Compiler error: Local variable '%s' not found in scope.\n", getLine(varNameNode), varNameNode->token->value);
                         compiler_had_error = true;
                         continue;
                     }
