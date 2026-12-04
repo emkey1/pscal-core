@@ -6800,11 +6800,19 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "[AETH-RUNTIME-ARG-COUNT] method '%s' takes %lld value%s, and this call gives %d.\n"
                  "hint: the record before the dot is not one of them: `x.%s(...)`.",
                  word2, n - 1, n == 2 ? "" : "s", len - 1, word2);
+    } else if (sscanf(message, "Runtime Error: Undefined global variable '%63[^'.].%63[^']'.", word,
+                      word2) == 2) {
+        /* `node.nxet()`, a method that another file's type does not have. */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-NO-VALUE] '%s' is not a method of '%s'.\n"
+                 "hint: check the method's name against the `type` declaration "
+                 "(this message writes names in lower case).", word2, word);
     } else if (sscanf(message, "Runtime Error: Undefined global variable '%63[^']'.", word) == 1) {
-        /* `println(shapes)`, a module's name. */
+        /* `println(shapes)`, a module's name; `g.find(x).nxet()`. */
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-NO-VALUE] '%s' is a name with no value of its own.\n"
-                 "hint: a module's exports are used as `Name.export(...)`.", word);
+                 "hint: a module's exports are used as `Name.export(...)`, and a method is one that "
+                 "the record's type declares.", word);
     } else if (sscanf(message, "VM Error: Procedure '%63[^.'].%63[^']' not found for CALL_USER_PROC.",
                       word, word2) == 2 && strcmp(word, word2) == 0) {
         /* `new P(3, "x")`. */
