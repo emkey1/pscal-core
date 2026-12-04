@@ -7398,7 +7398,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     const char* slotName = topLevelBlockSlotName(varName, node);
                     if (!globalVariableExists(slotName) && !lookupGlobalSymbol(slotName)) {
                         fprintf(stderr, "L%d: Undefined variable '%s'.\n", line, varName);
-                        if (current_function_compiler && current_function_compiler->name) {
+                        if (compiler_debug && current_function_compiler && current_function_compiler->name) {
                             DBG_PRINTF("[dbg] in function '%s', locals=", current_function_compiler->name);
                             for (int li = 0; li < current_function_compiler->local_count; li++) {
                                 const char* lname = current_function_compiler->locals[li].name;
