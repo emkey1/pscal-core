@@ -684,6 +684,69 @@ cleanup:
     return result;
 }
 
+/* toon_keys(node) (Aether D118, from the Carbon model's 1.2 list): an
+   object node's keys in document order; [] for any other node, a null and
+   an absent node included, as toon_len gives 0 for them. */
+static Value yyjsonTextArray(int n) {
+    Value v;
+    if (n > 0) {
+        int lo = 0, hi = n - 1;
+        v = makeArrayND(1, &lo, &hi, TYPE_UNICODE_STRING, NULL);
+    } else {
+        v = makeEmptyArray(TYPE_UNICODE_STRING, NULL);
+        ArrayObj *a = PSCAL_VALUE_PTR(v, ArrayObj);
+        if (a) {
+            a->dimensions = 1;
+            a->lower_bounds = (int *)malloc(sizeof(int));
+            a->upper_bounds = (int *)malloc(sizeof(int));
+            if (a->lower_bounds) a->lower_bounds[0] = 0;
+            if (a->upper_bounds) a->upper_bounds[0] = -1;
+        }
+    }
+    ArrayObj *a = PSCAL_VALUE_PTR(v, ArrayObj);
+    if (a) {
+        a->is_dynamic = true;
+        a->lower_bound = 0;
+        a->upper_bound = n - 1;
+    }
+    return v;
+}
+
+static Value vmBuiltinYyjsonGetKeys(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) {
+        runtimeError(vm, "YyjsonGetKeys expects a single value handle.");
+        return yyjsonTextArray(0);
+    }
+    int handle = (int)AS_INTEGER(args[0]);
+    yyjson_doc *doc = NULL;
+    yyjson_val *val = NULL;
+    if (!jsonAcquireValue(handle, &doc, &val, NULL)) {
+        return yyjsonTextArray(0);
+    }
+    Value result;
+    if (yyjson_is_obj(val)) {
+        size_t n = yyjson_obj_size(val);
+        if (n > (size_t)INT32_MAX) n = (size_t)INT32_MAX;
+        result = yyjsonTextArray((int)n);
+        ArrayObj *a = PSCAL_VALUE_PTR(result, ArrayObj);
+        yyjson_obj_iter it;
+        yyjson_obj_iter_init(val, &it);
+        yyjson_val *key;
+        size_t i = 0;
+        while (a && a->elements && i < n && (key = yyjson_obj_iter_next(&it)) != NULL) {
+            const char *k = yyjson_get_str(key);
+            size_t kl = yyjson_get_len(key);
+            freeValue(&a->elements[i]);
+            a->elements[i] = makeUnicodeStringLen(k ? k : "", k ? kl : 0);
+            i++;
+        }
+    } else {
+        result = yyjsonTextArray(0);
+    }
+    jsonReleaseValue(handle);
+    return result;
+}
+
 static Value vmBuiltinYyjsonGetType(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
         runtimeError(vm, "YyjsonGetType expects a single value handle.");
@@ -956,6 +1019,10 @@ void registerYyjsonHasIndexBuiltin(void) {
 
 void registerYyjsonGetLengthBuiltin(void) {
     registerVmBuiltin("yyjsongetlength", vmBuiltinYyjsonGetLength, BUILTIN_TYPE_FUNCTION, "YyjsonGetLength", FX_PURE);
+}
+
+void registerYyjsonGetKeysBuiltin(void) {
+    registerVmBuiltin("yyjsongetkeys", vmBuiltinYyjsonGetKeys, BUILTIN_TYPE_FUNCTION, "YyjsonGetKeys", FX_PURE);
 }
 
 void registerYyjsonGetTypeBuiltin(void) {

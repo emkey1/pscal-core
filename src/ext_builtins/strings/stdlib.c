@@ -1804,6 +1804,621 @@ static Value vmBuiltinStdMapValues(struct VM_s *vm, int arg_count, Value *args) 
  * them. Plain names would join every front end's namespace, and Pascal
  * resolves a builtin's name ahead of a program's own variable of that name
  * (a `count` or `sum` local stopped compiling). */
+/* ------------------------------------------------------------------ */
+/* The bytes of an MStream (Aether D118, from the Carbon model's 1.2   */
+/* list): mstream_text stops at a NUL, so binary data had no way out.  */
+/* ------------------------------------------------------------------ */
+
+static Value vmBuiltinStdMStreamByteAt(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 2) {
+        runtimeError(vm, "mstream_byte_at expects 2 arguments (ms, index).");
+        return makeInt64(0);
+    }
+    MStream *ms = stdMStreamArg(vm, &args[0], "mstream_byte_at");
+    if (!ms) return makeInt64(0);
+    Value *iv = stdArg(&args[1]);
+    if (!IS_INTLIKE(*iv) || isPascalCharType(VALUE_TYPE(*iv))) {
+        runtimeError(vm, "mstream_byte_at expects an Int index.");
+        return makeInt64(0);
+    }
+    long long i = asI64(*iv);
+    if (i < 0 || i >= (long long)ms->size) {
+        runtimeError(vm, "[AETH-RUNTIME-MSTREAM-INDEX] mstream_byte_at: index %lld is outside the stream, which "
+                         "holds %d byte%s (indexes 0 to %d).\nhint: test `i < mstream_length(ms)` first.",
+                     i, ms->size, ms->size == 1 ? "" : "s", ms->size - 1);
+        return makeInt64(0);
+    }
+    return makeInt64((long long)ms->buffer[i]);
+}
+
+static Value vmBuiltinStdMStreamBytes(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "mstream_bytes expects 1 argument (ms).");
+        return stdNewArray(0, TYPE_INT64, NULL);
+    }
+    MStream *ms = stdMStreamArg(vm, &args[0], "mstream_bytes");
+    if (!ms) return stdNewArray(0, TYPE_INT64, NULL);
+    int n = ms->size > 0 && ms->buffer ? ms->size : 0;
+    Value out = stdNewArray(n, TYPE_INT64, NULL);
+    for (int i = 0; i < n; i++) stdArraySet(&out, i, makeInt64((long long)ms->buffer[i]));
+    return out;
+}
+
+static Value vmBuiltinStdMStreamWriteBytes(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 2) {
+        runtimeError(vm, "mstream_write_bytes expects 2 arguments (ms, bytes).");
+        return makeVoid();
+    }
+    MStream *ms = stdMStreamArg(vm, &args[0], "mstream_write_bytes");
+    if (!ms) return makeVoid();
+    Value *elems = NULL;
+    int n = 0;
+    if (!stdArrayView(vm, "mstream_write_bytes", stdArg(&args[1]), &elems, &n)) return makeVoid();
+    if (n == 0) return makeVoid();
+    unsigned char *bytes = (unsigned char *)malloc((size_t)n);
+    if (!bytes) {
+        runtimeError(vm, "mstream_write_bytes: out of memory.");
+        return makeVoid();
+    }
+    for (int i = 0; i < n; i++) {
+        if (!IS_INTLIKE(elems[i]) || isPascalCharType(VALUE_TYPE(elems[i]))) {
+            free(bytes);
+            runtimeError(vm, "mstream_write_bytes expects an Int[] of bytes.");
+            return makeVoid();
+        }
+        long long b = asI64(elems[i]);
+        if (b < 0 || b > 255) {
+            free(bytes);
+            runtimeError(vm, "[AETH-RUNTIME-MSTREAM-BYTE] mstream_write_bytes: element %d is %lld, not a byte "
+                             "(0 to 255); nothing was written.\nhint: write `b %% 256` for the low byte of a "
+                             "number.", i, b);
+            return makeVoid();
+        }
+        bytes[i] = (unsigned char)b;
+    }
+    if (!stdMStreamAppend(ms, (const char *)bytes, (size_t)n))
+        runtimeError(vm, "mstream_write_bytes: out of memory.");
+    free(bytes);
+    return makeVoid();
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON out (D118): json_escape(t) and toon_encode(v), so a program    */
+/* writes JSON without hand-escaped quotes.                            */
+/* ------------------------------------------------------------------ */
+
+static void stdJsonEscapeInto(StdBuf *b, const char *s, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    size_t run = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        const char *esc = NULL;
+        char u[7];
+        switch (c) {
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            default:
+                if (c < 0x20) {
+                    u[0] = '\\'; u[1] = 'u'; u[2] = '0'; u[3] = '0';
+                    u[4] = hex[c >> 4]; u[5] = hex[c & 15]; u[6] = '\0';
+                    esc = u;
+                }
+        }
+        if (!esc) continue;
+        if (i > run) stdBufAppend(b, s + run, i - run);
+        stdBufAppend(b, esc, strlen(esc));
+        run = i + 1;
+    }
+    if (n > run) stdBufAppend(b, s + run, n - run);
+}
+
+static Value vmBuiltinStdJsonEscape(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "json_escape expects 1 argument (text).");
+        return stdTextValue("");
+    }
+    char tb[5];
+    const char *t = stdText(stdArg(&args[0]), tb);
+    if (!t) {
+        runtimeError(vm, "json_escape expects a Text.");
+        return stdTextValue("");
+    }
+    StdBuf b = {0};
+    stdJsonEscapeInto(&b, t, strlen(t));
+    if (b.failed) {
+        free(b.data);
+        runtimeError(vm, "json_escape: out of memory.");
+        return stdTextValue("");
+    }
+    return stdBufToText(&b);
+}
+
+/* A Real as JSON: the shortest form that reads back to the same double,
+ * with `.0` kept on a whole number so it reads back as a Real. */
+static void stdJsonReal(StdBuf *b, double d) {
+    if (!isfinite(d)) {
+        stdBufAppend(b, "null", 4);
+        return;
+    }
+    char num[40];
+    for (int prec = 15; prec <= 17; prec++) {
+        snprintf(num, sizeof(num), "%.*g", prec, d);
+        if (strtod(num, NULL) == d) break;
+    }
+    stdBufAppend(b, num, strlen(num));
+    if (!strpbrk(num, ".eEn")) stdBufAppend(b, ".0", 2);
+}
+
+/* The engine's records carry no field names (ALLOC_OBJECT), so the front
+ * end passes toon_encode a second argument naming them: "@toon-schema\n",
+ * the value's type, then a line for each record type it reaches,
+ * "Type\t<slot> <field> <field type>\t...". A type is spelled as Aether
+ * writes it: `P`, `P[]`, `Map[Text, P]`. */
+#define STD_TOON_SCHEMA_TAG "@toon-schema\n"
+
+typedef struct {
+    const char *s;
+    size_t n;
+} StdSlice;
+
+typedef struct {
+    int slot;
+    StdSlice name;
+    StdSlice type;
+} StdSchemaField;
+
+typedef struct {
+    StdSlice name;
+    StdSchemaField *fields;
+    int count;
+} StdSchemaRecord;
+
+typedef struct {
+    StdSchemaRecord *records;
+    int count;
+} StdSchema;
+
+static StdSlice stdSliceTrim(StdSlice t) {
+    while (t.n && (t.s[0] == ' ' || t.s[0] == '\t')) { t.s++; t.n--; }
+    while (t.n && (t.s[t.n - 1] == ' ' || t.s[t.n - 1] == '\t')) t.n--;
+    return t;
+}
+
+static bool stdSliceIs(StdSlice a, StdSlice b) {
+    return a.n == b.n && a.n && memcmp(a.s, b.s, a.n) == 0;
+}
+
+static void stdSchemaFree(StdSchema *sc) {
+    for (int i = 0; i < sc->count; i++) free(sc->records[i].fields);
+    free(sc->records);
+    sc->records = NULL;
+    sc->count = 0;
+}
+
+/* Parses `text` (kept alive by the caller) into `sc` and sets `root`.
+ * Returns false on a malformed schema, which only the front end writes. */
+static bool stdSchemaParse(const char *text, StdSchema *sc, StdSlice *root) {
+    size_t tag = strlen(STD_TOON_SCHEMA_TAG);
+    if (!text || strncmp(text, STD_TOON_SCHEMA_TAG, tag) != 0) return false;
+    const char *p = text + tag;
+    const char *nl = strchr(p, '\n');
+    root->s = p;
+    root->n = nl ? (size_t)(nl - p) : strlen(p);
+    *root = stdSliceTrim(*root);
+    p = nl ? nl + 1 : p + strlen(p);
+    while (*p) {
+        const char *end = strchr(p, '\n');
+        size_t lineLen = end ? (size_t)(end - p) : strlen(p);
+        StdSchemaRecord *grown = realloc(sc->records, (size_t)(sc->count + 1) * sizeof(*grown));
+        if (!grown) return false;
+        sc->records = grown;
+        StdSchemaRecord *r = &sc->records[sc->count++];
+        memset(r, 0, sizeof(*r));
+        const char *q = p, *lineEnd = p + lineLen;
+        const char *tab = memchr(q, '\t', lineLen);
+        r->name = stdSliceTrim((StdSlice){ q, tab ? (size_t)(tab - q) : lineLen });
+        q = tab ? tab + 1 : lineEnd;
+        while (q < lineEnd) {
+            const char *next = memchr(q, '\t', (size_t)(lineEnd - q));
+            const char *itemEnd = next ? next : lineEnd;
+            /* "<slot> <field> <type>" */
+            char *after = NULL;
+            long slot = strtol(q, &after, 10);
+            if (!after || after == q || after >= itemEnd || *after != ' ') return false;
+            const char *nm = after + 1;
+            const char *sp = memchr(nm, ' ', (size_t)(itemEnd - nm));
+            if (!sp) return false;
+            StdSchemaField *fg = realloc(r->fields, (size_t)(r->count + 1) * sizeof(*fg));
+            if (!fg) return false;
+            r->fields = fg;
+            r->fields[r->count].slot = (int)slot;
+            r->fields[r->count].name = (StdSlice){ nm, (size_t)(sp - nm) };
+            r->fields[r->count].type = stdSliceTrim((StdSlice){ sp + 1, (size_t)(itemEnd - sp - 1) });
+            r->count++;
+            q = next ? next + 1 : lineEnd;
+        }
+        p = end ? end + 1 : p + lineLen;
+    }
+    return true;
+}
+
+/* `P[]` -> `P`; anything else -> empty. */
+static StdSlice stdTypeElem(StdSlice t) {
+    t = stdSliceTrim(t);
+    if (t.n > 2 && t.s[t.n - 2] == '[' && t.s[t.n - 1] == ']') return stdSliceTrim((StdSlice){ t.s, t.n - 2 });
+    return (StdSlice){ NULL, 0 };
+}
+
+/* `Map[Text, P]` -> `P`; anything else -> empty. */
+static StdSlice stdTypeMapValue(StdSlice t) {
+    t = stdSliceTrim(t);
+    if (t.n < 6 || strncmp(t.s, "Map[", 4) != 0 || t.s[t.n - 1] != ']') return (StdSlice){ NULL, 0 };
+    int depth = 0;
+    for (size_t i = 4; i + 1 < t.n; i++) {
+        if (t.s[i] == '[') depth++;
+        else if (t.s[i] == ']') depth--;
+        else if (t.s[i] == ',' && depth == 0)
+            return stdSliceTrim((StdSlice){ t.s + i + 1, t.n - i - 2 });
+    }
+    return (StdSlice){ NULL, 0 };
+}
+
+static const StdSchemaRecord *stdSchemaRecord(const StdSchema *sc, StdSlice t) {
+    t = stdSliceTrim(t);
+    for (int i = 0; sc && i < sc->count; i++)
+        if (stdSliceIs(sc->records[i].name, t)) return &sc->records[i];
+    return NULL;
+}
+
+static bool stdJsonValue(VM *vm, StdBuf *b, const Value *v, const StdSchema *sc, StdSlice type, int depth) {
+    if (depth > 64) {
+        runtimeError(vm, "[AETH-RUNTIME-JSON-DEPTH] toon_encode: the value nests more than 64 levels deep "
+                         "(a record that holds itself?).");
+        return false;
+    }
+    if (!v) {
+        stdBufAppend(b, "null", 4);
+        return true;
+    }
+    VarType t = VALUE_TYPE(*v);
+    if (t == TYPE_POINTER) {
+        const Value *p = (const Value *)AS_POINTER(*v);
+        if (!p) {
+            stdBufAppend(b, "null", 4);
+            return true;
+        }
+        if (VALUE_TYPE(*p) == TYPE_RECORD || VALUE_TYPE(*p) == TYPE_ARRAY || VALUE_TYPE(*p) == TYPE_MAP ||
+            isPascalStringType(VALUE_TYPE(*p)))
+            return stdJsonValue(vm, b, p, sc, type, depth + 1);
+    }
+    if (t == TYPE_NIL || t == TYPE_VOID) {
+        stdBufAppend(b, "null", 4);
+        return true;
+    }
+    if (t == TYPE_BOOLEAN) {
+        bool on = AS_BOOLEAN(*v);
+        stdBufAppend(b, on ? "true" : "false", on ? 4 : 5);
+        return true;
+    }
+    if (isPascalStringType(t) || isPascalCharType(t)) {
+        char tb[5];
+        const char *s = stdText((Value *)v, tb);
+        stdBufAppend(b, "\"", 1);
+        if (s) stdJsonEscapeInto(b, s, strlen(s));
+        stdBufAppend(b, "\"", 1);
+        return true;
+    }
+    if (isRealType(t)) {
+        stdJsonReal(b, (double)asLd(*v));
+        return true;
+    }
+    if (isIntlikeType(t)) {
+        char num[32];
+        snprintf(num, sizeof(num), "%lld", asI64(*v));
+        stdBufAppend(b, num, strlen(num));
+        return true;
+    }
+    if (t == TYPE_ARRAY) {
+        ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+        int n = 0;
+        if (a && a->dimensions == 1 && a->lower_bounds && a->upper_bounds)
+            n = a->upper_bounds[0] - a->lower_bounds[0] + 1;
+        if (a && a->is_packed) {
+            runtimeError(vm, "toon_encode does not write Byte arrays.");
+            return false;
+        }
+        if (a && a->dimensions > 1) {
+            runtimeError(vm, "toon_encode writes one-dimensional arrays (an array of arrays is fine).");
+            return false;
+        }
+        stdBufAppend(b, "[", 1);
+        for (int i = 0; i < n; i++) {
+            if (i) stdBufAppend(b, ",", 1);
+            if (!stdJsonValue(vm, b, &a->elements[i], sc, stdTypeElem(type), depth + 1)) return false;
+        }
+        stdBufAppend(b, "]", 1);
+        return true;
+    }
+    if (t == TYPE_MAP) {
+        MapObj *m = PSCAL_VALUE_PTR(*v, MapObj);
+        stdBufAppend(b, "{", 1);
+        bool first = true;
+        for (int i = 0; m && i < m->entry_count; i++) {
+            MapEntry *e = &m->entries[i];
+            if (!e->live) continue;
+            if (!first) stdBufAppend(b, ",", 1);
+            first = false;
+            stdBufAppend(b, "\"", 1);
+            stdJsonEscapeInto(b, e->key ? e->key : "", e->key ? e->key_len : 0);
+            stdBufAppend(b, "\":", 2);
+            if (!stdJsonValue(vm, b, e->value, sc, stdTypeMapValue(type), depth + 1)) return false;
+        }
+        stdBufAppend(b, "}", 1);
+        return true;
+    }
+    if (t == TYPE_RECORD) {
+        stdBufAppend(b, "{", 1);
+        bool first = true;
+        const StdSchemaRecord *rt = stdSchemaRecord(sc, type);
+        int ordinal = 0;
+        for (FieldValue *f = AS_RECORD(*v); f; f = f->next, ordinal++) {
+            const char *name = NULL;
+            size_t nameLen = 0;
+            StdSlice ftype = { NULL, 0 };
+            if (rt) {
+                /* GET_FIELD_OFFSET's slot: the field's own, else its position */
+                int slot = f->slot_index >= 0 ? f->slot_index : ordinal;
+                for (int k = 0; k < rt->count; k++) {
+                    if (rt->fields[k].slot == slot) {
+                        name = rt->fields[k].name.s;
+                        nameLen = rt->fields[k].name.n;
+                        ftype = rt->fields[k].type;
+                        break;
+                    }
+                }
+                /* the hidden __vtable slot is not in the schema */
+                if (!name) continue;
+            } else if (f->name) {
+                /* the hidden __vtable slot, and any front-end temp, stay out */
+                if (strncmp(f->name, "__", 2) == 0) continue;
+                name = f->name;
+                nameLen = strlen(f->name);
+            } else {
+                if (fieldValueStorageConst(f) && VALUE_TYPE(*fieldValueStorageConst(f)) == TYPE_NIL &&
+                    ordinal == 0)
+                    continue; /* an unset __vtable */
+                runtimeError(vm, "[AETH-RUNTIME-ARG-TYPE] toon_encode: the field names of this record are "
+                                 "not known here.\nhint: give the value a declared type first, "
+                                 "`let v: T = ...;`, and encode `v`.");
+                return false;
+            }
+            if (!first) stdBufAppend(b, ",", 1);
+            first = false;
+            stdBufAppend(b, "\"", 1);
+            stdJsonEscapeInto(b, name, nameLen);
+            stdBufAppend(b, "\":", 2);
+            if (!stdJsonValue(vm, b, f->storage ? f->storage : &f->value, sc, ftype, depth + 1)) return false;
+        }
+        stdBufAppend(b, "}", 1);
+        return true;
+    }
+    runtimeError(vm, "[AETH-RUNTIME-ARG-TYPE] toon_encode writes Int, Real, Text, Bool, lists, maps and records; "
+                     "this value is a %s.", varTypeToString(t));
+    return false;
+}
+
+static Value vmBuiltinStdToonEncode(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1 && arg_count != 2) {
+        runtimeError(vm, "toon_encode expects 1 argument (a value).");
+        return stdTextValue("");
+    }
+    StdSchema sc = {0};
+    StdSlice root = { NULL, 0 };
+    if (arg_count == 2) {
+        char tb[5];
+        const char *schema = stdText(stdArg(&args[1]), tb);
+        if (!stdSchemaParse(schema, &sc, &root)) {
+            stdSchemaFree(&sc);
+            runtimeError(vm, "toon_encode expects 1 argument (a value).");
+            return stdTextValue("");
+        }
+    }
+    StdBuf b = {0};
+    bool ok = stdJsonValue(vm, &b, stdArg(&args[0]), &sc, root, 0);
+    stdSchemaFree(&sc);
+    if (!ok || b.failed) {
+        if (ok) runtimeError(vm, "toon_encode: out of memory.");
+        free(b.data);
+        return stdTextValue("");
+    }
+    if (b.len > STD_MAX_TEXT_BYTES) {
+        free(b.data);
+        runtimeError(vm, "[AETH-RUNTIME-TOO-LARGE] toon_encode: the JSON text would be over 256 MB.");
+        return stdTextValue("");
+    }
+    return stdBufToText(&b);
+}
+
+/* ------------------------------------------------------------------ */
+/* Checked writes (D118): false where write_file would stop. A path    */
+/* the sandbox denies still stops the program.                          */
+/* ------------------------------------------------------------------ */
+
+static Value stdTryWriteImpl(VM *vm, int arg_count, Value *args, const char *mode, const char *who) {
+    if (arg_count != 2) {
+        runtimeError(vm, "%s expects 2 arguments (path, text).", who);
+        return makeBoolean(false);
+    }
+    char pb[5], tb[5];
+    const char *path = stdPathArg(vm, &args[0], who, pb);
+    const char *text = stdText(stdArg(&args[1]), tb);
+    if (!path) return makeBoolean(false);
+    if (!text) {
+        runtimeError(vm, "%s expects Text to write.", who);
+        return makeBoolean(false);
+    }
+    FILE *f = fopen(path, mode);
+    if (!f) return makeBoolean(false);
+    size_t n = strlen(text);
+    bool bad = n > 0 && fwrite(text, 1, n, f) != n;
+    if (fclose(f) != 0) bad = true;
+    return makeBoolean(!bad);
+}
+
+static Value vmBuiltinStdTryWriteFile(struct VM_s *vm, int arg_count, Value *args) {
+    return stdTryWriteImpl(vm, arg_count, args, "wb", "try_write_file");
+}
+
+static Value vmBuiltinStdTryAppendFile(struct VM_s *vm, int arg_count, Value *args) {
+    return stdTryWriteImpl(vm, arg_count, args, "ab", "try_append_file");
+}
+
+static Value vmBuiltinStdTryMStreamSave(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 2) {
+        runtimeError(vm, "try_mstream_save expects 2 arguments (ms, path).");
+        return makeBoolean(false);
+    }
+    MStream *ms = stdMStreamArg(vm, &args[0], "try_mstream_save");
+    char pb[5];
+    const char *path = stdPathArg(vm, &args[1], "try_mstream_save", pb);
+    if (!ms || !path) return makeBoolean(false);
+    FILE *f = fopen(path, "wb");
+    if (!f) return makeBoolean(false);
+    bool bad = ms->buffer && ms->size > 0 && fwrite(ms->buffer, 1, (size_t)ms->size, f) != (size_t)ms->size;
+    if (fclose(f) != 0) bad = true;
+    return makeBoolean(!bad);
+}
+
+/* ------------------------------------------------------------------ */
+/* Searching a sorted list, and dropping repeats (D118)                */
+/* ------------------------------------------------------------------ */
+
+/* The first index whose element is not below `x` (n when every one is). */
+static bool stdLowerBound(VM *vm, const char *who, Value *arrArg, Value *xArg, int *at, bool *found) {
+    Value *elems = NULL;
+    int n = 0;
+    if (!stdArrayView(vm, who, stdArg(arrArg), &elems, &n)) return false;
+    Value *x = stdArg(xArg);
+    if (stdKind(x) == STD_K_OTHER) {
+        runtimeError(vm, "%s searches an Int[], Real[] or Text[] for an Int, Real or Text.", who);
+        return false;
+    }
+    int lo = 0, hi = n;
+    bool ok = true;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int c = stdCompare(&elems[mid], x, &ok);
+        if (!ok) {
+            runtimeError(vm, "%s: the list's elements and the value cannot be compared.", who);
+            return false;
+        }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    *at = lo;
+    *found = false;
+    if (lo < n) {
+        int c = stdCompare(&elems[lo], x, &ok);
+        *found = ok && c == 0;
+    }
+    return true;
+}
+
+static Value vmBuiltinStdBinarySearch(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 2) {
+        runtimeError(vm, "binary_search expects 2 arguments (sorted list, value).");
+        return makeInt64(-1);
+    }
+    int at = 0;
+    bool found = false;
+    if (!stdLowerBound(vm, "binary_search", &args[0], &args[1], &at, &found)) return makeInt64(-1);
+    return makeInt64(found ? at : -1);
+}
+
+static Value vmBuiltinStdLowerBound(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 2) {
+        runtimeError(vm, "lower_bound expects 2 arguments (sorted list, value).");
+        return makeInt64(0);
+    }
+    int at = 0;
+    bool found = false;
+    if (!stdLowerBound(vm, "lower_bound", &args[0], &args[1], &at, &found)) return makeInt64(0);
+    return makeInt64(at);
+}
+
+static uint64_t stdHashKey(const Value *v) {
+    uint64_t h = 1469598103934665603ULL;
+    if (stdKind(v) == STD_K_TEXT) {
+        char tb[5];
+        const char *s = stdText((Value *)v, tb);
+        for (const unsigned char *c = (const unsigned char *)(s ? s : ""); *c; c++) h = (h ^ *c) * 1099511628211ULL;
+        return h;
+    }
+    if (stdKind(v) == STD_K_REAL) {
+        double d = (double)asLd(*v);
+        if (d == 0.0) d = 0.0; /* -0.0 and 0.0 are one value */
+        uint64_t bits;
+        memcpy(&bits, &d, sizeof(bits));
+        return (h ^ bits) * 1099511628211ULL;
+    }
+    return (h ^ (uint64_t)asI64(*v)) * 1099511628211ULL;
+}
+
+static Value vmBuiltinStdUnique(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "unique expects 1 argument (a list).");
+        return stdNewArray(0, TYPE_INT64, NULL);
+    }
+    Value *arr = stdArg(&args[0]);
+    Value *elems = NULL;
+    int n = 0;
+    if (!stdArrayView(vm, "unique", arr, &elems, &n)) return stdNewArray(0, TYPE_INT64, NULL);
+    for (int i = 0; i < n; i++) {
+        if (stdKind(&elems[i]) == STD_K_OTHER) {
+            runtimeError(vm, "unique expects an Int[], Real[] or Text[].");
+            return stdCopyArrayShape(arr, 0);
+        }
+    }
+    int cap = 16;
+    while (cap < 2 * n) cap *= 2;
+    int *slots = (int *)malloc(sizeof(int) * (size_t)cap);
+    int *keep = (int *)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    if (!slots || !keep) {
+        free(slots);
+        free(keep);
+        runtimeError(vm, "unique: out of memory.");
+        return stdCopyArrayShape(arr, 0);
+    }
+    for (int i = 0; i < cap; i++) slots[i] = -1;
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t h = stdHashKey(&elems[i]);
+        int s = (int)(h & (uint64_t)(cap - 1));
+        bool seen = false;
+        while (slots[s] >= 0) {
+            bool ok = true;
+            if (stdCompare(&elems[slots[s]], &elems[i], &ok) == 0 && ok) {
+                seen = true;
+                break;
+            }
+            s = (s + 1) & (cap - 1);
+        }
+        if (seen) continue;
+        slots[s] = i;
+        keep[kept++] = i;
+    }
+    Value out = stdCopyArrayShape(arr, kept);
+    for (int i = 0; i < kept; i++) stdArraySet(&out, i, makeCopyOfValue(&elems[keep[i]]));
+    free(slots);
+    free(keep);
+    return out;
+}
+
 void registerStdlibBuiltins(void) {
     /* Text */
     registerVmBuiltin("aether_upper", vmBuiltinStdUpper, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
@@ -1856,6 +2471,18 @@ void registerStdlibBuiltins(void) {
     registerVmBuiltin("aether_mstream_append_text", vmBuiltinStdMStreamAppendText, BUILTIN_TYPE_PROCEDURE, NULL, FX_PURE);
     registerVmBuiltin("aether_mstream_length", vmBuiltinStdMStreamLength, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
     registerVmBuiltin("aether_mstream_load", vmBuiltinStdMStreamLoad, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    /* D118: the Carbon model's 1.2 list */
+    registerVmBuiltin("aether_mstream_byte_at", vmBuiltinStdMStreamByteAt, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_mstream_bytes", vmBuiltinStdMStreamBytes, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_mstream_write_bytes", vmBuiltinStdMStreamWriteBytes, BUILTIN_TYPE_PROCEDURE, NULL, FX_PURE);
+    registerVmBuiltin("aether_json_escape", vmBuiltinStdJsonEscape, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_toon_encode", vmBuiltinStdToonEncode, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_try_write_file", vmBuiltinStdTryWriteFile, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_try_append_file", vmBuiltinStdTryAppendFile, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_try_mstream_save", vmBuiltinStdTryMStreamSave, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_binary_search", vmBuiltinStdBinarySearch, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_lower_bound", vmBuiltinStdLowerBound, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_unique", vmBuiltinStdUnique, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
     /* Record identity (D24); appended last so no earlier builtin id moves. */
     registerVmBuiltin("aether_same", vmBuiltinStdSame, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
     /* Maps (D68), after aether_same so no earlier id moves. The writers are procedures with a VAR map argument

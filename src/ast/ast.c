@@ -1944,7 +1944,8 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "aether_join") == 0 || strcasecmp(name, "aether_read_file") == 0 ||
         strcasecmp(name, "aether_try_read_file_text") == 0 ||
         strcasecmp(name, "aether_read_line") == 0 || strcasecmp(name, "aether_read_all_stdin") == 0 ||
-        strcasecmp(name, "aether_now_text") == 0) {
+        strcasecmp(name, "aether_now_text") == 0 || strcasecmp(name, "aether_json_escape") == 0 ||
+        strcasecmp(name, "aether_toon_encode") == 0) {
         return TYPE_STRING;
     }
     if (strcasecmp(name, "aether_contains") == 0 || strcasecmp(name, "aether_starts_with") == 0 ||
@@ -1954,20 +1955,26 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "aether_is_digit") == 0 || strcasecmp(name, "aether_is_alpha") == 0 ||
         strcasecmp(name, "aether_is_alnum") == 0 || strcasecmp(name, "aether_is_space") == 0 ||
         strcasecmp(name, "aether_is_upper") == 0 || strcasecmp(name, "aether_is_lower") == 0 ||
-        strcasecmp(name, "aether_same") == 0 || strcasecmp(name, "aether_last_io_ok") == 0) {
+        strcasecmp(name, "aether_same") == 0 || strcasecmp(name, "aether_last_io_ok") == 0 ||
+        strcasecmp(name, "aether_try_write_file") == 0 || strcasecmp(name, "aether_try_append_file") == 0 ||
+        strcasecmp(name, "aether_try_mstream_save") == 0) {
         return TYPE_BOOLEAN;
     }
     if (strcasecmp(name, "aether_index_of") == 0 || strcasecmp(name, "aether_count") == 0 ||
         strcasecmp(name, "aether_clock_ms") == 0 || strcasecmp(name, "aether_mstream_length") == 0 ||
         strcasecmp(name, "aetherparseintvalue") == 0 ||
         strcasecmp(name, "aether_try_sqlite_exec") == 0 ||
-        strcasecmp(name, "aether_try_sqlite_prepare") == 0) {
+        strcasecmp(name, "aether_try_sqlite_prepare") == 0 ||
+        strcasecmp(name, "aether_mstream_byte_at") == 0 || strcasecmp(name, "aether_binary_search") == 0 ||
+        strcasecmp(name, "aether_lower_bound") == 0) {
         return TYPE_INT64;
     }
     if (strcasecmp(name, "aether_round_to") == 0 || strcasecmp(name, "aetherparserealvalue") == 0) {
         return TYPE_DOUBLE;
     }
     if (strcasecmp(name, "aether_mstream_load") == 0) return TYPE_MEMORYSTREAM;
+    if (strcasecmp(name, "aether_mstream_bytes") == 0 || strcasecmp(name, "aether_unique") == 0 ||
+        strcasecmp(name, "yyjsongetkeys") == 0) return TYPE_ARRAY;
     /* Maps (D68). aether_map_get/aether_map_get_or are generic: the Aether
      * front end types the call node with the map's value type. */
     if (strcasecmp(name, "aether_map_has") == 0) return TYPE_BOOLEAN;

@@ -13,6 +13,7 @@ void registerYyjsonHasKeyBuiltin(void);
 void registerYyjsonHasIndexBuiltin(void);
 void registerYyjsonGetLengthBuiltin(void);
 void registerYyjsonGetTypeBuiltin(void);
+void registerYyjsonGetKeysBuiltin(void);
 void registerYyjsonGetStringBuiltin(void);
 void registerYyjsonGetNumberBuiltin(void);
 void registerYyjsonGetIntBuiltin(void);
@@ -40,6 +41,7 @@ void registerYyjsonBuiltins(void) {
     extBuiltinRegisterFunction(category, "query", "YyjsonHasIndex");
     extBuiltinRegisterFunction(category, "query", "YyjsonGetLength");
     extBuiltinRegisterFunction(category, "query", "YyjsonGetType");
+    extBuiltinRegisterFunction(category, "query", "YyjsonGetKeys");
     extBuiltinRegisterFunction(category, "primitives", "YyjsonGetString");
     extBuiltinRegisterFunction(category, "primitives", "YyjsonGetNumber");
     extBuiltinRegisterFunction(category, "primitives", "YyjsonGetInt");
@@ -61,6 +63,7 @@ void registerYyjsonBuiltins(void) {
     registerYyjsonHasIndexBuiltin();
     registerYyjsonGetLengthBuiltin();
     registerYyjsonGetTypeBuiltin();
+    registerYyjsonGetKeysBuiltin();
     registerYyjsonGetStringBuiltin();
     registerYyjsonGetNumberBuiltin();
     registerYyjsonGetIntBuiltin();
