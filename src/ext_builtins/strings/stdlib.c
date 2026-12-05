@@ -23,6 +23,8 @@
 #include <sys/time.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <pthread.h>
+#include <unistd.h>
 #include "core/utils.h"
 #include "core/globals.h"
 #include "backend_ast/builtin.h"
@@ -1361,6 +1363,114 @@ static Value vmBuiltinStdClockMs(struct VM_s *vm, int arg_count, Value *args) {
     return makeInt64((long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000));
 }
 
+/* D118, the owner's choices of 2026-12-05.
+ *
+ * aether_cpu_count(): the cores online, for `par i in a..b`, which Aether lowers
+ * to one worker per core over a share of the range. At least 1, at most 256. */
+static Value vmBuiltinStdCpuCount(struct VM_s *vm, int arg_count, Value *args) {
+    (void)args;
+    if (arg_count != 0) {
+        runtimeError(vm, "aether_cpu_count expects no arguments.");
+        return makeInt64(1);
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 256) n = 256;
+    return makeInt64((long long)n);
+}
+
+/* aether_cost_note(name, budget_ms, start_ms): one timed call of a function with
+ * an @cost budget, under aether --check-cost. The front end reads the clock at
+ * the function's entry and calls this at each of its exits; the tally is
+ * process-wide (par branches note from their own threads), and the budgets
+ * that ran over are reported on stderr when the process exits. */
+typedef struct {
+    char *name;
+    long long budget;
+    long long calls;
+    long long over;
+    long long longest;
+} StdCostRow;
+
+static pthread_mutex_t g_std_cost_mutex = PTHREAD_MUTEX_INITIALIZER;
+static StdCostRow *g_std_cost_rows = NULL;
+static size_t g_std_cost_count = 0;
+static size_t g_std_cost_cap = 0;
+static bool g_std_cost_atexit = false;
+
+static void stdCostReport(void) {
+    pthread_mutex_lock(&g_std_cost_mutex);
+    for (size_t i = 0; i < g_std_cost_count; i++) {
+        const StdCostRow *r = &g_std_cost_rows[i];
+        if (r->over <= 0) continue;
+        fprintf(stderr,
+                "warning: [COST-001] `%s` ran over its @cost budget of %lld ms in %lld of %lld "
+                "call%s; the longest took %lld ms.\n",
+                r->name, r->budget, r->over, r->calls, r->calls == 1 ? "" : "s", r->longest);
+    }
+    fflush(stderr);
+    pthread_mutex_unlock(&g_std_cost_mutex);
+}
+
+static Value vmBuiltinStdCostNote(struct VM_s *vm, int arg_count, Value *args) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    long long now = (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
+    if (arg_count != 3) {
+        runtimeError(vm, "aether_cost_note expects 3 arguments.");
+        return makeVoid();
+    }
+    char tb[5];
+    const char *name = stdText(stdArg(&args[0]), tb);
+    Value *bv = stdArg(&args[1]);
+    Value *sv = stdArg(&args[2]);
+    if (!name || !IS_INTLIKE(*bv) || !IS_INTLIKE(*sv)) {
+        runtimeError(vm, "aether_cost_note expects (Text, Int, Int).");
+        return makeVoid();
+    }
+    long long budget = (long long)AS_INTEGER(*bv);
+    long long elapsed = now - (long long)AS_INTEGER(*sv);
+    if (elapsed < 0) elapsed = 0;
+    pthread_mutex_lock(&g_std_cost_mutex);
+    StdCostRow *row = NULL;
+    for (size_t i = 0; i < g_std_cost_count; i++) {
+        if (g_std_cost_rows[i].budget == budget && strcmp(g_std_cost_rows[i].name, name) == 0) {
+            row = &g_std_cost_rows[i];
+            break;
+        }
+    }
+    if (!row) {
+        if (g_std_cost_count == g_std_cost_cap) {
+            size_t cap = g_std_cost_cap ? g_std_cost_cap * 2 : 16;
+            StdCostRow *grown = (StdCostRow *)realloc(g_std_cost_rows, cap * sizeof(*grown));
+            if (!grown) {
+                pthread_mutex_unlock(&g_std_cost_mutex);
+                return makeVoid();
+            }
+            g_std_cost_rows = grown;
+            g_std_cost_cap = cap;
+        }
+        char *copy = strdup(name);
+        if (!copy) {
+            pthread_mutex_unlock(&g_std_cost_mutex);
+            return makeVoid();
+        }
+        row = &g_std_cost_rows[g_std_cost_count++];
+        memset(row, 0, sizeof(*row));
+        row->name = copy;
+        row->budget = budget;
+    }
+    row->calls++;
+    if (elapsed > budget) row->over++;
+    if (elapsed > row->longest) row->longest = elapsed;
+    if (!g_std_cost_atexit) {
+        g_std_cost_atexit = true;
+        atexit(stdCostReport);
+    }
+    pthread_mutex_unlock(&g_std_cost_mutex);
+    return makeVoid();
+}
+
 /* now_text(): local date and time as "YYYY-MM-DD HH:MM:SS". */
 static Value vmBuiltinStdNowText(struct VM_s *vm, int arg_count, Value *args) {
     (void)args;
@@ -2467,6 +2577,10 @@ void registerStdlibBuiltins(void) {
     registerVmBuiltin("aether_args", vmBuiltinStdArgs, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_clock_ms", vmBuiltinStdClockMs, BUILTIN_TYPE_FUNCTION, NULL, FX_CLOCK);
     registerVmBuiltin("aether_now_text", vmBuiltinStdNowText, BUILTIN_TYPE_FUNCTION, NULL, FX_CLOCK);
+    /* D118: `par i in a..b` (one worker per core) and --check-cost; the front end
+     * calls these from code it writes, never from a program's own text */
+    registerVmBuiltin("aether_cpu_count", vmBuiltinStdCpuCount, BUILTIN_TYPE_FUNCTION, "aether_cpu_count", FX_PURE);
+    registerVmBuiltin("aether_cost_note", vmBuiltinStdCostNote, BUILTIN_TYPE_PROCEDURE, "aether_cost_note", FX_PURE);
     /* MStream (aether_mstream_append_text is the surface's mstream_write_text) */
     registerVmBuiltin("aether_mstream_append_text", vmBuiltinStdMStreamAppendText, BUILTIN_TYPE_PROCEDURE, NULL, FX_PURE);
     registerVmBuiltin("aether_mstream_length", vmBuiltinStdMStreamLength, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);

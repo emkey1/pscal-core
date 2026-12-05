@@ -62,6 +62,16 @@ bool pscalFxParseDenyList(const char *csv, EffectMask *out_mask) {
     return true;
 }
 
+static bool g_check_cost = false;
+
+void pscalSetCheckCost(bool on) {
+    g_check_cost = on;
+}
+
+bool pscalCheckCostRequested(void) {
+    return g_check_cost;
+}
+
 void pscalFxSetDeniedMask(EffectMask mask) {
     g_fx_cli_denied_mask = mask;
 }

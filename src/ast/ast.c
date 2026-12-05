@@ -1966,7 +1966,7 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "aether_try_sqlite_exec") == 0 ||
         strcasecmp(name, "aether_try_sqlite_prepare") == 0 ||
         strcasecmp(name, "aether_mstream_byte_at") == 0 || strcasecmp(name, "aether_binary_search") == 0 ||
-        strcasecmp(name, "aether_lower_bound") == 0) {
+        strcasecmp(name, "aether_lower_bound") == 0 || strcasecmp(name, "aether_cpu_count") == 0) {
         return TYPE_INT64;
     }
     if (strcasecmp(name, "aether_round_to") == 0 || strcasecmp(name, "aetherparserealvalue") == 0) {

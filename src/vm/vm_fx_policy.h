@@ -52,6 +52,11 @@ void pscalFxEndSession(void);
  * race on accept/connect. Takes the canonical (dispatch-table) name and
  * matches the 13 socket builtins exactly. */
 bool pscalFxBuiltinIsJournalExempt(const char *canonical_name);
+/* Aether's --check-cost (D118): the front end times each call of a function
+ * with an @cost budget in ms or s, and the engine prints a summary of the
+ * budgets that ran over when the process exits. Off unless the flag is given. */
+void pscalSetCheckCost(bool on);
+bool pscalCheckCostRequested(void);
 /* halt and exit: ending the program is never denied by --deny. */
 bool pscalFxBuiltinIsDenyExempt(const char *canonical_name);
 /* The Aether spelling of an engine builtin, or NULL (ext_builtins/query_builtin.c). */
