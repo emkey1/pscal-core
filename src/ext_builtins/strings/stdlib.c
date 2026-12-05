@@ -1592,12 +1592,23 @@ static Value stdMapOwn(Value v) {
     return v;
 }
 
+/* The name may carry, after a \x1f, the front end's repair in the source's
+ * own words: `get(counts, w, default)`, or the statement for `counts[w] += 1`.
+ * Told the key's value, `get(counts, "b", default)`, a hurried model could
+ * copy the "b" into a line that runs for every key (Aether, a walk-ahead of a
+ * model tester's round 564). */
 static void stdMapMissingKey(VM *vm, const char *key, Value *nameArg) {
     char nb[5];
     const char *name = nameArg ? stdText(nameArg, nb) : NULL;
     if (!name || !*name) name = "m";
-    runtimeError(vm, "Runtime Error: key \"%s\" is not in the map; use has(%s, \"%s\") or get(%s, \"%s\", default).",
-                 key, name, key, name, key);
+    const char *repair = strchr(name, '\x1f');
+    if (repair && repair[1]) {
+        runtimeError(vm, "Runtime Error: key \"%s\" is not in the map; %s", key, repair + 1);
+        return;
+    }
+    int nl = repair ? (int)(repair - name) : (int)strlen(name);
+    runtimeError(vm, "Runtime Error: key \"%s\" is not in the map; use has(%.*s, \"%s\") or get(%.*s, \"%s\", default).",
+                 key, nl, name, key, nl, name, key);
 }
 
 /* aether_map_of(type code, k1, v1, k2, v2, ...): a literal. */

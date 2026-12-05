@@ -4880,6 +4880,58 @@ static bool resizeDynamicArrayValue(VM* vm,
         }
     }
 
+    // In-place shrink for a sole owner: Aether lowers `xs = xs[0..b]` to
+    // setlength(xs, b), and the general path below copied every kept
+    // element into a new ArrayObj, so popping a stack by slicing was O(n)
+    // per pop. The dropped slots are re-made as fresh slot values (as the
+    // grow path makes them), keeping every slot up to `capacity` a valid,
+    // freeable Value, and the capacity is kept for the next grow. The
+    // dropped values are freed after the mutex is released: a nested array
+    // among them takes the mutex itself.
+    if (dimension_count == 1 && !old->view_of && is_dynamic && old->dimensions == 1 &&
+        new_lower[0] == 0 && old_lower_bounds && old_lower_bounds[0] == 0 &&
+        old->upper_bounds && new_total < old_total) {
+        Value* dropped = NULL;
+        size_t dropped_count = 0;
+        bool shrunk = false;
+        pthread_mutex_lock(&dynamic_array_refcount_mutex);
+        bool sole_owner =
+            atomic_load_explicit(&old->header.refcount, memory_order_acquire) == 2;
+        if (sole_owner) {
+            bool ok = true;
+            if (use_packed) {
+                if (old->raw) memset(old->raw + new_total, 0, old_total - new_total);
+            } else if (old->elements) {
+                dropped_count = old_total - new_total;
+                dropped = (Value*)malloc(sizeof(Value) * dropped_count);
+                if (!dropped) {
+                    ok = false;
+                } else {
+                    for (size_t i = 0; i < dropped_count; ++i) {
+                        dropped[i] = old->elements[new_total + i];
+                        old->elements[new_total + i] = setLengthSlotValue(element_type, element_type_def);
+                    }
+                }
+            }
+            if (ok) {
+                if (old->capacity < (int)old_total) old->capacity = (int)old_total;
+                old->upper_bounds[0] = new_upper[0];
+                old->lower_bound = 0;
+                old->upper_bound = new_upper[0];
+                shrunk = true;
+            }
+        }
+        pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+        for (size_t i = 0; dropped && i < dropped_count; ++i) freeValue(&dropped[i]);
+        free(dropped);
+        if (shrunk) {
+            free(new_lower);
+            free(new_upper);
+            pscalObjRelease(&old->header);
+            return true;
+        }
+    }
+
     // Amortized in-place growth fast path. The general path below always
     // publishes a brand-new ArrayObj sized to exactly new_total, deep-
     // copying (makeCopyOfValue) every surviving element and freshly
