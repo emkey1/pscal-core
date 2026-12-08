@@ -11332,10 +11332,21 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 compileRValue(recv, chunk, getLine(recv));
                 writeBytecodeChunk(chunk, DUP, line);
                 int arg_start_index = receiverInFirstChild ? 1 : 0;
+                /* The signature's first parameter is the receiver (`myself`),
+                 * which is passed separately: argument i's mode is in the
+                 * parameter after it, as in the interface path below. */
+                int self_slots = 0;
+                if (proc_symbol->type_def && proc_symbol->type_def->child_count > 0) {
+                    AST* first = proc_symbol->type_def->children[0];
+                    AST* firstVar = (first && first->child_count > 0) ? first->children[0] : NULL;
+                    if (firstVar && firstVar->token && firstVar->token->value &&
+                        strcasecmp(firstVar->token->value, "myself") == 0)
+                        self_slots = 1;
+                }
                 for (int i = arg_start_index; i < node->child_count; i++) {
                     AST* arg_node = node->children[i];
                     bool is_var_param = false;
-                    int param_index = i - arg_start_index;
+                    int param_index = i - arg_start_index + self_slots;
                     if (proc_symbol->type_def && param_index < proc_symbol->type_def->child_count) {
                         AST* param_node = proc_symbol->type_def->children[param_index];
                         if (param_node && param_node->by_ref) is_var_param = true;

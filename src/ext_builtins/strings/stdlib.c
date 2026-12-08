@@ -1677,9 +1677,18 @@ static MapObj *stdMapForWrite(VM *vm, const char *who, Value *arg) {
     return PSCAL_VALUE_PTR(*cell, MapObj);
 }
 
-static const char *stdMapKey(VM *vm, const char *who, Value *v, char scratch5[5]) {
-    const char *k = stdText(v, scratch5);
-    if (!k) runtimeError(vm, "%s: a map key must be Text.", who);
+/* A map's key as the runtime keeps it: a Text key as written, an Int key
+ * (Aether's `Map[Int, T]`, D121) as its decimal text, which `aether_map_int_keys`
+ * reads back. `scratch` holds STD_MAP_KEY_SCRATCH bytes. */
+#define STD_MAP_KEY_SCRATCH 24
+static const char *stdMapKey(VM *vm, const char *who, Value *v, char scratch[STD_MAP_KEY_SCRATCH]) {
+    Value *a = stdArg(v);
+    if (a && IS_INTLIKE(*a) && VALUE_TYPE(*a) != TYPE_BOOLEAN && !isPascalCharType(VALUE_TYPE(*a))) {
+        snprintf(scratch, STD_MAP_KEY_SCRATCH, "%lld", (long long)asI64(*a));
+        return scratch;
+    }
+    const char *k = stdText(v, scratch);
+    if (!k) runtimeError(vm, "%s: a map key must be Text or Int.", who);
     return k;
 }
 
@@ -1707,18 +1716,22 @@ static Value stdMapOwn(Value v) {
  * Told the key's value, `get(counts, "b", default)`, a hurried model could
  * copy the "b" into a line that runs for every key (Aether, a walk-ahead of a
  * model tester's round 564). */
-static void stdMapMissingKey(VM *vm, const char *key, Value *nameArg) {
+static void stdMapMissingKey(VM *vm, const char *key, Value *keyArg, Value *nameArg) {
     char nb[5];
     const char *name = nameArg ? stdText(nameArg, nb) : NULL;
     if (!name || !*name) name = "m";
+    /* an Int key (D121) is shown as the number it is */
+    Value *ka = keyArg ? stdArg(keyArg) : NULL;
+    const char *q = (ka && IS_INTLIKE(*ka) && VALUE_TYPE(*ka) != TYPE_BOOLEAN &&
+                     !isPascalCharType(VALUE_TYPE(*ka))) ? "" : "\"";
     const char *repair = strchr(name, '\x1f');
     if (repair && repair[1]) {
-        runtimeError(vm, "Runtime Error: key \"%s\" is not in the map; %s", key, repair + 1);
+        runtimeError(vm, "Runtime Error: key %s%s%s is not in the map; %s", q, key, q, repair + 1);
         return;
     }
     int nl = repair ? (int)(repair - name) : (int)strlen(name);
-    runtimeError(vm, "Runtime Error: key \"%s\" is not in the map; use has(%.*s, \"%s\") or get(%.*s, \"%s\", default).",
-                 key, nl, name, key, nl, name, key);
+    runtimeError(vm, "Runtime Error: key %s%s%s is not in the map; use has(%.*s, %s%s%s) or get(%.*s, %s%s%s, default).",
+                 q, key, q, nl, name, q, key, q, nl, name, q, key, q);
 }
 
 /* aether_map_of(type code, k1, v1, k2, v2, ...): a literal. */
@@ -1731,7 +1744,7 @@ static Value vmBuiltinStdMapOf(struct VM_s *vm, int arg_count, Value *args) {
     Value out = makeMap(vt);
     MapObj *m = PSCAL_VALUE_PTR(out, MapObj);
     for (int i = 1; i + 1 < arg_count; i += 2) {
-        char kb[5];
+        char kb[STD_MAP_KEY_SCRATCH];
         const char *k = stdMapKey(vm, "a map literal", &args[i], kb);
         if (!k) return out;
         Value item = args[i + 1];
@@ -1748,12 +1761,12 @@ static Value vmBuiltinStdMapGet(struct VM_s *vm, int arg_count, Value *args) {
         return makeNil();
     }
     MapObj *m = stdMapOf(&args[0]);
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "m[k]", &args[1], kb);
     if (!k) return makeNil();
     Value *cell = m ? pscalMapFind(m, k, strlen(k)) : NULL;
     if (!cell) {
-        stdMapMissingKey(vm, k, arg_count == 3 ? &args[2] : NULL);
+        stdMapMissingKey(vm, k, &args[1], arg_count == 3 ? &args[2] : NULL);
         return makeNil();
     }
     return pscalMapShareValue(cell);
@@ -1766,7 +1779,7 @@ static Value vmBuiltinStdMapGetOr(struct VM_s *vm, int arg_count, Value *args) {
         return makeNil();
     }
     MapObj *m = stdMapOf(&args[0]);
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "get", &args[1], kb);
     if (!k) return makeNil();
     Value *cell = m ? pscalMapFind(m, k, strlen(k)) : NULL;
@@ -1787,7 +1800,7 @@ static Value vmBuiltinStdMapHas(struct VM_s *vm, int arg_count, Value *args) {
         return makeBoolean(0);
     }
     MapObj *m = stdMapOf(&args[0]);
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "has", &args[1], kb);
     if (!k) return makeBoolean(0);
     return makeBoolean(m && pscalMapFind(m, k, strlen(k)) != NULL);
@@ -1808,7 +1821,7 @@ static Value vmBuiltinStdMapSet(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "m[k] = v expects a map, a key and a value.");
         return makeVoid();
     }
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "m[k] = v", &args[1], kb);
     if (!k) return makeVoid();
     MapObj *m = stdMapForWrite(vm, "m[k] = v", &args[0]);
@@ -1825,7 +1838,7 @@ static Value vmBuiltinStdMapRemove(struct VM_s *vm, int arg_count, Value *args) 
         runtimeError(vm, "remove expects 2 arguments (map, key).");
         return makeVoid();
     }
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "remove", &args[1], kb);
     if (!k) return makeVoid();
     MapObj *m = stdMapForWrite(vm, "remove", &args[0]);
@@ -1842,14 +1855,14 @@ static Value vmBuiltinStdMapTake(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "map take expects a map, a key and a variable.");
         return makeVoid();
     }
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "m[k]", &args[1], kb);
     if (!k) return makeVoid();
     MapObj *m = stdMapForWrite(vm, "m[k]", &args[0]);
     if (!m) return makeVoid();
     Value *cell = pscalMapFind(m, k, strlen(k));
     if (!cell) {
-        stdMapMissingKey(vm, k, arg_count == 4 ? &args[3] : NULL);
+        stdMapMissingKey(vm, k, &args[1], arg_count == 4 ? &args[3] : NULL);
         return makeVoid();
     }
     Value *out = (Value *)AS_POINTER(args[2]);
@@ -1864,7 +1877,7 @@ static Value vmBuiltinStdMapPut(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "map put expects a map, a key and a variable.");
         return makeVoid();
     }
-    char kb[5];
+    char kb[STD_MAP_KEY_SCRATCH];
     const char *k = stdMapKey(vm, "m[k]", &args[1], kb);
     if (!k) return makeVoid();
     MapObj *m = stdMapForWrite(vm, "m[k]", &args[0]);
@@ -1888,6 +1901,24 @@ static Value vmBuiltinStdMapKeys(struct VM_s *vm, int arg_count, Value *args) {
         const MapEntry *e = &m->entries[i];
         if (!e->live) continue;
         stdArraySet(&out, w++, stdTextValueLen(e->key, e->key_len));
+    }
+    return out;
+}
+
+/* aether_map_int_keys(m): `keys(m)` of a `Map[Int, T]` (D121), the keys
+ * read back from their decimal text, in insertion order. */
+static Value vmBuiltinStdMapIntKeys(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "keys expects 1 argument (a map).");
+        return stdNewArray(0, TYPE_INT64, NULL);
+    }
+    MapObj *m = stdMapOf(&args[0]);
+    int n = m ? m->live_count : 0;
+    Value out = stdNewArray(n, TYPE_INT64, NULL);
+    for (int i = 0, w = 0; m && i < m->entry_count; i++) {
+        const MapEntry *e = &m->entries[i];
+        if (!e->live) continue;
+        stdArraySet(&out, w++, makeInt64(strtoll(e->key, NULL, 10)));
     }
     return out;
 }
@@ -2616,4 +2647,6 @@ void registerStdlibBuiltins(void) {
     registerVmBuiltin("aether_try_read_file_text", vmBuiltinStdTryReadFileText, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_try_read_lines_list", vmBuiltinStdTryReadLinesList, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_last_io_ok", vmBuiltinStdLastIoOk, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    /* D121: `keys(m)` of a `Map[Int, T]`, appended last so no earlier id moves. */
+    registerVmBuiltin("aether_map_int_keys", vmBuiltinStdMapIntKeys, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
 }
