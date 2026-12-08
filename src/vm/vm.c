@@ -6837,8 +6837,9 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-INT-RANGE] %s\nhint: test the Real against Int's range first, or "
                  "keep it a Real.", message + strlen("Runtime Error: "));
-    } else if (aetherMessageStartsWith(message, "Runtime Error: key \"") &&
-               strstr(message, "\" is not in the map")) {
+    } else if (aetherMessageStartsWith(message, "Runtime Error: key ") &&
+               strstr(message, " is not in the map")) {
+        /* A Text key is quoted, an Int key (Map[Int, T]) is not. */
         snprintf(coded, sizeof(coded), "[AETH-RUNTIME-MAP-KEY] %s",
                  message + strlen("Runtime Error: "));
     } else if (strcmp(message, "SQLite statement handle must be an integer.") == 0 ||

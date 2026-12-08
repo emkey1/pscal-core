@@ -1651,7 +1651,17 @@ static bool mergeParentTable(VTableInfo* tables, int table_count, VTableInfo* vt
     return true;
 }
 
+/* ONLY_CLASS, when set, limits the tables to that class. A type declared
+ * inside a function emits its own table there; it emitted every class's, and
+ * marked them all as emitted, so a type with methods declared at the top was
+ * defined only when that function ran: `new UF { ... }` above the call stopped
+ * with "Global 'uf_vtable' not found in symbol table". */
+static void emitVTablesFor(BytecodeChunk* chunk, const char* only_class);
 static void emitVTables(BytecodeChunk* chunk) {
+    emitVTablesFor(chunk, NULL);
+}
+
+static void emitVTablesFor(BytecodeChunk* chunk, const char* only_class) {
     if (!ensureProcedureTableInitialized()) {
         return;
     }
@@ -1679,6 +1689,10 @@ static void emitVTables(BytecodeChunk* chunk) {
                     if (cls_len < sizeof(cls)) {
                         memcpy(cls, sym->name, cls_len);
                         cls[cls_len] = '\0';
+                        if (only_class && strcasecmp(cls, only_class) != 0) {
+                            sym = sym->next;
+                            continue;
+                        }
                         int idx = -1;
                         for (int i = 0; i < table_count; i++) {
                             if (strcmp(tables[i].class_name, cls) == 0) { idx = i; break; }
@@ -8951,7 +8965,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                             compileDefinedFunction(member, chunk, getLine(member));
                         }
                     }
-                    emitVTables(chunk);
+                    emitVTablesFor(chunk, (frontendIsAether() && node->token) ? node->token->value : NULL);
                 }
             }
             break;
