@@ -6154,6 +6154,19 @@ static bool vmCheckArrayIndexBounds(VM* vm, Value* array_val_ptr, int* indices) 
                          "the end: the last element is xs[length(xs) - 1].\n"
                          "help: see ARR-003 in the Aether guide",
                          idx, i + 1, a->dimensions, lo, hi, lo);
+        } else if (frontendIsAether() && a->dimensions == 1 && lo == 0 && hi >= 0 && idx == hi + 1) {
+            /* One past the last: `parts[3]` of three parts, an index counted
+             * from 1 as Julia's and Lua's are (a model tester's Julia series,
+             * round 1181), or a loop bound one too far; "appended so far" fit
+             * neither. */
+            runtimeError(vm,
+                         "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
+                         "valid indices are %d..%d.\n"
+                         "hint: %d is one past the last element: indices count from 0, so the "
+                         "last of the %d elements is xs[%d], and an index counted from 1 is one too high; a loop "
+                         "over the positions, `loop i in 0..length(xs)`, stops at the last.\n"
+                         "help: see ARR-003 in the Aether guide",
+                         idx, i + 1, a->dimensions, lo, hi, idx, hi + 1, hi);
         } else if (frontendIsAether()) {
             runtimeError(vm,
                          "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
