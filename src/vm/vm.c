@@ -6163,10 +6163,11 @@ static bool vmCheckArrayIndexBounds(VM* vm, Value* array_val_ptr, int* indices) 
                          "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
                          "valid indices are %d..%d.\n"
                          "hint: %d is one past the last element: indices count from 0, so the "
-                         "last of the %d elements is xs[%d], and an index counted from 1 is one too high; a loop "
-                         "over the positions, `loop i in 0..length(xs)`, stops at the last.\n"
+                         "last of %d elements is at index %d, and an index counted from 1 is one "
+                         "too high. A loop over the positions is `loop i in 0..length(xs)`; a table "
+                         "built row by row has no row %d until that row is appended.\n"
                          "help: see ARR-003 in the Aether guide",
-                         idx, i + 1, a->dimensions, lo, hi, idx, hi + 1, hi);
+                         idx, i + 1, a->dimensions, lo, hi, idx, hi + 1, hi, idx);
         } else if (frontendIsAether()) {
             runtimeError(vm,
                          "[ARR-003] array index %d is out of bounds in dimension %d of %d: "
