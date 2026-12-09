@@ -6566,7 +6566,16 @@ static void aetherCodeArgumentError(const char *message, char *coded, size_t cod
         }
     }
     if (count) {
-        snprintf(coded, codedSize, "[AETH-RUNTIME-ARG-COUNT] %s", text);
+        /* Ruby's and Python's `line.split(":", 2)`: a limit, which the method
+         * form takes past BUILT-002 to run time (a model tester's Ruby
+         * series, walked ahead of round 1219) */
+        const char *chint = NULL;
+        if (strcmp(name, "split") == 0 && strstr(text, "exactly 2"))
+            chint = "a split takes no limit: to cut a text at its first separator, find it and slice, "
+                    "`let i: Int = index_of(t, sep); let head: Text = t[..i]; let rest: Text = t[i + length(sep)..];`, "
+                    "after testing `i < 0`, no separator in the text.";
+        snprintf(coded, codedSize, "[AETH-RUNTIME-ARG-COUNT] %s%s%s", text, chint ? "\nhint: " : "",
+                 chint ? chint : "");
         return;
     }
     for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
