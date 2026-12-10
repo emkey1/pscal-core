@@ -2569,6 +2569,8 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     /* CLike's and Rea's string insert/delete; see languageOnlyBuiltins. */
     {"strinsert", vmBuiltinStrInsert},
     {"strdelete", vmBuiltinStrDelete},
+    /* Pascal's Pred; Pascal-only, see languageOnlyBuiltins. */
+    {"pred", vmBuiltinPascalPred},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2654,6 +2656,7 @@ static const struct {
     {"gettickcount", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"move", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"pred", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -4433,6 +4436,71 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
         da->elements[dst.start + i] = copy;
     }
     return makeVoid();
+}
+
+/* Pascal's Pred: the value before an ordinal one, of the same type. The value
+ * before a type's first one does not exist, as Succ has none after the last. */
+Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "Pred expects 1 argument.");
+        return makeVoid();
+    }
+    Value arg = args[0];
+    if (IS_INTLIKE(arg) && VALUE_TYPE(arg) != TYPE_CHAR && VALUE_TYPE(arg) != TYPE_WIDECHAR &&
+        VALUE_TYPE(arg) != TYPE_BOOLEAN) {
+        long long cur = AS_INTEGER(arg);
+        if (VALUE_TYPE(arg) == TYPE_UINT64) {
+            if ((unsigned long long)cur == 0ULL) {
+                runtimeError(vm, "Pred integer overflow.");
+                return makeVoid();
+            }
+            return pscalIntResultLike1(arg, (long long)((unsigned long long)cur - 1ULL));
+        }
+        long long prev;
+        if (__builtin_sub_overflow(cur, 1LL, &prev)) {
+            runtimeError(vm, "Pred integer overflow.");
+            return makeVoid();
+        }
+        return pscalIntResultLike1(arg, prev);
+    }
+    switch (VALUE_TYPE(arg)) {
+        case TYPE_CHAR:
+            if (AS_CHAR(arg) <= 0) {
+                runtimeError(vm, "Pred char underflow.");
+                return makeVoid();
+            }
+            return makeChar(AS_CHAR(arg) - 1);
+        case TYPE_WIDECHAR:
+            if (AS_INTEGER(arg) <= 0) {
+                runtimeError(vm, "Pred char underflow.");
+                return makeVoid();
+            }
+            if (AS_INTEGER(arg) - 1 <= PASCAL_CHAR_MAX) {
+                return makeChar((int)(AS_INTEGER(arg) - 1));
+            }
+            return makeWideChar((int)(AS_INTEGER(arg) - 1));
+        case TYPE_BOOLEAN:
+            if (VAL_INT(arg) == 0) {
+                runtimeError(vm, "Pred boolean underflow.");
+                return makeVoid();
+            }
+            return makeBoolean(0);
+        case TYPE_ENUM: {
+            int ordinal = AS_ENUM(arg).ordinal;
+            if (ordinal <= 0) {
+                runtimeError(vm, "Pred enum underflow.");
+                return makeVoid();
+            }
+            Value result = makeEnum(AS_ENUM(arg).enum_name, ordinal - 1);
+            ENUM_META(result) = ENUM_META(arg);
+            ENUM_TYPE_DEF(result) = ENUM_TYPE_DEF(arg);
+            return result;
+        }
+        default:
+            runtimeError(vm, "Pred requires an ordinal type argument. Got %s.",
+                         varTypeToString(VALUE_TYPE(arg)));
+            return makeVoid();
+    }
 }
 
 /* __pascal_to_ordinal(value, VarType): an integer value converted to a
@@ -13986,6 +14054,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("GetTickCount", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
     /* CLike's and Rea's string insert/delete (languageOnlyBuiltins). */
     registerBuiltinFunctionUnlocked("strinsert", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strdelete", AST_FUNCTION_DECL, NULL);

@@ -1442,6 +1442,11 @@ resolved_field: ;
                         // An enum cast `T(k)` is a T (the compiler converts it).
                         node->var_type = TYPE_ENUM;
                         node->type_def = castType;
+                    } else if (node->token && node->child_count == 1 && frontendIsPascal() &&
+                               !isBuiltin(node->token->value) &&
+                               pascalCastTargetType(node->token->value) != TYPE_VOID) {
+                        // A value typecast to a standard type, `Integer(c)`, is of that type.
+                        node->var_type = pascalCastTargetType(node->token->value);
                     } else if (node->token) {
                          node->var_type = getBuiltinReturnType(node->token->value);
                           if (node->var_type == TYPE_VOID && isBuiltin(node->token->value)) {

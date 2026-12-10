@@ -1162,7 +1162,8 @@ typedef enum {
     AST_WITH,
     AST_LABEL_DECL,
     AST_LABEL,
-    AST_GOTO
+    AST_GOTO,
+    AST_FOR_IN   /* Pascal `for x in c do`: child 0 the variable, left the collection, extra the body; the front end lowers it */
 } ASTNodeType;
 
 // Define the function pointer type for built-in handlers

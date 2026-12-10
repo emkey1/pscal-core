@@ -690,6 +690,7 @@ const char *astTypeToString(ASTNodeType type) {
         case AST_LABEL_DECL:     return "LABEL_DECL";
         case AST_LABEL:          return "LABEL";
         case AST_GOTO:           return "GOTO";
+        case AST_FOR_IN:         return "FOR_IN";
         default:                 return "UNKNOWN_AST_TYPE";
     }
 }
@@ -2086,6 +2087,21 @@ VarType lookupBuiltinPascalTypeName(const char *name) {
     if (strcasecmp(name, "channel") == 0) return TYPE_CHANNEL;
     if (strcasecmp(name, "mstream") == 0) return TYPE_MEMORYSTREAM;
 
+    return TYPE_VOID;
+}
+
+/* The type a Pascal value typecast `Name(x)` converts to, when Name is a
+ * standard ordinal or real type and the program has no type of that name;
+ * TYPE_VOID otherwise. */
+VarType pascalCastTargetType(const char *name) {
+    if (!name || lookupType(name)) {
+        return TYPE_VOID;
+    }
+    VarType vt = lookupBuiltinPascalTypeName(name);
+    if (isIntegerFamilyType(vt) || isRealType(vt) || vt == TYPE_BOOLEAN ||
+        vt == TYPE_CHAR || vt == TYPE_WIDECHAR) {
+        return vt;
+    }
     return TYPE_VOID;
 }
 

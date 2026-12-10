@@ -6980,6 +6980,13 @@ static bool shouldDereferenceByRefArrayArgument(AST* node) {
     return false;
 }
 
+static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int argc, int line) {
+    int nameIndex = ensureBuiltinStringConstants(chunk, name, NULL);
+    writeBytecodeChunk(chunk, CALL_BUILTIN, line);
+    emitShort(chunk, (uint16_t)nameIndex, line);
+    writeBytecodeChunk(chunk, (uint8_t)argc, line);
+}
+
 static void compileCallArgumentRValue(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     compileRValue(node, chunk, current_line_approx);
     if (shouldDereferenceByRefArrayArgument(node)) {
@@ -13376,6 +13383,61 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     }
                     break;
                 }
+            }
+
+            /* Pascal value typecast to a standard type: Integer('A'), Char(65),
+             * Boolean(1), Byte(300), Double(3). The argument is on the stack.
+             * A real does not cast to an ordinal type (Trunc and Round do
+             * that), as in Free Pascal. */
+            if (!func_symbol && frontendIsPascal() && !isBuiltin(functionName) &&
+                pascalCastTargetType(functionName) != TYPE_VOID) {
+                VarType target = pascalCastTargetType(functionName);
+                AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
+                VarType from = argNode ? argNode->var_type : TYPE_VOID;
+                if (call_arg_count != 1) {
+                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
+                            line, functionName, call_arg_count);
+                    compiler_had_error = true;
+                    for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
+                    emitConstant(chunk, addNilConstant(chunk), line);
+                    break;
+                }
+                /* An argument whose type the annotation pass could not name is
+                 * left to Ord at run time. */
+                bool from_ordinal = isOrdinalType(from) || from == TYPE_VOID || from == TYPE_UNKNOWN;
+                if (!from_ordinal && !(isRealType(target) && isRealType(from))) {
+                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs %s value, got %s.%s\n",
+                            line, functionName,
+                            isRealType(target) ? "a number or another ordinal" : "an ordinal",
+                            varTypeToString(from),
+                            isRealType(from) ? " Use Trunc or Round to turn a real into an integer." : "");
+                    compiler_had_error = true;
+                    break;
+                }
+                if (isRealType(target)) {
+                    if (!isRealType(from)) {
+                        if (!isIntegerFamilyType(from)) emitPascalCastBuiltin(chunk, "ord", 1, line);
+                        emitPascalCastBuiltin(chunk, "real", 1, line);
+                    }
+                    break;
+                }
+                if (!isIntegerFamilyType(from) && from != target) {
+                    emitPascalCastBuiltin(chunk, "ord", 1, line);
+                }
+                if (target == TYPE_BOOLEAN) {
+                    if (from != TYPE_BOOLEAN) {
+                        emitConstant(chunk, addIntConstant(chunk, 0), line);
+                        writeBytecodeChunk(chunk, NOT_EQUAL, line);
+                    }
+                } else if (target == TYPE_CHAR || target == TYPE_WIDECHAR) {
+                    if (from != TYPE_CHAR && from != TYPE_WIDECHAR) {
+                        emitPascalCastBuiltin(chunk, "chr", 1, line);
+                    }
+                } else {
+                    emitConstant(chunk, addIntConstant(chunk, (long long)target), line);
+                    emitPascalCastBuiltin(chunk, "__pascal_to_ordinal", 2, line);
+                }
+                break;
             }
 
             if (!func_symbol && isBuiltin(functionName)) {
