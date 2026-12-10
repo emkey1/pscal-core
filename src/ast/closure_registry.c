@@ -130,7 +130,12 @@ static bool storeDescriptors(ClosureCaptureRegistry *registry,
     if (!buffer) {
         buffer = (ClosureCaptureDescriptor *)malloc(descriptor_count * sizeof(ClosureCaptureDescriptor));
     } else if (registry->descriptor_counts[index] < descriptor_count) {
-        buffer = (ClosureCaptureDescriptor *)realloc(buffer, descriptor_count * sizeof(ClosureCaptureDescriptor));
+        ClosureCaptureDescriptor *grown =
+            (ClosureCaptureDescriptor *)realloc(buffer, descriptor_count * sizeof(ClosureCaptureDescriptor));
+        if (!grown) {
+            free(buffer);
+        }
+        buffer = grown;
     }
 
     if (!buffer) {

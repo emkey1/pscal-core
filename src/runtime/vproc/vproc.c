@@ -2572,11 +2572,35 @@ static int vprocCondWait(pthread_cond_t *cv, pthread_mutex_t *mu) {
     return rc;
 }
 
+/* pthread_cond_timedwait to a CLOCK_REALTIME deadline, as the callers work it out just
+ * before they wait. On Darwin the wait is told how long is left instead: a deadline on the
+ * wall clock would make a 100 ms look for a signal last an hour when the clock is set back
+ * an hour while it waits. */
+static int vprocCondWaitUntil(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
+#if defined(__APPLE__)
+    struct timespec now;
+    struct timespec left = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &now) == 0 &&
+        (deadline->tv_sec > now.tv_sec ||
+         (deadline->tv_sec == now.tv_sec && deadline->tv_nsec > now.tv_nsec))) {
+        left.tv_sec = deadline->tv_sec - now.tv_sec;
+        left.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+        if (left.tv_nsec < 0) {
+            left.tv_sec -= 1;
+            left.tv_nsec += 1000000000L;
+        }
+    }
+    return pthread_cond_timedwait_relative_np(cv, mu, &left);
+#else
+    return pthread_cond_timedwait(cv, mu, deadline);
+#endif
+}
+
 static int vprocCondTimedWait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
     int rc;
     pthread_cleanup_push(vprocCondWaitCancelled, mu);
     pthread_testcancel();
-    rc = pthread_cond_timedwait(cv, mu, deadline);
+    rc = vprocCondWaitUntil(cv, mu, deadline);
     pthread_cleanup_pop(0);
     return rc;
 }
@@ -2584,8 +2608,7 @@ static int vprocCondTimedWait(pthread_cond_t *cv, pthread_mutex_t *mu, const str
 /* Bound the cond wait so blocking pipe I/O periodically rechecks for a pending
  * virtualized signal. We cannot interrupt a pthread_cond_wait with a host
  * signal the way iSH interrupts real_poll_wait with SIGUSR1, so a short
- * absolute-deadline poll (CLOCK_REALTIME, matching the default cond clock on
- * Apple/Linux) is how Ctrl-C/Ctrl-Z reach a stage parked on an empty/full
+ * poll (a CLOCK_REALTIME deadline, see vprocCondWaitUntil) is how Ctrl-C/Ctrl-Z reach a stage parked on an empty/full
  * pipe. */
 static void vprocInprocPipeWaitDeadline(struct timespec *ts) {
     clock_gettime(CLOCK_REALTIME, ts);
@@ -2619,7 +2642,7 @@ static void vprocInprocPipeWait(VprocInprocPipe *pipe, pthread_cond_t *cond, int
     vprocInprocPipeWaitDeadline(&ts);
     (*waiters)++;
     pthread_cleanup_push(vprocInprocPipeWaitCancelled, &waiter);
-    pthread_cond_timedwait(cond, &pipe->mu, &ts);
+    vprocCondWaitUntil(cond, &pipe->mu, &ts);
     pthread_cleanup_pop(0);
     (*waiters)--;
 }
@@ -5258,7 +5281,7 @@ static int vprocHostOpenFifoKillable(const char *path, int flags, mode_t mode, b
         struct timespec deadline;
         vprocInprocPipeWaitDeadline(&deadline);
         pthread_cleanup_push(vprocFifoOpenAbandon, open_state);
-        pthread_cond_timedwait(&open_state->cv, &open_state->mu, &deadline);
+        vprocCondWaitUntil(&open_state->cv, &open_state->mu, &deadline);
         pthread_cleanup_pop(0);
         if (open_state->done) {
             break;
@@ -5893,16 +5916,41 @@ static bool vprocSessionOutputShouldThrottle(uint64_t session_id) {
     return throttle;
 }
 
+/* The other side of a pty, pinned, or NULL when there is none. ttyUnpin lets it go. */
+static struct tty *vprocPtyPinOther(struct tty *tty) {
+    lock(&tty->lock);
+    struct tty *other = tty->pty.other;
+    if (other) {
+        ttyPin(other);
+    }
+    unlock(&tty->lock);
+    return other;
+}
+
+static void vprocPtyUnpinCancelled(void *tty) {
+    ttyUnpin((struct tty *)tty);
+}
+
 static ssize_t vprocSessionWritePtyMaster(struct pscal_fd *master,
                                           const void *buf,
                                           size_t len,
                                           bool blocking) {
-    if (!master || !master->tty || !master->tty->pty.other || !buf || len == 0) {
+    if (!master || !master->tty || !buf || len == 0) {
         errno = EINVAL;
         return -1;
     }
-    struct tty *slave = master->tty->pty.other;
+    /* The slave can be over by the time a key gets here (its tab closed): its pointer is
+     * read under the master's lock and its memory pinned for the write. See ttyPin. */
+    struct tty *slave = vprocPtyPinOther(master->tty);
+    if (!slave) {
+        errno = EIO;
+        return -1;
+    }
     size_t off = 0;
+    ssize_t result = -1;
+    bool failed = false;
+    int saved_errno = 0;
+    pthread_cleanup_push(vprocPtyUnpinCancelled, slave);
     while (off < len) {
         ssize_t w = tty_input(slave, (const char *)buf + off, len - off, blocking);
         if (w < 0) {
@@ -5910,14 +5958,19 @@ static ssize_t vprocSessionWritePtyMaster(struct pscal_fd *master,
                 continue;
             }
             errno = pscalCompatErrno((int)w);
-            return off > 0 ? (ssize_t)off : -1;
+            failed = off == 0;
+            break;
         }
         if (w == 0) {
             break;
         }
         off += (size_t)w;
     }
-    return (ssize_t)off;
+    result = failed ? -1 : (ssize_t)off;
+    saved_errno = errno;
+    pthread_cleanup_pop(1);
+    errno = saved_errno;
+    return result;
 }
 
 ssize_t vprocSessionWriteToMasterMode(uint64_t session_id,
@@ -5945,7 +5998,7 @@ ssize_t vprocSessionWriteToMasterMode(uint64_t session_id,
         errno = EBADF;
         return -1;
     }
-    if (pscalPtyIsMaster(master) && master->tty && master->tty->pty.other) {
+    if (pscalPtyIsMaster(master) && master->tty) {
         ssize_t written = vprocSessionWritePtyMaster(master, buf, len, blocking);
         pscal_fd_close(master);
         return written;
@@ -7183,9 +7236,10 @@ static int vprocPtyApplyAttrsForFd(struct pscal_fd *fd,
     }
     struct tty *tty = fd->tty;
     if (tty->driver == &pty_master) {
-        tty = tty->pty.other;
+        /* A pair shares its number, so the slave need not be there to be asked. */
+        return vprocPtyApplyAttrsByNum(tty->num, mode, uid, gid);
     }
-    if (!tty || tty->driver != &pty_slave) {
+    if (tty->driver != &pty_slave) {
         return _ENOTTY;
     }
     return vprocPtyApplyAttrsByNum(tty->num, mode, uid, gid);
@@ -12794,7 +12848,7 @@ static void vprocWaitForKernelThreadReady(void) {
         if (clock_gettime(CLOCK_REALTIME, &deadline) == 0) {
             deadline.tv_sec += 2;
             while (!gKernelThreadReady) {
-                if (pthread_cond_timedwait(&gKernelThreadCv, &gKernelThreadMu, &deadline) == ETIMEDOUT) {
+                if (vprocCondWaitUntil(&gKernelThreadCv, &gKernelThreadMu, &deadline) == ETIMEDOUT) {
                     break;
                 }
             }
@@ -15090,7 +15144,7 @@ static void vprocHangUpsSettle(void) {
     deadline.tv_sec += 2;
     pthread_mutex_lock(&gVprocHangUpsMu);
     while (gVprocHangUpsInFlight > 0) {
-        if (pthread_cond_timedwait(&gVprocHangUpsCv, &gVprocHangUpsMu, &deadline) == ETIMEDOUT) {
+        if (vprocCondWaitUntil(&gVprocHangUpsCv, &gVprocHangUpsMu, &deadline) == ETIMEDOUT) {
             break;
         }
     }

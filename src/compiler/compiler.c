@@ -31,6 +31,20 @@ static PSCAL_THREAD_LOCAL int compiler_debug = 0;
 #define NO_VTABLE_ENTRY -1
 
 static PSCAL_THREAD_LOCAL bool compiler_had_error = false;
+
+/* Adds a jump still to be patched to a CASE statement's list. Out of memory is a compile
+ * error and the jump is left out: the list is not written past its end, and no bytecode is
+ * run from a compile that failed. */
+static void compilerAppendJump(int **jumps, int *count, int offset) {
+    int *grown = (int *)realloc(*jumps, (size_t)(*count + 1) * sizeof(int));
+    if (!grown) {
+        fprintf(stderr, "Memory allocation error compiling a CASE statement\n");
+        compiler_had_error = true;
+        return;
+    }
+    grown[(*count)++] = offset;
+    *jumps = grown;
+}
 static PSCAL_THREAD_LOCAL const char* current_compilation_unit_name = NULL;
 static PSCAL_THREAD_LOCAL AST* gCurrentProgramRoot = NULL;
 static PSCAL_THREAD_LOCAL HashTable* current_class_const_table = NULL;
@@ -10239,8 +10253,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         int match_jump = chunk->count;
                         writeBytecodeChunk(chunk, JUMP, line); emitInt32(chunk, 0xFFFFFFFF, line);
 
-                        match_jumps = realloc(match_jumps, (match_jumps_count + 1) * sizeof(int));
-                        match_jumps[match_jumps_count++] = match_jump;
+                        compilerAppendJump(&match_jumps, &match_jumps_count, match_jump);
 
                         // Patch the false jump to point to the next label check.
                         patchInt32(chunk, false_jump + 1, chunk->count - (false_jump + 5));
@@ -10252,8 +10265,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     compileStatement(branch->right, chunk, getLine(branch->right));
 
                     // After body, jump to the end of the CASE.
-                    end_jumps = realloc(end_jumps, (end_jumps_count + 1) * sizeof(int));
-                    end_jumps[end_jumps_count++] = chunk->count;
+                    compilerAppendJump(&end_jumps, &end_jumps_count, chunk->count);
                     writeBytecodeChunk(chunk, JUMP, line); emitInt32(chunk, 0xFFFFFFFF, line);
 
                     // Patch the false jump to point to the next label / branch.
@@ -10274,8 +10286,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     compileStatement(branch->right, chunk, getLine(branch->right));
 
                     // After body, jump to the end of the CASE.
-                    end_jumps = realloc(end_jumps, (end_jumps_count + 1) * sizeof(int));
-                    end_jumps[end_jumps_count++] = chunk->count;
+                    compilerAppendJump(&end_jumps, &end_jumps_count, chunk->count);
                     writeBytecodeChunk(chunk, JUMP, line); emitInt32(chunk, 0xFFFFFFFF, line);
                 }
 

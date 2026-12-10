@@ -126,6 +126,27 @@ static const struct termios_ kSlaveTermios = {
     },
 };
 
+/* A timed wait counts time that has passed, not what the clock on the wall says: a VTIME
+ * read must not be cut short or drawn out because the date was set. Darwin has no clock
+ * to give a condition variable, so there the wait is told how long instead of until when
+ * (ttyWaitLocked); elsewhere the condition variable is given the monotonic clock here. */
+static int ttyCondInit(pthread_cond_t *cond) {
+#if defined(__APPLE__)
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) {
+        return -1;
+    }
+    int result = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (result == 0) {
+        result = pthread_cond_init(cond, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return result;
+#endif
+}
+
 struct tty *ttyCreate(struct tty_driver *driver, int type, int num) {
     struct tty *tty = (struct tty *)calloc(1, sizeof(*tty));
     if (!tty) {
@@ -135,12 +156,12 @@ struct tty *ttyCreate(struct tty_driver *driver, int type, int num) {
         free(tty);
         return NULL;
     }
-    if (pthread_cond_init(&tty->readable, NULL) != 0) {
+    if (ttyCondInit(&tty->readable) != 0) {
         pthread_mutex_destroy(&tty->lock);
         free(tty);
         return NULL;
     }
-    if (pthread_cond_init(&tty->writable, NULL) != 0) {
+    if (ttyCondInit(&tty->writable) != 0) {
         pthread_cond_destroy(&tty->readable);
         pthread_mutex_destroy(&tty->lock);
         free(tty);
@@ -275,7 +296,24 @@ static int ttyWaitLocked(struct tty *tty, pthread_cond_t *cond, const struct tim
     int result = 0;
     pthread_cleanup_push(ttyWaitCancelled, tty);
     if (until) {
+#if defined(__APPLE__)
+        /* `until` is on the monotonic clock (ttyTimeAfterTenths). */
+        struct timespec now;
+        struct timespec left = {0, 0};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (until->tv_sec > now.tv_sec ||
+            (until->tv_sec == now.tv_sec && until->tv_nsec > now.tv_nsec)) {
+            left.tv_sec = until->tv_sec - now.tv_sec;
+            left.tv_nsec = until->tv_nsec - now.tv_nsec;
+            if (left.tv_nsec < 0) {
+                left.tv_sec -= 1;
+                left.tv_nsec += 1000000000L;
+            }
+        }
+        result = pthread_cond_timedwait_relative_np(cond, &tty->lock, &left);
+#else
         result = pthread_cond_timedwait(cond, &tty->lock, until);
+#endif
     } else {
         result = pthread_cond_wait(cond, &tty->lock);
     }
@@ -285,7 +323,7 @@ static int ttyWaitLocked(struct tty *tty, pthread_cond_t *cond, const struct tim
 
 static struct timespec ttyTimeAfterTenths(unsigned tenths) {
     struct timespec at;
-    clock_gettime(CLOCK_REALTIME, &at);
+    clock_gettime(CLOCK_MONOTONIC, &at);
     at.tv_sec += tenths / 10;
     at.tv_nsec += (long)(tenths % 10) * 100000000L;
     if (at.tv_nsec >= 1000000000L) {
