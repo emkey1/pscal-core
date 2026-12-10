@@ -5009,6 +5009,47 @@ static bool aetherStatementArgPasses(AST* param_actual, AST* arg_node) {
            isRealType(arg_actual ? arg_actual->var_type : arg_node->var_type);
 }
 
+/* The name a record type is written with, for a message: the type
+ * reference's own token, else the declared name. */
+static const char* recordTypeDisplayName(AST* typeNode) {
+    if (!typeNode) return NULL;
+    if ((typeNode->type == AST_TYPE_REFERENCE || typeNode->type == AST_VARIABLE ||
+         typeNode->type == AST_TYPE_IDENTIFIER) && typeNode->token && typeNode->token->value) {
+        return typeNode->token->value;
+    }
+    return getTypeNameFromAST(typeNode);
+}
+
+/* The written type of an argument for a message: its own type, or a called
+ * function's declared result type. */
+static AST* argumentDeclaredType(AST* arg_node) {
+    if (!arg_node) return NULL;
+    if (arg_node->type_def) return arg_node->type_def;
+    if (arg_node->type == AST_PROCEDURE_CALL && arg_node->token && arg_node->token->value) {
+        Symbol* callee = resolveSymbolAlias(lookupProcedure(arg_node->token->value));
+        AST* decl = callee ? callee->type_def : NULL;
+        if (decl && decl->type == AST_FUNCTION_DECL) return decl->right;
+    }
+    return NULL;
+}
+
+/* "argument 1 to 'take' expects type RECORD but got RECORD" says nothing;
+ * name both record types when the two sides are records. Returns true when
+ * it printed. */
+static bool reportRecordArgumentMismatch(int line, long long argNo, const char* callee,
+                                         AST* param_type, AST* arg_node) {
+    AST* pa = resolveTypeAlias(param_type);
+    AST* argType = argumentDeclaredType(arg_node);
+    AST* aa = resolveTypeAlias(argType);
+    VarType avt = aa ? aa->var_type : (arg_node ? arg_node->var_type : TYPE_UNKNOWN);
+    if (!pa || pa->var_type != TYPE_RECORD || avt != TYPE_RECORD) return false;
+    const char* pn = recordTypeDisplayName(param_type);
+    const char* an = recordTypeDisplayName(argType);
+    fprintf(stderr, "L%d: Compiler Error: argument %lld to '%s' expects record type %s but got %s.\n",
+            line, argNo, callee, pn ? pn : "RECORD", an ? an : "a different record type");
+    return true;
+}
+
 static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
     if (!param_type || !arg_node) return false;
 
@@ -5239,6 +5280,15 @@ static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
 
     if (param_actual->var_type == TYPE_RECORD) {
         if (arg_vt != TYPE_RECORD) return false;
+        if (!arg_actual && arg_node->type == AST_PROCEDURE_CALL && arg_node->token &&
+            arg_node->token->value) {
+            /* A function's record result, `Show(Make(1));`. A call statement's
+             * arguments reach here before anything has put the result type on
+             * the call node, so every record parameter refused it ("expects
+             * type RECORD but got RECORD"); the declared result type is the
+             * argument's type. */
+            arg_actual = resolveTypeAlias(argumentDeclaredType(arg_node));
+        }
         return compareTypeNodes(param_actual, arg_actual);
     }
 
@@ -11302,14 +11352,16 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                                         line, (long long)i + 1, calleeName,
                                         exp_str,
                                         got_str);
-                                } else {
+                                } else if (!reportRecordArgumentMismatch(line, (long long)i + 1, calleeName,
+                                                                         param_type, arg_node)) {
                                 fprintf(stderr,
                                         "L%d: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
                                         line, (long long)i + 1, calleeName,
                                         varTypeToString(param_actual->var_type),
                                         varTypeToString(arg_actual->var_type));
                                 }
-                            } else {
+                            } else if (!reportRecordArgumentMismatch(line, (long long)i + 1, calleeName,
+                                                                     param_type, arg_node)) {
                                 VarType expected_vt = param_actual ? param_actual->var_type : param_type->var_type;
                                 VarType actual_vt   = arg_actual ? arg_actual->var_type : arg_node->var_type;
                             fprintf(stderr,
