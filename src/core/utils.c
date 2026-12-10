@@ -4348,11 +4348,16 @@ char *findUnitFile(const char *unit_name) {
         free(file_name);
     }
 
-    fprintf(stderr, "Error: Pascal unit '%s' not found. Searched paths:\n%s",
-            unit_name,
-            error_len > 0 ? error_buf : "  (no search paths available)\n");
+    /* Not an error here: most of what a Free Pascal program takes from
+     * SysUtils, StrUtils or Math is built in, so the caller skips a unit
+     * there is no file for (with a warning unless it knows the name). The
+     * list of places looked in is for PSCAL_UNIT_DEBUG. */
+    if (getenv("PSCAL_UNIT_DEBUG")) {
+        fprintf(stderr, "Pascal unit '%s' not found. Searched paths:\n%s",
+                unit_name,
+                error_len > 0 ? error_buf : "  (no search paths available)\n");
+    }
     free(error_buf);
-    EXIT_FAILURE_HANDLER();
     return NULL;
 }
 
