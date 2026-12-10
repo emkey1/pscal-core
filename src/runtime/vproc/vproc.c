@@ -2573,27 +2573,11 @@ static int vprocCondWait(pthread_cond_t *cv, pthread_mutex_t *mu) {
 }
 
 /* pthread_cond_timedwait to a CLOCK_REALTIME deadline, as the callers work it out just
- * before they wait. On Darwin the wait is told how long is left instead: a deadline on the
- * wall clock would make a 100 ms look for a signal last an hour when the clock is set back
- * an hour while it waits. */
+ * before they wait. A wait told how long is left (pthread_cond_timedwait_relative_np) would not
+ * follow a change of the wall clock, and was tried on Darwin on 2026-12-10: a killed job then
+ * left the task table's mutex held, so it waits for a proof of how that call takes a cancel. */
 static int vprocCondWaitUntil(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
-#if defined(__APPLE__)
-    struct timespec now;
-    struct timespec left = {0, 0};
-    if (clock_gettime(CLOCK_REALTIME, &now) == 0 &&
-        (deadline->tv_sec > now.tv_sec ||
-         (deadline->tv_sec == now.tv_sec && deadline->tv_nsec > now.tv_nsec))) {
-        left.tv_sec = deadline->tv_sec - now.tv_sec;
-        left.tv_nsec = deadline->tv_nsec - now.tv_nsec;
-        if (left.tv_nsec < 0) {
-            left.tv_sec -= 1;
-            left.tv_nsec += 1000000000L;
-        }
-    }
-    return pthread_cond_timedwait_relative_np(cv, mu, &left);
-#else
     return pthread_cond_timedwait(cv, mu, deadline);
-#endif
 }
 
 static int vprocCondTimedWait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
