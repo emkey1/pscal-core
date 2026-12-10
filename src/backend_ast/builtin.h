@@ -189,6 +189,9 @@ Value vmBuiltinPascalGetTickCount(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalMove(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalToOrdinal(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPred(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalTryEnter(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalTryLeave(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalRaiseCheck(struct VM_s* vm, int arg_count, Value* args);
 // CLike's and Rea's string insert/delete, seen only by those two.
 Value vmBuiltinStrInsert(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinStrDelete(struct VM_s* vm, int arg_count, Value* args);

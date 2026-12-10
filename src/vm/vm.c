@@ -6904,7 +6904,8 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
 /* Whether Ctrl-C or a kill ended the run, rather than its end or an error. On a host the
  * unwind halts with INTERPRET_OK and the abort flag cleared, so the mark carries it. */
 bool vmRunWasInterrupted(const VM* vm) {
-    return vm && !vm->runtime_error_raised && (vm->abort_requested || vm->ended_by_interrupt);
+    return vm && !vm->runtime_error_raised && !atomic_load(&vm->pas_unhandled_in_thread) &&
+           (vm->abort_requested || vm->ended_by_interrupt);
 }
 
 void runtimeError(VM* vm, const char* format, ...) {
@@ -9029,6 +9030,8 @@ void vmResetExecutionState(VM* vm) {
     vm->trace_executed = 0;
     freeValue(&vm->threadMyself);
     vm->threadMyself = makeNil();
+    vm->pas_try_depth = 0;
+    atomic_store(&vm->pas_unhandled_in_thread, false);
 
     if (!vmThreadPoolIsUntouched(vm)) {
         atomic_store(&vm->shuttingDownWorkers, true);
@@ -9146,6 +9149,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->suspend_unwind_requested = false;
     vm->current_builtin_name = NULL;
     vm->threadMyself = makeNil();
+    vm->pas_try_depth = 0;
+    atomic_store(&vm->pas_unhandled_in_thread, false);
 
     vm->threadCount = 1; // main thread occupies index 0
     vm->threadOwner = vm;
@@ -9224,6 +9229,8 @@ void freeVM(VM* vm) {
     vmReleaseExecutionResources(vm);
     freeValue(&vm->threadMyself);
     vm->threadMyself = makeNil();
+    vm->pas_try_depth = 0;
+    atomic_store(&vm->pas_unhandled_in_thread, false);
     // The VM holds references to global symbol tables that are owned and
     // managed by the caller (e.g. vm_main.c). Freeing them here would lead to
     // double-free errors when the caller performs its own cleanup. Simply
@@ -11291,6 +11298,14 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
              atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)))
 #endif
         {
+            // A thread's uncaught Pascal raise (vmBuiltinPascalRaiseCheck):
+            // the message is printed, this is the root VM stopping. Tested
+            // before anything can take abort_requested for an interrupt.
+            if (atomic_load(&vm->pas_unhandled_in_thread)) {
+                vm->abort_requested = true;
+                vm->runtime_error_raised = true;
+                return INTERPRET_RUNTIME_ERROR;
+            }
             if (vmConsumeSuspendRequest(vm)) {
                 /* Marked as a cooperative stop request; unwind below via exit_requested. */
             }
@@ -11316,6 +11331,13 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             vm->runtime_error_raised = false;
         }
         if (vm->exit_requested || vm->abort_requested) {
+            // The flag can also land between the test above and this one;
+            // here it would be unwound as an interrupt and cleared.
+            if (atomic_load(&vm->pas_unhandled_in_thread)) {
+                vm->abort_requested = true;
+                vm->runtime_error_raised = true;
+                return INTERPRET_RUNTIME_ERROR;
+            }
             // A stop request for this worker's job (which may land after the
             // check above) ends the job; it is not an Exit that leaves one
             // frame. See vmThreadRequestStop.

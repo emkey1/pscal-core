@@ -2571,6 +2571,10 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"strdelete", vmBuiltinStrDelete},
     /* Pascal's Pred; Pascal-only, see languageOnlyBuiltins. */
     {"pred", vmBuiltinPascalPred},
+    /* Pascal's count of open try blocks; Pascal-only, see languageOnlyBuiltins. */
+    {"__pas_try_enter", vmBuiltinPascalTryEnter},
+    {"__pas_try_leave", vmBuiltinPascalTryLeave},
+    {"__pas_raise_check", vmBuiltinPascalRaiseCheck},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2657,6 +2661,9 @@ static const struct {
     {"move", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"pred", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -4440,6 +4447,66 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
 
 /* Pascal's Pred: the value before an ordinal one, of the same type. The value
  * before a type's first one does not exist, as Succ has none after the last. */
+/* Pascal exceptions. A raise sets the program's pending flag and returns;
+ * the try that contains the call, in this routine or a caller, sees the flag
+ * after the statement. With no try open there is nothing to see it, so the
+ * front end brackets each try body with __pas_try_enter and __pas_try_leave
+ * and calls __pas_raise_check(message) where an exception leaves a routine:
+ * with no try open on this VM (a thread has its own count) the program ends
+ * there, as Free Pascal's does on an unhandled exception. */
+Value vmBuiltinPascalTryEnter(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm) vm->pas_try_depth++;
+    return makeVoid();
+}
+
+Value vmBuiltinPascalTryLeave(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm && vm->pas_try_depth > 0) vm->pas_try_depth--;
+    return makeVoid();
+}
+
+Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
+    if (!vm || vm->pas_try_depth > 0) {
+        return makeVoid();
+    }
+    const char *message = "";
+    if (arg_count == 1 && VALUE_TYPE(args[0]) == TYPE_STRING && AS_STRING(args[0])) {
+        message = AS_STRING(args[0]);
+    }
+    fflush(stdout);
+    if (vm->threadOwner && vm->threadOwner != vm) {
+        /* In a thread a runtime error ends only that thread, and the flag
+         * left set would be taken by some other thread's try. The exception
+         * is the program's: say so once, stop this thread, and stop the
+         * root VM at its next instruction the way a runtime error of its
+         * own would. Calling exit here let the thread waiting in
+         * WaitForThread run on while the process was going down. */
+        if (*message) {
+            fprintf(stderr, "Unhandled exception: %s\n", message);
+        } else {
+            fprintf(stderr, "Unhandled exception.\n");
+        }
+        fflush(stderr);
+        VM *root = vm->threadOwner;
+        /* Its own flag, set before the one that makes the loop look: the
+         * root can take abort_requested and runtime_error_raised one at a
+         * time between two stores here and then carry on. */
+        atomic_store(&root->pas_unhandled_in_thread, true);
+        root->runtime_error_raised = true;
+        root->abort_requested = true;
+        vm->abort_requested = true;
+        vm->runtime_error_raised = true;
+        return makeVoid();
+    }
+    if (*message) {
+        runtimeError(vm, "Unhandled exception: %s", message);
+    } else {
+        runtimeError(vm, "Unhandled exception.");
+    }
+    return makeVoid();
+}
+
 Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
         runtimeError(vm, "Pred expects 1 argument.");
@@ -14055,6 +14122,9 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_try_enter", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_try_leave", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
     /* CLike's and Rea's string insert/delete (languageOnlyBuiltins). */
     registerBuiltinFunctionUnlocked("strinsert", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strdelete", AST_FUNCTION_DECL, NULL);
