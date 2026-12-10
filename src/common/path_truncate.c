@@ -3760,11 +3760,34 @@ static bool pathTruncateFetchPrefix(const char **out_prefix, size_t *out_length)
     const char *source = env;
     char canonical[PATH_MAX];
     if (!g_pathTruncateResolving) {
-        g_pathTruncateResolving = 1;
-        if (realpath(env, canonical)) {
-            source = canonical;
+        /* The root is asked for on every path a command opens, and realpath walks the file
+         * system each time. The last answer is kept for as long as the setting reads the same. */
+        static pthread_mutex_t memo_mu = PTHREAD_MUTEX_INITIALIZER;
+        static char memo_env[PATH_MAX];
+        static char memo_canonical[PATH_MAX];
+        bool known = false;
+        size_t env_len = strlen(env);
+        pthread_mutex_lock(&memo_mu);
+        if (memo_canonical[0] != '\0' && strcmp(memo_env, env) == 0) {
+            memcpy(canonical, memo_canonical, sizeof(canonical));
+            known = true;
         }
-        g_pathTruncateResolving = 0;
+        pthread_mutex_unlock(&memo_mu);
+        if (known) {
+            source = canonical;
+        } else {
+            g_pathTruncateResolving = 1;
+            if (realpath(env, canonical)) {
+                source = canonical;
+                if (env_len < sizeof(memo_env)) {
+                    pthread_mutex_lock(&memo_mu);
+                    memcpy(memo_env, env, env_len + 1);
+                    memcpy(memo_canonical, canonical, sizeof(memo_canonical));
+                    pthread_mutex_unlock(&memo_mu);
+                }
+            }
+            g_pathTruncateResolving = 0;
+        }
     }
     size_t length = strlen(source);
     while (length > 1 && source[length - 1] == '/') {
