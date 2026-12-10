@@ -9150,6 +9150,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->current_builtin_name = NULL;
     vm->threadMyself = makeNil();
     vm->pas_try_depth = 0;
+    vm->pas_try_stack = NULL;
+    vm->pas_try_capacity = 0;
     atomic_store(&vm->pas_unhandled_in_thread, false);
 
     vm->threadCount = 1; // main thread occupies index 0
@@ -9230,6 +9232,9 @@ void freeVM(VM* vm) {
     freeValue(&vm->threadMyself);
     vm->threadMyself = makeNil();
     vm->pas_try_depth = 0;
+    free(vm->pas_try_stack);
+    vm->pas_try_stack = NULL;
+    vm->pas_try_capacity = 0;
     atomic_store(&vm->pas_unhandled_in_thread, false);
     // The VM holds references to global symbol tables that are owned and
     // managed by the caller (e.g. vm_main.c). Freeing them here would lead to
@@ -9563,6 +9568,117 @@ static InterpretResult returnFromCall(VM* vm, bool* halted) {
         *halted = (vm->frameCount == 0);
     }
     return INTERPRET_OK;
+}
+
+// --- Pascal exceptions ---------------------------------------------------
+// A try body is compiled as `if __pas_try_enter() then <body>`: the call
+// records the frame, the stack height and the address it returns to, and
+// answers true. A raise (or an exception still pending after a finally part)
+// calls __pas_raise_unwind, which leaves every frame above the innermost
+// open try, drops the stack to the recorded height and returns from that
+// __pas_try_enter a second time, with false: the body is skipped and the
+// handler runs. Before this a raise only set a flag and returned, so the
+// rest of each calling statement still ran (with its stores skipped) until
+// a statement boundary inside a try tested the flag.
+struct PasTryRecord {
+    int frameCount;
+    ptrdiff_t frameBase;   // the frame's slots, as a stack offset; -1 at top level
+    ptrdiff_t stackHeight;
+    uint8_t* ip;
+};
+
+static ptrdiff_t vmPascalFrameBase(VM* vm) {
+    return vm->frameCount > 0 ? vm->frames[vm->frameCount - 1].slots - vm->stack : -1;
+}
+
+// Drops records of try blocks whose routine is no longer running: one that
+// was left some way the front end did not see. What is left on top belongs
+// to a live frame. Returns the number of open try blocks.
+int vmPascalOpenTryCount(VM* vm) {
+    if (!vm) return 0;
+    while (vm->pas_try_depth > 0) {
+        struct PasTryRecord* rec = &vm->pas_try_stack[vm->pas_try_depth - 1];
+        if (rec->frameCount < vm->frameCount) break;
+        if (rec->frameCount == vm->frameCount && rec->frameBase == vmPascalFrameBase(vm)) break;
+        vm->pas_try_depth--;
+    }
+    return vm->pas_try_depth;
+}
+
+bool vmPascalTryEnter(VM* vm) {
+    if (!vm) return false;
+    if (vm->pas_try_depth >= vm->pas_try_capacity) {
+        int cap = vm->pas_try_capacity ? vm->pas_try_capacity * 2 : 16;
+        struct PasTryRecord* grown = realloc(vm->pas_try_stack, (size_t)cap * sizeof(*grown));
+        if (!grown) return false;
+        vm->pas_try_stack = grown;
+        vm->pas_try_capacity = cap;
+    }
+    struct PasTryRecord* rec = &vm->pas_try_stack[vm->pas_try_depth++];
+    rec->frameCount = vm->frameCount;
+    rec->frameBase = vmPascalFrameBase(vm);
+    rec->stackHeight = vm->stackTop - vm->stack; // the call has no arguments
+    rec->ip = vm->ip;                            // the instruction after the call
+    return true;
+}
+
+void vmPascalTryLeave(VM* vm) {
+    if (vm && vm->pas_try_depth > 0) vm->pas_try_depth--;
+}
+
+// returnFromCall without a result: the frame's slots are freed and the frame
+// is gone; vm->ip is left to the caller.
+static void vmDiscardTopFrame(VM* vm) {
+    CallFrame* frame = &vm->frames[vm->frameCount - 1];
+    if (vm->stackTop < frame->slots) {
+        vm->stackTop = frame->slots;
+    }
+    if (vmCapturesToClose(vm)) {
+        vmCloseCaptures(vm, frame->slots);
+    }
+    for (Value* slot = frame->slots; slot < vm->stackTop; slot++) {
+        freeValue(slot);
+    }
+    vm->stackTop = frame->slots;
+    frame->slotCount = 0;
+    if (frame->closureEnv) {
+        releaseClosureEnv(frame->closureEnv);
+        frame->closureEnv = NULL;
+        frame->upvalues = NULL;
+    } else if (frame->owns_upvalues && frame->upvalues) {
+        free(frame->upvalues);
+        frame->upvalues = NULL;
+    }
+    frame->owns_upvalues = false;
+    vm->frameCount--;
+}
+
+bool vmPascalUnwindToTry(VM* vm) {
+    if (vmPascalOpenTryCount(vm) <= 0) {
+        return false;
+    }
+    struct PasTryRecord rec = vm->pas_try_stack[vm->pas_try_depth - 1];
+    if (rec.frameCount > 0) {
+        // The frame the try is in must still be the one at that depth.
+        if (vm->frames[rec.frameCount - 1].slots - vm->stack != rec.frameBase) {
+            vm->pas_try_depth--;
+            return vmPascalUnwindToTry(vm);
+        }
+    }
+    while (vm->frameCount > rec.frameCount) {
+        vmDiscardTopFrame(vm);
+    }
+    Value* target = vm->stack + rec.stackHeight;
+    if (target > vm->stackTop) {
+        return false;
+    }
+    while (vm->stackTop > target) {
+        vm->stackTop--;
+        freeValue(vm->stackTop);
+    }
+    push(vm, makeBoolean(false));
+    vm->ip = rec.ip;
+    return true;
 }
 
 // --- Bytecode Reading Macros ---

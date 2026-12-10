@@ -2575,6 +2575,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_try_enter", vmBuiltinPascalTryEnter},
     {"__pas_try_leave", vmBuiltinPascalTryLeave},
     {"__pas_raise_check", vmBuiltinPascalRaiseCheck},
+    {"__pas_raise_unwind", vmBuiltinPascalRaiseUnwind},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2664,6 +2665,7 @@ static const struct {
     {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_raise_unwind", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -4447,27 +4449,39 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
 
 /* Pascal's Pred: the value before an ordinal one, of the same type. The value
  * before a type's first one does not exist, as Succ has none after the last. */
-/* Pascal exceptions. A raise sets the program's pending flag and returns;
- * the try that contains the call, in this routine or a caller, sees the flag
- * after the statement. With no try open there is nothing to see it, so the
- * front end brackets each try body with __pas_try_enter and __pas_try_leave
- * and calls __pas_raise_check(message) where an exception leaves a routine:
- * with no try open on this VM (a thread has its own count) the program ends
- * there, as Free Pascal's does on an unhandled exception. */
+/* Pascal exceptions (the mechanism is beside vmPascalTryEnter in vm.c). The
+ * front end opens each try body with __pas_try_enter and closes it with
+ * __pas_try_leave. A raise sets the program's message and pending flag and
+ * calls __pas_raise_unwind, which resumes at the innermost open try. Where
+ * an exception may have no try to go to, the front end first calls
+ * __pas_raise_check(message): with none open on this VM (a thread has its
+ * own) the program ends there, as Free Pascal's does on an unhandled
+ * exception. */
 Value vmBuiltinPascalTryEnter(VM* vm, int arg_count, Value* args) {
     (void)arg_count; (void)args;
-    if (vm) vm->pas_try_depth++;
-    return makeVoid();
+    /* True now; false when a raise comes back to this call (vmPascalUnwindToTry). */
+    return makeBoolean(vmPascalTryEnter(vm));
 }
 
 Value vmBuiltinPascalTryLeave(VM* vm, int arg_count, Value* args) {
     (void)arg_count; (void)args;
-    if (vm && vm->pas_try_depth > 0) vm->pas_try_depth--;
+    vmPascalTryLeave(vm);
+    return makeVoid();
+}
+
+/* Leaves for the innermost open try. The front end asks __pas_raise_check
+ * first wherever there may be none, so none here means its record was lost:
+ * stop rather than run on with the exception pending. */
+Value vmBuiltinPascalRaiseUnwind(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm && !vmPascalUnwindToTry(vm) && !vm->abort_requested) {
+        runtimeError(vm, "Unhandled exception.");
+    }
     return makeVoid();
 }
 
 Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
-    if (!vm || vm->pas_try_depth > 0) {
+    if (!vm || vmPascalOpenTryCount(vm) > 0) {
         return makeVoid();
     }
     const char *message = "";
@@ -14122,9 +14136,10 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
-    registerBuiltinFunctionUnlocked("__pas_try_enter", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_try_enter", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_leave", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_raise_unwind", AST_PROCEDURE_DECL, NULL);
     /* CLike's and Rea's string insert/delete (languageOnlyBuiltins). */
     registerBuiltinFunctionUnlocked("strinsert", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strdelete", AST_FUNCTION_DECL, NULL);

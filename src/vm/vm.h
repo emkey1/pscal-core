@@ -406,6 +406,8 @@ typedef struct VM_s {
     const char* current_builtin_name; // Tracks the name of the builtin currently executing (for diagnostics)
     Value threadMyself;       // Per-VM receiver context for Pascal record methods
     int pas_try_depth;        // Pascal try blocks open on this VM; see vmBuiltinPascalRaiseCheck
+    struct PasTryRecord* pas_try_stack; // one resume point per open try (vmPascalTryEnter)
+    int pas_try_capacity;
     atomic_bool pas_unhandled_in_thread; // Root VM: a thread's uncaught Pascal raise ends the program
 
     // Threading support (VM 2.0 Phase 5a checkpoint 5a-ii: mmap-reserved,
@@ -593,5 +595,11 @@ void vmSetVerboseErrors(bool enabled);
 void vmOpcodeProfileDump(void);
 bool vmOpcodeProfileIsEnabled(void);
 void vmProfileShellBuiltin(const char *name);
+
+/* Pascal exceptions: a try records where to resume, a raise unwinds to it. */
+bool vmPascalTryEnter(struct VM_s* vm);
+void vmPascalTryLeave(struct VM_s* vm);
+bool vmPascalUnwindToTry(struct VM_s* vm);
+int vmPascalOpenTryCount(struct VM_s* vm);
 
 #endif // PSCAL_VM_H
