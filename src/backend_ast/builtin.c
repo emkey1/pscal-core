@@ -12305,6 +12305,17 @@ Value vmBuiltinOdd(VM* vm, int arg_count, Value* args) {
     return makeBoolean((AS_INTEGER(args[0]) & 1LL) != 0);
 }
 
+/* What a front end prints when halt() ends its run: halt() leaves through
+ * exit(), and in the iOS app exit() unwinds the run's thread, so no atexit
+ * handler runs and a front end's held output (rea's warnings under
+ * --diagnostics-json, its captured stderr) was lost. Per thread, since a run
+ * is a thread there; taken once. */
+static PSCAL_THREAD_LOCAL void (*gVmHaltHook)(void) = NULL;
+
+void vmSetHaltHook(void (*hook)(void)) {
+    gVmHaltHook = hook;
+}
+
 Value vmBuiltinHalt(VM* vm, int arg_count, Value* args) {
     long long code = 0;
     if (arg_count == 0) {
@@ -12314,6 +12325,9 @@ Value vmBuiltinHalt(VM* vm, int arg_count, Value* args) {
     } else {
         runtimeError(vm, "Halt expects 0 or 1 integer argument.");
     }
+    void (*hook)(void) = gVmHaltHook;
+    gVmHaltHook = NULL;
+    if (hook) hook();
     exit(vmExitWithCleanup((int)code));
     return makeVoid(); // Unreachable
 }

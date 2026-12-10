@@ -587,4 +587,8 @@ void vmPauseBeforeExit(void);
 /* Exit the VM after pausing and then restoring the terminal state. */
 int vmExitWithCleanup(int status);
 
+/* A function halt() calls before it exits, for the calling thread's run only;
+ * NULL clears it. */
+void vmSetHaltHook(void (*hook)(void));
+
 #endif // BUILTIN_H
