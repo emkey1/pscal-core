@@ -1,3 +1,8 @@
+/* These sources hold host descriptors as well as the task's, and call vprocFcntlShim where they
+ * mean the task's. vproc_shim.h's fcntl would send every call through the task's table. */
+#ifdef fcntl
+#undef fcntl
+#endif
 #include "backend_ast/builtin.h"
 #include "core/utils.h"
 #include "core/version.h"

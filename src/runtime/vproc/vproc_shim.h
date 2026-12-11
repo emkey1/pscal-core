@@ -75,6 +75,7 @@
 #undef basename
 #undef dirname
 #undef setlocale
+#undef fcntl
 
 #define getenv vprocGetenvShim
 #define setenv vprocSetenvShim
@@ -120,6 +121,10 @@
 #define mkdtemp(templ) vprocMkdtempShim((templ))
 #define futimes(fd, times) vprocFutimesShim((fd), (times))
 #define ioctl vprocIoctlShim
+/* A descriptor here is the task's number for it, not the host's: without this, O_NONBLOCK or
+ * FD_CLOEXEC meant for a pipe of the task's landed on whichever host descriptor had that number.
+ * Spelt as smallclue's app_hooks.h spells it, so the two definitions agree. */
+#define fcntl(fd, ...) vprocFcntlShim((fd), __VA_ARGS__)
 #define lseek vprocLseekShim
 #define isatty vprocIsattyShim
 #define poll vprocPollShim
