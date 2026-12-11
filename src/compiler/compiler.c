@@ -4545,6 +4545,8 @@ static void emitNewFieldInitializers(AST* node, AST* classType, bool hasVTable,
 }
 
 // Determine the record type for an expression used as an object base.
+static AST* argumentDeclaredType(AST* arg_node);
+
 static AST* getRecordTypeFromExpr(AST* expr) {
     if (!expr) return NULL;
     if (expr->type == AST_VARIABLE && expr->token && expr->token->value &&
@@ -4590,6 +4592,30 @@ static AST* getRecordTypeFromExpr(AST* expr) {
         return NULL;
     }
     AST* t = resolveTypeAlias(expr->type_def);
+    if (!t && expr->type == AST_PROCEDURE_CALL) {
+        /* `Current(State).Kind`: the call's type is its function's result. */
+        t = resolveTypeAlias(argumentDeclaredType(expr));
+    }
+    if (!t && expr->type == AST_FIELD_ACCESS && expr->left && expr->token && expr->token->value) {
+        /* A field the front end left unannotated, `Result.Inner` or
+         * `F(x).Inner`: its type is the field's declared type in the base's
+         * record. */
+        AST* baseRec = resolveRecordAST(getRecordTypeFromExpr(expr->left));
+        if (baseRec && baseRec->type == AST_RECORD_TYPE) {
+            for (int i = 0; i < baseRec->child_count && !t; i++) {
+                AST* f = baseRec->children[i];
+                if (!f || f->type != AST_VAR_DECL) continue;
+                for (int j = 0; j < f->child_count; j++) {
+                    AST* v = f->children[j];
+                    if (v && v->token && v->token->value &&
+                        strcasecmp(v->token->value, expr->token->value) == 0) {
+                        if (f->right) t = resolveTypeAlias(f->right);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (!t && current_function_compiler && current_function_compiler->returns_value &&
         expr->type == AST_VARIABLE && expr->token && expr->token->value) {
         const char* varName = expr->token->value;
@@ -7299,6 +7325,17 @@ static bool constIsClassMember(AST* node) {
     return false;
 }
 
+/* A field base with no address: a call returning a record (`F(x).Kind`), or
+ * a field of one (`F(x).Inner.Kind`). */
+static bool fieldBaseIsValueOnly(AST* base) {
+    while (base && base->type == AST_FIELD_ACCESS) {
+        base = base->left;
+    }
+    if (!base || base->type != AST_PROCEDURE_CALL) return false;
+    AST* rt = resolveTypeAlias(base->type_def ? base->type_def : argumentDeclaredType(base));
+    return rt && rt->type == AST_RECORD_TYPE;
+}
+
 static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int line, int* outFieldOffset, AST** outRecordType) {
     if (!node || node->type != AST_FIELD_ACCESS) {
         fprintf(stderr, "L%d: Compiler error: Invalid field access expression.\n", line);
@@ -7313,7 +7350,9 @@ static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int l
         return false;
     }
 
-    if (base->var_type == TYPE_POINTER) {
+    if (base->var_type == TYPE_POINTER || fieldBaseIsValueOnly(base)) {
+        /* A function's record result has no address: push the value itself;
+         * LOAD_FIELD_VALUE takes a record value as well as a pointer. */
         compileRValue(base, chunk, getLine(base));
     } else {
         compileLValue(base, chunk, getLine(base));

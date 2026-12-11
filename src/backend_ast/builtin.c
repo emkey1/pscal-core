@@ -4668,7 +4668,57 @@ Value vmBuiltinStrDelete(VM* vm, int arg_count, Value* args) {
     return out;
 }
 
+static bool resizeDynamicArrayValue(VM* vm, Value* array_value, int dimension_count,
+                                    const long long* lengths);
+
+/* Free Pascal's Copy(A, Index, Count) on a one-dimensional array: a new
+ * dynamic array of Count elements starting Index elements in (0-based,
+ * whatever A's low bound), each element copied as an assignment copies it.
+ * Index and Count are clamped to the array, as in Free Pascal. */
+static Value copyArraySlice(VM* vm, const Value* src, long long index, long long count) {
+    ArrayObj* a = PSCAL_VALUE_PTR(*src, ArrayObj);
+    if (!a || a->dimensions > 1) {
+        runtimeError(vm, "Copy on an array takes a one-dimensional array.");
+        return makeEmptyArray(TYPE_UNKNOWN, NULL);
+    }
+    long long len = 0;
+    if (a->dimensions == 1 && a->lower_bounds && a->upper_bounds) {
+        len = (long long)a->upper_bounds[0] - a->lower_bounds[0] + 1;
+        if (len < 0) len = 0;
+    }
+    if (index < 0) index = 0;
+    if (index > len) index = len;
+    if (count < 0) count = 0;
+    if (count > len - index) count = len - index;
+
+    Value out = makeEmptyArray(a->element_type, a->element_type_def);
+    if (count == 0) {
+        return out;
+    }
+    if (!resizeDynamicArrayValue(vm, &out, 1, &count)) {
+        freeValue(&out);
+        return makeEmptyArray(a->element_type, a->element_type_def);
+    }
+    ArrayObj* r = PSCAL_VALUE_PTR(out, ArrayObj);
+    if (a->is_packed && r->is_packed) {
+        memcpy(r->raw, a->raw + index, (size_t)count);
+    } else if (!a->is_packed && !r->is_packed) {
+        for (long long i = 0; i < count; i++) {
+            Value copy = makeCopyOfValue(&a->elements[index + i]);
+            freeValue(&r->elements[i]);
+            r->elements[i] = copy;
+        }
+    } else {
+        runtimeError(vm, "Copy: the array's element storage is not supported.");
+    }
+    return out;
+}
+
 Value vmBuiltinCopy(VM* vm, int arg_count, Value* args) {
+    if (arg_count == 3 && VALUE_TYPE(args[0]) == TYPE_ARRAY &&
+        IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
+        return copyArraySlice(vm, &args[0], AS_INTEGER(args[1]), AS_INTEGER(args[2]));
+    }
     // Allow the first argument to be a char
     if (arg_count != 3 || (!isPascalStringType(VALUE_TYPE(args[0])) && !isPascalCharType(VALUE_TYPE(args[0]))) || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2])) {
         runtimeError(vm, "Copy expects (String/Char, Integer, Integer).");
