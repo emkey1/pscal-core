@@ -514,7 +514,8 @@ typedef struct {
 static void pasPredefine(PasDefs *d) {
     static const char *const flags[] = {
         "FPC", "PSCAL", "VER3", "VER3_2", "VER3_2_2", "ENDIAN_LITTLE", "FPC_LITTLE_ENDIAN",
-        "CPU64", "UNIX", "FPC_HAS_FEATURE_CONSOLEIO", "FPC_HAS_FEATURE_TEXTIO",
+        "CPU64", "CPUINT64", "UNIX", "FPC_HAS_FEATURE_CONSOLEIO", "FPC_HAS_FEATURE_TEXTIO",
+        "FPC_HAS_TYPE_DOUBLE", "FPC_HAS_TYPE_SINGLE",
 #if defined(__APPLE__)
         "DARWIN", "BSD",
 #elif defined(__linux__)

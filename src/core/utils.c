@@ -4741,6 +4741,18 @@ void linkUnit(AST *unit_ast, int recursion_depth) {
             (unit_symbol->type_def &&
             (unit_symbol->type_def->type == AST_PROCEDURE_DECL ||
              unit_symbol->type_def->type == AST_FUNCTION_DECL));
+        // A function's symbol carries its result type, not its declaration: a
+        // global of its name would give a variable called Sec the type of
+        // Math's Sec.
+        if (!is_routine_symbol && frontendIsPascal() && unit_symbol->name && unit_ast->left &&
+            unit_ast->left->type == AST_COMPOUND) {
+            for (int i = 0; i < unit_ast->left->child_count && !is_routine_symbol; i++) {
+                AST *decl = unit_ast->left->children[i];
+                is_routine_symbol = decl && decl->type == AST_FUNCTION_DECL && decl->token &&
+                                    decl->token->value &&
+                                    strcasecmp(decl->token->value, unit_symbol->name) == 0;
+            }
+        }
         if (is_routine_symbol) {
             DEBUG_PRINT("[DEBUG] linkUnit: Skipping routine symbol '%s' (type %s) from unit interface.\n",
                         unit_symbol->name, varTypeToString(unit_symbol->type));

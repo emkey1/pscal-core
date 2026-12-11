@@ -12285,6 +12285,21 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             char utf8[5];
             size_t utf8_len = encodePascalCharUtf8(AS_CHAR(val), utf8);
             fwrite(utf8, 1, utf8_len, output_stream);
+        } else if (VALUE_TYPE(val) == TYPE_ARRAY && frontendIsPascal() &&
+                   ARRAY_DIMENSIONS(val) == 1 && ARRAY_ELEMENT_TYPE(val) == TYPE_CHAR &&
+                   !ARRAY_IS_PACKED(val)) {
+            /* An array of Char is its text; one that starts at 0 ends at the
+             * first #0, as in Free Pascal. */
+            const ArrayObj *chars = PSCAL_VALUE_PTR(val, ArrayObj);
+            int low = chars->lower_bounds ? chars->lower_bounds[0] : chars->lower_bound;
+            int high = chars->upper_bounds ? chars->upper_bounds[0] : chars->upper_bound;
+            for (int c = 0; c <= high - low; c++) {
+                int code = AS_CHAR(AS_ARRAY(val)[c]);
+                if (code == 0 && low == 0) break;
+                char utf8[5];
+                size_t utf8_len = encodePascalCharUtf8(code, utf8);
+                fwrite(utf8, 1, utf8_len, output_stream);
+            }
         } else if (output_stream != stdout && (VALUE_TYPE(val) == TYPE_RECORD || VALUE_TYPE(val) == TYPE_ARRAY)) {
             if (!writeStructuredValue(output_stream, &val)) {
                 runtimeError(vm, "Cannot write structured value to file.");

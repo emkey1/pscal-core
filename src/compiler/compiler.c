@@ -2181,6 +2181,33 @@ static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, 
     }
     int extent = ub[dim] - lb[dim] + 1;
     bool isList = lit && lit->type == AST_ARRAY_LITERAL;
+    AST* charElem = resolveTypeAlias(elemType);
+    if (!isList && dim == dims - 1 &&
+        (charElem ? charElem->var_type : (elemType ? elemType->var_type : TYPE_UNKNOWN)) == TYPE_CHAR) {
+        /* A row of Chars given as a string, 'abc'; a short one is filled up
+         * with #0, as fpc does. */
+        Value text = evaluateCompileTimeValue(lit);
+        bool isChar = VALUE_TYPE(text) == TYPE_CHAR;
+        const char* chars = VALUE_TYPE(text) == TYPE_STRING ? AS_STRING(text) : NULL;
+        if (isChar || chars) {
+            int len = isChar ? 1 : (int)strlen(chars);
+            if (len > extent) {
+                fprintf(stderr, "L%d: Compiler error: a string of %d characters does not fit an array of %d.\n",
+                        line, len, extent);
+                compiler_had_error = true;
+                freeValue(&text);
+                return false;
+            }
+            for (int i = 0; i < extent; i++) {
+                Value* cell = &AS_ARRAY(*arr)[(*flat)++];
+                freeValue(cell);
+                *cell = makeChar(i >= len ? 0 : (isChar ? AS_CHAR(text) : (unsigned char)chars[i]));
+            }
+            freeValue(&text);
+            return true;
+        }
+        freeValue(&text);
+    }
     int count = isList ? lit->child_count : 1;
     if (count != extent) {
         fprintf(stderr, "L%d: Compiler error: an array constant's row has %d elements where its type has %d.\n",
