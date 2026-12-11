@@ -291,3 +291,449 @@ line_done:
     out[out_pos] = '\0';
     return out;
 }
+
+/* ---- Free Pascal conditional compilation ---- */
+
+typedef struct {
+    char name[64];
+    char value[64];
+} PasMacro;
+
+typedef struct {
+    PasMacro *macros;
+    int count;
+    int cap;
+    /* `Name = <integer>` constants seen in active text, for {$IF Name > 1}. */
+    PasMacro *consts;
+    int const_count;
+    int const_cap;
+} PasDefs;
+
+static void pasLower(char *dst, const char *src, size_t n, size_t cap) {
+    size_t i = 0;
+    for (; i < n && i + 1 < cap; i++) dst[i] = (char)tolower((unsigned char)src[i]);
+    dst[i] = '\0';
+}
+
+static PasMacro *pasFind(PasMacro *list, int count, const char *lname) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(list[i].name, lname) == 0) return &list[i];
+    }
+    return NULL;
+}
+
+static void pasSet(PasMacro **list, int *count, int *cap, const char *name, size_t nlen,
+                   const char *value) {
+    char lname[64];
+    pasLower(lname, name, nlen, sizeof(lname));
+    PasMacro *m = pasFind(*list, *count, lname);
+    if (!m) {
+        if (*count == *cap) {
+            int ncap = *cap ? *cap * 2 : 32;
+            PasMacro *grown = (PasMacro *)realloc(*list, (size_t)ncap * sizeof(PasMacro));
+            if (!grown) return;
+            *list = grown;
+            *cap = ncap;
+        }
+        m = &(*list)[(*count)++];
+        snprintf(m->name, sizeof(m->name), "%s", lname);
+    }
+    snprintf(m->value, sizeof(m->value), "%s", value ? value : "");
+}
+
+static void pasUnset(PasDefs *d, const char *name, size_t nlen) {
+    char lname[64];
+    pasLower(lname, name, nlen, sizeof(lname));
+    for (int i = 0; i < d->count; i++) {
+        if (strcmp(d->macros[i].name, lname) == 0) {
+            d->macros[i] = d->macros[--d->count];
+            return;
+        }
+    }
+}
+
+/* ---- {$IF} expressions: Free Pascal's operators over integers, with
+ * defined(), undefined(), declared() and names (a macro's value, or an
+ * integer constant the program declared). ---- */
+
+typedef struct {
+    const char *p;
+    PasDefs *defs;
+    bool ok;
+} PasExpr;
+
+static void pasSkipWs(PasExpr *e) {
+    while (*e->p && isspace((unsigned char)*e->p)) e->p++;
+}
+
+static bool pasWord(PasExpr *e, const char *w) {
+    pasSkipWs(e);
+    size_t n = strlen(w);
+    if (strncasecmp(e->p, w, n) == 0 && !isalnum((unsigned char)e->p[n]) && e->p[n] != '_') {
+        e->p += n;
+        return true;
+    }
+    return false;
+}
+
+static bool pasSym(PasExpr *e, const char *sym) {
+    pasSkipWs(e);
+    size_t n = strlen(sym);
+    if (strncmp(e->p, sym, n) == 0) {
+        e->p += n;
+        return true;
+    }
+    return false;
+}
+
+static size_t pasIdent(PasExpr *e, const char **start) {
+    pasSkipWs(e);
+    const char *s = e->p;
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return 0;
+    while (isalnum((unsigned char)*e->p) || *e->p == '_') e->p++;
+    *start = s;
+    return (size_t)(e->p - s);
+}
+
+static long long pasExprOr(PasExpr *e);
+
+static long long pasValueOfName(PasExpr *e, const char *name, size_t n) {
+    char lname[64];
+    pasLower(lname, name, n, sizeof(lname));
+    if (strcmp(lname, "true") == 0) return 1;
+    if (strcmp(lname, "false") == 0) return 0;
+    PasMacro *m = pasFind(e->defs->macros, e->defs->count, lname);
+    if (m && m->value[0]) return strtoll(m->value, NULL, 0);
+    PasMacro *c = pasFind(e->defs->consts, e->defs->const_count, lname);
+    if (c) return strtoll(c->value, NULL, 0);
+    e->ok = false; /* a name Free Pascal would know and this pass does not */
+    return 0;
+}
+
+static long long pasExprFactor(PasExpr *e) {
+    pasSkipWs(e);
+    if (pasWord(e, "not")) return !pasExprFactor(e);
+    if (pasSym(e, "-")) return -pasExprFactor(e);
+    if (pasSym(e, "+")) return pasExprFactor(e);
+    if (pasSym(e, "(")) {
+        long long v = pasExprOr(e);
+        if (!pasSym(e, ")")) e->ok = false;
+        return v;
+    }
+    if (*e->p == '$') {
+        e->p++;
+        return strtoll(e->p, (char **)&e->p, 16);
+    }
+    if (isdigit((unsigned char)*e->p)) {
+        return strtoll(e->p, (char **)&e->p, 10);
+    }
+    const char *name = NULL;
+    size_t n = pasIdent(e, &name);
+    if (!n) {
+        e->ok = false;
+        return 0;
+    }
+    bool isDefined = (n == 7 && strncasecmp(name, "defined", 7) == 0);
+    bool isUndefined = (n == 9 && strncasecmp(name, "undefined", 9) == 0);
+    bool isDeclared = (n == 8 && strncasecmp(name, "declared", 8) == 0);
+    if (isDefined || isUndefined || isDeclared) {
+        if (!pasSym(e, "(")) {
+            e->ok = false;
+            return 0;
+        }
+        const char *arg = NULL;
+        size_t an = pasIdent(e, &arg);
+        if (!an || !pasSym(e, ")")) {
+            e->ok = false;
+            return 0;
+        }
+        char larg[64];
+        pasLower(larg, arg, an, sizeof(larg));
+        if (isDeclared) {
+            if (pasFind(e->defs->consts, e->defs->const_count, larg)) return 1;
+            e->ok = false; /* only the compiler knows the rest */
+            return 0;
+        }
+        bool def = pasFind(e->defs->macros, e->defs->count, larg) != NULL;
+        return isDefined ? def : !def;
+    }
+    return pasValueOfName(e, name, n);
+}
+
+static long long pasExprTerm(PasExpr *e) {
+    long long v = pasExprFactor(e);
+    for (;;) {
+        if (pasSym(e, "*")) v *= pasExprFactor(e);
+        else if (pasWord(e, "div")) { long long r = pasExprFactor(e); v = r ? v / r : 0; }
+        else if (pasWord(e, "mod")) { long long r = pasExprFactor(e); v = r ? v % r : 0; }
+        else if (pasWord(e, "and")) { long long r = pasExprFactor(e); v = (v && r); }
+        else return v;
+    }
+}
+
+static long long pasExprSimple(PasExpr *e) {
+    long long v = pasExprTerm(e);
+    for (;;) {
+        if (pasSym(e, "+")) v += pasExprTerm(e);
+        else if (pasSym(e, "-")) v -= pasExprTerm(e);
+        else if (pasWord(e, "or")) { long long r = pasExprTerm(e); v = (v || r); }
+        else if (pasWord(e, "xor")) { long long r = pasExprTerm(e); v = (!v != !r); }
+        else return v;
+    }
+}
+
+static long long pasExprOr(PasExpr *e) {
+    long long v = pasExprSimple(e);
+    pasSkipWs(e);
+    if (pasSym(e, "<=")) return v <= pasExprSimple(e);
+    if (pasSym(e, ">=")) return v >= pasExprSimple(e);
+    if (pasSym(e, "<>")) return v != pasExprSimple(e);
+    if (pasSym(e, "<")) return v < pasExprSimple(e);
+    if (pasSym(e, ">")) return v > pasExprSimple(e);
+    if (pasSym(e, "=")) return v == pasExprSimple(e);
+    return v;
+}
+
+/* *ok is false when the expression uses something this pass cannot
+ * evaluate; the caller then keeps the directive for the compiler to see. */
+static bool pasEvalIf(const char *text, PasDefs *defs, bool *ok) {
+    PasExpr e = {text, defs, true};
+    long long v = pasExprOr(&e);
+    pasSkipWs(&e);
+    if (*e.p) e.ok = false;
+    *ok = e.ok;
+    return v != 0;
+}
+
+typedef struct {
+    bool outer_active;
+    bool branch_taken;
+} PasIf;
+
+static void pasPredefine(PasDefs *d) {
+    static const char *const flags[] = {
+        "FPC", "PSCAL", "VER3", "VER3_2", "VER3_2_2", "ENDIAN_LITTLE", "FPC_LITTLE_ENDIAN",
+        "CPU64", "UNIX", "FPC_HAS_FEATURE_CONSOLEIO", "FPC_HAS_FEATURE_TEXTIO",
+#if defined(__APPLE__)
+        "DARWIN", "BSD",
+#elif defined(__linux__)
+        "LINUX",
+#endif
+#if defined(__aarch64__) || defined(__arm64__)
+        "CPUAARCH64", "CPUARM64",
+#elif defined(__x86_64__)
+        "CPUX86_64", "CPUAMD64", "CPU86_64", "FPC_HAS_TYPE_EXTENDED",
+#endif
+        NULL
+    };
+    for (int i = 0; flags[i]; i++) {
+        pasSet(&d->macros, &d->count, &d->cap, flags[i], strlen(flags[i]), "");
+    }
+    static const char *const valued[][2] = {
+        {"FPC_VERSION", "3"}, {"FPC_RELEASE", "2"}, {"FPC_PATCH", "2"},
+        {"FPC_FULLVERSION", "30202"},
+    };
+    for (size_t i = 0; i < sizeof(valued) / sizeof(valued[0]); i++) {
+        pasSet(&d->macros, &d->count, &d->cap, valued[i][0], strlen(valued[i][0]), valued[i][1]);
+    }
+}
+
+/* Record `Name = 123;` (an integer constant) from active program text. */
+static void pasNoteConstant(PasDefs *d, const char *text, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        if (isalpha((unsigned char)text[i]) || text[i] == '_') {
+            size_t s = i;
+            while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '_')) i++;
+            size_t n = i - s;
+            size_t j = i;
+            while (j < len && isspace((unsigned char)text[j])) j++;
+            if (j < len && text[j] == '=' && (j + 1 >= len || text[j + 1] != '>')) {
+                j++;
+                while (j < len && isspace((unsigned char)text[j])) j++;
+                bool neg = false;
+                if (j < len && text[j] == '-') { neg = true; j++; }
+                size_t v = j;
+                while (j < len && isdigit((unsigned char)text[j])) j++;
+                size_t k = j;
+                while (k < len && isspace((unsigned char)text[k])) k++;
+                if (j > v && k < len && text[k] == ';' && n < 63) {
+                    char num[40];
+                    snprintf(num, sizeof(num), "%s%.*s", neg ? "-" : "", (int)(j - v), text + v);
+                    pasSet(&d->consts, &d->const_count, &d->const_cap, text + s, n, num);
+                }
+            }
+        } else {
+            i++;
+        }
+    }
+}
+
+char *preprocessPascalDirectives(const char *source) {
+    if (!source) return NULL;
+    size_t len = strlen(source);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, source, len + 1);
+
+    PasDefs defs = {0};
+    pasPredefine(&defs);
+    PasIf stack[64];
+    int sp = 0;
+    bool active = true;
+    bool changed = false;
+    size_t active_from = 0; /* start of the active text not yet scanned for constants */
+
+    size_t i = 0;
+    while (i < len) {
+        char c = source[i];
+        /* Strings and comments, so a brace inside them is not a directive. */
+        if (c == '\'') {
+            i++;
+            while (i < len && source[i] != '\'' && source[i] != '\n') i++;
+            if (i < len && source[i] == '\'') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && source[i + 1] == '/') {
+            while (i < len && source[i] != '\n') i++;
+            continue;
+        }
+        bool brace = (c == '{');
+        bool paren = (c == '(' && i + 1 < len && source[i + 1] == '*');
+        if (!brace && !paren) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        size_t body = i + (brace ? 1 : 2);
+        size_t end = body;
+        if (brace) {
+            while (end < len && source[end] != '}') end++;
+        } else {
+            while (end + 1 < len && !(source[end] == '*' && source[end + 1] == ')')) end++;
+        }
+        if (end >= len || (paren && end + 1 >= len)) break; /* unterminated: the lexer reports it */
+        size_t after = end + (brace ? 1 : 2);
+        if (body >= end || source[body] != '$') {
+            i = after;
+            continue;
+        }
+
+        /* A directive: its name and argument. */
+        size_t np = body + 1;
+        size_t ns = np;
+        while (np < end && (isalpha((unsigned char)source[np]) || source[np] == '_')) np++;
+        char name[16];
+        pasLower(name, source + ns, np - ns, sizeof(name));
+        while (np < end && isspace((unsigned char)source[np])) np++;
+        size_t alen = end - np;
+        char *arg = (char *)malloc(alen + 1);
+        if (!arg) break;
+        memcpy(arg, source + np, alen);
+        arg[alen] = '\0';
+        while (alen > 0 && isspace((unsigned char)arg[alen - 1])) arg[--alen] = '\0';
+        size_t idlen = 0;
+        while (idlen < alen && (isalnum((unsigned char)arg[idlen]) || arg[idlen] == '_')) idlen++;
+
+        bool handled = true;
+        bool was_active = active;
+        if (active) pasNoteConstant(&defs, source + active_from, start - active_from);
+
+        if (strcmp(name, "ifdef") == 0 || strcmp(name, "ifndef") == 0 ||
+            strcmp(name, "if") == 0 || strcmp(name, "ifopt") == 0) {
+            bool cond = false;
+            if (active) {
+                if (strcmp(name, "if") == 0) {
+                    bool ok = true;
+                    cond = pasEvalIf(arg, &defs, &ok);
+                    if (!ok) cond = false;
+                } else if (strcmp(name, "ifopt") == 0) {
+                    cond = false;
+                } else {
+                    char lname[64];
+                    pasLower(lname, arg, idlen, sizeof(lname));
+                    bool def = pasFind(defs.macros, defs.count, lname) != NULL;
+                    cond = (name[2] == 'd') ? def : !def;
+                }
+            }
+            if (sp < 64) {
+                stack[sp++] = (PasIf){active, active && cond};
+                active = active && cond;
+            }
+        } else if (strcmp(name, "elseif") == 0) {
+            if (sp > 0) {
+                PasIf *st = &stack[sp - 1];
+                if (!st->outer_active || st->branch_taken) {
+                    active = false;
+                } else {
+                    bool ok = true;
+                    bool cond = pasEvalIf(arg, &defs, &ok);
+                    active = ok && cond;
+                    if (active) st->branch_taken = true;
+                }
+            }
+        } else if (strcmp(name, "else") == 0) {
+            if (sp > 0) {
+                PasIf *st = &stack[sp - 1];
+                active = st->outer_active && !st->branch_taken;
+                if (active) st->branch_taken = true;
+            }
+        } else if (strcmp(name, "endif") == 0 || strcmp(name, "ifend") == 0) {
+            if (sp > 0) active = stack[--sp].outer_active;
+        } else if (strcmp(name, "define") == 0) {
+            if (active && idlen) {
+                const char *val = "";
+                const char *assign = strstr(arg + idlen, ":=");
+                if (assign) {
+                    val = assign + 2;
+                    while (*val && isspace((unsigned char)*val)) val++;
+                }
+                pasSet(&defs.macros, &defs.count, &defs.cap, arg, idlen, val);
+            }
+        } else if (strcmp(name, "undef") == 0) {
+            if (active && idlen) pasUnset(&defs, arg, idlen);
+        } else {
+            handled = false;
+        }
+        free(arg);
+
+        /* Blank a conditional directive, and every directive and comment in
+         * an inactive branch; keep line breaks. */
+        if (handled || !was_active) {
+            for (size_t k = start; k < after; k++) {
+                if (out[k] != '\n') out[k] = ' ';
+            }
+            changed = true;
+        }
+        /* Inactive text up to the next directive is blanked below. */
+        i = after;
+        if (!active) {
+            /* Skip to the next directive, blanking code but not directives. */
+            size_t k = i;
+            while (k < len) {
+                if ((source[k] == '{' && k + 1 < len && source[k + 1] == '$') ||
+                    (source[k] == '(' && k + 2 < len && source[k + 1] == '*' && source[k + 2] == '$')) {
+                    break;
+                }
+                if (source[k] == '\'') {
+                    /* a string in skipped text may hold a brace */
+                    out[k] = ' ';
+                    k++;
+                    while (k < len && source[k] != '\'' && source[k] != '\n') { out[k] = ' '; k++; }
+                    if (k < len && source[k] == '\'') { out[k] = ' '; k++; }
+                    continue;
+                }
+                if (source[k] != '\n') out[k] = ' ';
+                k++;
+            }
+            i = k;
+            changed = true;
+        }
+        active_from = i;
+    }
+
+    free(defs.macros);
+    free(defs.consts);
+    (void)changed;
+    return out;
+}
