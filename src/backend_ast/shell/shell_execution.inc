@@ -4055,6 +4055,7 @@ static bool shellDupOntoTarget(VProc *vp, int src_fd, int target_fd, bool dbg, c
     }
     int host_src = src_fd;
 #if defined(PSCAL_TARGET_IOS)
+    bool src_has_host_side = true;
     bool skip_host_dup = gShellBackgroundWorkerActive || gShellSkipHostStdio;
     /* In-process pipelines must still duplicate host stdio so downstream stages
      * see the correct descriptors; ignore skip_host_dup in that case. */
@@ -4071,6 +4072,7 @@ static bool shellDupOntoTarget(VProc *vp, int src_fd, int target_fd, bool dbg, c
     }
     if (vp) {
         int translated = vprocTranslateFd(vp, src_fd);
+        src_has_host_side = translated >= 0;
         if (translated >= 0) {
             host_src = translated;
         } else if (src_fd > STDERR_FILENO) {
@@ -4094,6 +4096,14 @@ static bool shellDupOntoTarget(VProc *vp, int src_fd, int target_fd, bool dbg, c
         if (vrc < 0 && dup_errno == EBADF) {
             errno = EBADF;
             return false;
+        }
+        /* A slot that is one of the VM's own pipes or terminals has no host side, and the
+         * slot is all there is to copy. The host's descriptor of the same number is the app's
+         * own, which another thread may be changing at this moment: `cmd 2>&1 | head` lost
+         * its output to "1: Bad file descriptor" about once in a thousand runs. */
+        if (vrc >= 0 && !src_has_host_side) {
+            shellResetStandardStream(target_fd);
+            return true;
         }
         if (vrc < 0 && skip_host_dup) {
             int restore_rc = -1;

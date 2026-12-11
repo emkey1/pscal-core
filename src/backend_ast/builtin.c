@@ -2722,6 +2722,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"fileread", vmBuiltinPascalFileRead},
     {"__pas_md5_into", vmBuiltinPascalMd5Into},
     {"fillchar", vmBuiltinPascalFillChar},
+    {"gettickcount64", vmBuiltinPascalGetTickCount},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2805,6 +2806,7 @@ static const struct {
     {"insert", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"assigned", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"gettickcount", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"gettickcount64", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"frac", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"seek", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"filepos", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -3139,7 +3141,7 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"exit", FX_PROC}, {"halt", FX_PROC}, {"store", FX_PROC}, {"swap", FX_PROC},
     {"fetch", FX_PROC},
     /* timing (raw + Aether alias) */
-    {"delay", FX_CLOCK}, {"sleep", FX_CLOCK}, {"gettickcount", FX_CLOCK},
+    {"delay", FX_CLOCK}, {"sleep", FX_CLOCK}, {"gettickcount", FX_CLOCK}, {"gettickcount64", FX_CLOCK},
     /* AI (raw + Aether alias) -- goes over the network */
     {"openaichatcompletions", FX_NET}, {"ai_chat", FX_NET},
     /* tasks / threads (Aether aliases + raw) */
@@ -4650,7 +4652,8 @@ Value vmBuiltinPascalConcat(VM* vm, int arg_count, Value* args) {
     return out;
 }
 
-/* GetTickCount: milliseconds on a clock that never goes back, for timing. */
+/* GetTickCount and GetTickCount64: milliseconds on a clock that never goes back, for
+ * timing. Both give the whole count; fpc's GetTickCount wraps at 32 bits. */
 Value vmBuiltinPascalGetTickCount(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
@@ -15352,6 +15355,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Insert", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Assigned", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("GetTickCount", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("GetTickCount64", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Frac", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Concat", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Lo", AST_FUNCTION_DECL, NULL);

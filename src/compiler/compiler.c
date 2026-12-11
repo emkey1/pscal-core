@@ -8927,7 +8927,7 @@ void compilerResetState(void) {
     loop_control_depth = 0;
 }
 
-static BytecodeChunk* current_init_chunk = NULL;
+static PSCAL_THREAD_LOCAL BytecodeChunk* current_init_chunk = NULL;
 
 /* Free Pascal's record constants: `b: TBody = (x: 1; mass: 3 * K)`, and
  * arrays of them, `bs: array[1..2] of TBody = ((x: 0; ...), (x: 1; ...))`.
@@ -10261,8 +10261,8 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
  * inlined into itself (a recursive `inline` function expanded without end:
  * "Too many local variables in one function"). */
 #define MAX_INLINE_NESTING 16
-static Symbol* inline_routine_stack[MAX_INLINE_NESTING];
-static int inline_routine_depth = 0;
+static PSCAL_THREAD_LOCAL Symbol* inline_routine_stack[MAX_INLINE_NESTING];
+static PSCAL_THREAD_LOCAL int inline_routine_depth = 0;
 
 static bool inlineRoutineAllowed(Symbol* sym) {
     if (!sym || !current_function_compiler) return false;
