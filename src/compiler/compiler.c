@@ -848,9 +848,11 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
 
         AST* elem_type = actual_type_def_node->right;
         writeBytecodeChunk(chunk, (uint8_t)(elem_type ? elem_type->var_type : TYPE_VOID), line);
-        emitConstantIndex16(chunk,
-                            addStringConstant(chunk, (elem_type && elem_type->token) ? elem_type->token->value : ""),
-                            line);
+        /* An anonymous element type (`array of array of Real`) gets a name
+         * the VM can look up, as a local variable's does, so SetLength on
+         * Result knows what its rows hold. */
+        const char* elem_type_name = elem_type ? ensureSerializableTypeName(elem_type) : NULL;
+        emitConstantIndex16(chunk, addStringConstant(chunk, elem_type_name ? elem_type_name : ""), line);
         return;
     }
 
@@ -2118,6 +2120,172 @@ static bool arrayLiteralRequiresRuntimeInit(AST* arrayLiteral);
 static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, BytecodeChunk* chunk,
                                           int line);
 
+/* Pascal typed array constants and initialised arrays, built from their
+ * initializer at compile time: `((1, 2, 3), (4, 5, 6))` against the declared
+ * array type, dynamic (`array of array of Real`) or static
+ * (`array[0..1, 0..2]`, `array[0..1] of array[0..2]`), nested to any depth,
+ * each leaf converted to the element type as fpc does (1 is 1.0 in an array
+ * of Real). An element that is not a list where a row is due is a row of one,
+ * `((1), (2, 3))`, since `(1)` parses as a parenthesised expression. False,
+ * with an error printed, when an element is not a constant or a row's length
+ * does not fit a static dimension. */
+static bool buildPascalArrayLiteral(AST* arrayType, AST* literal, int line, Value* out);
+
+static bool pascalArrayLeafValue(AST* elemType, AST* leaf, int line, Value* out) {
+    AST* et = resolveTypeAlias(elemType);
+    if (et && et->type == AST_ARRAY_TYPE) {
+        return buildPascalArrayLiteral(et, leaf, line, out);
+    }
+    Value ev = evaluateCompileTimeValue(leaf);
+    if (VALUE_TYPE(ev) == TYPE_VOID || VALUE_TYPE(ev) == TYPE_UNKNOWN) {
+        freeValue(&ev);
+        fprintf(stderr, "L%d: Compiler error: an array constant's element must be a constant.\n", line);
+        compiler_had_error = true;
+        return false;
+    }
+    VarType target = et ? et->var_type : (elemType ? elemType->var_type : TYPE_UNKNOWN);
+    if (isRealType(target) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev)) && VALUE_TYPE(ev) != target) {
+        long double r = isRealType(VALUE_TYPE(ev)) ? AS_REAL(ev) : (long double)AS_INTEGER(ev);
+        Value rv;
+        memset(&rv, 0, sizeof(rv));
+        SET_VALUE_TYPE(&rv, target);
+        SET_REAL_VALUE(&rv, r);
+        freeValue(&ev);
+        *out = rv;
+        return true;
+    }
+    if (isIntegerFamilyType(target) && isIntegerFamilyType(VALUE_TYPE(ev)) && VALUE_TYPE(ev) != target) {
+        long long iv = AS_INTEGER(ev);
+        Value nv;
+        memset(&nv, 0, sizeof(nv));
+        SET_VALUE_TYPE(&nv, target);
+        SET_INT_VALUE(&nv, iv);
+        freeValue(&ev);
+        *out = nv;
+        return true;
+    }
+    *out = ev;
+    return true;
+}
+
+/* Fills a static array's elements in order, dimension `dim` of `dims`. */
+static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, const int* ub,
+                                    AST* elemType, Value* arr, int* flat, int line) {
+    if (dim == dims) {
+        Value v;
+        if (!pascalArrayLeafValue(elemType, lit, line, &v)) return false;
+        Value* cell = &AS_ARRAY(*arr)[(*flat)++];
+        freeValue(cell);
+        *cell = v;
+        return true;
+    }
+    int extent = ub[dim] - lb[dim] + 1;
+    bool isList = lit && lit->type == AST_ARRAY_LITERAL;
+    int count = isList ? lit->child_count : 1;
+    if (count != extent) {
+        fprintf(stderr, "L%d: Compiler error: an array constant's row has %d elements where its type has %d.\n",
+                line, count, extent);
+        compiler_had_error = true;
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!pascalFillStaticLiteral(isList ? lit->children[i] : lit, dim + 1, dims, lb, ub, elemType,
+                                     arr, flat, line)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool buildPascalArrayLiteral(AST* arrayType, AST* literal, int line, Value* out) {
+    AST* at = resolveTypeAlias(arrayType);
+    if (!at || at->type != AST_ARRAY_TYPE) return false;
+    AST* elemType = at->right;
+    AST* et = resolveTypeAlias(elemType);
+    VarType elemVt = et ? et->var_type : (elemType ? elemType->var_type : TYPE_UNKNOWN);
+    if (et && et->type == AST_ARRAY_TYPE) elemVt = TYPE_ARRAY;
+    bool isList = literal && literal->type == AST_ARRAY_LITERAL;
+    if (at->child_count == 0) {
+        int n = isList ? literal->child_count : 1;
+        Value v;
+        if (n > 0) {
+            int lo = 0, hi = n - 1;
+            v = makeArrayND(1, &lo, &hi, elemVt, elemType);
+        } else {
+            v = makeEmptyArray(elemVt, elemType);
+            ArrayObj* ea = PSCAL_VALUE_PTR(v, ArrayObj);
+            if (ea) {
+                ea->dimensions = 1;
+                ea->lower_bounds = (int*)malloc(sizeof(int));
+                ea->upper_bounds = (int*)malloc(sizeof(int));
+                if (ea->lower_bounds) ea->lower_bounds[0] = 0;
+                if (ea->upper_bounds) ea->upper_bounds[0] = -1;
+            }
+        }
+        ArrayObj* a = PSCAL_VALUE_PTR(v, ArrayObj);
+        if (a) {
+            a->is_dynamic = true;
+            a->lower_bound = 0;
+            a->upper_bound = n - 1;
+        }
+        for (int i = 0; i < n; i++) {
+            Value ev;
+            if (!pascalArrayLeafValue(elemType, isList ? literal->children[i] : literal, line, &ev)) {
+                freeValue(&v);
+                return false;
+            }
+            if (a && a->is_packed) {
+                long long ord = 0;
+                valueToOrdinal(&ev, &ord);
+                a->raw[i] = (uint8_t)ord;
+                freeValue(&ev);
+            } else {
+                freeValue(&AS_ARRAY(v)[i]);
+                AS_ARRAY(v)[i] = ev;
+            }
+        }
+        *out = v;
+        return true;
+    }
+    int dims = at->child_count;
+    int lb[16], ub[16];
+    if (dims > 16) return false;
+    for (int d = 0; d < dims; d++) {
+        AST* sub = at->children[d];
+        long long lo = 0, hi = -1;
+        Value lv = sub ? evaluateCompileTimeValue(sub->left) : makeVoid();
+        Value hv = sub ? evaluateCompileTimeValue(sub->right) : makeVoid();
+        bool ok = valueToOrdinal(&lv, &lo) && valueToOrdinal(&hv, &hi);
+        freeValue(&lv);
+        freeValue(&hv);
+        if (!ok) return false;
+        lb[d] = (int)lo;
+        ub[d] = (int)hi;
+    }
+    Value v = makeArrayND(dims, lb, ub, elemVt, elemType);
+    if (ARRAY_IS_PACKED(v)) {
+        freeValue(&v);
+        return false; /* packed byte arrays keep the existing path */
+    }
+    int flat = 0;
+    if (!pascalFillStaticLiteral(literal, 0, dims, lb, ub, elemType, &v, &flat, line)) {
+        freeValue(&v);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+/* The arrays the existing one-dimension path does not build: dynamic, more
+ * than one dimension, or arrays of arrays. */
+static bool pascalArrayLiteralNeedsBuilder(AST* arrayType) {
+    if (!frontendIsPascal()) return false;
+    AST* at = resolveTypeAlias(arrayType);
+    if (!at || at->type != AST_ARRAY_TYPE) return false;
+    AST* et = resolveTypeAlias(at->right);
+    return at->child_count != 1 || (et && et->type == AST_ARRAY_TYPE);
+}
+
 static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, int line) {
     if (!arr_val || VALUE_TYPE(*arr_val) != TYPE_ARRAY || !array_literal ||
         array_literal->type != AST_ARRAY_LITERAL) {
@@ -2170,7 +2338,15 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
         if (var_decl->var_type == TYPE_ARRAY && initializer->type == AST_ARRAY_LITERAL) {
         AST* array_type = actual_type_def_node;
         int dimension_count = array_type ? array_type->child_count : 0;
-            if (dimension_count == 1) {
+            Value built;
+            if (pascalArrayLiteralNeedsBuilder(array_type)) {
+                if (!buildPascalArrayLiteral(array_type, initializer, getLine(initializer), &built)) {
+                    return;
+                }
+                int constIdx = addConstantToChunk(chunk, &built);
+                freeValue(&built);
+                emitConstant(chunk, constIdx, getLine(var_decl));
+            } else if (dimension_count == 1) {
             AST* sub = array_type->children[0];
             Value low_v = evaluateCompileTimeValue(sub->left);
             Value high_v = evaluateCompileTimeValue(sub->right);
@@ -5335,6 +5511,12 @@ static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
             }
             return true;
         }
+        if (!arg_actual && arg_node->type == AST_PROCEDURE_CALL && arg_node->token &&
+            arg_node->token->value) {
+            /* A function's array result, `Show(Inverse(M))`: the declared
+             * result type is the argument's type, as for records below. */
+            arg_actual = resolveTypeAlias(argumentDeclaredType(arg_node));
+        }
         return compareTypeNodes(param_actual, arg_actual);
     }
 
@@ -7136,6 +7318,16 @@ static AST* resolveArrayTypeForExpression(AST* expr) {
         if (!sym) sym = lookupGlobalSymbol(expr->token->value);
         if (sym && sym->type_def) {
             type_node = resolveTypeAlias(sym->type_def);
+        }
+        /* Result (or the function's own name) in a Pascal function: the
+         * declared result type, so `Result[i, j]` on an array of arrays
+         * indexes one level per index, as a variable of that type does. */
+        if (!type_node && current_function_compiler &&
+            isCurrentFunctionResultIdentifier(current_function_compiler, expr->token->value) &&
+            current_function_compiler->function_symbol &&
+            current_function_compiler->function_symbol->type_def) {
+            AST* decl = current_function_compiler->function_symbol->type_def;
+            type_node = resolveTypeAlias(decl->type == AST_FUNCTION_DECL ? decl->right : decl);
         }
     }
 
@@ -9242,7 +9434,15 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                         if (node->var_type == TYPE_ARRAY && node->left->type == AST_ARRAY_LITERAL) {
                             AST* array_type = actual_type_def_node;
                             int dimension_count = array_type->child_count;
-                            if (dimension_count == 1) {
+                            Value built;
+                            if (pascalArrayLiteralNeedsBuilder(array_type)) {
+                                if (!buildPascalArrayLiteral(array_type, node->left, getLine(node->left), &built)) {
+                                    break;
+                                }
+                                int constIdx = addConstantToChunk(chunk, &built);
+                                freeValue(&built);
+                                emitConstant(chunk, constIdx, getLine(node));
+                            } else if (dimension_count == 1) {
                                 AST* sub = array_type->children[0];
                                 Value low_v = evaluateCompileTimeValue(sub->left);
                                 Value high_v = evaluateCompileTimeValue(sub->right);
@@ -9313,7 +9513,12 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 if (resolved) actual_type_def_node = resolved;
             }
 
-            if (node->var_type == TYPE_ARRAY && node->left && node->left->type == AST_ARRAY_LITERAL && actual_type_def_node) {
+            if (node->left && (node->left->type == AST_ARRAY_LITERAL || node->var_type == TYPE_ARRAY) &&
+                pascalArrayLiteralNeedsBuilder(actual_type_def_node)) {
+                if (!buildPascalArrayLiteral(actual_type_def_node, node->left, line, &const_val)) {
+                    const_val = makeVoid();
+                }
+            } else if (node->var_type == TYPE_ARRAY && node->left && node->left->type == AST_ARRAY_LITERAL && actual_type_def_node) {
                 if (actual_type_def_node->type == AST_ARRAY_TYPE) {
                     int dimension_count = actual_type_def_node->child_count;
                     // If any element isn't actually compile-time constant,
@@ -10520,7 +10725,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 // leaving the local const symbol unindexable at runtime. Mirror the
                 // array-building logic used by the AST_CONST_DECL path in compileNode.
                 Value const_val;
-                if (node->var_type == TYPE_ARRAY && node->left &&
+                if (node->left && (node->left->type == AST_ARRAY_LITERAL || node->var_type == TYPE_ARRAY) &&
+                    pascalArrayLiteralNeedsBuilder(actual_type_def_node)) {
+                    if (!buildPascalArrayLiteral(actual_type_def_node, node->left, getLine(node), &const_val)) {
+                        const_val = makeVoid();
+                    }
+                } else if (node->var_type == TYPE_ARRAY && node->left &&
                     node->left->type == AST_ARRAY_LITERAL &&
                     actual_type_def_node && actual_type_def_node->type == AST_ARRAY_TYPE &&
                     actual_type_def_node->child_count == 1 &&
