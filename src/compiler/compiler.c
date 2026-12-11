@@ -928,7 +928,11 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
      * local does: otherwise the first value stored types the slot, and a
      * Double function whose result was set from a Single literal (Result :=
      * 0.0) rounded every later sum to Single. */
-    if (frontendIsPascal() && isRealType(actual_type_def_node->var_type)) {
+    /* The same for an integer result: `Result := 0` in an Int64 or UInt64
+     * function typed the slot as a 32-bit integer, and every later
+     * `Result := Result * x` or `Result += x` wrapped at 32 bits. */
+    if (frontendIsPascal() && (isRealType(actual_type_def_node->var_type) ||
+                               isIntegerFamilyType(actual_type_def_node->var_type))) {
         emitDefaultValue(chunk, actual_type_def_node->var_type, actual_type_def_node, line);
         noteLocalSlotUse(current_function_compiler, slot);
         writeBytecodeChunk(chunk, SET_LOCAL, line);

@@ -1879,6 +1879,42 @@ static void vmFreeArrayIndexWrapper(Value* temp_wrapper) {
     pscalValueSetHeapPtrBits(temp_wrapper, NULL);
 }
 
+/* `p^[i]` where p is typed as a pointer to an array type but points at an
+ * element (p := @a[k]): the view of the array type starts at that element. It
+ * must lie inside the array the pointer holds on to, with the same element
+ * layout; anything else would read memory that is not the array. */
+static bool vmPointerArrayViewFits(VM* vm, const Value* pointer, Value* view) {
+    PointerObj *po = PSCAL_VALUE_PTR(*pointer, PointerObj);
+    ArrayObj *owner = po ? po->retained_array : NULL;
+    ArrayObj *v = PSCAL_VALUE_PTR(*view, ArrayObj);
+    if (!owner || !v || !owner->lower_bounds || !owner->upper_bounds) {
+        runtimeError(vm, "Runtime Error: a pointer to an array type does not point into an array.");
+        return false;
+    }
+    long long owner_total = 1;
+    for (int d = 0; d < owner->dimensions; d++) {
+        long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
+        owner_total *= span > 0 ? span : 0;
+    }
+    long long view_total = calculateArrayTotalSize(view);
+    size_t width = owner->is_packed ? 1 : sizeof(Value);
+    const char *first = owner->is_packed ? (const char *)owner->raw : (const char *)owner->elements;
+    const char *at = (const char *)po->address;
+    if (v->is_packed != owner->is_packed || v->element_type != owner->element_type ||
+        !first || at < first ||
+        (size_t)(at - first) % width != 0) {
+        runtimeError(vm, "Runtime Error: a pointer to an array type does not point into an array of the same element type.");
+        return false;
+    }
+    long long start = (long long)((size_t)(at - first) / width);
+    if (start + view_total > owner_total) {
+        runtimeError(vm, "Runtime Error: the array type a pointer points to (%lld elements from element %lld) extends past the end of the array it points into (%lld elements).",
+                     view_total, start, owner_total);
+        return false;
+    }
+    return true;
+}
+
 static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char* opcode_name) {
     if (!slot) {
         runtimeError(vm, "VM Error: %s encountered a null local slot pointer.", opcode_name);
@@ -13179,10 +13215,8 @@ comparison_error_label:
                         ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
                         if (ARRAY_IS_PACKED(temp_wrapper)) {
                             AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
-                            AS_ARRAY(temp_wrapper) = NULL;
                         } else {
                             AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
-                            AS_ARRAY_RAW(temp_wrapper) = NULL;
                         }
                         ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
                         ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
@@ -13204,6 +13238,11 @@ comparison_error_label:
                             }
                             ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
                             ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
+                        }
+                        if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
+                            vmFreeArrayIndexWrapper(&temp_wrapper);
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
@@ -13529,10 +13568,8 @@ comparison_error_label:
                         ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
                         if (ARRAY_IS_PACKED(temp_wrapper)) {
                             AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
-                            AS_ARRAY(temp_wrapper) = NULL;
                         } else {
                             AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
-                            AS_ARRAY_RAW(temp_wrapper) = NULL;
                         }
                         ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
                         ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
@@ -13552,6 +13589,11 @@ comparison_error_label:
                             }
                             ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
                             ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
+                        }
+                        if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
+                            vmFreeArrayIndexWrapper(&temp_wrapper);
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
@@ -13791,10 +13833,8 @@ comparison_error_label:
                         ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
                         if (ARRAY_IS_PACKED(temp_wrapper)) {
                             AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
-                            AS_ARRAY(temp_wrapper) = NULL;
                         } else {
                             AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
-                            AS_ARRAY_RAW(temp_wrapper) = NULL;
                         }
                         ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
                         ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
@@ -13816,6 +13856,11 @@ comparison_error_label:
                             }
                             ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
                             ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
+                        }
+                        if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
+                            vmFreeArrayIndexWrapper(&temp_wrapper);
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
@@ -14043,10 +14088,8 @@ comparison_error_label:
                         ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
                         if (ARRAY_IS_PACKED(temp_wrapper)) {
                             AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
-                            AS_ARRAY(temp_wrapper) = NULL;
                         } else {
                             AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
-                            AS_ARRAY_RAW(temp_wrapper) = NULL;
                         }
                         ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
                         ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
@@ -14066,6 +14109,11 @@ comparison_error_label:
                             }
                             ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
                             ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
+                        }
+                        if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
+                            vmFreeArrayIndexWrapper(&temp_wrapper);
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
