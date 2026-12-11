@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <dirent.h>
 #include <assert.h>
 #include <ctype.h>
 #include <math.h>
@@ -1215,24 +1216,105 @@ char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
 /* Free Pascal's Write(x:w:d): fixed notation with d decimals, right-justified
  * in w. An exact half rounds away from zero, as Free Pascal rounds it
  * (2.5:0:0 is 3, where printf's round-half-even gives 2). */
-char *pscalFormatFpcRealFixed(long double x, int width, int decimals) {
+/* Rounds the significant digits `dig` (count *nd, value 0.dig x 10^*point)
+ * half up to `keep` digits; a carry out of the first digit moves the point. */
+static void fpcRoundDigits(char *dig, int *nd, int *point, int keep) {
+    if (keep >= *nd) return;
+    if (keep < 0) {
+        *nd = 0;
+        return;
+    }
+    bool up = dig[keep] >= '5';
+    *nd = keep;
+    if (!up) return;
+    int i = keep - 1;
+    while (i >= 0 && dig[i] == '9') {
+        dig[i] = '0';
+        i--;
+    }
+    if (i >= 0) {
+        dig[i]++;
+    } else {
+        /* 999 -> 1000: one more digit before the point. */
+        memmove(dig + 1, dig, (size_t)keep);
+        dig[0] = '1';
+        (*nd)++;
+        (*point)++;
+    }
+}
+
+/* Free Pascal's x:width:decimals. FPC writes a Double as 17 significant
+ * digits (a Single as 10) and rounds those half up to the digits the field
+ * asks for; when it asks for at most 15 (a Single, 8), the digits are first
+ * rounded to 15 (8). So 9.995, the double 9.99499999999999992..., prints
+ * :0:2 as 10.00 and :0:15 as 9.994999999999999, and every other digit past
+ * the significant ones is a zero. */
+char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int decimals) {
     if (decimals < 0) decimals = 0;
-    long double v = x;
-    if (isfinite((double)x) && decimals <= 18) {
-        long double scale = powl(10.0L, (long double)decimals);
-        long double scaled = fabsl(x) * scale;
-        long double whole = floorl(scaled);
-        if (scaled - whole == 0.5L) {
-            v = (whole + 1.0L) / scale;
-            if (x < 0) v = -v;
+    /* FPC writes at most 216 decimals (1.5:4:260 has 216). */
+    if (decimals > 216) decimals = 216;
+    double d = (double)x;
+    if (!isfinite(d) || decimals > 4000) {
+        int need = snprintf(NULL, 0, "%*.*Lf", width, decimals, x);
+        if (need < 0) return NULL;
+        char *out = (char *)malloc((size_t)need + 1);
+        if (!out) return NULL;
+        snprintf(out, (size_t)need + 1, "%*.*Lf", width, decimals, x);
+        return out;
+    }
+    bool neg = signbit(d) != 0;
+    int full = is_single ? 10 : 17;
+    int stage = full - 2;
+    char dig[48];
+    int nd = 0;
+    int point = 1;
+    if (d != 0.0) {
+        char sci[64];
+        snprintf(sci, sizeof(sci), "%.*e", full - 1, fabs(d));
+        const char *p = sci;
+        for (; *p && *p != 'e'; p++) {
+            if (*p >= '0' && *p <= '9' && nd < (int)sizeof(dig) - 2) dig[nd++] = *p;
+        }
+        point = ((*p == 'e') ? atoi(p + 1) : 0) + 1;
+        int wanted = point + decimals;
+        if (wanted <= stage) {
+            fpcRoundDigits(dig, &nd, &point, stage);
+            wanted = point + decimals;
+        }
+        fpcRoundDigits(dig, &nd, &point, wanted);
+    }
+    /* Digit k of the significant digits sits at decimal position point-1-k. */
+    int int_len = point > 0 ? point : 1;
+    int body = int_len + (decimals > 0 ? 1 + decimals : 0) + (neg ? 1 : 0);
+    if (int_len >= 39 && body > 255) {
+        /* A value of 39 or more integer digits whose fixed form
+         * passes 255 characters, sign included, is written as x:width, as FPC does:
+         * 2^1000:1:2 is " 1.1E+301", while 1.5:4:260 stays fixed. */
+        return pscalFormatFpcRealScientific(x, is_single, width);
+    }
+    int pad = width > body ? width - body : 0;
+    char *out = (char *)malloc((size_t)(pad + body) + 1);
+    if (!out) return NULL;
+    int w = 0;
+    for (int i = 0; i < pad; i++) out[w++] = ' ';
+    if (neg) out[w++] = '-';
+    for (int i = 0; i < int_len; i++) {
+        int k = i - (int_len - point);
+        out[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
+    }
+    if (decimals > 0) {
+        out[w++] = '.';
+        for (int i = 0; i < decimals; i++) {
+            int k = point + i;
+            out[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
         }
     }
-    int need = snprintf(NULL, 0, "%*.*Lf", width, decimals, v);
-    if (need < 0) return NULL;
-    char *out = (char *)malloc((size_t)need + 1);
-    if (!out) return NULL;
-    snprintf(out, (size_t)need + 1, "%*.*Lf", width, decimals, v);
+    out[w] = '\0';
     return out;
+}
+
+char *pscalFormatFpcRealFixed(long double x, int width, int decimals) {
+    return pscalFormatFpcRealFixedTyped(x, false, width, decimals);
 }
 
 /* Python's repr for a float: the shortest digits that read back to the same
@@ -4341,7 +4423,65 @@ bool pscalLibDirBesideExecutable(const char *language, char *out, size_t out_siz
 #endif
 }
 
+/* Per run (per thread on iOS, where front ends run in threads). */
+static PSCAL_THREAD_LOCAL char g_pascal_program_dir[PATH_MAX];
+
+void pscalSetPascalProgramDir(const char *dir) {
+    if (!dir) {
+        g_pascal_program_dir[0] = '\0';
+        return;
+    }
+    snprintf(g_pascal_program_dir, sizeof(g_pascal_program_dir), "%s", dir);
+}
+
+/* A program's own unit, beside it or in the current directory: <name>.pas,
+ * .pp or .pl, the way Free Pascal finds one. NULL if there is none. */
+static char *findLocalUnitFile(const char *unit_name) {
+    const char *dirs[2] = {g_pascal_program_dir[0] ? g_pascal_program_dir : NULL, "."};
+    static const char *const exts[] = {".pas", ".pp", ".pl"};
+    for (size_t d = 0; d < 2; ++d) {
+        if (!dirs[d]) continue;
+        for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); ++e) {
+            char path[PATH_MAX];
+            int n = snprintf(path, sizeof(path), "%s/%s%s", dirs[d], unit_name, exts[e]);
+            if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+            struct stat st;
+            if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                return strdup(path);
+            }
+        }
+        /* The name in the uses clause is lowercased, and a file system that
+         * tells case apart would miss FpcHelper.pas: match the name in any
+         * case, as Free Pascal does. */
+        DIR *dir = opendir(dirs[d]);
+        if (!dir) continue;
+        struct dirent *entry;
+        size_t name_len = strlen(unit_name);
+        char *found = NULL;
+        while (!found && (entry = readdir(dir)) != NULL) {
+            if (strncasecmp(entry->d_name, unit_name, name_len) != 0) continue;
+            for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); ++e) {
+                if (strcasecmp(entry->d_name + name_len, exts[e]) != 0) continue;
+                char path[PATH_MAX];
+                int n = snprintf(path, sizeof(path), "%s/%s", dirs[d], entry->d_name);
+                struct stat st;
+                if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                    found = strdup(path);
+                }
+                break;
+            }
+        }
+        closedir(dir);
+        if (found) return found;
+    }
+    return NULL;
+}
+
 char *findUnitFile(const char *unit_name) {
+    if (unit_name && *unit_name && !strchr(unit_name, '/')) {
+        char *local = findLocalUnitFile(unit_name);
+        if (local) return local;
+    }
     const char *default_install_dir = PSCAL_PASCAL_LIB_DIR;
     const char *relative_fallbacks[] = {
         "./lib/pascal",
@@ -4567,6 +4707,16 @@ static void exportEnumMembersFromNode(AST* node, const char* unit_name) {
     for (int i = 0; i < node->child_count; i++) {
         exportEnumMembersFromNode(node->children[i], unit_name);
     }
+}
+
+/* Enters a unit's enumeration values (interface and implementation) as
+ * global constants, so the unit's own code compiles against them; linkUnit
+ * does the same again, which finds them already there. */
+void exportUnitEnumMembers(AST *unit_ast) {
+    if (!unit_ast) return;
+    const char* unit_name = unit_ast->token ? unit_ast->token->value : NULL;
+    exportEnumMembersFromNode(unit_ast->left, unit_name);
+    exportEnumMembersFromNode(unit_ast->extra, unit_name);
 }
 
 void linkUnit(AST *unit_ast, int recursion_depth) {

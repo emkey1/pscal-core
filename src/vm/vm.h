@@ -476,6 +476,7 @@ void vmResetExecutionState(VM* vm); // Reset stack/frames so a VM can be reused
 
 // Main function to interpret a chunk of bytecode
 // Takes a BytecodeChunk that was successfully compiled.
+char* vmFormatWriteField(Value raw_val, int width, int precision);
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry);
 void vmNullifyAliases(VM* vm, uintptr_t disposedAddrValue);
 // dispose()'s second half: frees what the heap cell `cell` holds and turns it

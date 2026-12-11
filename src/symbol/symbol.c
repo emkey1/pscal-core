@@ -1164,7 +1164,12 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
     // **CRITICAL EXCEPTION**: Do NOT free the buffer for a fixed-length string,
     // as we are about to write into it. For all other types, freeing the
     // old contents before assigning new ones is correct.
-    if (!(sym->type == TYPE_STRING && STRING_MAX_LENGTH(*sym->value) > 0)) {
+    // An enum keeps its EnumObj (it holds the type's name and definition) and
+    // takes the new ordinal in the switch below: freeing it here left the
+    // switch writing through an empty cell.
+    if (!(sym->type == TYPE_STRING && STRING_MAX_LENGTH(*sym->value) > 0) &&
+        !(sym->type == TYPE_ENUM && VALUE_TYPE(*sym->value) == TYPE_ENUM &&
+          PSCAL_VALUE_PTR(*sym->value, EnumObj))) {
         // Detach the old payload under value_cell_mutex and release it
         // afterwards, as replaceValueCell does: GET_GSLOT copies this cell
         // under that lock (not globals_mutex, which SET_GSLOT holds here),
@@ -1410,6 +1415,15 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             break;
 
         case TYPE_ENUM:
+            if (VALUE_TYPE(*sym->value) != TYPE_ENUM || !PSCAL_VALUE_PTR(*sym->value, EnumObj)) {
+                /* No EnumObj to write into: start one from the variable's type. */
+                AST* enumDef = sym->type_def;
+                if (enumDef && enumDef->type == AST_TYPE_REFERENCE && enumDef->right) enumDef = enumDef->right;
+                *(sym->value) = makeValueForType(TYPE_ENUM, enumDef, sym);
+            } else {
+                /* The EnumObj may be shared with a copy (a by-value argument). */
+                valueEnsureUnique(sym->value);
+            }
             if (VALUE_TYPE(val) == TYPE_ENUM) {
                 AS_ENUM(*sym->value).enum_name = AS_ENUM(val).enum_name; // interned
                 AS_ENUM(*sym->value).ordinal = AS_ENUM(val).ordinal;

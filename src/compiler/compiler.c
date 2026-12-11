@@ -1263,8 +1263,8 @@ static int getLine(AST* node);
  * so the builtin copies whole elements and must know where each side's array
  * ends: pass each side as (variable or array by reference, start index or
  * nil) instead of an element's bare address. An argument a[i] or a[i, j]
- * passes a (or a[i]) and the last index; anything else passes itself and nil.
- * A program's own Move is compiled as any call. */
+ * passes a (or a[i]) and the last index, and s[i] of a string passes s and i;
+ * anything else passes itself and nil. A program's own Move is compiled as any call. */
 static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
     if (!frontendIsPascal() || !node || node->left || node->child_count != 3 ||
         !node->token || !node->token->value || strcasecmp(node->token->value, "move") != 0 ||
@@ -1274,7 +1274,7 @@ static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
     for (int k = 0; k < 2; k++) {
         AST* arg = node->children[k];
         if (arg && arg->type == AST_ARRAY_ACCESS && arg->child_count >= 1 && arg->left &&
-            arg->left->var_type != TYPE_STRING) {
+            (arg->left->var_type != TYPE_STRING || arg->child_count == 1)) {
             AST* base = arg->left;
             AST* partial = NULL;
             if (arg->child_count > 1) {
@@ -6392,7 +6392,108 @@ static bool decimalLiteralAboveInt64(const char* text, unsigned long long* out) 
     return true;
 }
 
+/* Free Pascal's functions that fold in a constant expression: Sqr, Abs, Odd,
+ * Succ, Pred, Trunc, Round, Frac, Int, Length of a string, Pi, and the real
+ * functions Sqrt, Sin, Cos, Exp, Ln and ArcTan. True with *out set when the
+ * call folds; false leaves the call for the other cases (and the run time). */
+static bool pascalFoldConstantCall(const char* name, AST* node, Value* out) {
+    int argc = node ? node->child_count : 0;
+    if (strcasecmp(name, "pi") == 0 && argc == 0) {
+        *out = makeDouble(3.14159265358979323846);
+        return true;
+    }
+    if (argc != 1) return false;
+    static const char* const kNames[] = {
+        "sqr", "abs", "odd", "succ", "pred", "trunc", "round", "frac", "int", "length",
+        "sqrt", "sin", "cos", "exp", "ln", "arctan",
+    };
+    bool known = false;
+    for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+        if (strcasecmp(name, kNames[i]) == 0) { known = true; break; }
+    }
+    if (!known) return false;
+    Value arg = evaluateCompileTimeValue(node->children[0]);
+    VarType t = VALUE_TYPE(arg);
+    bool isInt = isIntlikeType(t) && t != TYPE_BOOLEAN && t != TYPE_CHAR && t != TYPE_ENUM;
+    bool isReal = isRealType(t);
+    bool ok = false;
+    if (strcasecmp(name, "length") == 0) {
+        if (t == TYPE_STRING && AS_STRING(arg)) {
+            *out = makeInt((long long)strlen(AS_STRING(arg)));
+            ok = true;
+        } else if (t == TYPE_CHAR) {
+            *out = makeInt(1);
+            ok = true;
+        }
+    } else if (strcasecmp(name, "succ") == 0 || strcasecmp(name, "pred") == 0) {
+        int step = (tolower((unsigned char)name[0]) == 's') ? 1 : -1;
+        if (isInt) {
+            *out = makeInt(AS_INTEGER(arg) + step);
+            ok = true;
+        } else if (t == TYPE_CHAR) {
+            int c = AS_CHAR(arg) + step;
+            if (c >= 0 && c <= 255) {
+                *out = makeChar(c);
+                ok = true;
+            }
+        }
+    } else if (strcasecmp(name, "odd") == 0) {
+        if (isInt) {
+            *out = makeBoolean((AS_INTEGER(arg) & 1) != 0);
+            ok = true;
+        }
+    } else if (strcasecmp(name, "sqr") == 0 || strcasecmp(name, "abs") == 0) {
+        bool sq = (tolower((unsigned char)name[0]) == 's');
+        if (isInt) {
+            long long v = AS_INTEGER(arg);
+            *out = makeInt(sq ? v * v : (v < 0 ? -v : v));
+            ok = true;
+        } else if (isReal) {
+            long double v = AS_REAL(arg);
+            *out = makeDouble((double)(sq ? v * v : fabsl(v)));
+            ok = true;
+        }
+    } else if (isInt || isReal) {
+        long double v = isInt ? (long double)AS_INTEGER(arg) : AS_REAL(arg);
+        if (strcasecmp(name, "trunc") == 0) {
+            *out = makeInt((long long)truncl(v));
+            ok = true;
+        } else if (strcasecmp(name, "round") == 0) {
+            /* Free Pascal rounds half to even, as the run time does. */
+            *out = makeInt((long long)nearbyintl(v));
+            ok = true;
+        } else if (strcasecmp(name, "frac") == 0) {
+            *out = makeDouble((double)(v - truncl(v)));
+            ok = true;
+        } else if (strcasecmp(name, "int") == 0) {
+            *out = makeDouble((double)truncl(v));
+            ok = true;
+        } else if (strcasecmp(name, "sqrt") == 0 && v >= 0) {
+            *out = makeDouble(sqrt((double)v));
+            ok = true;
+        } else if (strcasecmp(name, "sin") == 0) {
+            *out = makeDouble(sin((double)v));
+            ok = true;
+        } else if (strcasecmp(name, "cos") == 0) {
+            *out = makeDouble(cos((double)v));
+            ok = true;
+        } else if (strcasecmp(name, "exp") == 0) {
+            *out = makeDouble(exp((double)v));
+            ok = true;
+        } else if (strcasecmp(name, "ln") == 0 && v > 0) {
+            *out = makeDouble(log((double)v));
+            ok = true;
+        } else if (strcasecmp(name, "arctan") == 0) {
+            *out = makeDouble(atan((double)v));
+            ok = true;
+        }
+    }
+    freeValue(&arg);
+    return ok;
+}
+
 Value evaluateCompileTimeValue(AST* node) {
+    Value folded;
     if (!node) return makeVoid(); // Or some error indicator
 
     switch (node->type) {
@@ -6478,6 +6579,10 @@ Value evaluateCompileTimeValue(AST* node) {
                 if (sym && sym->type == TYPE_ENUM && sym->value) {
                     return makeCopyOfValue(sym->value);
                 }
+                /* Free Pascal's Pi, written without parentheses. */
+                if (!sym && frontendIsPascal() && strcasecmp(node->token->value, "pi") == 0) {
+                    return makeDouble(3.14159265358979323846);
+                }
                 
                 return makeVoid();
             }
@@ -6539,6 +6644,8 @@ Value evaluateCompileTimeValue(AST* node) {
                                 return makeBoolean(!isLow);
                             }
                         }
+                    } else if (frontendIsPascal() && pascalFoldConstantCall(funcName, node, &folded)) {
+                        return folded;
                     } else if (strcasecmp(funcName, "chr") == 0 && node->child_count == 1) {
                         Value arg = evaluateCompileTimeValue(node->children[0]);
                         if (VALUE_TYPE(arg) == TYPE_INTEGER) {
@@ -6598,9 +6705,16 @@ Value evaluateCompileTimeValue(AST* node) {
                 } else if (op_requires_int && (left_is_real || right_is_real)) {
                     fprintf(stderr, "Compile-time Error: '%s' operands must be integers in constant expressions.\n",
                             op_is_int_div ? "div" : "mod");
-                } else if (left_is_real && right_is_real) {
-                    double a = (double)AS_REAL(left_val);
-                    double b = (double)AS_REAL(right_val);
+                } else if ((left_is_real && right_is_real) ||
+                           (frontendIsPascal() && (left_is_real || right_is_real) &&
+                            (left_is_real || (IS_INTLIKE(left_val) && left_val.type != TYPE_BOOLEAN &&
+                                              left_val.type != TYPE_CHAR)) &&
+                            (right_is_real || (IS_INTLIKE(right_val) && right_val.type != TYPE_BOOLEAN &&
+                                               right_val.type != TYPE_CHAR)))) {
+                    /* An integer beside a real is taken as a real, as at run time
+                     * (4 * Sqr(Pi)). */
+                    double a = left_is_real ? (double)AS_REAL(left_val) : (double)VAL_INT(left_val);
+                    double b = right_is_real ? (double)AS_REAL(right_val) : (double)VAL_INT(right_val);
                     switch (node->token->type) {
                         case TOKEN_PLUS:
                             result = makeReal(a + b);
@@ -6639,6 +6753,9 @@ Value evaluateCompileTimeValue(AST* node) {
                         case TOKEN_SLASH:
                             if (b == 0) {
                                 fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                            } else if (frontendIsPascal()) {
+                                /* Pascal's / is real division: const Half = 1 / 2 is 0.5. */
+                                result = makeReal((double)a / (double)b);
                             } else {
                                 result = pscalIntResultLike2(left_val, right_val, a / b);
                             }
@@ -8527,6 +8644,118 @@ void compilerResetState(void) {
     loop_control_depth = 0;
 }
 
+static BytecodeChunk* current_init_chunk = NULL;
+
+/* Free Pascal's record constants: `b: TBody = (x: 1; mass: 3 * K)`, and
+ * arrays of them, `bs: array[1..2] of TBody = ((x: 0; ...), (x: 1; ...))`.
+ * Such a declaration is defined with no initial value and then filled in by
+ * assignments, one per record and per scalar element, which also lets a field
+ * take any constant expression. */
+static bool pascalInitHasRecordLiteral(AST* init) {
+    if (!init) return false;
+    if (init->type == AST_RECORD_LITERAL) return true;
+    if (init->type != AST_ARRAY_LITERAL) return false;
+    for (int i = 0; i < init->child_count; i++) {
+        if (pascalInitHasRecordLiteral(init->children[i])) return true;
+    }
+    return false;
+}
+
+static AST* pascalResolvedTypeNode(AST* type_node) {
+    AST* t = type_node;
+    for (int guard = 0; t && t->type == AST_TYPE_REFERENCE && guard < 16; guard++) {
+        AST* resolved = t->token ? lookupType(t->token->value) : NULL;
+        if (!resolved) break;
+        t = resolved;
+    }
+    return t;
+}
+
+static void pascalEmitStructuredInit(AST* target, AST* init, AST* type_node, int line) {
+    AST* actual = pascalResolvedTypeNode(type_node);
+    if (init->type == AST_ARRAY_LITERAL && actual && actual->type == AST_ARRAY_TYPE &&
+        actual->child_count >= 1) {
+        AST* sub = actual->children[0];
+        long long low = 0;
+        if (sub && sub->type == AST_SUBRANGE) {
+            Value low_v = evaluateCompileTimeValue(sub->left);
+            valueToOrdinal(&low_v, &low);
+            freeValue(&low_v);
+        }
+        /* array[a..b, c..d] takes ((..), (..)) as an array of arrays. */
+        AST* elem_type = actual->right;
+        AST* rest_type = NULL;
+        AST* dropped_dim = NULL;
+        if (actual->child_count > 1) {
+            rest_type = copyAST(actual);
+            dropped_dim = rest_type->children[0];
+            for (int k = 0; k < rest_type->child_count - 1; k++) {
+                rest_type->children[k] = rest_type->children[k + 1];
+            }
+            rest_type->child_count--;
+            elem_type = rest_type;
+        }
+        for (int j = 0; j < init->child_count; j++) {
+            char idx[32];
+            snprintf(idx, sizeof(idx), "%lld", low + j);
+            Token* t = newToken(TOKEN_INTEGER_CONST, idx, line, 0);
+            AST* index = newASTNode(AST_NUMBER, t);
+            freeToken(t);
+            setTypeAST(index, TYPE_INTEGER);
+            AST* access = newASTNode(AST_ARRAY_ACCESS, NULL);
+            setLeft(access, copyAST(target));
+            addChild(access, index);
+            if (elem_type) {
+                setTypeAST(access, elem_type->var_type);
+                access->type_def = elem_type;
+            }
+            pascalEmitStructuredInit(access, init->children[j], elem_type, line);
+            freeAST(access);
+        }
+        if (rest_type) {
+            freeAST(dropped_dim);
+            freeAST(rest_type);
+        }
+        return;
+    }
+    AST* assign = newASTNode(AST_ASSIGN, NULL);
+    setLeft(assign, copyAST(target));
+    AST* value = copyAST(init);
+    if (value->type == AST_RECORD_LITERAL && actual && !value->type_def) {
+        value->type_def = actual;
+        setTypeAST(value, TYPE_RECORD);
+    }
+    setRight(assign, value);
+    compileStatement(assign, current_init_chunk, line);
+    freeAST(assign);
+}
+
+/* Compiles a Pascal declaration whose initial value holds a record
+ * constructor; false leaves it to the usual path. */
+static bool pascalCompileRecordInitDecl(AST* node, BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !node || node->type != AST_VAR_DECL ||
+        !pascalInitHasRecordLiteral(node->left)) {
+        return false;
+    }
+    AST* init = node->left;
+    node->left = NULL;
+    compileNode(node, chunk, line);
+    node->left = init;
+    BytecodeChunk* saved = current_init_chunk;
+    current_init_chunk = chunk;
+    for (int i = 0; i < node->child_count; i++) {
+        AST* name = node->children[i];
+        if (!name || !name->token) continue;
+        AST* target = newASTNode(AST_VARIABLE, name->token);
+        setTypeAST(target, node->var_type);
+        target->type_def = node->right;
+        pascalEmitStructuredInit(target, init, node->right, getLine(node));
+        freeAST(target);
+    }
+    current_init_chunk = saved;
+    return true;
+}
+
 static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     if (!node) return;
     int line = getLine(node);
@@ -8654,6 +8883,9 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
             break;
         }
         case AST_VAR_DECL: {
+            if (pascalCompileRecordInitDecl(node, chunk, line)) {
+                break;
+            }
             bool global_ctx = (current_function_compiler == NULL) &&
                               isGlobalScopeNode(node);
             if (node->child_count > 0 && node->children[0] && node->children[0]->token) {
@@ -9729,7 +9961,44 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     }
 }
 
+/* The routines being inlined right now, innermost last: a routine is never
+ * inlined into itself (a recursive `inline` function expanded without end:
+ * "Too many local variables in one function"). */
+#define MAX_INLINE_NESTING 16
+static Symbol* inline_routine_stack[MAX_INLINE_NESTING];
+static int inline_routine_depth = 0;
+
+static bool inlineRoutineAllowed(Symbol* sym) {
+    if (!sym || !current_function_compiler) return false;
+    Symbol* target = sym->is_alias && sym->real_symbol ? sym->real_symbol : sym;
+    Symbol* cur = current_function_compiler->function_symbol;
+    if (cur && (cur == sym || cur == target ||
+                (cur->type_def && cur->type_def == target->type_def))) {
+        return false;
+    }
+    if (inline_routine_depth >= MAX_INLINE_NESTING) return false;
+    for (int i = 0; i < inline_routine_depth; i++) {
+        Symbol* active = inline_routine_stack[i];
+        if (active == sym || active == target ||
+            (active && active->type_def == target->type_def)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, BytecodeChunk* chunk, int line, bool push_result);
+
 static void compileInlineRoutine(Symbol* proc_symbol, AST* call_node, BytecodeChunk* chunk, int line, bool push_result) {
+    if (inline_routine_depth < MAX_INLINE_NESTING) {
+        inline_routine_stack[inline_routine_depth] = proc_symbol;
+    }
+    inline_routine_depth++;
+    compileInlineRoutineBody(proc_symbol, call_node, chunk, line, push_result);
+    inline_routine_depth--;
+}
+
+static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, BytecodeChunk* chunk, int line, bool push_result) {
     if (!proc_symbol || !proc_symbol->type_def) {
         // Fallback to normal call semantics handled by caller
         return;
@@ -10564,7 +10833,10 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                  * small integer widens into it. */
                 int lrank = lvalue->var_type == TYPE_WIDECHAR ? 32 : intTypeRank(lvalue->var_type);
                 int rrank = intTypeRank(rvalue->var_type);
-                if (rrank > lrank && !constantFitsInIntType(rvalue, lvalue->var_type)) {
+                /* Free Pascal says nothing here by default (a hint under -vh):
+                 * an ordinary FPC program compiles without this line. */
+                if (rrank > lrank && !frontendIsPascal() &&
+                    !constantFitsInIntType(rvalue, lvalue->var_type)) {
                     fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
                             line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
@@ -11476,7 +11748,10 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             if (call_arg_count < 0) call_arg_count = 0;
 
             // Inline routine bodies directly when possible.
-            if (proc_symbol && proc_symbol->type_def && proc_symbol->type_def->is_inline) {
+            /* Not in the main program's code: it has no frame for the
+             * routine's locals ("Local slot index out of range"). */
+            if (proc_symbol && proc_symbol->type_def && proc_symbol->type_def->is_inline &&
+                inlineRoutineAllowed(proc_symbol)) {
                 compileInlineRoutine(proc_symbol, node, chunk, line, false);
                 break;
             }
@@ -12202,6 +12477,22 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             break;
         }
         case AST_FORMATTED_EXPR: {
+            if (node->child_count > 0) {
+                /* A width or decimals that is not a constant: children[0]
+                 * is the width, children[1] the decimals (if given). */
+                compileRValue(node->left, chunk, getLine(node->left));
+                compileRValue(node->children[0], chunk, line);
+                if (node->child_count > 1 && node->children[1]) {
+                    compileRValue(node->children[1], chunk, line);
+                } else {
+                    emitConstant(chunk, addIntConstant(chunk, -1), line);
+                }
+                int nameIndex = ensureBuiltinStringConstants(chunk, "__pas_format_field", NULL);
+                writeBytecodeChunk(chunk, CALL_BUILTIN, line);
+                emitShort(chunk, (uint16_t)nameIndex, line);
+                writeBytecodeChunk(chunk, 3, line);
+                break;
+            }
             // First, compile the expression to be formatted. Its value will be on the stack.
             compileRValue(node->left, chunk, getLine(node->left));
 
@@ -12484,6 +12775,13 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             if (emitImplicitMyselfFieldValue(chunk, line, varName)) {
                                 break;
                             }
+                            if (frontendIsPascal() && strcasecmp(varName, "pi") == 0 &&
+                                !lookupGlobalSymbol(varName) && pascalGlobalNameUndeclared(varName, node)) {
+                                /* Free Pascal's Pi, when the program declares no Pi of its own. */
+                                Value piVal = makeDouble(3.14159265358979323846);
+                                emitConstant(chunk, addConstantToChunk(chunk, &piVal), line);
+                                break;
+                            }
                             if (pascalGlobalNameUndeclared(varName, node)) {
                                 fprintf(stderr, "L%d: Undefined %s '%s'.\n", line,
                                         compiling_call_target ? "procedure or function" : "variable",
@@ -12649,7 +12947,10 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                  * small integer widens into it. */
                 int lrank = lvalue->var_type == TYPE_WIDECHAR ? 32 : intTypeRank(lvalue->var_type);
                 int rrank = intTypeRank(rvalue->var_type);
-                if (rrank > lrank && !constantFitsInIntType(rvalue, lvalue->var_type)) {
+                /* Free Pascal says nothing here by default (a hint under -vh):
+                 * an ordinary FPC program compiles without this line. */
+                if (rrank > lrank && !frontendIsPascal() &&
+                    !constantFitsInIntType(rvalue, lvalue->var_type)) {
                     fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
                             line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
@@ -13160,7 +13461,8 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             int receiver_offset = (usesReceiverGlobal && receiverInFirstChild) ? 1 : 0;
 
             // Inline function calls directly when marked inline.
-            if (func_symbol && func_symbol->type_def && func_symbol->type_def->is_inline) {
+            if (func_symbol && func_symbol->type_def && func_symbol->type_def->is_inline &&
+                inlineRoutineAllowed(func_symbol)) {
                 compileInlineRoutine(func_symbol, node, chunk, line, true);
                 break;
             }
@@ -13570,6 +13872,13 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 break;
             }
 
+            if (!func_symbol && call_arg_count == 0 && frontendIsPascal() &&
+                strcasecmp(functionName, "pi") == 0 && !lookupGlobalSymbol(functionName)) {
+                /* Free Pascal's Pi(). */
+                Value piVal = makeDouble(3.14159265358979323846);
+                emitConstant(chunk, addConstantToChunk(chunk, &piVal), line);
+                break;
+            }
             if (!func_symbol && isBuiltin(functionName)) {
                 BuiltinRoutineType type = getBuiltinType(functionName);
                 if (type == BUILTIN_TYPE_PROCEDURE) {
@@ -13658,6 +13967,51 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
     }
 }
 
+/* One declaration of a Pascal unit's interface or implementation: a `var`
+ * section's variables become globals (with their initial values), entered in
+ * the global symbol table so the unit's routines compile against them. The
+ * declaration may be a VAR_DECL or a compound of them. */
+static void compilePascalUnitVarDecl(AST* decl, BytecodeChunk* chunk) {
+    if (!decl) return;
+    if (decl->type == AST_COMPOUND) {
+        for (int i = 0; i < decl->child_count; i++) {
+            compilePascalUnitVarDecl(decl->children[i], chunk);
+        }
+        return;
+    }
+    if (decl->type != AST_VAR_DECL) return;
+    AST* type_specifier_node = decl->right;
+    AST* actual_type_def_node = type_specifier_node;
+    if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE &&
+        actual_type_def_node->token) {
+        AST* resolved = lookupType(actual_type_def_node->token->value);
+        if (resolved) actual_type_def_node = resolved;
+    }
+    for (int i = 0; i < decl->child_count; i++) {
+        AST* name_node = decl->children[i];
+        if (!name_node || !name_node->token || !name_node->token->value) continue;
+        const char* name = name_node->token->value;
+        if (!lookupGlobalSymbol(name)) {
+            insertGlobalSymbol(name, decl->var_type, type_specifier_node);
+        }
+        if (pascalInitHasRecordLiteral(decl->left)) {
+            emitGlobalVarDefinition(decl, name_node, type_specifier_node, actual_type_def_node,
+                                    chunk, false);
+            BytecodeChunk* saved = current_init_chunk;
+            current_init_chunk = chunk;
+            AST* target = newASTNode(AST_VARIABLE, name_node->token);
+            setTypeAST(target, decl->var_type);
+            target->type_def = type_specifier_node;
+            pascalEmitStructuredInit(target, decl->left, type_specifier_node, getLine(decl));
+            freeAST(target);
+            current_init_chunk = saved;
+            continue;
+        }
+        emitGlobalVarDefinition(decl, name_node, type_specifier_node, actual_type_def_node,
+                                chunk, decl->left != NULL);
+    }
+}
+
 void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
     bool vtable_state_pushed = false;
     if (tracked_vtable_chunk != NULL) {
@@ -13678,11 +14032,34 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
     // Set the compilation context for qualified lookups
     current_compilation_unit_name = unit_ast->token ? unit_ast->token->value : NULL;
 
+    /* The unit's own variables, from its interface and its implementation,
+     * are globals defined (and initialized) here, in the code that runs before
+     * the program's, so the unit's routines and the program both reach them. */
+    if (frontendIsPascal()) {
+        exportUnitEnumMembers(unit_ast);
+        AST* sections[2] = { unit_ast->left, impl_block };
+        for (int sct = 0; sct < 2; sct++) {
+            AST* section = sections[sct];
+            if (!section || section->type != AST_COMPOUND) continue;
+            for (int i = 0; i < section->child_count; i++) {
+                AST* decl = section->children[i];
+                if (decl) compilePascalUnitVarDecl(decl, outputChunk);
+            }
+        }
+    }
+
     for (int i = 0; i < impl_block->child_count; i++) {
         AST* decl_node = impl_block->children[i];
         if (decl_node && (decl_node->type == AST_PROCEDURE_DECL || decl_node->type == AST_FUNCTION_DECL)) {
             compileNode(decl_node, outputChunk, getLine(decl_node));
         }
+    }
+
+    /* The unit's initialization block runs here too: after its variables are
+     * defined and before the program's own code, as in Free Pascal. */
+    if (frontendIsPascal() && unit_ast->right && unit_ast->right->type == AST_COMPOUND &&
+        unit_ast->right->child_count > 0) {
+        compileNode(unit_ast->right, outputChunk, getLine(unit_ast->right));
     }
 
     // Reset the context after finishing the unit

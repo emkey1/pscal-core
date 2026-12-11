@@ -2711,6 +2711,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"assert", vmBuiltinPascalAssert},
     {"seek", vmBuiltinSeek},
     {"filepos", vmBuiltinFilePos},
+    {"__pas_format_field", vmBuiltinPascalFormatField},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2811,6 +2812,7 @@ static const struct {
     {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_unwind", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_format_field", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -4632,6 +4634,7 @@ typedef struct {
     Value *cell;        /* the variable, or the array */
     bool is_array;
     bool packed;        /* a packed byte array */
+    bool is_string;     /* a string's characters, from s[start + 1] on */
     long long start;    /* first element's flat offset */
     long long avail;    /* elements from start to the array's end */
     long long elem_size;
@@ -4646,6 +4649,25 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
     }
     memset(out, 0, sizeof(*out));
     out->cell = cell;
+    if (VALUE_TYPE(*cell) == TYPE_STRING && VALUE_TYPE(index[0]) != TYPE_NIL) {
+        /* s[i]: the string's bytes from position i on (1-based). */
+        if (!IS_INTLIKE(index[0])) {
+            runtimeError(vm, "Move: the %s's index must be an integer.", which);
+            return false;
+        }
+        long long pos = AS_INTEGER(index[0]);
+        const char *text = AS_STRING(*cell);
+        long long len = text ? (long long)strlen(text) : 0;
+        if (pos < 1 || pos > len + 1) {
+            runtimeError(vm, "Move: index %lld is outside the %s.", pos, which);
+            return false;
+        }
+        out->is_string = true;
+        out->start = pos - 1;
+        out->avail = len - out->start;
+        out->elem_size = 1;
+        return true;
+    }
     if (VALUE_TYPE(*cell) != TYPE_ARRAY) {
         if (VALUE_TYPE(index[0]) != TYPE_NIL) {
             runtimeError(vm, "Move: the %s is not an array.", which);
@@ -4694,6 +4716,93 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
     return true;
 }
 
+/* A byte of one side of a string Move: a string's character, a packed array's
+ * byte, or a Char or Byte element. False if the element is neither. */
+static bool pascalMoveGetByte(const PascalMoveSide *side, long long i, unsigned char *out) {
+    if (side->is_string) {
+        *out = (unsigned char)AS_STRING(*side->cell)[side->start + i];
+        return true;
+    }
+    ArrayObj *arr = PSCAL_VALUE_PTR(*side->cell, ArrayObj);
+    if (side->packed) {
+        *out = arr->raw[side->start + i];
+        return true;
+    }
+    const Value *v = &arr->elements[side->start + i];
+    if (VALUE_TYPE(*v) == TYPE_CHAR || IS_INTLIKE(*v)) {
+        *out = (unsigned char)AS_INTEGER(*v);
+        return true;
+    }
+    return false;
+}
+
+/* Move between a string's characters and a string, a packed byte array or an
+ * array of Char or Byte: Count bytes, one per character or element. */
+static bool pascalMoveBytes(VM *vm, PascalMoveSide *src, PascalMoveSide *dst, long long count) {
+    if ((!src->is_string && !src->packed && src->elem_size != 1) ||
+        (!dst->is_string && !dst->packed && dst->elem_size != 1) ||
+        (!src->is_string && !src->is_array) || (!dst->is_string && !dst->is_array)) {
+        runtimeError(vm, "Move: a string's characters copy only to or from a string or an array of Char or Byte.");
+        return false;
+    }
+    if (count > src->avail || count > dst->avail) {
+        runtimeError(vm, "Move: %lld bytes run past the end of the %s.", count,
+                     count > src->avail ? "source" : "destination");
+        return false;
+    }
+    unsigned char *bytes = (unsigned char *)malloc((size_t)count);
+    if (!bytes) {
+        runtimeError(vm, "Move: out of memory.");
+        return false;
+    }
+    for (long long i = 0; i < count; i++) {
+        if (!pascalMoveGetByte(src, i, &bytes[i])) {
+            free(bytes);
+            runtimeError(vm, "Move: the source's elements are not Char or Byte.");
+            return false;
+        }
+    }
+    if (dst->is_string) {
+        const char *old = AS_STRING(*dst->cell);
+        size_t len = old ? strlen(old) : 0;
+        char *text = (char *)malloc(len + 1);
+        if (!text) {
+            free(bytes);
+            runtimeError(vm, "Move: out of memory.");
+            return false;
+        }
+        if (len) memcpy(text, old, len);
+        memcpy(text + dst->start, bytes, (size_t)count);
+        text[len] = '\0';
+        bool ok = builtinRebindStringValue(dst->cell, text, len);
+        free(text);
+        free(bytes);
+        if (!ok) runtimeError(vm, "Move: out of memory.");
+        return ok;
+    }
+    valueEnsureUnique(dst->cell);
+    ArrayObj *da = PSCAL_VALUE_PTR(*dst->cell, ArrayObj);
+    for (long long i = 0; i < count; i++) {
+        if (dst->packed) {
+            da->raw[dst->start + i] = bytes[i];
+        } else {
+            Value *cell = &da->elements[dst->start + i];
+            Value nv = (VALUE_TYPE(*cell) == TYPE_CHAR) ? makeChar((int)bytes[i]) : makeInt(bytes[i]);
+            if (IS_INTLIKE(*cell) && VALUE_TYPE(*cell) != TYPE_CHAR) {
+                VarType t = VALUE_TYPE(*cell);
+                freeValue(cell);
+                *cell = nv;
+                SET_VALUE_TYPE(cell, t);
+                continue;
+            }
+            freeValue(cell);
+            *cell = nv;
+        }
+    }
+    free(bytes);
+    return true;
+}
+
 /* Move(const Source; var Dest; Count): copies Count bytes' worth of whole
  * elements from Source to Dest, as Pascal's Move copies memory. Here a
  * variable holds values rather than bytes, so Count must be a whole number
@@ -4710,6 +4819,10 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
     PascalMoveSide src, dst;
     if (!pascalMoveSide(vm, &args[0], &args[1], &src, "source") ||
         !pascalMoveSide(vm, &args[2], &args[3], &dst, "destination")) {
+        return makeVoid();
+    }
+    if (src.is_string || dst.is_string) {
+        if (!pascalMoveBytes(vm, &src, &dst, count)) return makeVoid();
         return makeVoid();
     }
     if (src.elem_size != dst.elem_size || src.is_array != dst.is_array || src.packed != dst.packed) {
@@ -9299,6 +9412,62 @@ Value vmBuiltinOrd(VM* vm, int arg_count, Value* args) {
     return makeInt(0);
 }
 
+/* __pas_format_field(value, width, precision): Write's `value:width:precision`
+ * when the width or the precision is not a constant (`x:0:n`). A precision
+ * below zero means none was given; a width below zero counts as zero. */
+Value vmBuiltinPascalFormatField(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 3 || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2])) {
+        runtimeError(vm, "Write field width and decimals must be integers.");
+        return makeString("");
+    }
+    long long width = AS_INTEGER(args[1]);
+    long long precision = AS_INTEGER(args[2]);
+    if (width < 0) width = 0;
+    if (width > 65534) width = 65534;
+    if (precision > 65534) precision = 65534;
+    char* buf = vmFormatWriteField(args[0], (int)width, precision < 0 ? -1 : (int)precision);
+    if (!buf) {
+        runtimeError(vm, "VM Error: Out of memory formatting a value for output.");
+        return makeString("");
+    }
+    Value result = makeString(buf);
+    free(buf);
+    return result;
+}
+
+/* Inc(p)/Dec(p) on a typed pointer into an array, as Free Pascal steps it one
+ * element at a time. An array's elements are a contiguous run of Value cells
+ * (or bytes, for a packed byte array), so one element is one cell (or byte).
+ * A pointer to a string's character or to a New'd variable has no run of
+ * elements to step through and is refused. */
+static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char* op) {
+    PointerObj* po = PSCAL_VALUE_PTR(*target, PointerObj);
+    if (!po || !po->address) {
+        runtimeError(vm, "Cannot %s a nil pointer.", op);
+        return false;
+    }
+    if (po->base_type_node == STRING_CHAR_PTR_SENTINEL || po->retained_string ||
+        po->base_type_node == OWNED_POINTER_SENTINEL ||
+        po->base_type_node == SHELL_FUNCTION_PTR_SENTINEL) {
+        runtimeError(vm, "Cannot %s this pointer: it does not point into an array.", op);
+        return false;
+    }
+    Value stepped = makeCopyOfValue(target);
+    PointerObj* npo = PSCAL_VALUE_PTR(stepped, PointerObj);
+    if (po->base_type_node == BYTE_ARRAY_PTR_SENTINEL) {
+        npo->address = (Value*)((uint8_t*)po->address + delta);
+        if (npo->extent) {
+            long long left = (long long)npo->extent - delta;
+            npo->extent = left > 0 ? (size_t)left : 0;
+        }
+    } else {
+        npo->address = po->address + delta;
+    }
+    freeValue(target);
+    *target = stepped;
+    return true;
+}
+
 Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Inc expects 1 or 2 arguments.");
@@ -9398,6 +9567,10 @@ Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
             // in-place write.
             valueEnsureUnique(target);
             AS_ENUM(*target).ordinal += (int)delta;
+            break;
+
+        case TYPE_POINTER:
+            pascalStepPointer(vm, target, delta, "Inc");
             break;
 
         default:
@@ -9504,6 +9677,10 @@ Value vmBuiltinDec(VM* vm, int arg_count, Value* args) {
         case TYPE_ENUM:
             valueEnsureUnique(target); // shared EnumObj: see Inc
             AS_ENUM(*target).ordinal -= (int)delta;
+            break;
+
+        case TYPE_POINTER:
+            pascalStepPointer(vm, target, -delta, "Dec");
             break;
 
         default:
@@ -11761,12 +11938,57 @@ static size_t valSkipBlanks(const char* s) {
     return i;
 }
 
-static long long valScanInt(const char* s, long long* out) {
+/* A number with Free Pascal's base prefix after the sign: $ or 0x or x (hex),
+ * & (octal), % (binary). *magnitude may use all 64 bits: Val fits it to the
+ * variable's unsigned range ($FFFFFFFF in a LongInt is -1). */
+static long long valScanBasedInt(const char* s, size_t i, int base, bool negative,
+                                 unsigned long long* magnitude_out, bool* negative_out) {
+    unsigned long long magnitude = 0;
+    size_t first = i;
+    for (;; i++) {
+        int c = (unsigned char)s[i];
+        int digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        else break;
+        if (digit >= base) break;
+        if (magnitude > (ULLONG_MAX - (unsigned long long)digit) / (unsigned long long)base) {
+            return (long long)i + 1;
+        }
+        magnitude = magnitude * (unsigned long long)base + (unsigned long long)digit;
+    }
+    if (i == first || s[i] != '\0') return (long long)i + 1;
+    *magnitude_out = magnitude;
+    *negative_out = negative;
+    return 0;
+}
+
+static long long valScanInt(const char* s, long long* out, bool* based) {
     size_t i = valSkipBlanks(s);
     bool negative = false;
     if (s[i] == '+' || s[i] == '-') {
         negative = (s[i] == '-');
         i++;
+    }
+    if (frontendIsPascal()) {
+        int base = 0;
+        size_t digits_at = i;
+        if (s[i] == '$') { base = 16; digits_at = i + 1; }
+        else if (s[i] == '&') { base = 8; digits_at = i + 1; }
+        else if (s[i] == '%') { base = 2; digits_at = i + 1; }
+        else if (s[i] == 'x' || s[i] == 'X') { base = 16; digits_at = i + 1; }
+        else if (s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) { base = 16; digits_at = i + 2; }
+        if (base) {
+            unsigned long long magnitude = 0;
+            bool neg = false;
+            long long status = valScanBasedInt(s, digits_at, base, negative, &magnitude, &neg);
+            if (status != 0) return status;
+            /* Returned as the 64-bit pattern; vmBuiltinVal fits it. */
+            *out = neg ? -(long long)magnitude : (long long)magnitude;
+            if (based) *based = true;
+            return 0;
+        }
     }
     if (!isdigit((unsigned char)s[i])) return (long long)i + 1;
     unsigned long long limit = negative ? (unsigned long long)LLONG_MAX + 1ULL
@@ -11804,12 +12026,15 @@ static long long valScanReal(const char* s, double* out) {
         }
     }
     size_t digits = 0;
+    bool point = false;
     while (isdigit((unsigned char)s[i])) { i++; digits++; }
     if (s[i] == '.') {
+        point = true;
         i++;
         while (isdigit((unsigned char)s[i])) { i++; digits++; }
     }
-    if (digits == 0) return (long long)i + 1;
+    /* Free Pascal reads a lone "." as 0. */
+    if (digits == 0 && !(point && frontendIsPascal() && s[i] == '\0')) return (long long)i + 1;
     if (s[i] == 'e' || s[i] == 'E') {
         i++;
         if (s[i] == '+' || s[i] == '-') i++;
@@ -11827,25 +12052,29 @@ static long long valScanReal(const char* s, double* out) {
 }
 
 // Parse string to numeric value with Turbo/Free Pascal Val semantics: on
-// error the destination is left unchanged and Code is the bad position.
+// error Code is the bad position, and the destination is 0 in Pascal (as in
+// Free Pascal) and left unchanged in the other front ends.
 Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 3) {
+    /* Val(S, V) without a code variable (Free Pascal): text that is not a
+     * number leaves 0 in V, as with a code variable, and nothing else. */
+    bool noCode = (arg_count == 2 && frontendIsPascal());
+    if (arg_count != 3 && !noCode) {
         runtimeError(vm, "Val expects 3 arguments.");
         return makeVoid();
     }
 
     Value src = args[0];
     Value dstPtr = args[1];
-    Value codePtr = args[2];
+    Value codePtr = noCode ? makeVoid() : args[2];
     bool srcIsChar = VALUE_TYPE(src) == TYPE_CHAR;
     if ((!isPascalStringType(VALUE_TYPE(src)) && !srcIsChar) ||
-        VALUE_TYPE(dstPtr) != TYPE_POINTER || VALUE_TYPE(codePtr) != TYPE_POINTER) {
+        VALUE_TYPE(dstPtr) != TYPE_POINTER || (!noCode && VALUE_TYPE(codePtr) != TYPE_POINTER)) {
         runtimeError(vm, "Val expects (string, var numeric, var integer).");
         return makeVoid();
     }
 
     Value* dst = (Value*)AS_POINTER(dstPtr);
-    Value* code = (Value*)AS_POINTER(codePtr);
+    Value* code = noCode ? NULL : (Value*)AS_POINTER(codePtr);
     // A Char is a one-character string (Pascal passes Val('-', ...) a Char
     // literal); a character outside ASCII is never part of a number.
     char charText[2] = {0, 0};
@@ -11866,9 +12095,24 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
         double r = 0.0;
         status = valScanReal(s, &r);
         if (status == 0) SET_REAL_VALUE(dst, r);
+        /* Free Pascal leaves 0 in the variable when the text is not a number. */
+        else if (frontendIsPascal()) SET_REAL_VALUE(dst, 0.0);
     } else if (IS_INTLIKE(*dst)) {
         long long n = 0;
-        status = valScanInt(s, &n);
+        bool based = false;
+        status = valScanInt(s, &n, &based);
+        if (status == 0 && based) {
+            /* A hex, octal or binary number fills the variable's bits: within
+             * its unsigned range it is taken as that bit pattern. */
+            long long lo;
+            unsigned long long hi;
+            builtinIntTypeRange(VALUE_TYPE(*dst), &lo, &hi);
+            unsigned long long umax = (lo < 0) ? (hi * 2ULL + 1ULL) : hi;
+            unsigned long long bits = (unsigned long long)n;
+            if (n >= 0 && bits > hi && bits <= umax && lo < 0) {
+                n = (long long)(bits - umax - 1ULL);   /* two's complement wrap */
+            }
+        }
         if (status == 0) {
             // The number must fit the variable: Val('99999999999', i, code)
             // with an Integer i stored 1215752191 and Code 0. Out of range
@@ -11882,9 +12126,15 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
             } else {
                 status = (long long)strlen(s) + 1;
             }
+        } else if (frontendIsPascal()) {
+            /* Free Pascal leaves 0 in the variable when the text is not a number. */
+            SET_INT_VALUE(dst, 0);
         }
     } else {
         runtimeError(vm, "Val expects a numeric variable, got %s.", varTypeToString(VALUE_TYPE(*dst)));
+        return makeVoid();
+    }
+    if (noCode) {
         return makeVoid();
     }
     *code = makeInt(status);
@@ -14594,6 +14844,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_try_leave", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_unwind", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_format_field", AST_FUNCTION_DECL, NULL);
     /* CLike's and Rea's string insert/delete (languageOnlyBuiltins). */
     registerBuiltinFunctionUnlocked("strinsert", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strdelete", AST_FUNCTION_DECL, NULL);

@@ -8663,6 +8663,108 @@ static char* vmFormatAlloc(const char* format, ...) {
     return out;
 }
 
+/* One field of Write: `raw_val:width` or `raw_val:width:precision`
+ * (precision -1 when absent), as a malloc'd string, NULL when out of memory.
+ * FORMAT_VALUE and __pas_format_field (a width or precision that is not a
+ * constant) both format through here. */
+char* vmFormatWriteField(Value raw_val, int width, int precision) {
+    // Sized for the whole field: `1e300:1:2` is over 300
+    // characters, and a string may be any length.
+    char* buf = NULL;
+
+    if (isRealType(VALUE_TYPE(raw_val))) {
+        long double rv = AS_REAL(raw_val);
+        int width_int = width;
+        if (precision >= 0 && frontendIsPascal()) {
+            buf = pscalFormatFpcRealFixedTyped(rv, VALUE_TYPE(raw_val) == TYPE_FLOAT,
+                                               width_int, precision);
+        } else if (precision >= 0) {
+            buf = vmFormatAlloc("%*.*Lf", width_int, precision, rv);
+        } else if (frontendIsPascal()) {
+            buf = pscalFormatFpcRealScientific(rv, VALUE_TYPE(raw_val) == TYPE_FLOAT,
+                                               width_int);
+        } else if (frontendIsAether()) {
+            /* D33: a width is a minimum and changes no value's
+             * form, so a Real with a width alone prints as println
+             * prints it, padded: `1.5:8` was `1.500000E+00` (a model
+             * tester, 2026-12-02). */
+            char repr[64];
+            pscalFormatRealRepr((double)rv, repr, sizeof(repr));
+            buf = vmFormatAlloc("%*s", width_int, repr);
+        } else {
+            buf = vmFormatAlloc("%*.*LE", width_int,
+                     (int)PASCAL_DEFAULT_FLOAT_PRECISION, rv);
+        }
+    } else if (frontendIsAether() &&
+               (isPascalStringType(VALUE_TYPE(raw_val)) ||
+                VALUE_TYPE(raw_val) == TYPE_CHAR ||
+                VALUE_TYPE(raw_val) == TYPE_WIDECHAR)) {
+        /* D33: an Aether width is a minimum, counted in code points:
+         * a Text pads on the left to `width` characters and a longer
+         * one prints whole. The byte-wise path printed `"é":3` as
+         * `233` (a one-character Text is a wide char, which took the
+         * Int branch), `"naïve":7` as six spaces and `?` (a non-ASCII
+         * Text is TYPE_UNICODE_STRING, which reached the fallback),
+         * and cut a longer Text, inside a character if need be (W5-13;
+         * an Aether printing battery, 2026-12-02). */
+        char one[5];
+        const char *s;
+        size_t blen;
+        if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
+            blen = encodePascalCharUtf8(AS_CHAR(raw_val), one);
+            s = one;
+        } else if (VALUE_TYPE(raw_val) == TYPE_WIDECHAR) {
+            blen = encodeUtf8Codepoint((uint32_t)AS_CHAR(raw_val), one);
+            s = one;
+        } else {
+            s = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
+            blen = strlen(s);
+        }
+        size_t total = 0;
+        for (size_t i = 0; i < blen; i++) {
+            if (((unsigned char)s[i] & 0xC0) != 0x80) total++;
+        }
+        int pad = (width > 0 && (size_t)width > total) ? (int)((size_t)width - total) : 0;
+        buf = vmFormatAlloc("%*s%.*s", pad, "", (int)blen, s);
+    } else if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
+        buf = vmFormatAlloc("%*c", width, AS_CHAR(raw_val));
+    } else if (VALUE_TYPE(raw_val) == TYPE_BOOLEAN) {
+        /* D33: a Bool with a width is spelled as without one, by
+         * gUppercaseBooleans (Pascal sets it): Aether's `b:6`
+         * printed "  TRUE" beside `println(b)`'s "true". */
+        const char* bool_str = gUppercaseBooleans
+            ? (VAL_INT(raw_val) ? "TRUE" : "FALSE")
+            : (VAL_INT(raw_val) ? "true" : "false");
+        buf = vmFormatAlloc("%*s", width, bool_str);
+    } else if (isIntlikeType(VALUE_TYPE(raw_val))) {
+        if (VALUE_TYPE(raw_val) == TYPE_UINT64 || VALUE_TYPE(raw_val) == TYPE_UINT32 ||
+            VALUE_TYPE(raw_val) == TYPE_UINT16 || VALUE_TYPE(raw_val) == TYPE_UINT8 ||
+            VALUE_TYPE(raw_val) == TYPE_WORD   || VALUE_TYPE(raw_val) == TYPE_BYTE) {
+            unsigned long long u = VAL_UINT(raw_val);
+            if (VALUE_TYPE(raw_val) == TYPE_BYTE || VALUE_TYPE(raw_val) == TYPE_UINT8)   u &= 0xFFULL;
+            if (VALUE_TYPE(raw_val) == TYPE_WORD || VALUE_TYPE(raw_val) == TYPE_UINT16) u &= 0xFFFFULL;
+            if (VALUE_TYPE(raw_val) == TYPE_UINT32) u &= 0xFFFFFFFFULL;
+            buf = vmFormatAlloc("%*llu", width, u);
+        } else {
+            long long s = VAL_INT(raw_val);
+            if (VALUE_TYPE(raw_val) == TYPE_INT8)  s = (int8_t)s;
+            if (VALUE_TYPE(raw_val) == TYPE_INT16) s = (int16_t)s;
+            buf = vmFormatAlloc("%*lld", width, s);
+        }
+    } else if (isPascalStringType(VALUE_TYPE(raw_val))) {
+        /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. */
+        const char* source_str = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
+        size_t len = strlen(source_str);
+        int prec = (width > 0 && (size_t)width < len) ? width : (int)len;
+        buf = vmFormatAlloc("%*.*s", width, prec, source_str);
+    } else {
+        buf = vmFormatAlloc("%*s", width, "?");
+    }
+
+    return buf;
+}
+
+
 // Largest field width or precision vmHostPrintf accepts. Anything larger is
 // reported as an error instead of being silently dropped with its argument.
 #define VM_PRINTF_MAX_FIELD 65535
@@ -10002,8 +10104,11 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
     const char* varName = vm->chunk->global_slot_names[slot];
     Symbol* sym = NULL;
     // True only when a *different* instruction already defined this slot; a
-    // re-run of this same DEFINE (a top-level loop body) is not a redeclaration.
-    const bool warn_on_redefine = (vm->chunk->global_slots[slot].define_pc != define_pc);
+    // re-run of this same DEFINE (a top-level loop body) is not a redeclaration,
+    // and neither is a name entered beforehand with no DEFINE yet (define_pc -1:
+    // a Pascal unit's variable, which the unit linker enters as a global).
+    const int prior_define_pc = vm->chunk->global_slots[slot].define_pc;
+    const bool warn_on_redefine = (prior_define_pc != -1 && prior_define_pc != define_pc);
     // A declaration in a block of the main program lives in a slot named
     // "<name>@<n>" (see TopLevelBlockVar in compiler.c); name the variable in
     // the warning as the source spells it.
@@ -10217,6 +10322,14 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
                 // type's default each iteration, as the array branch above
                 // does and as a function local would, instead of carrying
                 // the previous iteration's value forward.
+                // A name entered before its first DEFINE (a Pascal unit's
+                // variable, entered by the unit linker) takes the declared
+                // type here, which may resolve further than what it was
+                // entered with (an enum type defined in the unit).
+                if (prior_define_pc == -1 && !type_def_built && type_def_node) {
+                    sym->type = declaredType;
+                    sym->type_def = type_def_node;
+                }
                 replaceValueCell(sym->value, makeValueForType(declaredType, sym->type_def, sym), NULL);
             }
             if (type_def_built) {
@@ -16060,99 +16173,7 @@ comparison_error_label:
                 }
 
                 Value raw_val = pop(vm);
-
-                // Sized for the whole field: `1e300:1:2` is over 300
-                // characters, and a string may be any length.
-                char* buf = NULL;
-
-                if (isRealType(VALUE_TYPE(raw_val))) {
-                    long double rv = AS_REAL(raw_val);
-                    int width_int = width;
-                    if (precision >= 0 && frontendIsPascal()) {
-                        buf = pscalFormatFpcRealFixed(rv, width_int, precision);
-                    } else if (precision >= 0) {
-                        buf = vmFormatAlloc("%*.*Lf", width_int, precision, rv);
-                    } else if (frontendIsPascal()) {
-                        buf = pscalFormatFpcRealScientific(rv, VALUE_TYPE(raw_val) == TYPE_FLOAT,
-                                                           width_int);
-                    } else if (frontendIsAether()) {
-                        /* D33: a width is a minimum and changes no value's
-                         * form, so a Real with a width alone prints as println
-                         * prints it, padded: `1.5:8` was `1.500000E+00` (a model
-                         * tester, 2026-12-02). */
-                        char repr[64];
-                        pscalFormatRealRepr((double)rv, repr, sizeof(repr));
-                        buf = vmFormatAlloc("%*s", width_int, repr);
-                    } else {
-                        buf = vmFormatAlloc("%*.*LE", width_int,
-                                 (int)PASCAL_DEFAULT_FLOAT_PRECISION, rv);
-                    }
-                } else if (frontendIsAether() &&
-                           (isPascalStringType(VALUE_TYPE(raw_val)) ||
-                            VALUE_TYPE(raw_val) == TYPE_CHAR ||
-                            VALUE_TYPE(raw_val) == TYPE_WIDECHAR)) {
-                    /* D33: an Aether width is a minimum, counted in code points:
-                     * a Text pads on the left to `width` characters and a longer
-                     * one prints whole. The byte-wise path printed `"é":3` as
-                     * `233` (a one-character Text is a wide char, which took the
-                     * Int branch), `"naïve":7` as six spaces and `?` (a non-ASCII
-                     * Text is TYPE_UNICODE_STRING, which reached the fallback),
-                     * and cut a longer Text, inside a character if need be (W5-13;
-                     * an Aether printing battery, 2026-12-02). */
-                    char one[5];
-                    const char *s;
-                    size_t blen;
-                    if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
-                        blen = encodePascalCharUtf8(AS_CHAR(raw_val), one);
-                        s = one;
-                    } else if (VALUE_TYPE(raw_val) == TYPE_WIDECHAR) {
-                        blen = encodeUtf8Codepoint((uint32_t)AS_CHAR(raw_val), one);
-                        s = one;
-                    } else {
-                        s = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
-                        blen = strlen(s);
-                    }
-                    size_t total = 0;
-                    for (size_t i = 0; i < blen; i++) {
-                        if (((unsigned char)s[i] & 0xC0) != 0x80) total++;
-                    }
-                    int pad = (width > 0 && (size_t)width > total) ? (int)((size_t)width - total) : 0;
-                    buf = vmFormatAlloc("%*s%.*s", pad, "", (int)blen, s);
-                } else if (VALUE_TYPE(raw_val) == TYPE_CHAR) {
-                    buf = vmFormatAlloc("%*c", width, AS_CHAR(raw_val));
-                } else if (VALUE_TYPE(raw_val) == TYPE_BOOLEAN) {
-                    /* D33: a Bool with a width is spelled as without one, by
-                     * gUppercaseBooleans (Pascal sets it): Aether's `b:6`
-                     * printed "  TRUE" beside `println(b)`'s "true". */
-                    const char* bool_str = gUppercaseBooleans
-                        ? (VAL_INT(raw_val) ? "TRUE" : "FALSE")
-                        : (VAL_INT(raw_val) ? "true" : "false");
-                    buf = vmFormatAlloc("%*s", width, bool_str);
-                } else if (isIntlikeType(VALUE_TYPE(raw_val))) {
-                    if (VALUE_TYPE(raw_val) == TYPE_UINT64 || VALUE_TYPE(raw_val) == TYPE_UINT32 ||
-                        VALUE_TYPE(raw_val) == TYPE_UINT16 || VALUE_TYPE(raw_val) == TYPE_UINT8 ||
-                        VALUE_TYPE(raw_val) == TYPE_WORD   || VALUE_TYPE(raw_val) == TYPE_BYTE) {
-                        unsigned long long u = VAL_UINT(raw_val);
-                        if (VALUE_TYPE(raw_val) == TYPE_BYTE || VALUE_TYPE(raw_val) == TYPE_UINT8)   u &= 0xFFULL;
-                        if (VALUE_TYPE(raw_val) == TYPE_WORD || VALUE_TYPE(raw_val) == TYPE_UINT16) u &= 0xFFFFULL;
-                        if (VALUE_TYPE(raw_val) == TYPE_UINT32) u &= 0xFFFFFFFFULL;
-                        buf = vmFormatAlloc("%*llu", width, u);
-                    } else {
-                        long long s = VAL_INT(raw_val);
-                        if (VALUE_TYPE(raw_val) == TYPE_INT8)  s = (int8_t)s;
-                        if (VALUE_TYPE(raw_val) == TYPE_INT16) s = (int16_t)s;
-                        buf = vmFormatAlloc("%*lld", width, s);
-                    }
-                } else if (isPascalStringType(VALUE_TYPE(raw_val))) {
-                    /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. */
-                    const char* source_str = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
-                    size_t len = strlen(source_str);
-                    int prec = (width > 0 && (size_t)width < len) ? width : (int)len;
-                    buf = vmFormatAlloc("%*.*s", width, prec, source_str);
-                } else {
-                    buf = vmFormatAlloc("%*s", width, "?");
-                }
-
+                char* buf = vmFormatWriteField(raw_val, width, precision);
                 freeValue(&raw_val);
                 if (!buf) {
                     runtimeError(vm, "VM Error: Out of memory formatting a value for output.");

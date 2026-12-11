@@ -512,6 +512,7 @@ void pscalFormatRealRepr(double x, char *out, size_t n);
 // Write(x:w:d). Both return malloc'd text.
 char *pscalFormatFpcRealScientific(long double x, bool is_single, int width);
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals);
+char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int decimals);
 Value makeVoid(void);
 Value makeValueForType(VarType type, AST *type_def, Symbol* context_symbol);
 // owner_type must be TYPE_CLOSURE or TYPE_INTERFACE -- both share this
@@ -578,6 +579,11 @@ int calculateArrayTotalSize(const Value* array_val);
 
 // Unit Stuff
 char *findUnitFile(const char *unit_name);
+/* The directory of the Pascal program being compiled. findUnitFile looks
+ * there first (and in the current directory) for <unit>.pas, .pp and .pl,
+ * as Free Pascal finds a program's own units beside it. */
+void pscalSetPascalProgramDir(const char *dir);
+void exportUnitEnumMembers(AST *unit_ast);
 /* <dir above the running binary>/lib/<language>, which is <prefix>/lib/<language>
  * for an installed binary and the repo's own lib/<language> for ./build/<binary>.
  * False if the binary's path can't be read or doesn't fit. */

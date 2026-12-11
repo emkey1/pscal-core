@@ -190,6 +190,7 @@ Value vmBuiltinPascalConcat(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinSeek(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinFilePos(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFrac(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalFormatField(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalLo(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalHi(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalHexStr(struct VM_s* vm, int arg_count, Value* args);

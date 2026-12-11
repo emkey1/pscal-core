@@ -2,6 +2,7 @@
 #include "backend_ast/builtin.h"
 #include "ext_builtins/registry.h"
 #include <ctype.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -736,4 +737,178 @@ char *preprocessPascalDirectives(const char *source) {
     free(defs.consts);
     (void)changed;
     return out;
+}
+
+/* ---- {$I file}: Free Pascal's include directive. ---- */
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} PasBuf;
+
+static bool pasBufAdd(PasBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        char *grown = (char *)realloc(b->buf, ncap);
+        if (!grown) return false;
+        b->buf = grown;
+        b->cap = ncap;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+    return true;
+}
+
+static char *pasReadFile(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *text = (char *)malloc((size_t)size + 1);
+    if (!text) { fclose(f); return NULL; }
+    size_t got = fread(text, 1, (size_t)size, f);
+    fclose(f);
+    text[got] = '\0';
+    return text;
+}
+
+/* The included file's path, or NULL: as written, then with .inc, .pas, .pp. */
+static char *pasFindInclude(const char *name, const char *base_dir) {
+    static const char *const exts[] = {"", ".inc", ".pas", ".pp"};
+    for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
+        char path[4096];
+        int n;
+        if (name[0] == '/' || !base_dir || !*base_dir) {
+            n = snprintf(path, sizeof(path), "%s%s", name, exts[e]);
+        } else {
+            n = snprintf(path, sizeof(path), "%s/%s%s", base_dir, name, exts[e]);
+        }
+        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            fclose(f);
+            return strdup(path);
+        }
+    }
+    return NULL;
+}
+
+static char *pasDirOf(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return strdup(".");
+    size_t n = (size_t)(slash - path);
+    char *dir = (char *)malloc(n + 1);
+    if (!dir) return NULL;
+    memcpy(dir, path, n);
+    dir[n] = '\0';
+    return dir;
+}
+
+typedef struct {
+    void (*on_file)(const char *path, void *ctx);
+    void *ctx;
+} PasIncludeHook;
+
+static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir, int depth, bool *changed,
+                          const PasIncludeHook *hook) {
+    size_t len = strlen(source);
+    size_t i = 0;
+    size_t copied = 0; /* source[copied..i) not yet in out */
+    while (i < len) {
+        char c = source[i];
+        if (c == '\'') {
+            i++;
+            while (i < len && source[i] != '\'' && source[i] != '\n') i++;
+            if (i < len && source[i] == '\'') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && source[i + 1] == '/') {
+            while (i < len && source[i] != '\n') i++;
+            continue;
+        }
+        bool brace = (c == '{');
+        bool paren = (c == '(' && i + 1 < len && source[i + 1] == '*');
+        if (!brace && !paren) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        size_t body = i + (brace ? 1 : 2);
+        size_t end = body;
+        if (brace) {
+            while (end < len && source[end] != '}') end++;
+        } else {
+            while (end + 1 < len && !(source[end] == '*' && source[end + 1] == ')')) end++;
+        }
+        if (end >= len || (paren && end + 1 >= len)) break;
+        size_t after = end + (brace ? 1 : 2);
+        i = after;
+        if (body >= end || source[body] != '$') continue;
+        size_t np = body + 1;
+        size_t ns = np;
+        while (np < end && isalpha((unsigned char)source[np])) np++;
+        size_t nlen = np - ns;
+        bool isInclude = (nlen == 1 && tolower((unsigned char)source[ns]) == 'i') ||
+                         (nlen == 7 && strncasecmp(source + ns, "include", 7) == 0);
+        if (!isInclude) continue;
+        while (np < end && isspace((unsigned char)source[np])) np++;
+        size_t ae = end;
+        while (ae > np && isspace((unsigned char)source[ae - 1])) ae--;
+        if (ae <= np) continue;
+        /* {$I+} / {$I-} are the I/O check switch; {$I %DATE%} is a compiler value. */
+        if (source[np] == '+' || source[np] == '-' || source[np] == '%') continue;
+        if (ae - np >= 1024) continue;
+        char name[1024];
+        size_t an = ae - np;
+        memcpy(name, source + np, an);
+        name[an] = '\0';
+        if (an >= 2 && name[0] == '\'' && name[an - 1] == '\'') {
+            memmove(name, name + 1, an - 2);
+            name[an - 2] = '\0';
+        }
+        char *path = pasFindInclude(name, base_dir);
+        if (!path) continue;
+        char *text = pasReadFile(path);
+        char *inc_dir = pasDirOf(path);
+        if (text && hook->on_file) hook->on_file(path, hook->ctx);
+        free(path);
+        if (!text || !inc_dir) {
+            free(text);
+            free(inc_dir);
+            continue;
+        }
+        if (!pasBufAdd(out, source + copied, start - copied)) { free(text); free(inc_dir); return false; }
+        bool ok = true;
+        if (depth < 16) {
+            ok = pasExpandInto(out, text, inc_dir, depth + 1, changed, hook);
+        } else {
+            ok = pasBufAdd(out, text, strlen(text));
+        }
+        /* The included text ends its own line. */
+        if (ok && out->len > 0 && out->buf[out->len - 1] != '\n') ok = pasBufAdd(out, "\n", 1);
+        free(text);
+        free(inc_dir);
+        if (!ok) return false;
+        *changed = true;
+        copied = after;
+    }
+    return pasBufAdd(out, source + copied, len - copied);
+}
+
+char *expandPascalIncludes(const char *source, const char *base_dir,
+                           void (*on_file)(const char *path, void *ctx), void *ctx) {
+    if (!source) return NULL;
+    PasBuf out = {0};
+    bool changed = false;
+    PasIncludeHook hook = {on_file, ctx};
+    if (!pasExpandInto(&out, source, base_dir, 0, &changed, &hook) || !changed) {
+        free(out.buf);
+        return NULL;
+    }
+    return out.buf;
 }
