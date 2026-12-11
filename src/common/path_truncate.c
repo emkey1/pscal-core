@@ -2333,7 +2333,17 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
     }
     char loginuid_path[PATH_MAX];
     if (snprintf(loginuid_path, sizeof(loginuid_path), "%s/loginuid", pid_dir) > 0) {
-        write_text_file(loginuid_path, "4294967295\n");
+        /* Linux sets this at login and every process started from that login keeps it;
+         * what no login started has it unset. Every process here but the first comes
+         * from a tab's login. `last` reads it to tell a live login from one that left
+         * no logout record, and called every live one gone. */
+        char loginuid_text[32];
+        if (pid > 1 && ppid > 0) {
+            snprintf(loginuid_text, sizeof(loginuid_text), "%u\n", (unsigned)getuid());
+        } else {
+            snprintf(loginuid_text, sizeof(loginuid_text), "4294967295\n");
+        }
+        write_text_file(loginuid_path, loginuid_text);
     }
     char sessionid_path[PATH_MAX];
     if (snprintf(sessionid_path, sizeof(sessionid_path), "%s/sessionid", pid_dir) > 0) {

@@ -7635,7 +7635,7 @@ static void emitPascalValueAggregate(AST* param_type, AST* arg, BytecodeChunk* c
 }
 
 /* Whether the program takes an address inside an array or a record. */
-static bool pascal_interior_refs = false;
+static PSCAL_THREAD_LOCAL bool pascal_interior_refs = false;
 
 static bool pascalIsInteriorLValue(const AST* node) {
     return node && (node->type == AST_ARRAY_ACCESS || node->type == AST_FIELD_ACCESS);
