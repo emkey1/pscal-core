@@ -84,6 +84,7 @@ typedef enum InterfaceBoxingResult {
     INTERFACE_BOX_FAILED = -1
 } InterfaceBoxingResult;
 
+static AST* lookupTypeChain(const char* name);
 static AST* resolveTypeAlias(AST* type_node);
 static AST* getRecordTypeFromExpr(AST* expr);
 static AST* resolveInterfaceAST(AST* typeNode);
@@ -918,6 +919,18 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
             }
         }
         emitConstantIndex16(chunk, addStringConstant(chunk, type_name ? type_name : ""), line);
+        return;
+    }
+
+    /* A real result starts as a real of its declared type, as a declared real
+     * local does: otherwise the first value stored types the slot, and a
+     * Double function whose result was set from a Single literal (Result :=
+     * 0.0) rounded every later sum to Single. */
+    if (frontendIsPascal() && isRealType(actual_type_def_node->var_type)) {
+        emitDefaultValue(chunk, actual_type_def_node->var_type, actual_type_def_node, line);
+        noteLocalSlotUse(current_function_compiler, slot);
+        writeBytecodeChunk(chunk, SET_LOCAL, line);
+        writeBytecodeChunk(chunk, (uint8_t)slot, line);
     }
 }
 
@@ -1265,14 +1278,8 @@ static int getLine(AST* node);
  * nil) instead of an element's bare address. An argument a[i] or a[i, j]
  * passes a (or a[i]) and the last index, and s[i] of a string passes s and i;
  * anything else passes itself and nil. A program's own Move is compiled as any call. */
-static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
-    if (!frontendIsPascal() || !node || node->left || node->child_count != 3 ||
-        !node->token || !node->token->value || strcasecmp(node->token->value, "move") != 0 ||
-        lookupProcedure("move")) {
-        return false;
-    }
-    for (int k = 0; k < 2; k++) {
-        AST* arg = node->children[k];
+static bool compilePascalMoveSideArg(AST* arg, BytecodeChunk* chunk, int line) {
+    {
         if (arg && arg->type == AST_ARRAY_ACCESS && arg->child_count >= 1 && arg->left &&
             (arg->left->var_type != TYPE_STRING || arg->child_count == 1)) {
             AST* base = arg->left;
@@ -1293,6 +1300,28 @@ static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
             compileLValue(arg, chunk, arg ? getLine(arg) : line);
             emitConstant(chunk, addNilConstant(chunk), line);
         }
+    }
+    return true;
+}
+
+static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !node || node->left || !node->token || !node->token->value) {
+        return false;
+    }
+    /* FillChar(X, Count, Value) passes X as Move passes each side. */
+    if (node->child_count == 3 && strcasecmp(node->token->value, "fillchar") == 0 &&
+        !lookupProcedure("fillchar")) {
+        if (!compilePascalMoveSideArg(node->children[0], chunk, line)) return false;
+        compileRValue(node->children[1], chunk, line);
+        compileRValue(node->children[2], chunk, line);
+        emitBuiltinProcedureCall(chunk, "fillchar", 4, line);
+        return true;
+    }
+    if (node->child_count != 3 || strcasecmp(node->token->value, "move") != 0 || lookupProcedure("move")) {
+        return false;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (!compilePascalMoveSideArg(node->children[k], chunk, line)) return false;
     }
     compileRValue(node->children[2], chunk, line);
     emitBuiltinProcedureCall(chunk, "move", 5, line);
@@ -2350,7 +2379,7 @@ static void emitDeferredGlobalInitializers(BytecodeChunk* chunk) {
         AST* type_specifier_node = decl->right;
         AST* actual_type_def_node = type_specifier_node;
         if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
-            AST* resolved_node = lookupType(actual_type_def_node->token->value);
+            AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
             if (resolved_node) {
                 actual_type_def_node = resolved_node;
             } else {
@@ -2442,7 +2471,7 @@ static void hoistStatementGlobalSlots(AST* statements, BytecodeChunk* chunk) {
             // An unresolvable type is reported where the declaration is
             // compiled; stay silent here so it is not reported twice.
             actual_type_def_node = actual_type_def_node->token
-                                       ? lookupType(actual_type_def_node->token->value)
+                                       ? lookupTypeChain(actual_type_def_node->token->value)
                                        : NULL;
         }
         if (!actual_type_def_node) continue;
@@ -2885,6 +2914,19 @@ static void emitDefaultValue(BytecodeChunk* chunk, VarType type, AST* type_node,
 }
 
 // Resolve type references to their concrete definitions.
+/* lookupType, following a type that names another type (`B = A` where A
+ * is an array) to the definition: one step left B's variables a reference,
+ * so they were set up as empty arrays. */
+static AST* lookupTypeChain(const char* name) {
+    AST* t = lookupType(name);
+    for (int guard = 0; t && t->type == AST_TYPE_REFERENCE && t->token && t->token->value && guard < 32; guard++) {
+        AST* next = lookupType(t->token->value);
+        if (!next || next == t) break;
+        t = next;
+    }
+    return t;
+}
+
 static AST* resolveTypeAlias(AST* type_node) {
     AST* last = NULL;
     while (type_node && type_node != last) {
@@ -5221,6 +5263,11 @@ static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
             if (isRealType(param_actual->var_type) && isIntlikeType(arg_vt)) {
                 return true;
             }
+            /* A real of another width (a Single literal such as 1.0 for a
+             * Double parameter) converts on the way in, as in Free Pascal. */
+            if (isRealType(param_actual->var_type) && isRealType(arg_vt)) {
+                return true;
+            }
             return false;
         }
     } else if (!arg_actual) {
@@ -6499,7 +6546,10 @@ Value evaluateCompileTimeValue(AST* node) {
     switch (node->type) {
         case AST_NUMBER:
             if (node->token) {
-                if (node->var_type == TYPE_REAL || (node->token->type == TOKEN_REAL_CONST)) {
+                if (node->var_type == TYPE_FLOAT && frontendIsPascal()) {
+                    /* A Single literal (Free Pascal types 1.0 and 0.5 Single). */
+                    return makeFloat((float)atof(node->token->value));
+                } else if (node->var_type == TYPE_REAL || (node->token->type == TOKEN_REAL_CONST)) {
                     return makeReal(atof(node->token->value));
                 } else if (node->token->type == TOKEN_HEX_CONST) {
                     // Parse hex literal (value string contains only hex digits, no '$')
@@ -6615,6 +6665,19 @@ Value evaluateCompileTimeValue(AST* node) {
                                     return makeEnum(typeName, typeDef->child_count > 0 ? typeDef->child_count - 1 : 0);
                                 }
                             }
+                            /* Low/High of a subrange type (T = 3..6): its bounds. */
+                            {
+                                AST* sub = typeDef;
+                                for (int guard = 0; sub && guard < 16; guard++) {
+                                    if (sub->type == AST_TYPE_DECL && sub->left) { sub = sub->left; continue; }
+                                    if (sub->type == AST_TYPE_REFERENCE && sub->right) { sub = sub->right; continue; }
+                                    break;
+                                }
+                                if (sub && sub->type == AST_SUBRANGE && sub->left && sub->right) {
+                                    return evaluateCompileTimeValue(strcasecmp(funcName, "low") == 0 ? sub->left
+                                                                                                     : sub->right);
+                                }
+                            }
                         }
                         if (frontendIsPascal()) {
                             /* High(Integer) div 4 in a const: the standard
@@ -6715,21 +6778,27 @@ Value evaluateCompileTimeValue(AST* node) {
                      * (4 * Sqr(Pi)). */
                     double a = left_is_real ? (double)AS_REAL(left_val) : (double)VAL_INT(left_val);
                     double b = right_is_real ? (double)AS_REAL(right_val) : (double)VAL_INT(right_val);
+                    /* Free Pascal: Single with Single or an integer is Single. */
+                    bool single = frontendIsPascal() &&
+                                  (left_val.type == TYPE_FLOAT || right_val.type == TYPE_FLOAT) &&
+                                  (left_val.type == TYPE_FLOAT || !left_is_real) &&
+                                  (right_val.type == TYPE_FLOAT || !right_is_real);
+                    float fa = (float)a, fb = (float)b;
                     switch (node->token->type) {
                         case TOKEN_PLUS:
-                            result = makeReal(a + b);
+                            result = single ? makeFloat(fa + fb) : makeReal(a + b);
                             break;
                         case TOKEN_MINUS:
-                            result = makeReal(a - b);
+                            result = single ? makeFloat(fa - fb) : makeReal(a - b);
                             break;
                         case TOKEN_MUL:
-                            result = makeReal(a * b);
+                            result = single ? makeFloat(fa * fb) : makeReal(a * b);
                             break;
                         case TOKEN_SLASH:
                             if (b == 0.0) {
                                 fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else {
-                                result = makeReal(a / b);
+                                result = single ? makeFloat(fa / fb) : makeReal(a / b);
                             }
                             break;
                         default:
@@ -6774,6 +6843,27 @@ Value evaluateCompileTimeValue(AST* node) {
                                 result = pscalIntResultLike2(left_val, right_val, a % b);
                             }
                             break;
+                        /* const Mask = (1 shl 1) or (1 shl 3): bitwise on two
+                         * integers (two Booleans are not folded here). */
+                        case TOKEN_SHL:
+                        case TOKEN_SHR:
+                        case TOKEN_AND:
+                        case TOKEN_OR:
+                        case TOKEN_XOR:
+                            if (frontendIsPascal() && isIntegerFamilyType(VALUE_TYPE(left_val)) &&
+                                isIntegerFamilyType(VALUE_TYPE(right_val))) {
+                                unsigned long long ua = (unsigned long long)a;
+                                long long r = 0;
+                                switch (node->token->type) {
+                                    case TOKEN_SHL: r = (b < 0 || b > 63) ? 0 : (long long)(ua << b); break;
+                                    case TOKEN_SHR: r = (b < 0 || b > 63) ? 0 : (long long)(ua >> b); break;
+                                    case TOKEN_AND: r = a & b; break;
+                                    case TOKEN_OR:  r = a | b; break;
+                                    default:        r = a ^ b; break;
+                                }
+                                result = pscalIntResultLike2(left_val, right_val, r);
+                            }
+                            break;
                         default:
                             break;
                     }
@@ -6812,8 +6902,9 @@ Value evaluateCompileTimeValue(AST* node) {
                         return operand_val; // Return the modified value
                     } else if (isRealType(operand_val.type)) {
                         double tmp = -(double)AS_REAL(operand_val);
+                        bool single = operand_val.type == TYPE_FLOAT && frontendIsPascal();
                         freeValue(&operand_val);
-                        return makeReal(tmp);
+                        return single ? makeFloat((float)tmp) : makeReal(tmp);
                     }
                 } else if (node->token->type == TOKEN_PLUS) {
                     // Unary plus is a no-op, just return the operand's value.
@@ -8901,7 +8992,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 // First, resolve the type alias if one exists.
                 AST* actual_type_def_node = type_specifier_node;
                 if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
-                    AST* resolved_node = lookupType(actual_type_def_node->token->value);
+                    AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
                     if (resolved_node) {
                         actual_type_def_node = resolved_node; // This now points to the AST_ARRAY_TYPE node
                     } else {
@@ -8971,7 +9062,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 // Resolve type alias if necessary
                 AST* actual_type_def_node = type_specifier_node;
                 if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
-                    AST* resolved_node = lookupType(actual_type_def_node->token->value);
+                    AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
                     if (resolved_node) {
                         actual_type_def_node = resolved_node;
                     } else {
@@ -9218,7 +9309,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
             AST* type_specifier_node = node->right;
             AST* actual_type_def_node = type_specifier_node;
             if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
-                AST* resolved = lookupType(actual_type_def_node->token->value);
+                AST* resolved = lookupTypeChain(actual_type_def_node->token->value);
                 if (resolved) actual_type_def_node = resolved;
             }
 
@@ -10419,7 +10510,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 AST *actual_type_def_node = type_node;
                 if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE &&
                     actual_type_def_node->token) {
-                    AST *resolved = lookupType(actual_type_def_node->token->value);
+                    AST *resolved = lookupTypeChain(actual_type_def_node->token->value);
                     if (resolved) actual_type_def_node = resolved;
                 }
 
@@ -11945,8 +12036,14 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         is_var_param = true;
                     }
                     else if (calleeName && !proc_symbol && (
-                        (param_index == 0 && (strcasecmp(calleeName, "new") == 0 || strcasecmp(calleeName, "dispose") == 0 || strcasecmp(calleeName, "assign") == 0 || strcasecmp(calleeName, "reset") == 0 || strcasecmp(calleeName, "rewrite") == 0 || strcasecmp(calleeName, "append") == 0 || strcasecmp(calleeName, "close") == 0 || strcasecmp(calleeName, "rename") == 0 || strcasecmp(calleeName, "erase") == 0 || strcasecmp(calleeName, "inc") == 0 || strcasecmp(calleeName, "dec") == 0 || strcasecmp(calleeName, "setlength") == 0 || strcasecmp(calleeName, "mstreamloadfromfile") == 0 || strcasecmp(calleeName, "mstreamsavetofile") == 0 || strcasecmp(calleeName, "mstreamfree") == 0 || strcasecmp(calleeName, "eof") == 0 || strcasecmp(calleeName, "readkey") == 0)) ||
+                        (param_index == 0 && (strcasecmp(calleeName, "new") == 0 || strcasecmp(calleeName, "dispose") == 0 || strcasecmp(calleeName, "assign") == 0 || strcasecmp(calleeName, "reset") == 0 || strcasecmp(calleeName, "rewrite") == 0 || strcasecmp(calleeName, "append") == 0 || strcasecmp(calleeName, "close") == 0 || strcasecmp(calleeName, "rename") == 0 || strcasecmp(calleeName, "erase") == 0 || strcasecmp(calleeName, "inc") == 0 || strcasecmp(calleeName, "dec") == 0 || strcasecmp(calleeName, "setlength") == 0 || strcasecmp(calleeName, "mstreamloadfromfile") == 0 || strcasecmp(calleeName, "mstreamsavetofile") == 0 || strcasecmp(calleeName, "mstreamfree") == 0 || strcasecmp(calleeName, "eof") == 0 || strcasecmp(calleeName, "eoln") == 0 || strcasecmp(calleeName, "seekeof") == 0 || strcasecmp(calleeName, "seekeoln") == 0 || strcasecmp(calleeName, "readkey") == 0)) ||
                         ((strcasecmp(calleeName, "blockread") == 0 || strcasecmp(calleeName, "blockwrite") == 0) && (param_index == 0 || param_index == 1 || param_index == 3)) ||
+                        /* GetMem(var p, size) (not GetMem(size)); SetTextBuf(var f, var buf). */
+                        (param_index == 0 && node->child_count - receiver_offset == 2 &&
+                         (strcasecmp(calleeName, "getmem") == 0 || strcasecmp(calleeName, "allocmem") == 0)) ||
+                        (param_index <= 1 && strcasecmp(calleeName, "settextbuf") == 0) ||
+                        (param_index == 1 && (strcasecmp(calleeName, "fileread") == 0 ||
+                                              strcasecmp(calleeName, "__pas_md5_into") == 0)) ||
                         (strcasecmp(calleeName, "readln") == 0 && (param_index > 0 || (param_index == 0 && arg_node->var_type != TYPE_FILE))) ||
                         ((strcasecmp(calleeName, "val") == 0 || strcasecmp(calleeName, "valreal") == 0) && param_index >= 1) ||
                         /* Pascal's Delete(var S; ...) and Insert(Source; var S; ...). */
@@ -12459,7 +12556,10 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
         case AST_NUMBER: {
             if (!node_token || !node_token->value) { /* error */ break; }
             int constIndex;
-            if (node_token->type == TOKEN_REAL_CONST) {
+            if (node_token->type == TOKEN_REAL_CONST && node->var_type == TYPE_FLOAT && frontendIsPascal()) {
+                Value single = makeFloat((float)atof(node_token->value));
+                constIndex = addConstantToChunk(chunk, &single);
+            } else if (node_token->type == TOKEN_REAL_CONST) {
                 constIndex = addRealConstant(chunk, atof(node_token->value));
             } else if (node_token->type == TOKEN_HEX_CONST) {
                 unsigned long long v = strtoull(node_token->value, NULL, 16);
@@ -12584,6 +12684,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             if (node->left->type == AST_VARIABLE && node->left->token && node->left->token->value) {
                 const char* pname = node->left->token->value;
                 Symbol* psym = resolveProcedureSymbolInScope(pname, node, gCurrentProgramRoot);
+                /* That lookup falls back to the global symbols, where the
+                 * standard files (Pascal's Input and Output, stdin...) are
+                 * variables: @Input is the file's address, not a routine. */
+                if (psym && psym->type == TYPE_FILE) {
+                    psym = NULL;
+                }
                 if (psym) {
                     if (!emitProcedureReferenceLiteral(psym, chunk, line, node)) {
                         break;
@@ -13203,6 +13309,35 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 freeValue(&sz);
                 break;
             }
+            /* SizeOf of a string variable: the runtime builtin would take its
+             * text for a type name. A string[N] (and a ShortString) is N + 1
+             * bytes, a long string a pointer, as in Free Pascal. */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && strcasecmp(node->token->value, "sizeof") == 0 &&
+                node->children[0] && node->children[0]->type != AST_STRING &&
+                isPascalStringType(node->children[0]->var_type)) {
+                AST* td = node->children[0]->type_def;
+                for (int hops = 0; td && hops < 16; hops++) {
+                    if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                        td->var_type != TYPE_STRING && td->token && td->token->value) {
+                        AST* looked = lookupType(td->token->value);
+                        if (!looked || looked == td) break;
+                        td = looked;
+                    } else if (td->type == AST_TYPE_DECL && td->left) {
+                        td = td->left;
+                    } else {
+                        break;
+                    }
+                }
+                long long bytes = (long long)sizeof(void*);
+                if (td && td->right && td->right->type == AST_NUMBER) {
+                    bytes = td->right->i_val + 1;
+                }
+                Value sz = makeInt64(bytes);
+                emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
+                freeValue(&sz);
+                break;
+            }
 
             const char* functionName = NULL;
             const char* methodIdentifier = NULL;
@@ -13587,6 +13722,30 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             bool isLowHighBuiltin = (!func_symbol && isBuiltin(functionName) &&
                                      (strcasecmp(functionName, "low") == 0 || strcasecmp(functionName, "high") == 0));
 
+            /* Low/High of a static array indexed by an enumeration are that
+             * enumeration's values (Low(x) = a for array[a..c] or array[K]),
+             * not their ordinals. */
+            if (isLowHighBuiltin && node->child_count == 1 && frontendIsPascal() &&
+                node->children[0] && node->children[0]->type == AST_VARIABLE) {
+                AST* arrType = resolveTypeAlias(node->children[0]->type_def);
+                if (arrType && arrType->type == AST_VAR_DECL && arrType->right) {
+                    arrType = resolveTypeAlias(arrType->right);
+                }
+                if (arrType && arrType->type == AST_ARRAY_TYPE && arrType->child_count > 0 &&
+                    arrType->children[0] && arrType->children[0]->type == AST_SUBRANGE) {
+                    AST* bound = strcasecmp(functionName, "low") == 0 ? arrType->children[0]->left
+                                                                       : arrType->children[0]->right;
+                    Value bv = bound ? evaluateCompileTimeValue(bound) : makeVoid();
+                    if (VALUE_TYPE(bv) == TYPE_ENUM) {
+                        int cidx = addConstantToChunk(chunk, &bv);
+                        emitConstant(chunk, cidx, line);
+                        freeValue(&bv);
+                        break;
+                    }
+                    freeValue(&bv);
+                }
+            }
+
             if (isLowHighBuiltin && node->child_count == 1) {
                 AST* arg0 = node->children[0];
                 DBG_PRINTF("[dbg low/high] arg0 type=%s token=%s vtype=%s\n",
@@ -13700,11 +13859,18 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             }
                         } else if (functionName && param_index == 0 &&
                                    (strcasecmp(functionName, "eof") == 0 ||
+                                    strcasecmp(functionName, "eoln") == 0 ||
+                                    strcasecmp(functionName, "seekeof") == 0 ||
+                                    strcasecmp(functionName, "seekeoln") == 0 ||
                                     // Returns success, so it is called as a value
                                     // (`ok := ...`, `if (...)`) as often as a statement;
                                     // the statement path's var-param list has it too.
                                     strcasecmp(functionName, "mstreamloadfromfile") == 0)) {
                             is_var_param = true;
+                        } else if (functionName && param_index == 1 &&
+                                   (strcasecmp(functionName, "fileread") == 0 ||
+                                    strcasecmp(functionName, "__pas_md5_into") == 0)) {
+                            is_var_param = true;   /* FileRead(h, var buf, n) */
                         } else if (!func_symbol && functionName) {
                             if ((strcasecmp(functionName, "GetMouseState") == 0 && param_index <= 3) ||
                                 (strcasecmp(functionName, "GetScreenSize") == 0 && param_index <= 1)) {
@@ -13984,7 +14150,7 @@ static void compilePascalUnitVarDecl(AST* decl, BytecodeChunk* chunk) {
     AST* actual_type_def_node = type_specifier_node;
     if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE &&
         actual_type_def_node->token) {
-        AST* resolved = lookupType(actual_type_def_node->token->value);
+        AST* resolved = lookupTypeChain(actual_type_def_node->token->value);
         if (resolved) actual_type_def_node = resolved;
     }
     for (int i = 0; i < decl->child_count; i++) {

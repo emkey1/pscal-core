@@ -1610,6 +1610,44 @@ static ArrayObj* vmRetainPointerOwner(const Value* pointer) {
     return po->retained_array;
 }
 
+/* p[i] for a typed pointer p into a dynamic array (p := @a[k]): Free
+ * Pascal's pointer indexing, the element i places on from where p points,
+ * a[k + i]. It is done as an index into the array the pointer keeps alive,
+ * with a bounds check, never as address arithmetic. `cell` is p's own cell.
+ * NULL, with the error raised, when p is not such a pointer or the element
+ * is outside the array; *owner_out is the array (not retained). */
+static Value* vmPointerIndexTarget(VM* vm, const Value* cell, int index, ArrayObj** owner_out) {
+    PointerObj* po = (cell && VALUE_TYPE(*cell) == TYPE_POINTER) ? PSCAL_VALUE_PTR(*cell, PointerObj) : NULL;
+    if (!po || !po->address) {
+        runtimeError(vm, "VM Error: Array access through a nil pointer.");
+        return NULL;
+    }
+    ArrayObj* a = po->retained_array;
+    if (!a || a->is_packed || !a->elements || a->dimensions < 1 ||
+        !a->lower_bounds || !a->upper_bounds) {
+        runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer into a dynamic array (p := @a[k]).");
+        return NULL;
+    }
+    long long total = 1;
+    for (int d = 0; d < a->dimensions; d++) {
+        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
+        total *= span > 0 ? span : 0;
+    }
+    Value* at = (Value*)po->address;
+    if (at < a->elements || at >= a->elements + total) {
+        runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer into a dynamic array (p := @a[k]).");
+        return NULL;
+    }
+    long long pos = (long long)(at - a->elements) + index;
+    if (pos < 0 || pos >= total) {
+        runtimeError(vm, "Runtime Error: Pointer index %d is outside the array it points into (element %lld of %lld).",
+                     index, pos, total);
+        return NULL;
+    }
+    if (owner_out) *owner_out = a;
+    return &a->elements[pos];
+}
+
 static VarType vmResolveArrayElementType(AST* arrayType) {
     if (!arrayType || arrayType->type != AST_ARRAY_TYPE) {
         return TYPE_UNKNOWN;
@@ -9630,6 +9668,14 @@ static InterpretResult returnFromCall(VM* vm, bool* halted) {
             long double tmp = asLd(safeReturnValue);
             setTypeValue(&safeReturnValue, declared_ret);
             SET_REAL_VALUE(&safeReturnValue, tmp);
+        } else if (isRealType(declared_ret) && isRealType(VALUE_TYPE(safeReturnValue)) &&
+                   VALUE_TYPE(safeReturnValue) != declared_ret &&
+                   (VALUE_TYPE(safeReturnValue) == TYPE_FLOAT || declared_ret == TYPE_FLOAT)) {
+            /* A Double function returns a Double even when its result was set
+             * from a Single (and a Single function a Single). */
+            long double tmp = asLd(safeReturnValue);
+            setTypeValue(&safeReturnValue, declared_ret);
+            SET_REAL_VALUE(&safeReturnValue, tmp);
         } else if (isIntlikeType(declared_ret) && isRealType(VALUE_TYPE(safeReturnValue))) {
             long double tmp = asLd(safeReturnValue);
             setTypeValue(&safeReturnValue, declared_ret);
@@ -10748,10 +10794,31 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
         if (VALUE_TYPE(*value_to_set) == TYPE_NIL) {
             // Preserve base type when assigning nil
             AS_POINTER(*target_lvalue_ptr) = NULL;
+            PointerObj* nil_po = PSCAL_VALUE_PTR(*target_lvalue_ptr, PointerObj);
+            if (nil_po && nil_po->retained_array) {
+                ArrayObj* old = nil_po->retained_array;
+                nil_po->retained_array = NULL;
+                pscalObjRelease(&old->header);
+            }
         } else {
             AS_POINTER(*target_lvalue_ptr) = AS_POINTER(*value_to_set);
             if (PTR_BASE_TYPE_NODE(*value_to_set)) {
                 PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = PTR_BASE_TYPE_NODE(*value_to_set);
+            }
+            /* p := @a[k] into a pointer variable: the dynamic array the
+             * address is in goes with it, so p keeps it alive (and p[i] can
+             * index it); the array p kept before is let go. */
+            PointerObj* dst_po = PSCAL_VALUE_PTR(*target_lvalue_ptr, PointerObj);
+            PointerObj* src_po = PSCAL_VALUE_PTR(*value_to_set, PointerObj);
+            if (dst_po && src_po && dst_po != src_po && dst_po->retained_array != src_po->retained_array) {
+                ArrayObj* old = dst_po->retained_array;
+                if (src_po->retained_array) {
+                    pthread_mutex_lock(&dynamic_array_refcount_mutex);
+                    pscalObjRetain(&src_po->retained_array->header);
+                    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+                }
+                dst_po->retained_array = src_po->retained_array;
+                if (old) pscalObjRelease(&old->header);
             }
         }
     }
@@ -11369,7 +11436,32 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             if (IS_NUMERIC(a_val_popped) && IS_NUMERIC(b_val_popped)) { \
                 bool a_real = IS_REAL(a_val_popped); \
                 bool b_real = IS_REAL(b_val_popped); \
-                if ((a_real || b_real) && \
+                if ((VALUE_TYPE(a_val_popped) == TYPE_FLOAT || VALUE_TYPE(b_val_popped) == TYPE_FLOAT) && \
+                    (VALUE_TYPE(a_val_popped) == TYPE_FLOAT || !a_real) && \
+                    (VALUE_TYPE(b_val_popped) == TYPE_FLOAT || !b_real) && \
+                    current_instruction_code != MOD && frontendIsPascal()) { \
+                    /* Free Pascal: Single with Single or an integer is Single \
+                     * (the integer converted first); with a Double it is a Double. */ \
+                    float fa = VALUE_TYPE(a_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(a_val_popped) \
+                                                                       : (float)asI64(a_val_popped); \
+                    float fb = VALUE_TYPE(b_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(b_val_popped) \
+                                                                       : (float)asI64(b_val_popped); \
+                    if (current_instruction_code == DIVIDE && fb == 0.0f) { \
+                        runtimeError(vm, "Runtime Error: Division by zero."); \
+                        freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                        return INTERPRET_RUNTIME_ERROR; \
+                    } \
+                    switch (current_instruction_code) { \
+                        case ADD:      result_val = makeFloat(fa + fb); break; \
+                        case SUBTRACT: result_val = makeFloat(fa - fb); break; \
+                        case MULTIPLY: result_val = makeFloat(fa * fb); break; \
+                        case DIVIDE:   result_val = makeFloat(fa / fb); break; \
+                        default: \
+                            runtimeError(vm, "Runtime Error: Invalid arithmetic opcode %d for real numbers.", current_instruction_code); \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            return INTERPRET_RUNTIME_ERROR; \
+                    } \
+                } else if ((a_real || b_real) && \
                     vmIsDoubleOrFloat(VALUE_TYPE(a_val_popped)) && \
                     vmIsDoubleOrFloat(VALUE_TYPE(b_val_popped))) { \
                     double da = VAL_REAL64(a_val_popped); \
@@ -11833,6 +11925,8 @@ dispatch_switch:
                 }
                 else if (IS_REAL(val_popped)) {
                     if (VALUE_TYPE(val_popped) == TYPE_LONG_DOUBLE) result_val = makeLongDouble(-AS_REAL(val_popped));
+                    else if (VALUE_TYPE(val_popped) == TYPE_FLOAT && frontendIsPascal())
+                        result_val = makeFloat(-(float)VAL_REAL64(val_popped));   /* a Single stays Single */
                     else result_val = makeReal(-AS_REAL(val_popped));
                 }
                 else {
@@ -13024,6 +13118,21 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
+                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1) {
+                        ArrayObj* owner = NULL;
+                        Value* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
+                        if (indices != indices_inline) free(indices);
+                        if (!target) {
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
+                        PointerObj* src_po = PSCAL_VALUE_PTR(*candidate, PointerObj);
+                        pthread_mutex_lock(&dynamic_array_refcount_mutex);
+                        pscalObjRetain(&owner->header);
+                        pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+                        push(vm, makeRetainedArrayElementPointer(target, src_po->base_type_node, owner));
+                        freeValue(&operand);
+                        break;
                     } else {
                         runtimeError(vm, "VM Error: Pointer does not point to an array for element access.");
                         if (indices != indices_inline) free(indices);
@@ -13618,6 +13727,16 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
+                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1) {
+                        Value* target = vmPointerIndexTarget(vm, candidate, indices[0], NULL);
+                        if (indices != indices_inline) free(indices);
+                        if (!target) {
+                            freeValue(&operand);
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
+                        push(vm, makeCopyOfValue(target));
+                        freeValue(&operand);
+                        break;
                     } else {
                         runtimeError(vm, "VM Error: Pointer does not point to an array for element access.");
                         if (indices != indices_inline) free(indices);
@@ -15500,6 +15619,15 @@ comparison_error_label:
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
                             SET_REAL_VALUE(arg_val, tmp);
+                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                            /* A Single argument for a Double parameter is a Double
+                             * there (and the other way round), or it would carry
+                             * Single arithmetic into the routine. */
+                            long double tmp = asLd(*arg_val);
+                            setTypeValue(arg_val, param_ast->var_type);
+                            SET_REAL_VALUE(arg_val, tmp);
                         } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
@@ -15572,6 +15700,15 @@ comparison_error_label:
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
+                            long double tmp = asLd(*arg_val);
+                            setTypeValue(arg_val, param_ast->var_type);
+                            SET_REAL_VALUE(arg_val, tmp);
+                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                            /* A Single argument for a Double parameter is a Double
+                             * there (and the other way round), or it would carry
+                             * Single arithmetic into the routine. */
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
                             SET_REAL_VALUE(arg_val, tmp);
@@ -15680,6 +15817,15 @@ comparison_error_label:
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
+                            long double tmp = asLd(*arg_val);
+                            setTypeValue(arg_val, param_ast->var_type);
+                            SET_REAL_VALUE(arg_val, tmp);
+                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                            /* A Single argument for a Double parameter is a Double
+                             * there (and the other way round), or it would carry
+                             * Single arithmetic into the routine. */
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
                             SET_REAL_VALUE(arg_val, tmp);
@@ -15837,6 +15983,15 @@ comparison_error_label:
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
                             SET_REAL_VALUE(arg_val, tmp);
+                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                            /* A Single argument for a Double parameter is a Double
+                             * there (and the other way round), or it would carry
+                             * Single arithmetic into the routine. */
+                            long double tmp = asLd(*arg_val);
+                            setTypeValue(arg_val, param_ast->var_type);
+                            SET_REAL_VALUE(arg_val, tmp);
                         } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
@@ -15940,6 +16095,15 @@ comparison_error_label:
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
+                            long double tmp = asLd(*arg_val);
+                            setTypeValue(arg_val, param_ast->var_type);
+                            SET_REAL_VALUE(arg_val, tmp);
+                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                            /* A Single argument for a Double parameter is a Double
+                             * there (and the other way round), or it would carry
+                             * Single arithmetic into the routine. */
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
                             SET_REAL_VALUE(arg_val, tmp);

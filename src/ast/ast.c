@@ -1325,6 +1325,14 @@ resolved_field: ;
                 else if (op == TOKEN_AND || op == TOKEN_OR ) {
                     if (leftType == TYPE_INTEGER && rightType == TYPE_INTEGER) {
                         node->var_type = TYPE_INTEGER;
+                    } else if (frontendIsPascal() && isIntegerFamilyType(leftType) &&
+                               isIntegerFamilyType(rightType)) {
+                        /* Pascal: and/or on any integers (Byte, Word, Int64...)
+                         * is bitwise; it was taken as Boolean, `b and 15` TRUE. */
+                        bool wide = leftType == TYPE_INT64 || rightType == TYPE_INT64 ||
+                                    leftType == TYPE_UINT64 || rightType == TYPE_UINT64;
+                        node->var_type = (leftType == rightType) ? leftType
+                                       : (wide ? TYPE_INT64 : TYPE_INTEGER);
                     } else {
                         node->var_type = TYPE_BOOLEAN; // Default to boolean for mixed or boolean types
                     }
@@ -1356,6 +1364,15 @@ resolved_field: ;
                 }
                 else if (leftType == TYPE_INTEGER && rightType == TYPE_INTEGER) {
                     node->var_type = TYPE_INTEGER;
+                }
+                else if (frontendIsPascal() && isIntegerFamilyType(leftType) &&
+                         isIntegerFamilyType(rightType)) {
+                    /* Byte shr 4, Word + 1...: an integer (it was left untyped,
+                     * which made `(b shr 4) or 1` a Boolean or). */
+                    bool wide = leftType == TYPE_INT64 || rightType == TYPE_INT64 ||
+                                leftType == TYPE_UINT64 || rightType == TYPE_UINT64;
+                    node->var_type = (leftType == rightType && wide) ? leftType
+                                   : (wide ? TYPE_INT64 : TYPE_INTEGER);
                 }
                 else {
                     node->var_type = TYPE_VOID;
@@ -1449,6 +1466,13 @@ resolved_field: ;
                         node->var_type = pascalCastTargetType(node->token->value);
                     } else if (node->token) {
                          node->var_type = getBuiltinReturnType(node->token->value);
+                         /* Free Pascal's UpCase of a string is the string in
+                          * capitals (its char form is a char). */
+                         if (frontendIsPascal() && node->child_count == 1 && node->children[0] &&
+                             isPascalStringType(node->children[0]->var_type) &&
+                             strcasecmp(node->token->value, "upcase") == 0) {
+                             node->var_type = TYPE_STRING;
+                         }
                           if (node->var_type == TYPE_VOID && isBuiltin(node->token->value)) {
                               // Known built-in procedure
                           } else if (node->var_type == TYPE_VOID) {

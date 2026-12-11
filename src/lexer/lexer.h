@@ -15,6 +15,12 @@ typedef struct {
     char *pending_builtin_override_names;
     /* Free Pascal's {$C+} / {$ASSERTIONS ON}: Assert is checked. */
     bool assertions_enabled;
+    /* Free Pascal's {$H+} / {$LONGSTRINGS ON} / {$mode delphi}: `string` has
+     * no length limit. Off by default, as in fpc: `string` is string[255]. */
+    bool long_strings;
+    /* Free Pascal's {$MINFPCONSTPREC 64}: a real literal is at least a Double
+     * even when a Single holds it exactly. */
+    bool min_fp_const_double;
 } Lexer;
 
 /* Keyword mapping */

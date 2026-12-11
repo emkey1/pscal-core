@@ -99,7 +99,22 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
      * {$C+,R-}) and {$ASSERTIONS ON} / {$ASSERTIONS OFF}. */
     if (normalized[0] == '$') {
         const char *sw = normalized + 1;
-        if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
+        if (strncmp(sw, "longstrings", 11) == 0 && (sw[11] == ' ' || sw[11] == '\t')) {
+            const char *arg = sw + 11;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') lexer->long_strings = true;
+            else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') lexer->long_strings = false;
+        } else if (strncmp(sw, "minfpconstprec", 14) == 0 && (sw[14] == ' ' || sw[14] == '\t')) {
+            const char *arg = sw + 14;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            lexer->min_fp_const_double = (strncmp(arg, "64", 2) == 0 || strncmp(arg, "80", 2) == 0);
+        } else if (strncmp(sw, "mode", 4) == 0 && (sw[4] == ' ' || sw[4] == '\t')) {
+            /* Delphi mode turns long strings on; every other mode (fpc,
+             * objfpc, tp, macpas) leaves `string` a ShortString. */
+            const char *arg = sw + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            lexer->long_strings = (strncmp(arg, "delphi", 6) == 0);
+        } else if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
             const char *arg = sw + 10;
             while (*arg == ' ' || *arg == '\t') arg++;
             if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') lexer->assertions_enabled = true;
@@ -110,6 +125,10 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
                 if (q[0] == 'c' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
                     lexer->assertions_enabled = (q[1] == '+');
+                }
+                if (q[0] == 'h' && (q[1] == '+' || q[1] == '-') &&
+                    (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
+                    lexer->long_strings = (q[1] == '+');
                 }
                 if (q[0] == '\0' || !isalpha((unsigned char)q[0]) ||
                     !(q[1] == '+' || q[1] == '-')) {

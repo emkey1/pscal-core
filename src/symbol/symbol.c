@@ -505,13 +505,27 @@ void insertGlobalAlias(const char *name, Symbol *target) {
     hashTableInsert(globalSymbols, alias);
 }
 
+static void insertStreamSymbolsNamed(const char *const *streamNames, size_t count);
+
 void insertStandardStreamSymbols(void) {
+    static const char *const streamNames[] = { "stdin", "stdout", "stderr" };
+    insertStreamSymbolsNamed(streamNames, sizeof(streamNames) / sizeof(streamNames[0]));
+}
+
+/* Pascal's standard Text files Input and Output, which the VM binds to
+ * standard input and output (Eof and Eoln with no file read Input). Only
+ * Pascal has them: the other front ends' programs use these names freely. */
+void insertPascalTextStreamSymbols(void) {
+    static const char *const streamNames[] = { "input", "output" };
+    insertStreamSymbolsNamed(streamNames, sizeof(streamNames) / sizeof(streamNames[0]));
+}
+
+static void insertStreamSymbolsNamed(const char *const *streamNames, size_t count) {
     if (!ensureGlobalSymbolsTable()) {
         return;
     }
 
-    static const char *const streamNames[] = { "stdin", "stdout", "stderr" };
-    for (size_t i = 0; i < sizeof(streamNames) / sizeof(streamNames[0]); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const char *name = streamNames[i];
         Symbol *sym = lookupGlobalSymbol(name);
         if (!sym) {

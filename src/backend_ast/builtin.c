@@ -2712,6 +2712,16 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"seek", vmBuiltinSeek},
     {"filepos", vmBuiltinFilePos},
     {"__pas_format_field", vmBuiltinPascalFormatField},
+    {"eoln", vmBuiltinPascalEoln},
+    {"seekeof", vmBuiltinPascalSeekEof},
+    {"seekeoln", vmBuiltinPascalSeekEoln},
+    {"getmem", vmBuiltinPascalGetMem},
+    {"allocmem", vmBuiltinPascalGetMem},
+    {"freemem", vmBuiltinPascalFreeMem},
+    {"settextbuf", vmBuiltinPascalSetTextBuf},
+    {"fileread", vmBuiltinPascalFileRead},
+    {"__pas_md5_into", vmBuiltinPascalMd5Into},
+    {"fillchar", vmBuiltinPascalFillChar},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2813,6 +2823,16 @@ static const struct {
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_unwind", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_format_field", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"eoln", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"seekeof", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"seekeoln", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"getmem", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"allocmem", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"freemem", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"settextbuf", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"fileread", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"fillchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -3150,7 +3170,8 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"rmdir", FX_IO}, {"rename", FX_IO}, {"erase", FX_IO}, {"findfirst", FX_IO},
     {"findnext", FX_IO}, {"getfattr", FX_IO}, {"fopen", FX_IO}, {"fclose", FX_IO},
     {"fflush", FX_IO}, {"filesize", FX_IO}, {"blockread", FX_IO},
-    {"blockwrite", FX_IO}, {"ioresult", FX_IO}, {"eof", FX_IO},
+    {"blockwrite", FX_IO}, {"ioresult", FX_IO}, {"eof", FX_IO}, {"eoln", FX_IO},
+    {"seekeof", FX_IO}, {"seekeoln", FX_IO}, {"fileread", FX_IO}, {"__pas_md5_into", FX_IO},
     {"assignfile", FX_IO}, {"closefile", FX_IO}, {"mstreamloadfromfile", FX_IO},
     {"mstreamsavetofile", FX_IO}, {"toon_parse_file", FX_IO},
     {"yyjsonreadfile", FX_IO}, /* canonical lowering of toon_parse_file */
@@ -3732,6 +3753,19 @@ Value vmBuiltinUpcase(VM* vm, int arg_count, Value* args) {
 
     Value arg = args[0];
     int c;
+    /* Pascal: UpCase of a string is the string with a..z in capitals, as
+     * Free Pascal's string form (which leaves other characters alone). */
+    if (frontendIsPascal() && isPascalStringType(VALUE_TYPE(arg))) {
+        const char* src = AS_STRING(arg) ? AS_STRING(arg) : "";
+        char* up = strdup(src);
+        if (!up) { runtimeError(vm, "UpCase: out of memory."); return makeString(""); }
+        for (char* p = up; *p; ++p) {
+            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+        }
+        Value result = makeString(up);
+        free(up);
+        return result;
+    }
     if (VALUE_TYPE(arg) == TYPE_CHAR || VALUE_TYPE(arg) == TYPE_WIDECHAR) {
         c = AS_CHAR(arg);
     } else if (IS_INTLIKE(arg)) {
@@ -4638,6 +4672,8 @@ typedef struct {
     long long start;    /* first element's flat offset */
     long long avail;    /* elements from start to the array's end */
     long long elem_size;
+    ArrayObj *arr;      /* the array's storage, when is_array */
+    bool via_pointer;   /* p[i] of a pointer into a dynamic array: written in place */
 } PascalMoveSide;
 
 static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalMoveSide *out,
@@ -4649,6 +4685,39 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
     }
     memset(out, 0, sizeof(*out));
     out->cell = cell;
+    if (VALUE_TYPE(*cell) == TYPE_POINTER && IS_INTLIKE(index[0])) {
+        /* p[i] for a pointer into a dynamic array (p := @a[k]): a[k + i] on. */
+        PointerObj *po = PSCAL_VALUE_PTR(*cell, PointerObj);
+        ArrayObj *pa = po ? po->retained_array : NULL;
+        if (!pa || pa->is_packed || !pa->elements || !po->address || pa->dimensions != 1 ||
+            !pa->lower_bounds || !pa->upper_bounds) {
+            runtimeError(vm, "Move: the %s's pointer does not point into a dynamic array.", which);
+            return false;
+        }
+        long long total = (long long)pa->upper_bounds[0] - pa->lower_bounds[0] + 1;
+        if (total < 0) total = 0;
+        Value *at = (Value *)po->address;
+        long long pos = (at >= pa->elements && at < pa->elements + total)
+                            ? (long long)(at - pa->elements) + AS_INTEGER(index[0]) : -1;
+        if (pos < 0 || pos > total) {
+            runtimeError(vm, "Move: the %s is outside the array its pointer points into.", which);
+            return false;
+        }
+        out->is_array = true;
+        out->arr = pa;
+        out->via_pointer = true;
+        out->start = pos;
+        out->avail = total - pos;
+        if (!(total > 0 && computeValueSizeBytes(&pa->elements[pos < total ? pos : 0], &out->elem_size)) &&
+            !builtinSizeForVarType(pa->element_type, &out->elem_size)) {
+            out->elem_size = 0;
+        }
+        if (out->elem_size <= 0) {
+            runtimeError(vm, "Move: cannot size the %s's elements.", which);
+            return false;
+        }
+        return true;
+    }
     if (VALUE_TYPE(*cell) == TYPE_STRING && VALUE_TYPE(index[0]) != TYPE_NIL) {
         /* s[i]: the string's bytes from position i on (1-based). */
         if (!IS_INTLIKE(index[0])) {
@@ -4686,6 +4755,7 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
         return false;
     }
     out->is_array = true;
+    out->arr = arr;
     out->packed = arr->is_packed;
     long long total = calculateArrayTotalSize(cell);
     if (VALUE_TYPE(index[0]) == TYPE_NIL) {
@@ -4723,7 +4793,7 @@ static bool pascalMoveGetByte(const PascalMoveSide *side, long long i, unsigned 
         *out = (unsigned char)AS_STRING(*side->cell)[side->start + i];
         return true;
     }
-    ArrayObj *arr = PSCAL_VALUE_PTR(*side->cell, ArrayObj);
+    ArrayObj *arr = side->arr;
     if (side->packed) {
         *out = arr->raw[side->start + i];
         return true;
@@ -4780,8 +4850,11 @@ static bool pascalMoveBytes(VM *vm, PascalMoveSide *src, PascalMoveSide *dst, lo
         if (!ok) runtimeError(vm, "Move: out of memory.");
         return ok;
     }
-    valueEnsureUnique(dst->cell);
-    ArrayObj *da = PSCAL_VALUE_PTR(*dst->cell, ArrayObj);
+    if (!dst->via_pointer) {
+        valueEnsureUnique(dst->cell);
+        dst->arr = PSCAL_VALUE_PTR(*dst->cell, ArrayObj);
+    }
+    ArrayObj *da = dst->arr;
     for (long long i = 0; i < count; i++) {
         if (dst->packed) {
             da->raw[dst->start + i] = bytes[i];
@@ -4846,9 +4919,13 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
         *dst.cell = copy;
         return makeVoid();
     }
-    valueEnsureUnique(dst.cell);
-    ArrayObj *sa = PSCAL_VALUE_PTR(*src.cell, ArrayObj);
-    ArrayObj *da = PSCAL_VALUE_PTR(*dst.cell, ArrayObj);
+    if (!dst.via_pointer) {
+        valueEnsureUnique(dst.cell);
+        dst.arr = PSCAL_VALUE_PTR(*dst.cell, ArrayObj);
+        if (src.cell == dst.cell) src.arr = dst.arr;
+    }
+    ArrayObj *sa = src.arr;
+    ArrayObj *da = dst.arr;
     if (src.packed) {
         memmove(da->raw + dst.start, sa->raw + src.start, (size_t)n);
         return makeVoid();
@@ -4859,6 +4936,114 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
         Value copy = makeCopyOfValue(&sa->elements[src.start + i]);
         freeValue(&da->elements[dst.start + i]);
         da->elements[dst.start + i] = copy;
+    }
+    return makeVoid();
+}
+
+/* One value of a FillChar: each of its bytes set to `b`, read back as the
+ * value's own type (an Integer filled with $FF is -1, a Boolean with 1 is
+ * True). Arrays and records are filled member by member. False, with the
+ * error raised, for a value that has no byte layout here (a string, a
+ * pointer, an enumeration). */
+static bool pascalFillValue(VM *vm, Value *v, unsigned char b) {
+    VarType t = VALUE_TYPE(*v);
+    if (t == TYPE_ARRAY) {
+        valueEnsureUnique(v);
+        ArrayObj *arr = PSCAL_VALUE_PTR(*v, ArrayObj);
+        long long total = calculateArrayTotalSize(v);
+        if (arr && arr->is_packed) {
+            memset(arr->raw, b, (size_t)total);
+            return true;
+        }
+        for (long long i = 0; arr && i < total; i++) {
+            if (!pascalFillValue(vm, &arr->elements[i], b)) return false;
+        }
+        return true;
+    }
+    if (t == TYPE_RECORD) {
+        valueEnsureUnique(v);
+        for (FieldValue *f = AS_RECORD(*v); f; f = f->next) {
+            if (!pascalFillValue(vm, fieldValueStorage(f), b)) return false;
+        }
+        return true;
+    }
+    long long size = 0;
+    if (!computeValueSizeBytes(v, &size) || size <= 0 || size > 8) {
+        runtimeError(vm, "FillChar: cannot fill a %s.", varTypeToString(t));
+        return false;
+    }
+    unsigned char bytes[8];
+    memset(bytes, b, sizeof(bytes));
+    if (isRealType(t)) {
+        if (b == 0) {
+            SET_REAL_VALUE(v, 0.0);
+        } else if (t == TYPE_FLOAT && size == 4) {
+            float fv;
+            memcpy(&fv, bytes, 4);
+            SET_REAL_VALUE(v, fv);
+        } else if (size == 8) {
+            double dv;
+            memcpy(&dv, bytes, 8);
+            SET_REAL_VALUE(v, dv);
+        } else {
+            runtimeError(vm, "FillChar: cannot fill a %s with a byte other than 0.", varTypeToString(t));
+            return false;
+        }
+        return true;
+    }
+    if (isIntlikeType(t) || t == TYPE_BOOLEAN || t == TYPE_CHAR) {
+        unsigned long long pattern = 0;
+        for (long long i = 0; i < size; i++) pattern = (pattern << 8) | b;
+        SET_INT_VALUE(v, (long long)pattern);
+        return true;
+    }
+    runtimeError(vm, "FillChar: cannot fill a %s.", varTypeToString(t));
+    return false;
+}
+
+/* FillChar(var X; Count, Value): Count bytes of X from its start (or from
+ * the element a[i] named) set to Value, as whole elements; the arguments
+ * come as Move's do, (variable or array, start index or nil). */
+Value vmBuiltinPascalFillChar(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 4 || !IS_INTLIKE(args[2]) ||
+        !(IS_INTLIKE(args[3]) || VALUE_TYPE(args[3]) == TYPE_CHAR || VALUE_TYPE(args[3]) == TYPE_BOOLEAN)) {
+        runtimeError(vm, "FillChar expects (var X, Integer, Byte or Char).");
+        return makeVoid();
+    }
+    long long count = AS_INTEGER(args[2]);
+    if (count <= 0) return makeVoid();
+    unsigned char b = (unsigned char)AS_INTEGER(args[3]);
+    PascalMoveSide dst;
+    if (!pascalMoveSide(vm, &args[0], &args[1], &dst, "destination")) {
+        return makeVoid();
+    }
+    if (dst.is_string) {
+        runtimeError(vm, "FillChar: filling a string's characters is not supported; use StringOfChar.");
+        return makeVoid();
+    }
+    if (count % dst.elem_size != 0) {
+        runtimeError(vm, "FillChar: %lld bytes is not a whole number of %lld-byte elements.", count, dst.elem_size);
+        return makeVoid();
+    }
+    long long n = count / dst.elem_size;
+    if (n > dst.avail) {
+        runtimeError(vm, "FillChar: %lld elements run past the end of the variable.", n);
+        return makeVoid();
+    }
+    if (!dst.is_array) {
+        pascalFillValue(vm, dst.cell, b);
+        return makeVoid();
+    }
+    if (!dst.via_pointer) {
+        valueEnsureUnique(dst.cell);
+        dst.arr = PSCAL_VALUE_PTR(*dst.cell, ArrayObj);
+    }
+    if (dst.packed) {
+        memset(dst.arr->raw + dst.start, b, (size_t)n);
+        return makeVoid();
+    }
+    for (long long k = 0; k < n; k++) {
+        if (!pascalFillValue(vm, &dst.arr->elements[dst.start + k], b)) break;
     }
     return makeVoid();
 }
@@ -10440,6 +10625,17 @@ Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
     return makeInt(result);
 }
 
+/* Pascal's Input: Read, Readln, Eof and Eoln with no file use it, so
+ * `assign(input, f); reset(input)` makes them read f, as in Free Pascal.
+ * Returns stdin for the other front ends or when there is no Input, and
+ * NULL when Input is closed. */
+static FILE* pascalDefaultInputStream(VM* vm) {
+    if (!frontendIsPascal() || !vm || !vm->vmGlobalSymbols) return stdin;
+    Symbol* inputSym = hashTableLookup(vm->vmGlobalSymbols, "input");
+    if (!inputSym || !inputSym->value || VALUE_TYPE(*inputSym->value) != TYPE_FILE) return stdin;
+    return AS_FILE(*inputSym->value);
+}
+
 Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
     FILE* stream = NULL;
 
@@ -10496,6 +10692,61 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
     return makeBoolean(false);
 }
 
+/* The text file Eoln/SeekEof/SeekEoln look at: their one VAR file argument,
+ * or Input (standard input) without one. NULL after a runtime error. */
+static FILE* pascalTextQueryStream(VM* vm, int arg_count, Value* args, const char* name, bool* closed) {
+    *closed = false;
+    FILE* stream = NULL;
+    if (arg_count == 0) {
+        stream = pascalDefaultInputStream(vm);
+        if (!stream) { *closed = true; return NULL; }
+    } else if (arg_count == 1 && VALUE_TYPE(args[0]) == TYPE_POINTER && AS_POINTER(args[0]) &&
+               VALUE_TYPE(*(Value*)AS_POINTER(args[0])) == TYPE_FILE) {
+        stream = AS_FILE(*(Value*)AS_POINTER(args[0]));
+        if (!stream) { *closed = true; return NULL; }
+    } else {
+        runtimeError(vm, "%s expects no argument or one file variable.", name);
+        return NULL;
+    }
+    stream = vmInputStream(stream);
+    if (stream == stdin) vmPrepareCanonicalInput();
+    return stream;
+}
+
+/* Eoln([f]): the next character ends the line (or the file has ended). */
+Value vmBuiltinPascalEoln(VM* vm, int arg_count, Value* args) {
+    bool closed = false;
+    FILE* stream = pascalTextQueryStream(vm, arg_count, args, "Eoln", &closed);
+    if (!stream) return makeBoolean(true);
+    int c = vmInputGetc(vm, stream);
+    if (c == EOF) return makeBoolean(true);
+    ungetc(c, stream);
+    return makeBoolean(c == '\n' || c == '\r');
+}
+
+/* SeekEof([f]) and SeekEoln([f]): skip blanks and tabs (SeekEof also line
+ * ends) first, then answer as Eof and Eoln. */
+static Value pascalSeekQuery(VM* vm, int arg_count, Value* args, bool to_eof) {
+    bool closed = false;
+    FILE* stream = pascalTextQueryStream(vm, arg_count, args, to_eof ? "SeekEof" : "SeekEoln", &closed);
+    if (!stream) return makeBoolean(true);
+    for (;;) {
+        int c = vmInputGetc(vm, stream);
+        if (c == EOF) return makeBoolean(true);
+        if (c == ' ' || c == '\t' || (to_eof && (c == '\n' || c == '\r'))) continue;
+        ungetc(c, stream);
+        return makeBoolean(to_eof ? false : (c == '\n' || c == '\r'));
+    }
+}
+
+Value vmBuiltinPascalSeekEof(VM* vm, int arg_count, Value* args) {
+    return pascalSeekQuery(vm, arg_count, args, true);
+}
+
+Value vmBuiltinPascalSeekEoln(VM* vm, int arg_count, Value* args) {
+    return pascalSeekQuery(vm, arg_count, args, false);
+}
+
 /* The most bytes BlockRead/BlockWrite may move through a raw buffer pointer
  * (`s[1]`, `buf[0]`): the rest of the string or packed byte array it points
  * into, rounded down to whole records. The pointer used to carry no bound,
@@ -10522,6 +10773,228 @@ static size_t blockIoRawPointerLimit(const Value* pointerValue, const unsigned c
         limit -= limit % (size_t)recordSize;
     }
     return requestedBytes < limit ? requestedBytes : limit;
+}
+
+/* GetMem(var p; size) and AllocMem: a PSCAL pointer addresses a value, not
+ * bytes, so GetMem into a typed pointer is New(p) (fields start zeroed, as
+ * AllocMem's do); the parser turns `p := GetMem(n)` into GetMem(p, n). The
+ * one-argument form, whose result no typed pointer takes, gives a pointer to
+ * a fresh cell that FreeMem releases. */
+Value vmBuiltinPascalGetMem(VM* vm, int arg_count, Value* args) {
+    if (arg_count == 2 && VALUE_TYPE(args[0]) == TYPE_POINTER && AS_POINTER(args[0]) &&
+        VALUE_TYPE(*(Value*)AS_POINTER(args[0])) == TYPE_POINTER) {
+        vmBuiltinNew(vm, 1, args);
+        return makeVoid();
+    }
+    if (arg_count == 1 && IS_INTLIKE(args[0])) {
+        Value* cell = malloc(sizeof(Value));
+        if (!cell) { runtimeError(vm, "GetMem: out of memory."); return makeNil(); }
+        *cell = makeInt(0);
+        return makePointer(cell, NULL);
+    }
+    runtimeError(vm, "GetMem expects (var pointer, size) or (size).");
+    return makeVoid();
+}
+
+/* FreeMem(p [, size]): Dispose without setting p to nil. */
+Value vmBuiltinPascalFreeMem(VM* vm, int arg_count, Value* args) {
+    if ((arg_count != 1 && arg_count != 2) ||
+        (VALUE_TYPE(args[0]) != TYPE_POINTER && VALUE_TYPE(args[0]) != TYPE_NIL)) {
+        runtimeError(vm, "FreeMem expects a pointer.");
+        return makeVoid();
+    }
+    Value* target = VALUE_TYPE(args[0]) == TYPE_POINTER ? (Value*)AS_POINTER(args[0]) : NULL;
+    if (!target) return makeVoid();
+    if (vmValueIsDisposed(target)) {
+        runtimeError(vm, "FreeMem: the pointer's target was already freed.");
+        return makeVoid();
+    }
+    uintptr_t addr = (uintptr_t)target;
+    vmDisposeValueCell(target);
+    vmNullifyAliases(vm, addr);
+    return makeVoid();
+}
+
+/* SetTextBuf(var f; var buf [; size]): the VM buffers text files itself, so
+ * the buffer is not needed; accepted so Free Pascal programs run. */
+Value vmBuiltinPascalSetTextBuf(VM* vm, int arg_count, Value* args) {
+    (void)args;
+    if (arg_count < 2 || arg_count > 3) {
+        runtimeError(vm, "SetTextBuf expects (file, buffer [, size]).");
+    }
+    return makeVoid();
+}
+
+/* FileRead(handle, var buf, count): SysUtils' read from a file handle into an
+ * array of bytes or chars; returns the bytes read, -1 on an error. */
+Value vmBuiltinPascalFileRead(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[2]) ||
+        VALUE_TYPE(args[1]) != TYPE_POINTER || !AS_POINTER(args[1])) {
+        runtimeError(vm, "FileRead expects (handle, var buffer, count).");
+        return makeInt(-1);
+    }
+    long long handle = AS_INTEGER(args[0]);
+    long long count = AS_INTEGER(args[2]);
+    Value* buf = (Value*)AS_POINTER(args[1]);
+    if (count <= 0) return makeInt(0);
+    if (VALUE_TYPE(*buf) != TYPE_ARRAY || ARRAY_DIMENSIONS(*buf) > 1) {
+        runtimeError(vm, "FileRead: the buffer must be an array of bytes or chars.");
+        return makeInt(-1);
+    }
+    int total = calculateArrayTotalSize(buf);
+    if (total < 0) total = 0;
+    if (count > total) count = total;
+    unsigned char* tmp = malloc((size_t)count);
+    if (!tmp) { runtimeError(vm, "FileRead: out of memory."); return makeInt(-1); }
+    long long got;
+    if (handle == 0) {
+        /* Standard input goes through its stdio stream, which Read and
+         * Readln share. */
+        FILE* in = vmInputStream(stdin);
+        got = (long long)fread(tmp, 1, (size_t)count, in);
+        if (got == 0 && ferror(in)) got = -1;
+    } else {
+        ssize_t r;
+        do { r = read((int)handle, tmp, (size_t)count); } while (r < 0 && errno == EINTR);
+        got = r;
+    }
+    if (got > 0) {
+        valueEnsureUnique(buf);
+        if (ARRAY_IS_PACKED(*buf) && ARRAY_ELEMENT_TYPE(*buf) == TYPE_BYTE) {
+            if (AS_ARRAY_RAW(*buf)) memcpy(AS_ARRAY_RAW(*buf), tmp, (size_t)got);
+        } else {
+            for (long long i = 0; i < got && AS_ARRAY(*buf); ++i) {
+                assignByteToValue(&AS_ARRAY(*buf)[i], tmp[i]);
+            }
+        }
+    }
+    free(tmp);
+    return makeInt(got);
+}
+
+/* MD5 (RFC 1321), for Free Pascal's md5 unit (lib/pascal/md5.pl). */
+typedef struct {
+    uint32_t a, b, c, d;
+    uint64_t length;            /* bytes hashed so far */
+    unsigned char block[64];
+    size_t used;                /* bytes waiting in block */
+} PscalMd5;
+
+static uint32_t md5Rotl(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void md5Block(PscalMd5* m, const unsigned char* p) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+    static const int R[64] = {
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21 };
+    uint32_t w[16];
+    for (int i = 0; i < 16; i++) {
+        w[i] = (uint32_t)p[i * 4] | ((uint32_t)p[i * 4 + 1] << 8) |
+               ((uint32_t)p[i * 4 + 2] << 16) | ((uint32_t)p[i * 4 + 3] << 24);
+    }
+    uint32_t a = m->a, b = m->b, c = m->c, d = m->d;
+    for (int i = 0; i < 64; i++) {
+        uint32_t f; int g;
+        if (i < 16)      { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+        else if (i < 48) { f = b ^ c ^ d;          g = (3 * i + 5) & 15; }
+        else             { f = c ^ (b | ~d);       g = (7 * i) & 15; }
+        uint32_t t = d;
+        d = c;
+        c = b;
+        b = b + md5Rotl(a + f + K[i] + w[g], R[i]);
+        a = t;
+    }
+    m->a += a; m->b += b; m->c += c; m->d += d;
+}
+
+static void md5Init(PscalMd5* m) {
+    m->a = 0x67452301; m->b = 0xefcdab89; m->c = 0x98badcfe; m->d = 0x10325476;
+    m->length = 0; m->used = 0;
+}
+
+static void md5Update(PscalMd5* m, const unsigned char* p, size_t n) {
+    m->length += n;
+    while (n > 0) {
+        size_t take = 64 - m->used;
+        if (take > n) take = n;
+        memcpy(m->block + m->used, p, take);
+        m->used += take; p += take; n -= take;
+        if (m->used == 64) { md5Block(m, m->block); m->used = 0; }
+    }
+}
+
+static void md5Final(PscalMd5* m, unsigned char out[16]) {
+    uint64_t bits = m->length * 8;
+    unsigned char pad = 0x80;
+    md5Update(m, &pad, 1);
+    pad = 0;
+    while (m->used != 56) md5Update(m, &pad, 1);
+    unsigned char len[8];
+    for (int i = 0; i < 8; i++) len[i] = (unsigned char)(bits >> (8 * i));
+    md5Update(m, len, 8);
+    uint32_t v[4] = { m->a, m->b, m->c, m->d };
+    for (int i = 0; i < 16; i++) out[i] = (unsigned char)(v[i / 4] >> (8 * (i % 4)));
+}
+
+/* __pas_md5_into(source: string; var digest: array[0..15] of Byte;
+ * fromFile: Boolean): Boolean. Hashes the string, or the file it names;
+ * False when the file cannot be read. */
+Value vmBuiltinPascalMd5Into(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 3 || VALUE_TYPE(args[1]) != TYPE_POINTER || !AS_POINTER(args[1])) {
+        runtimeError(vm, "__pas_md5_into expects (string, var digest, fromFile).");
+        return makeBoolean(false);
+    }
+    Value* digest = (Value*)AS_POINTER(args[1]);
+    if (VALUE_TYPE(*digest) != TYPE_ARRAY || calculateArrayTotalSize(digest) < 16) {
+        runtimeError(vm, "MD5: the digest must be an array of 16 bytes.");
+        return makeBoolean(false);
+    }
+    bool fromFile = VALUE_TYPE(args[2]) == TYPE_BOOLEAN ? AS_BOOLEAN(args[2]) : (asI64(args[2]) != 0);
+    const char* text = "";
+    size_t text_len = 0;
+    char chbuf[2] = { 0, 0 };
+    if (VALUE_TYPE(args[0]) == TYPE_CHAR) {
+        chbuf[0] = (char)AS_CHAR(args[0]);
+        text = chbuf;
+        text_len = 1;
+    } else if (isPascalStringType(VALUE_TYPE(args[0])) && AS_STRING(args[0])) {
+        text = AS_STRING(args[0]);
+        text_len = strlen(text);
+    }
+    PscalMd5 m;
+    md5Init(&m);
+    if (fromFile) {
+        FILE* fp = fopen(text, "rb");
+        if (!fp) return makeBoolean(false);
+        unsigned char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) md5Update(&m, buf, n);
+        bool bad = ferror(fp) != 0;
+        fclose(fp);
+        if (bad) return makeBoolean(false);
+    } else {
+        md5Update(&m, (const unsigned char*)text, text_len);
+    }
+    unsigned char out[16];
+    md5Final(&m, out);
+    valueEnsureUnique(digest);
+    if (ARRAY_IS_PACKED(*digest) && ARRAY_ELEMENT_TYPE(*digest) == TYPE_BYTE) {
+        if (AS_ARRAY_RAW(*digest)) memcpy(AS_ARRAY_RAW(*digest), out, 16);
+    } else {
+        for (int i = 0; i < 16 && AS_ARRAY(*digest); i++) assignByteToValue(&AS_ARRAY(*digest)[i], out[i]);
+    }
+    return makeBoolean(true);
 }
 
 Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
@@ -11062,6 +11535,7 @@ static bool readTokenAlloc(VM* vm, FILE* stream, char** out, size_t* out_len) {
 
 Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
     FILE* input_stream = stdin;
+    bool default_input = true;
     int var_start_index = 0;
     int io_error = 0;
     bool binary_file = false;
@@ -11080,6 +11554,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
                 return makeVoid();
             }
             input_stream = vmInputStream(AS_FILE(*a0));
+            default_input = false;
             var_start_index = 1;
             // A typed file of a scalar type holds its elements in the binary
             // layout Write gives them (same test as Write's).
@@ -11099,6 +11574,15 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         }
     }
 
+    if (default_input) {
+        FILE* in = pascalDefaultInputStream(vm);
+        if (!in) {
+            runtimeError(vm, "File not open for Read.");
+            vmCommitLastIoError(1);
+            return makeVoid();
+        }
+        input_stream = vmInputStream(in);
+    }
     if (input_stream == stdin) {
         vmPrepareCanonicalInput();
     }
@@ -11138,6 +11622,34 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
                 io_error = 1;
                 break;
             }
+            continue;
+        }
+
+        /* Pascal's Read into a string takes the rest of the line, blanks and
+         * all, at most the string's length (string[N]), and leaves the end of
+         * line (and anything past N) to be read next, as Free Pascal does. */
+        if (frontendIsPascal() && isPascalStringType(VALUE_TYPE(*dst))) {
+            long long cap = STRING_MAX_LENGTH(*dst) > 0 ? STRING_MAX_LENGTH(*dst) : -1;
+            size_t len = 0, size = 64;
+            char* text = malloc(size);
+            if (!text) { io_error = 1; break; }
+            while (cap < 0 || (long long)len < cap) {
+                int ch = vmInputGetc(vm, input_stream);
+                if (ch == EOF) break;
+                if (ch == '\n' || ch == '\r') { ungetc(ch, input_stream); break; }
+                if (len + 2 > size) {
+                    size *= 2;
+                    char* grown = realloc(text, size);
+                    if (!grown) { free(text); text = NULL; break; }
+                    text = grown;
+                }
+                text[len++] = (char)ch;
+            }
+            if (!text) { io_error = 1; break; }
+            text[len] = '\0';
+            if (!builtinRebindStringValue(dst, text, len)) io_error = 1;
+            free(text);
+            if (io_error) break;
             continue;
         }
 
@@ -11228,6 +11740,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
 Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
     fflush(stdout);
     FILE* input_stream = stdin;
+    bool default_input = true;
     int var_start_index = 0;
     // Clear any previous IO error so a successful read won't report stale
     // failures from earlier operations (e.g. failed parse on a prior call).
@@ -11245,10 +11758,20 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
                 return makeVoid();
             }
             input_stream = vmInputStream(AS_FILE(*a0));
+            default_input = false;
             var_start_index = 1;
         }
     }
 
+    if (default_input) {
+        FILE* in = pascalDefaultInputStream(vm);
+        if (!in) {
+            runtimeError(vm, "File not open for Readln.");
+            vmCommitLastIoError(1);
+            return makeVoid();
+        }
+        input_stream = vmInputStream(in);
+    }
     if (input_stream == stdin) {
         vmPrepareCanonicalInput();
     }
@@ -14838,6 +15361,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("RunError", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Assert", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("FillChar", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_enter", AST_FUNCTION_DECL, NULL);
@@ -14845,6 +15369,15 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_unwind", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_format_field", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Eoln", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SeekEof", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SeekEoln", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("GetMem", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("AllocMem", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("FreeMem", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SetTextBuf", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("FileRead", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_md5_into", AST_FUNCTION_DECL, NULL);
     /* CLike's and Rea's string insert/delete (languageOnlyBuiltins). */
     registerBuiltinFunctionUnlocked("strinsert", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strdelete", AST_FUNCTION_DECL, NULL);
