@@ -13118,7 +13118,7 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
-                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1) {
+                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
                         ArrayObj* owner = NULL;
                         Value* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
                         if (indices != indices_inline) free(indices);
@@ -13727,7 +13727,7 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
-                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1) {
+                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
                         Value* target = vmPointerIndexTarget(vm, candidate, indices[0], NULL);
                         if (indices != indices_inline) free(indices);
                         if (!target) {
