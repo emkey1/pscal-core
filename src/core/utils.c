@@ -1592,8 +1592,9 @@ RecordObj *pscalRecordObjCreate(FieldValue *fields) {
         dst->type_def = src->type_def;
         dst->declared_type = src->declared_type;
         dst->slot_index = src->slot_index;
+        dst->variant_shared = src->variant_shared;
 
-        Value *storage = fieldValueStorage(src);
+        Value *storage = src->storage ? src->storage : &src->value;
         if (storage == &src->value) {
             dst->value = src->value;
             dst->storage = &dst->value;
@@ -1651,6 +1652,7 @@ RecordObj *pscalRecordObjCopy(const RecordObj *src) {
         d->type_def = s->type_def;
         d->declared_type = s->declared_type;
         d->slot_index = s->slot_index;
+        d->variant_shared = s->variant_shared;
 
         // A field sharing an earlier field's storage (a variant or a
         // redeclared slot) shares the copy of it.
@@ -2292,6 +2294,7 @@ typedef struct RecordLayoutField {
     int slot_index;
     int owner;          // field whose storage this one uses (itself when it owns it)
     bool is_vtable;     // the hidden __vtable field, which starts as nil
+    bool shared;        // its storage is shared with another field (a variant)
 } RecordLayoutField;
 
 typedef struct RecordTypeLayout {
@@ -2490,6 +2493,8 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
                 // A variant or redeclared slot: share the storage of the
                 // field that claimed it first.
                 field.owner = slotOwners[slotIndex];
+                field.shared = true;
+                b->fields[field.owner].shared = true;
             } else if (slotIndex >= 0) {
                 slotOwners[slotIndex] = b->count;
             }
@@ -2580,6 +2585,43 @@ void pscalRecordTypeLayoutDiscard(AST *recordType) {
     recordTypeLayoutRelease(old);
 }
 
+/* Variant arms share one value. Free Pascal overlays their bytes; here a
+ * value has a type, so when an arm is used while the shared value is another
+ * arm's kind (a Boolean where New wants a pointer, say), the value becomes
+ * this arm's type, starting as that type's zero value, as a fresh field
+ * would. A value of the same kind (two integer widths) is left as it is. */
+static int variantArmKind(VarType t) {
+    if (isIntegerFamilyType(t)) return 1;
+    if (isRealType(t)) return 2;
+    if (isPascalStringType(t)) return 3;
+    switch (t) {
+        case TYPE_BOOLEAN: return 4;
+        case TYPE_CHAR: case TYPE_WIDECHAR: return 5;
+        case TYPE_ENUM: return 6;
+        case TYPE_POINTER: case TYPE_NIL: return 7;
+        case TYPE_RECORD: return 8;
+        case TYPE_ARRAY: return 9;
+        case TYPE_SET: return 10;
+        default: return 0;
+    }
+}
+
+void pscalVariantArmClaim(FieldValue *field) {
+    Value *st = field->storage ? field->storage : &field->value;
+    VarType want = field->declared_type;
+    VarType have = VALUE_TYPE(*st);
+    if (want == have) return;
+    int wk = variantArmKind(want), hk = variantArmKind(have);
+    if (wk == 0 || hk == 0 || wk == hk) return;
+    Value fresh = makeValueForType(want, field->type_def, NULL);
+    if (VALUE_TYPE(fresh) == TYPE_VOID) {
+        freeValue(&fresh);
+        return;
+    }
+    freeValue(st);
+    *st = fresh;
+}
+
 RecordObj *pscalRecordObjCreateForType(AST *recordType) {
     RecordTypeLayout *layout = recordTypeLayoutAcquire(recordType);
     if (!layout) {
@@ -2605,6 +2647,7 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
         f->type_def = lf->type_def;
         f->declared_type = lf->declared_type;
         f->slot_index = lf->slot_index;
+        f->variant_shared = lf->shared;
         if (lf->owner == i) {
             // Recursively create the default value for this field's type
             f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);

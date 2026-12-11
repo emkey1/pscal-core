@@ -1024,6 +1024,124 @@ static bool readBinaryElement(FILE* stream, Value* dst, VarType elementType,
     return false;
 }
 
+static bool builtinRebindStringValue(Value* dst, const char* text, size_t len);
+static bool builtinSizeForVarType(VarType type, long long *out_bytes);
+
+/* ---- Typed files of records ----
+ * A record element is its fields in order, each as a scalar element of its
+ * own type is (writeBinaryElement), a nested record as its fields, and a
+ * string as Free Pascal writes a ShortString: a length byte, then string[N]'s
+ * N bytes (255 for a string with no length). */
+
+static int typedStringCapacity(const Value* v) {
+    int cap = isPascalStringType(VALUE_TYPE(*v)) ? STRING_MAX_LENGTH(*v) : -1;
+    if (cap <= 0 || cap > 255) cap = 255;
+    return cap;
+}
+
+static VarType typedFieldType(const FieldValue* f, const Value* v) {
+    VarType t = f->declared_type;
+    if (t == TYPE_VOID || t == TYPE_UNKNOWN) t = VALUE_TYPE(*v);
+    if (VALUE_TYPE(*v) == TYPE_RECORD) t = TYPE_RECORD;
+    if (isPascalStringType(VALUE_TYPE(*v))) t = TYPE_STRING;
+    return t;
+}
+
+static bool typedRecordSize(const Value* rec, long long* out) {
+    long long total = 0;
+    for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
+        const Value* v = fieldValueStorageConst(f);
+        VarType t = typedFieldType(f, v);
+        long long n = 0;
+        if (t == TYPE_RECORD) {
+            if (!typedRecordSize(v, &n)) return false;
+        } else if (t == TYPE_STRING) {
+            n = 1 + typedStringCapacity(v);
+        } else if (t == TYPE_ENUM) {
+            n = 4;
+        } else if (!builtinSizeForVarType(t, &n) || n <= 0 || (size_t)n > sizeof(long double)) {
+            return false;
+        }
+        total += n;
+    }
+    *out = total;
+    return true;
+}
+
+static bool typedWriteRecord(FILE* stream, const Value* rec, int* outErrno) {
+    for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
+        const Value* v = fieldValueStorageConst(f);
+        VarType t = typedFieldType(f, v);
+        if (t == TYPE_RECORD) {
+            if (!typedWriteRecord(stream, v, outErrno)) return false;
+        } else if (t == TYPE_STRING) {
+            int cap = typedStringCapacity(v);
+            const char* text = AS_STRING(*v) ? AS_STRING(*v) : "";
+            size_t len = strlen(text);
+            if (len > (size_t)cap) len = (size_t)cap;
+            unsigned char buf[256] = {0};
+            buf[0] = (unsigned char)len;
+            memcpy(buf + 1, text, len);
+            if (fwrite(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+                if (outErrno) *outErrno = errno ? errno : 1;
+                return false;
+            }
+        } else {
+            long long n = 4;
+            if (t != TYPE_ENUM && !builtinSizeForVarType(t, &n)) return false;
+            if (!writeBinaryElement(stream, v, t == TYPE_ENUM ? TYPE_UINT32 : t, (size_t)n, outErrno)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
+    for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
+        Value* v = fieldValueStorage(f);
+        VarType t = typedFieldType(f, v);
+        if (t == TYPE_RECORD) {
+            if (!typedReadRecord(stream, v, outErrno)) return false;
+        } else if (t == TYPE_STRING) {
+            int cap = typedStringCapacity(v);
+            unsigned char buf[256];
+            if (fread(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+                if (outErrno) *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
+                return false;
+            }
+            size_t len = buf[0];
+            if (len > (size_t)cap) len = (size_t)cap;
+            if (!builtinRebindStringValue(v, (const char*)buf + 1, len)) return false;
+        } else {
+            long long n = 4;
+            if (t != TYPE_ENUM && !builtinSizeForVarType(t, &n)) return false;
+            if (!readBinaryElement(stream, v, t, (size_t)n, outErrno)) return false;
+        }
+    }
+    return true;
+}
+
+/* The bytes one element of a typed file takes, or 0 when its element type
+ * has no binary layout here; a file of records learns its size from a value
+ * of the record type, then keeps it. */
+static long long typedFileElementBytes(Value* file) {
+    if (!file || VALUE_TYPE(*file) != TYPE_FILE) return 0;
+    VarType et = FILE_ELEMENT_TYPE(*file);
+    if (et == TYPE_RECORD && FILE_ELEMENT_TYPE_DEF(*file)) {
+        if (FILE_RECORD_SIZE_EXPLICIT(*file) && FILE_RECORD_SIZE(*file) > 0) return FILE_RECORD_SIZE(*file);
+        Value probe = makeValueForType(TYPE_RECORD, FILE_ELEMENT_TYPE_DEF(*file), NULL);
+        long long n = 0;
+        bool ok = VALUE_TYPE(probe) == TYPE_RECORD && typedRecordSize(&probe, &n) && n > 0 && n <= INT_MAX;
+        freeValue(&probe);
+        if (!ok) return 0;
+        FILE_RECORD_SIZE(*file) = (int)n;
+        FILE_RECORD_SIZE_EXPLICIT(*file) = true;
+        return n;
+    }
+    return 0;
+}
+
 static bool readToken(FILE* stream, char* buffer, size_t bufferSize) {
     if (!stream || !buffer || bufferSize == 0) {
         return false;
@@ -2569,14 +2687,6 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"insert", vmBuiltinPascalInsert},
     {"assigned", vmBuiltinPascalAssigned},
     {"gettickcount", vmBuiltinPascalGetTickCount},
-    {"frac", vmBuiltinPascalFrac},
-    {"concat", vmBuiltinPascalConcat},
-    {"lo", vmBuiltinPascalLo},
-    {"hi", vmBuiltinPascalHi},
-    {"hexstr", vmBuiltinPascalHexStr},
-    {"binstr", vmBuiltinPascalBinStr},
-    {"runerror", vmBuiltinPascalRunError},
-    {"assert", vmBuiltinPascalAssert},
     {"move", vmBuiltinPascalMove},
     {"__pascal_to_ordinal", vmBuiltinPascalToOrdinal},
     /* CLike's and Rea's string insert/delete; see languageOnlyBuiltins. */
@@ -2589,6 +2699,18 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_try_leave", vmBuiltinPascalTryLeave},
     {"__pas_raise_check", vmBuiltinPascalRaiseCheck},
     {"__pas_raise_unwind", vmBuiltinPascalRaiseUnwind},
+    /* Free Pascal System routines and typed-file positioning; Pascal-only,
+     * see languageOnlyBuiltins. */
+    {"frac", vmBuiltinPascalFrac},
+    {"concat", vmBuiltinPascalConcat},
+    {"lo", vmBuiltinPascalLo},
+    {"hi", vmBuiltinPascalHi},
+    {"hexstr", vmBuiltinPascalHexStr},
+    {"binstr", vmBuiltinPascalBinStr},
+    {"runerror", vmBuiltinPascalRunError},
+    {"assert", vmBuiltinPascalAssert},
+    {"seek", vmBuiltinSeek},
+    {"filepos", vmBuiltinFilePos},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2673,6 +2795,8 @@ static const struct {
     {"assigned", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"gettickcount", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"frac", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"seek", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"filepos", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"concat", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"lo", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"hi", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -2921,6 +3045,9 @@ static const struct { size_t id; const char *name; } kBuiltinIdSentinels[] = {
     {277, "pow"},
     {278, "taskspawn"},
     {281, "taskcancel"},
+    {293, "move"},
+    {301, "__pas_raise_unwind"},
+    {302, "frac"},
 };
 
 static void verifyBuiltinIdSentinels(void) {
@@ -8886,7 +9013,9 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
 
     bool use_binary_mode = has_record_size_arg || FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) ||
                            FILE_ELEMENT_TYPE(*fileVarLValue) != TYPE_VOID;
-    const char* mode = use_binary_mode ? "wb" : "w";
+    /* A typed or untyped file is open for reading and writing, as Free
+     * Pascal's default FileMode (2) opens it. */
+    const char* mode = use_binary_mode ? "w+b" : "w";
 
     FILE* f = fopen(FILE_FILENAME(*fileVarLValue), mode);
     if (f == NULL) {
@@ -9459,6 +9588,9 @@ static ArrayBoundsResult resolveFirstDimBounds(Value* arg) {
  * the VarType spelling the compiler passes for a variable's type (INT8,
  * UINT16, INT64, UINT64, ...). TYPE_VOID if it names no integer type. */
 static VarType lowHighIntegerTypeFromName(const char* name) {
+    /* LongInt values are 64-bit here, but High(LongInt) and Low(LongInt) are
+     * Free Pascal's 32-bit bounds, as the constant folder gives them. */
+    if (frontendIsPascal() && name && strcasecmp(name, "longint") == 0) return TYPE_INT32;
     VarType t = lookupBuiltinPascalTypeName(name);
     if (isIntlikeType(t)) {
         return t;
@@ -9886,9 +10018,15 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
 
     bool use_binary_mode = has_record_size_arg || FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) ||
                            FILE_ELEMENT_TYPE(*fileVarLValue) != TYPE_VOID;
-    const char* mode = use_binary_mode ? "rb" : "r";
+    /* A typed or untyped file is open for reading and writing, as Free
+     * Pascal's default FileMode (2) opens it; read-only when the file may
+     * not be written. */
+    const char* mode = use_binary_mode ? "r+b" : "r";
 
     FILE* f = fopen(FILE_FILENAME(*fileVarLValue), mode);
+    if (f == NULL && use_binary_mode && (errno == EACCES || errno == EROFS || errno == EPERM)) {
+        f = fopen(FILE_FILENAME(*fileVarLValue), "rb");
+    }
     if (f == NULL) {
         last_io_error = errno ? errno : 1;
     } else {
@@ -9986,6 +10124,60 @@ Value vmBuiltinErase(VM* vm, int arg_count, Value* args) {
     return makeVoid();
 }
 
+/* Seek(F, N) and FilePos(F): a typed or untyped file's position in
+ * elements (records of FILE_RECORD_SIZE bytes), counting from 0. */
+static Value* seekFileArg(VM* vm, int arg_count, Value* args, int want, const char* name) {
+    if (arg_count != want) {
+        runtimeError(vm, "%s expects %d argument(s).", name, want);
+        return NULL;
+    }
+    Value* f = NULL;
+    if (VALUE_TYPE(args[0]) == TYPE_POINTER && AS_POINTER(args[0])) f = (Value*)AS_POINTER(args[0]);
+    else if (VALUE_TYPE(args[0]) == TYPE_FILE) f = &args[0];
+    if (!f || VALUE_TYPE(*f) != TYPE_FILE) {
+        runtimeError(vm, "%s expects a file variable.", name);
+        return NULL;
+    }
+    if (!AS_FILE(*f)) {
+        last_io_error = 103; /* File not open */
+        runtimeError(vm, "%s: file not open.", name);
+        return NULL;
+    }
+    return f;
+}
+
+static long long seekRecordBytes(Value* f) {
+    long long n = typedFileElementBytes(f);
+    if (n <= 0) n = FILE_RECORD_SIZE(*f);
+    if (n <= 0) n = 1;
+    return n;
+}
+
+Value vmBuiltinSeek(VM* vm, int arg_count, Value* args) {
+    Value* f = seekFileArg(vm, arg_count, args, 2, "Seek");
+    if (!f) return makeVoid();
+    if (!IS_INTLIKE(args[1]) || AS_INTEGER(args[1]) < 0) {
+        runtimeError(vm, "Seek expects a position of 0 or more.");
+        return makeVoid();
+    }
+    long long pos = AS_INTEGER(args[1]) * seekRecordBytes(f);
+    fflush(AS_FILE(*f));
+    last_io_error = (fseeko(AS_FILE(*f), (off_t)pos, SEEK_SET) == 0) ? 0 : (errno ? errno : 1);
+    return makeVoid();
+}
+
+Value vmBuiltinFilePos(VM* vm, int arg_count, Value* args) {
+    Value* f = seekFileArg(vm, arg_count, args, 1, "FilePos");
+    if (!f) return makeInt64(0);
+    off_t at = ftello(AS_FILE(*f));
+    if (at < 0) {
+        last_io_error = errno ? errno : 1;
+        return makeInt64(0);
+    }
+    last_io_error = 0;
+    return makeInt64((long long)at / seekRecordBytes(f));
+}
+
 Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
         runtimeError(vm, "FileSize requires exactly 1 argument.");
@@ -10058,6 +10250,7 @@ Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
     last_io_error = 0;
 
     long long result = sizeBytes;
+    typedFileElementBytes(fileValue);
     int recordSize = FILE_RECORD_SIZE(*fileValue);
     if (recordSize > 0 && (FILE_RECORD_SIZE_EXPLICIT(*fileValue) || FILE_ELEMENT_TYPE(*fileValue) != TYPE_VOID)) {
         result = sizeBytes / recordSize;
@@ -10724,6 +10917,9 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
                     binary_file = true;
                     binary_element_type = FILE_ELEMENT_TYPE(*a0);
                     binary_element_size = (size_t)size_bytes;
+                } else if (typedFileElementBytes((Value*)a0) > 0) {
+                    binary_file = true;
+                    binary_element_type = TYPE_RECORD;
                 }
             }
         }
@@ -10743,7 +10939,10 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
 
         if (binary_file) {
             int read_error = 0;
-            if (!readBinaryElement(input_stream, dst, binary_element_type, binary_element_size, &read_error)) {
+            bool got = binary_element_type == TYPE_RECORD
+                ? (VALUE_TYPE(*dst) == TYPE_RECORD && typedReadRecord(input_stream, dst, &read_error))
+                : readBinaryElement(input_stream, dst, binary_element_type, binary_element_size, &read_error);
+            if (!got) {
                 io_error = read_error ? read_error : 1;
                 break;
             }
@@ -11279,6 +11478,9 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
                         binary_file = true;
                         binary_element_type = FILE_ELEMENT_TYPE(*file_value);
                         binary_element_size = (size_t)size_bytes;
+                    } else if (typedFileElementBytes((Value*)file_value) > 0) {
+                        binary_file = true;
+                        binary_element_type = TYPE_RECORD;
                     }
                 }
             }
@@ -11318,7 +11520,12 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         Value val = args[i];
         if (binary_file) {
             int write_error = 0;
-            if (!writeBinaryElement(output_stream, &val, binary_element_type, binary_element_size, &write_error)) {
+            const Value* recVal = &val;
+            if (VALUE_TYPE(*recVal) == TYPE_POINTER && AS_POINTER(*recVal)) recVal = (const Value*)AS_POINTER(*recVal);
+            bool wrote = binary_element_type == TYPE_RECORD
+                ? (VALUE_TYPE(*recVal) == TYPE_RECORD && typedWriteRecord(output_stream, recVal, &write_error))
+                : writeBinaryElement(output_stream, &val, binary_element_type, binary_element_size, &write_error);
+            if (!wrote) {
                 last_io_error = write_error != 0 ? write_error : 1;
                 break;
             }
@@ -14602,6 +14809,8 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("BlockRead", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("BlockWrite", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("FileSize", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Seek", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("FilePos", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("mutex", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("rcmutex", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("lock", AST_PROCEDURE_DECL, NULL);

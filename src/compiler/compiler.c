@@ -747,6 +747,43 @@ static bool isCurrentFunctionResultIdentifier(const FunctionCompilerState* fc, c
     return false;
 }
 
+/* The element type and type name of a `file of T` (or of a type naming
+ * one), for a global's DEFINE_GLOBAL and a local's INIT_LOCAL_FILE. The name is T as written, so
+ * the VM's lookupType finds a record's definition. */
+static void fileElementInfo(AST *fileType, VarType *outType, const char **outName, bool *outText) {
+    *outType = TYPE_VOID;
+    *outName = "";
+    *outText = false;
+    AST *resolved_file_type = resolveTypeAlias(fileType);
+    if (resolved_file_type && resolved_file_type->type == AST_TYPE_DECL && resolved_file_type->left) {
+        resolved_file_type = resolveTypeAlias(resolved_file_type->left);
+    }
+    if (resolved_file_type && resolved_file_type->type == AST_VAR_DECL && resolved_file_type->right) {
+        resolved_file_type = resolveTypeAlias(resolved_file_type->right);
+    }
+    if (!resolved_file_type || resolved_file_type->type != AST_VARIABLE ||
+        !resolved_file_type->token || !resolved_file_type->token->value) {
+        return;
+    }
+    const char *file_token = resolved_file_type->token->value;
+    if (strcasecmp(file_token, "file") == 0 && resolved_file_type->right) {
+        AST *written = resolved_file_type->right;
+        AST *element_node = resolveTypeAlias(written);
+        AST *source_node = element_node ? element_node : written;
+        if (source_node && source_node->var_type != TYPE_VOID && source_node->var_type != TYPE_UNKNOWN) {
+            *outType = source_node->var_type;
+        }
+        if ((written->type == AST_VARIABLE || written->type == AST_TYPE_REFERENCE) &&
+            written->token && written->token->value && lookupType(written->token->value)) {
+            *outName = written->token->value;
+        } else if (source_node && source_node->token && source_node->token->value) {
+            *outName = source_node->token->value;
+        }
+    } else if (strcasecmp(file_token, "text") == 0 || strcasecmp(file_token, "textfile") == 0) {
+        *outText = true;
+    }
+}
+
 static void emitRoutineResultSlotInit(AST* type_specifier_node,
                                       int slot,
                                       BytecodeChunk* chunk,
@@ -2288,33 +2325,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
             VarType file_element_type = TYPE_VOID;
             const char *file_element_name = "";
             bool is_text_file = false;
-
-            AST *resolved_file_type = resolveTypeAlias(actual_type_def_node);
-            if (resolved_file_type && resolved_file_type->type == AST_TYPE_DECL && resolved_file_type->left) {
-                resolved_file_type = resolveTypeAlias(resolved_file_type->left);
-            }
-            if (resolved_file_type && resolved_file_type->type == AST_VAR_DECL && resolved_file_type->right) {
-                resolved_file_type = resolveTypeAlias(resolved_file_type->right);
-            }
-            if (resolved_file_type && resolved_file_type->type == AST_VARIABLE &&
-                resolved_file_type->token && resolved_file_type->token->value) {
-                const char *file_token = resolved_file_type->token->value;
-                if (strcasecmp(file_token, "file") == 0 && resolved_file_type->right) {
-                    AST *element_node = resolveTypeAlias(resolved_file_type->right);
-                    AST *source_node = element_node ? element_node : resolved_file_type->right;
-                    if (source_node && source_node->var_type != TYPE_VOID && source_node->var_type != TYPE_UNKNOWN) {
-                        file_element_type = source_node->var_type;
-                    }
-                    if (source_node && source_node->token && source_node->token->value) {
-                        file_element_name = source_node->token->value;
-                    }
-                } else if (strcasecmp(file_token, "text") == 0 ||
-                           strcasecmp(file_token, "textfile") == 0) {
-                    is_text_file = true;
-                    file_element_type = TYPE_VOID;
-                    file_element_name = "";
-                }
-            }
+            fileElementInfo(actual_type_def_node, &file_element_type, &file_element_name, &is_text_file);
 
             writeBytecodeChunk(chunk, (uint8_t)file_element_type, line);
             if (!is_text_file && file_element_name && file_element_name[0]) {
@@ -6481,7 +6492,10 @@ Value evaluateCompileTimeValue(AST* node) {
                     const char* funcName = node->token->value;
 
                     if ((strcasecmp(funcName, "low") == 0 || strcasecmp(funcName, "high") == 0) &&
-                        node->child_count == 1 && node->children[0]->type == AST_VARIABLE) {
+                        node->child_count == 1 && node->children[0] && node->children[0]->token &&
+                        (node->children[0]->type == AST_VARIABLE ||
+                         /* Byte, Char: a bare type name that is also a conversion builtin */
+                         (node->children[0]->type == AST_PROCEDURE_CALL && node->children[0]->child_count == 0))) {
 
                         const char* typeName = node->children[0]->token->value;
                         AST* typeDef = lookupType(typeName);
@@ -6495,6 +6509,34 @@ Value evaluateCompileTimeValue(AST* node) {
                                 } else { // high
                                     return makeEnum(typeName, typeDef->child_count > 0 ? typeDef->child_count - 1 : 0);
                                 }
+                            }
+                        }
+                        if (frontendIsPascal()) {
+                            /* High(Integer) div 4 in a const: the standard
+                             * ordinal types' bounds, as Free Pascal gives them. */
+                            static const struct { const char *name; long long lo, hi; } kBounds[] = {
+                                {"shortint", -128, 127}, {"int8", -128, 127},
+                                {"smallint", -32768, 32767}, {"int16", -32768, 32767},
+                                {"integer", -2147483648LL, 2147483647LL},
+                                {"longint", -2147483648LL, 2147483647LL},
+                                {"int32", -2147483648LL, 2147483647LL},
+                                {"int64", (-9223372036854775807LL - 1), 9223372036854775807LL},
+                                {"byte", 0, 255}, {"uint8", 0, 255},
+                                {"word", 0, 65535}, {"uint16", 0, 65535},
+                                {"cardinal", 0, 4294967295LL}, {"longword", 0, 4294967295LL},
+                                {"dword", 0, 4294967295LL}, {"uint32", 0, 4294967295LL},
+                            };
+                            bool isLow = strcasecmp(funcName, "low") == 0;
+                            for (size_t b = 0; b < sizeof(kBounds) / sizeof(kBounds[0]); b++) {
+                                if (strcasecmp(typeName, kBounds[b].name) == 0) {
+                                    return makeInt(isLow ? kBounds[b].lo : kBounds[b].hi);
+                                }
+                            }
+                            if (strcasecmp(typeName, "char") == 0 || strcasecmp(typeName, "ansichar") == 0) {
+                                return makeChar(isLow ? 0 : 255);
+                            }
+                            if (strcasecmp(typeName, "boolean") == 0) {
+                                return makeBoolean(!isLow);
                             }
                         }
                     } else if (strcasecmp(funcName, "chr") == 0 && node->child_count == 1) {
@@ -8825,32 +8867,9 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                         VarType file_element_type = TYPE_VOID;
                         const char *file_element_name = "";
                         bool is_text_file = false;
-
-                        AST *resolved_file_type = resolveTypeAlias(actual_type_def_node);
-                        if (resolved_file_type && resolved_file_type->type == AST_TYPE_DECL && resolved_file_type->left) {
-                            resolved_file_type = resolveTypeAlias(resolved_file_type->left);
-                        }
-                        if (resolved_file_type && resolved_file_type->type == AST_VAR_DECL && resolved_file_type->right) {
-                            resolved_file_type = resolveTypeAlias(resolved_file_type->right);
-                        }
-                        if (resolved_file_type && resolved_file_type->type == AST_VARIABLE &&
-                            resolved_file_type->token && resolved_file_type->token->value) {
-                            const char *type_name = resolved_file_type->token->value;
-                            if (strcasecmp(type_name, "file") == 0 && resolved_file_type->right) {
-                                AST *element_node = resolveTypeAlias(resolved_file_type->right);
-                                AST *source_node = element_node ? element_node : resolved_file_type->right;
-                                if (source_node && source_node->var_type != TYPE_VOID && source_node->var_type != TYPE_UNKNOWN) {
-                                    file_element_type = source_node->var_type;
-                                }
-                                if (source_node && source_node->token && source_node->token->value) {
-                                    file_element_name = source_node->token->value;
-                                }
-                            } else if (strcasecmp(type_name, "text") == 0 ||
-                                       strcasecmp(type_name, "textfile") == 0) {
-                                is_text_file = true;
-                                file_element_type = TYPE_VOID;
-                                file_element_name = "";
-                            }
+                        fileElementInfo(actual_type_def_node, &file_element_type, &file_element_name, &is_text_file);
+                        if (is_text_file) {
+                            file_element_type = TYPE_VOID;
                         }
 
                         writeBytecodeChunk(chunk, (uint8_t)file_element_type, getLine(varNameNode));
@@ -13294,6 +13313,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         } else {
                             tname = arg0->token->value;
                         }
+                    } else if (frontendIsPascal() && strcasecmp(arg0->token->value, "longint") == 0) {
+                        /* By name: the builtin gives Free Pascal's 32-bit bounds. */
+                        tname = arg0->token->value;
                     } else {
                         VarType basic = resolveOrdinalBuiltinTypeName(arg0->token->value);
                         if (basic != TYPE_UNKNOWN) {

@@ -1030,6 +1030,7 @@ typedef struct FieldValue {
     VarType declared_type;
     int slot_index;
     bool owns_storage;
+    bool variant_shared; // a variant arm: its storage is shared with other fields
     struct FieldValue *next;
 } FieldValue;
 

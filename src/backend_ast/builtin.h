@@ -187,6 +187,8 @@ Value vmBuiltinPascalInsert(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalAssigned(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalGetTickCount(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalConcat(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinSeek(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinFilePos(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFrac(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalLo(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalHi(struct VM_s* vm, int arg_count, Value* args);

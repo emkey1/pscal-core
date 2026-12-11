@@ -345,9 +345,16 @@ SetObj *pscalSetObjCreate(void); // VM 2.0 Phase 4c: refcount=1, empty
 // are interned and stay).
 void freeFieldValue(FieldValue *fv);
 
+// A variant arm whose shared storage holds another arm's kind of value is
+// given its own type first (see pscalVariantArmClaim in utils.c).
+void pscalVariantArmClaim(FieldValue *field);
+
 static inline Value *fieldValueStorage(FieldValue *field) {
     if (!field) {
         return NULL;
+    }
+    if (field->variant_shared) {
+        pscalVariantArmClaim(field);
     }
     return field->storage ? field->storage : &field->value;
 }
