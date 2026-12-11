@@ -13,6 +13,7 @@ typedef struct AST {
     Symbol *symbol_table;    // Symbol table for the unit (if applicable)
     VarType var_type;        // <<< RENAMED from int to VarType for clarity >>>
     int by_ref;              /* 1 if parameter passed by reference */
+    bool is_const_param;     // A Pascal `const` parameter
     struct AST *left;        // Left child or operand
     struct AST *right;       // Right child, type node, return type, base type (for POINTER_TYPE)
     struct AST *extra;       // Else branch (IF), body (FOR), implementation decls (UNIT), function block

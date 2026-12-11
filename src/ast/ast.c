@@ -393,6 +393,7 @@ AST *newASTNode(ASTNodeType type, Token *token) {
 
     setTypeAST(node, TYPE_VOID); // Default type
     node->by_ref = 0;
+    node->is_const_param = false;
     node->left = node->right = node->extra = node->parent = NULL;
     node->children = NULL;
     node->child_count = 0;
@@ -1459,6 +1460,10 @@ resolved_field: ;
                         // An enum cast `T(k)` is a T (the compiler converts it).
                         node->var_type = TYPE_ENUM;
                         node->type_def = castType;
+                    } else if (castType && castType->type == AST_POINTER_TYPE && frontendIsPascal()) {
+                        // PNode(x) is a PNode.
+                        node->var_type = TYPE_POINTER;
+                        node->type_def = castType;
                     } else if (node->token && node->child_count == 1 && frontendIsPascal() &&
                                !isBuiltin(node->token->value) &&
                                pascalCastTargetType(node->token->value) != TYPE_VOID) {
@@ -1958,6 +1963,50 @@ VarType getBuiltinReturnType(const char* name) {
         return TYPE_INTEGER;
     }
 
+    /* Pascal's thread, atomic and bit routines */
+    static const struct { const char *name; VarType type; } kBitRoutines[] = {
+        {"__pas_to_pointer", TYPE_POINTER},
+        {"__pas_pointer_value", TYPE_UINT64},
+        {"beginthread", TYPE_UINT64},
+        {"getcurrentthreadid", TYPE_UINT64},
+        {"waitforthreadterminate", TYPE_UINT32},
+        {"closethread", TYPE_UINT32},
+        {"interlockedincrement", TYPE_INTEGER},
+        {"interlockeddecrement", TYPE_INTEGER},
+        {"interlockedexchange", TYPE_INTEGER},
+        {"interlockedexchangeadd", TYPE_INTEGER},
+        {"interlockedcompareexchange", TYPE_INTEGER},
+        {"interlockedincrement64", TYPE_INT64},
+        {"interlockeddecrement64", TYPE_INT64},
+        {"interlockedexchange64", TYPE_INT64},
+        {"interlockedexchangeadd64", TYPE_INT64},
+        {"interlockedcompareexchange64", TYPE_INT64},
+        {"bsfbyte", TYPE_INTEGER},
+        {"bsfword", TYPE_INTEGER},
+        {"bsfdword", TYPE_INTEGER},
+        {"bsfqword", TYPE_INTEGER},
+        {"bsrbyte", TYPE_INTEGER},
+        {"bsrword", TYPE_INTEGER},
+        {"bsrdword", TYPE_INTEGER},
+        {"bsrqword", TYPE_INTEGER},
+        {"rolbyte", TYPE_BYTE},
+        {"rolword", TYPE_WORD},
+        {"roldword", TYPE_UINT32},
+        {"rolqword", TYPE_UINT64},
+        {"rorbyte", TYPE_BYTE},
+        {"rorword", TYPE_WORD},
+        {"rordword", TYPE_UINT32},
+        {"rorqword", TYPE_UINT64},
+        {"sarshortint", TYPE_INT8},
+        {"sarsmallint", TYPE_INT16},
+        {"sarlongint", TYPE_INT32},
+        {"sarint64", TYPE_INT64},
+        {"popcnt", TYPE_INTEGER},
+    };
+    for (size_t i = 0; i < sizeof(kBitRoutines) / sizeof(kBitRoutines[0]); i++) {
+        if (strcasecmp(name, kBitRoutines[i].name) == 0) return kBitRoutines[i].type;
+    }
+
     /* String producing helpers */
     if (strcasecmp(name, "formatfloat") == 0 ||
         strcasecmp(name, "inttostr")  == 0 ||
@@ -2135,6 +2184,7 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
 
     newNode->var_type = node->var_type;
     newNode->by_ref = node->by_ref;
+    newNode->is_const_param = node->is_const_param;
     newNode->is_global_scope = node->is_global_scope;
     newNode->is_inline = node->is_inline;
     newNode->is_forward_decl = node->is_forward_decl;

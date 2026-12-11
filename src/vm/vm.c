@@ -1015,6 +1015,98 @@ bool vmValueIsDisposed(const Value* cell) {
     return cell && cell->type == TYPE_VOID && cell->bits == VM_DISPOSED_CELL_BITS;
 }
 
+/* Pascal's Pointer(i): a pointer that carries an integer, as a program passes
+ * one to a thread. Its address is a cell of its own, one per distinct number
+ * (so equal numbers compare equal), that reads as disposed everywhere: every
+ * use of the pointer as an address stops with an error, never touches memory.
+ * The cells live as long as the process. */
+typedef struct {
+    Value cell;                 /* first: its address is the pointer */
+    unsigned long long number;
+} VmIntegerAddress;
+
+#define VM_INTEGER_ADDRESS_BLOCK 256
+typedef struct VmIntegerAddressBlock {
+    struct VmIntegerAddressBlock* next;
+    size_t used;
+    VmIntegerAddress items[VM_INTEGER_ADDRESS_BLOCK];
+} VmIntegerAddressBlock;
+
+static pthread_mutex_t s_integerAddressMutex = PTHREAD_MUTEX_INITIALIZER;
+static VmIntegerAddressBlock* s_integerAddressBlocks = NULL;
+static VmIntegerAddress** s_integerAddressTable = NULL; /* open addressing by number */
+static size_t s_integerAddressCapacity = 0;
+static size_t s_integerAddressCount = 0;
+
+static size_t vmIntegerAddressSlot(VmIntegerAddress** table, size_t capacity, unsigned long long number) {
+    size_t at = (size_t)((number * 0x9E3779B97F4A7C15ull) >> 20) & (capacity - 1);
+    while (table[at] && table[at]->number != number) {
+        at = (at + 1) & (capacity - 1);
+    }
+    return at;
+}
+
+/* The address for `number`, NULL for 0 (nil), or NULL when out of memory. */
+Value* vmIntegerAddress(unsigned long long number) {
+    if (number == 0) return NULL;
+    Value* result = NULL;
+    pthread_mutex_lock(&s_integerAddressMutex);
+    if ((s_integerAddressCount + 1) * 2 > s_integerAddressCapacity) {
+        size_t capacity = s_integerAddressCapacity ? s_integerAddressCapacity * 2 : 64;
+        VmIntegerAddress** table = (VmIntegerAddress**)calloc(capacity, sizeof(*table));
+        if (!table) goto done;
+        for (size_t i = 0; i < s_integerAddressCapacity; i++) {
+            VmIntegerAddress* item = s_integerAddressTable[i];
+            if (item) table[vmIntegerAddressSlot(table, capacity, item->number)] = item;
+        }
+        free(s_integerAddressTable);
+        s_integerAddressTable = table;
+        s_integerAddressCapacity = capacity;
+    }
+    size_t at = vmIntegerAddressSlot(s_integerAddressTable, s_integerAddressCapacity, number);
+    if (!s_integerAddressTable[at]) {
+        VmIntegerAddressBlock* block = s_integerAddressBlocks;
+        if (!block || block->used == VM_INTEGER_ADDRESS_BLOCK) {
+            block = (VmIntegerAddressBlock*)calloc(1, sizeof(*block));
+            if (!block) goto done;
+            block->next = s_integerAddressBlocks;
+            s_integerAddressBlocks = block;
+        }
+        VmIntegerAddress* item = &block->items[block->used++];
+        item->cell.type = TYPE_VOID;
+        item->cell.bits = VM_DISPOSED_CELL_BITS;
+        item->number = number;
+        s_integerAddressTable[at] = item;
+        s_integerAddressCount++;
+    }
+    result = &s_integerAddressTable[at]->cell;
+done:
+    pthread_mutex_unlock(&s_integerAddressMutex);
+    return result;
+}
+
+/* Whether `address` came from vmIntegerAddress, and the number it carries. */
+bool vmAddressIsInteger(const void* address, unsigned long long* out_number) {
+    if (!address) return false;
+    bool found = false;
+    pthread_mutex_lock(&s_integerAddressMutex);
+    for (VmIntegerAddressBlock* b = s_integerAddressBlocks; b && !found; b = b->next) {
+        uintptr_t at = (uintptr_t)address, first = (uintptr_t)b->items;
+        if (at >= first && at < first + b->used * sizeof(VmIntegerAddress) &&
+            (at - first) % sizeof(VmIntegerAddress) == 0) {
+            if (out_number) *out_number = ((const VmIntegerAddress*)address)->number;
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&s_integerAddressMutex);
+    return found;
+}
+
+static const char* vmBadAddressReason(const void* address) {
+    return vmAddressIsInteger(address, NULL) ? "it was made from an integer, Pointer(n), and has no target"
+                                             : "its target was disposed";
+}
+
 void vmDisposeValueCell(Value* cell) {
     if (!cell) {
         return;
@@ -1054,7 +1146,7 @@ static Value* resolveRecord(Value* base, bool* invalid_type) {
 // something other than a record.
 static void vmReportFieldBaseNotRecord(VM* vm, const Value* resolved) {
     if (vmValueIsDisposed(resolved)) {
-        runtimeError(vm, "VM Error: Cannot access field through a dangling pointer (its target was disposed).");
+        runtimeError(vm, "VM Error: Cannot access field through a dangling pointer (%s).", vmBadAddressReason(resolved));
     } else if (VALUE_TYPE(*resolved) == TYPE_POINTER) {
         runtimeError(vm, "VM Error: Cannot access field: the pointer chain is cyclic.");
     } else {
@@ -1604,48 +1696,49 @@ static ArrayObj* vmRetainPointerOwner(const Value* pointer) {
     if (!pointer || VALUE_TYPE(*pointer) != TYPE_POINTER) return NULL;
     PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
     if (!po || !po->retained_array) return NULL;
-    pthread_mutex_lock(&dynamic_array_refcount_mutex);
-    pscalObjRetain(&po->retained_array->header);
-    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+    pscalPointerRetainArray(po->retained_array);
     return po->retained_array;
 }
 
-/* p[i] for a typed pointer p into a dynamic array (p := @a[k]): Free
+static long long vmArrayElementTotal(const ArrayObj* a) {
+    long long total = 1;
+    for (int d = 0; d < a->dimensions; d++) {
+        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
+        total *= span > 0 ? span : 0;
+    }
+    return total;
+}
+
+/* p[i] for a typed pointer p into an array (p := @a[k]): Free
  * Pascal's pointer indexing, the element i places on from where p points,
  * a[k + i]. It is done as an index into the array the pointer keeps alive,
  * with a bounds check, never as address arithmetic. `cell` is p's own cell.
  * NULL, with the error raised, when p is not such a pointer or the element
- * is outside the array; *owner_out is the array (not retained). */
-static Value* vmPointerIndexTarget(VM* vm, const Value* cell, int index, ArrayObj** owner_out) {
+ * is outside the array; *owner_out is the array (not retained). The result is
+ * a Value, or a byte of an array kept packed (owner's is_packed). */
+static void* vmPointerIndexTarget(VM* vm, const Value* cell, int index, ArrayObj** owner_out) {
     PointerObj* po = (cell && VALUE_TYPE(*cell) == TYPE_POINTER) ? PSCAL_VALUE_PTR(*cell, PointerObj) : NULL;
     if (!po || !po->address) {
         runtimeError(vm, "VM Error: Array access through a nil pointer.");
         return NULL;
     }
     ArrayObj* a = po->retained_array;
-    if (!a || a->is_packed || !a->elements || a->dimensions < 1 ||
-        !a->lower_bounds || !a->upper_bounds) {
-        runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer into a dynamic array (p := @a[k]).");
+    const char* at = (const char*)po->address;
+    const char* first = !a ? NULL : a->is_packed ? (const char*)a->raw : (const char*)a->elements;
+    size_t step = a && a->is_packed ? 1 : sizeof(Value);
+    long long total = first && a->dimensions >= 1 && a->lower_bounds && a->upper_bounds ? vmArrayElementTotal(a) : 0;
+    if (!first || at < first || at >= first + (size_t)total * step) {
+        runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer to an element of an array (p := @a[k]).");
         return NULL;
     }
-    long long total = 1;
-    for (int d = 0; d < a->dimensions; d++) {
-        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
-        total *= span > 0 ? span : 0;
-    }
-    Value* at = (Value*)po->address;
-    if (at < a->elements || at >= a->elements + total) {
-        runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer into a dynamic array (p := @a[k]).");
-        return NULL;
-    }
-    long long pos = (long long)(at - a->elements) + index;
+    long long pos = (long long)((size_t)(at - first) / step) + index;
     if (pos < 0 || pos >= total) {
         runtimeError(vm, "Runtime Error: Pointer index %d is outside the array it points into (element %lld of %lld).",
                      index, pos, total);
         return NULL;
     }
-    if (owner_out) *owner_out = a;
-    return &a->elements[pos];
+    *owner_out = a;
+    return (void*)(first + (size_t)pos * step);
 }
 
 static VarType vmResolveArrayElementType(AST* arrayType) {
@@ -10647,7 +10740,7 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
         return false;
     }
     if (vmValueIsDisposed(target_lvalue_ptr)) {
-        runtimeError(vm, "VM Error: Assignment through a dangling pointer (its target was disposed).");
+        runtimeError(vm, "VM Error: Assignment through a dangling pointer (%s).", vmBadAddressReason(target_lvalue_ptr));
         return false;
     }
 
@@ -10798,7 +10891,7 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
             if (nil_po && nil_po->retained_array) {
                 ArrayObj* old = nil_po->retained_array;
                 nil_po->retained_array = NULL;
-                pscalObjRelease(&old->header);
+                pscalPointerReleaseArray(old);
             }
         } else {
             AS_POINTER(*target_lvalue_ptr) = AS_POINTER(*value_to_set);
@@ -10812,13 +10905,9 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
             PointerObj* src_po = PSCAL_VALUE_PTR(*value_to_set, PointerObj);
             if (dst_po && src_po && dst_po != src_po && dst_po->retained_array != src_po->retained_array) {
                 ArrayObj* old = dst_po->retained_array;
-                if (src_po->retained_array) {
-                    pthread_mutex_lock(&dynamic_array_refcount_mutex);
-                    pscalObjRetain(&src_po->retained_array->header);
-                    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
-                }
+                pscalPointerRetainArray(src_po->retained_array);
                 dst_po->retained_array = src_po->retained_array;
-                if (old) pscalObjRelease(&old->header);
+                pscalPointerReleaseArray(old);
             }
         }
     }
@@ -13120,17 +13209,20 @@ comparison_error_label:
                         using_wrapper = true;
                     } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
                         ArrayObj* owner = NULL;
-                        Value* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
+                        void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
                         if (indices != indices_inline) free(indices);
                         if (!target) {
                             freeValue(&operand);
                             return INTERPRET_RUNTIME_ERROR;
                         }
                         PointerObj* src_po = PSCAL_VALUE_PTR(*candidate, PointerObj);
-                        pthread_mutex_lock(&dynamic_array_refcount_mutex);
-                        pscalObjRetain(&owner->header);
-                        pthread_mutex_unlock(&dynamic_array_refcount_mutex);
-                        push(vm, makeRetainedArrayElementPointer(target, src_po->base_type_node, owner));
+                        pscalPointerRetainArray(owner);
+                        Value element = makeRetainedArrayElementPointer(target, src_po->base_type_node, owner);
+                        if (owner->is_packed) {
+                            PSCAL_VALUE_PTR(element, PointerObj)->extent =
+                                (size_t)(vmArrayElementTotal(owner) - (long long)((uint8_t*)target - owner->raw));
+                        }
+                        push(vm, element);
                         freeValue(&operand);
                         break;
                     } else {
@@ -13728,13 +13820,15 @@ comparison_error_label:
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
                     } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
-                        Value* target = vmPointerIndexTarget(vm, candidate, indices[0], NULL);
+                        ArrayObj* owner = NULL;
+                        void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
                         if (indices != indices_inline) free(indices);
                         if (!target) {
                             freeValue(&operand);
                             return INTERPRET_RUNTIME_ERROR;
                         }
-                        push(vm, makeCopyOfValue(target));
+                        push(vm, owner->is_packed ? makeByte(*(const uint8_t*)target)
+                                                  : makeCopyOfValue((const Value*)target));
                         freeValue(&operand);
                         break;
                     } else {
@@ -14316,7 +14410,7 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     if (vmValueIsDisposed(target_lvalue_ptr)) {
-                        runtimeError(vm, "VM Error: Dereference of a dangling pointer (its target was disposed).");
+                        runtimeError(vm, "VM Error: Dereference of a dangling pointer (%s).", vmBadAddressReason(target_lvalue_ptr));
                         freeValue(&pointer_val);
                         return INTERPRET_RUNTIME_ERROR;
                     }

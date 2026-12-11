@@ -463,6 +463,12 @@ Value makePointer(void* address, AST* base_type_node); // <<< ADD THIS PROTOTYPE
 // long as this pointer is, even across a concurrent SetLength() on the same
 // array. See PointerObj.retained_array's comment (core/types.h).
 Value makeRetainedArrayElementPointer(void* address, AST* base_type_node, struct ArrayObj* owner);
+// The reference a pointer holds on the array it points into. On a static array
+// it is also a pin (ArrayObj.pins): it keeps the storage alive without
+// counting as a share, so a write to the array does not clone it away from
+// the pointer.
+void pscalPointerRetainArray(ArrayObj* owner);
+void pscalPointerReleaseArray(ArrayObj* owner);
 // Releases what a pointer keeps alive besides its target address (the array
 // it points into, a pinned string, the recorded extent): for a pointer
 // variable that is about to point somewhere else in place, e.g. new(p).

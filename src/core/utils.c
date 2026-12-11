@@ -2244,6 +2244,16 @@ VarType pascalCastTargetType(const char *name) {
     if (!name || lookupType(name)) {
         return TYPE_VOID;
     }
+    /* The pointer-sized integers, and the names for a thread's id. */
+    if (strcasecmp(name, "ptrint") == 0 || strcasecmp(name, "nativeint") == 0 || strcasecmp(name, "sizeint") == 0) {
+        return TYPE_INT64;
+    }
+    if (strcasecmp(name, "ptruint") == 0 || strcasecmp(name, "nativeuint") == 0 ||
+        strcasecmp(name, "sizeuint") == 0 || strcasecmp(name, "tthreadid") == 0) {
+        return TYPE_UINT64;
+    }
+    if (strcasecmp(name, "dword") == 0) return TYPE_UINT32;
+    if (strcasecmp(name, "ansichar") == 0) return TYPE_CHAR;
     VarType vt = lookupBuiltinPascalTypeName(name);
     if (isIntegerFamilyType(vt) || isRealType(vt) || vt == TYPE_BOOLEAN ||
         vt == TYPE_CHAR || vt == TYPE_WIDECHAR) {
@@ -3633,6 +3643,20 @@ Value makePointer(void* address, AST* base_type_node) {
     return v;
 }
 
+void pscalPointerRetainArray(ArrayObj* owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&dynamic_array_refcount_mutex);
+    pscalObjRetain(&owner->header);
+    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+    if (!owner->is_dynamic) atomic_fetch_add_explicit(&owner->pins, 1u, memory_order_release);
+}
+
+void pscalPointerReleaseArray(ArrayObj* owner) {
+    if (!owner) return;
+    if (!owner->is_dynamic) atomic_fetch_sub_explicit(&owner->pins, 1u, memory_order_release);
+    pscalObjRelease(&owner->header);
+}
+
 Value makeRetainedArrayElementPointer(void* address, AST* base_type_node, ArrayObj* owner) {
     Value v;
     memset(&v, 0, sizeof(Value));
@@ -4080,7 +4104,7 @@ void freeValue(Value *v) {
                 if (po->retained_array) {
                     ArrayObj *retained = po->retained_array;
                     po->retained_array = NULL;
-                    pscalObjRelease(&retained->header);
+                    pscalPointerReleaseArray(retained);
                 }
                 if (po->retained_string) {
                     releaseStringCharPin(po->retained_string);
@@ -5702,9 +5726,7 @@ Value makeCopyOfValue(const Value *src) {
             // sharing src_po's single reference, so each independent
             // PointerObj holds its own.
             if (src_retained_array) {
-                pthread_mutex_lock(&dynamic_array_refcount_mutex);
-                pscalObjRetain(&src_retained_array->header);
-                pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+                pscalPointerRetainArray(src_retained_array);
                 po->retained_array = src_retained_array;
             }
             // Same for a pinned string character pointer
@@ -5998,7 +6020,11 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
         if (!dst || !from || dst->is_dynamic || from->is_dynamic) return false;
         if (dst == from) return true;
         size_t total = 0;
-        if (!aggregateIsUnshared(&dst->header) || !arrayShapesMatch(dst, from, &total)) {
+        /* A pin is not a share: a pointer into the array (p := @a[k]) is to
+         * see what is assigned to it. */
+        if (atomic_load_explicit(&dst->header.refcount, memory_order_acquire) >
+                1u + atomic_load_explicit(&dst->pins, memory_order_acquire) ||
+            !arrayShapesMatch(dst, from, &total)) {
             return false;
         }
         assignArrayElements(dst, from, total);

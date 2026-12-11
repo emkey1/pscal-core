@@ -4832,6 +4832,9 @@ static AST* getRecordTypeFromExpr(AST* expr) {
                 return elem;
             }
         }
+        /* p[i] for a pointer to a record: the base came back as the record
+         * p points to, and the element is one of those. */
+        if (frontendIsPascal() && baseType && baseType->type == AST_RECORD_TYPE) return baseType;
         return NULL;
     }
     if (expr->type == AST_DEREFERENCE) {
@@ -7512,6 +7515,31 @@ static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int ar
     writeBytecodeChunk(chunk, (uint8_t)argc, line);
 }
 
+/* Whether evaluating `node` a second time could do anything: a call might. */
+static bool expressionHasCall(const AST* node) {
+    if (!node) return false;
+    if (node->type == AST_PROCEDURE_CALL) return true;
+    if (expressionHasCall(node->left) || expressionHasCall(node->right) || expressionHasCall(node->extra)) return true;
+    for (int i = 0; i < node->child_count; i++) {
+        if (expressionHasCall(node->children[i])) return true;
+    }
+    return false;
+}
+
+/* After the address of `@a[k]`: ties the pointer to the array it points into
+ * (__pas_element_pointer), which p[i] needs. */
+static void emitPascalElementPointerOwner(AST* element, BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !element || element->type != AST_ARRAY_ACCESS || !element->left) return;
+    /* a[i, j] of an array of arrays is (a[i])[j]: the array is a[i]. */
+    AST* nested = buildNestedArrayAccessChain(element);
+    AST* base = nested ? nested->left : element->left;
+    if (base && !isPascalStringType(base->var_type) && !expressionHasCall(base)) {
+        compileLValue(base, chunk, line);
+        emitPascalCastBuiltin(chunk, "__pas_element_pointer", 2, line);
+    }
+    if (nested) freeAST(nested);
+}
+
 static void compileCallArgumentRValue(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     compileRValue(node, chunk, current_line_approx);
     if (shouldDereferenceByRefArrayArgument(node)) {
@@ -7530,7 +7558,114 @@ static bool isEmptyArrayLiteral(AST* node) {
     return node && node->type == AST_ARRAY_LITERAL && node->child_count == 0;
 }
 
-static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint,
+/* Free Pascal's thread routines that are not plain builtins: BeginThread
+ * starts a routine as CreateThread does, and a TRTLCriticalSection is a
+ * variable holding a recursive mutex's number. Returns false for any other
+ * name. `as_value` keeps BeginThread's result, the thread id, on the stack. */
+static bool compilePascalThreadCall(AST* node, const char* name, BytecodeChunk* chunk, int line, bool as_value) {
+    if (strcasecmp(name, "beginthread") == 0) {
+        if (node->child_count < 1 || node->child_count > 4) {
+            fprintf(stderr, "L%d: Compiler Error: BeginThread expects (function, parameter, var thread id, stack size), "
+                            "the last three optional.\n", line);
+            compiler_had_error = true;
+            return true;
+        }
+        compileProcedureReferenceArgument(node->children[0], chunk, getLine(node->children[0]));
+        if (node->child_count >= 2) {
+            compileRValue(node->children[1], chunk, getLine(node->children[1]));
+        } else {
+            emitConstant(chunk, addNilConstant(chunk), line);
+        }
+        emitConstant(chunk, addIntConstant(chunk, 1), line);
+        writeBytecodeChunk(chunk, CALL_HOST, line);
+        writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_THREAD_ADDR, line);
+        if (node->child_count >= 3) {
+            if (as_value) writeBytecodeChunk(chunk, DUP, line);
+            compileLValue(node->children[2], chunk, line);
+            writeBytecodeChunk(chunk, SWAP, line);
+            writeBytecodeChunk(chunk, SET_INDIRECT, line);
+        } else if (!as_value) {
+            writeBytecodeChunk(chunk, POP, line);
+        }
+        if (node->child_count == 4) {
+            /* The VM sizes a thread's stack itself. */
+            compileRValue(node->children[3], chunk, line);
+            writeBytecodeChunk(chunk, POP, line);
+        }
+        return true;
+    }
+    static const struct { const char* name; OpCode op; } kSections[] = {
+        {"initcriticalsection", RCMUTEX_CREATE}, {"entercriticalsection", MUTEX_LOCK},
+        {"leavecriticalsection", MUTEX_UNLOCK},  {"donecriticalsection", MUTEX_DESTROY},
+    };
+    for (size_t i = 0; !as_value && i < sizeof(kSections) / sizeof(kSections[0]); i++) {
+        if (strcasecmp(name, kSections[i].name) != 0) continue;
+        if (node->child_count != 1) {
+            fprintf(stderr, "L%d: Compiler Error: '%s' expects a TRTLCriticalSection variable.\n", line, name);
+            compiler_had_error = true;
+            return true;
+        }
+        if (kSections[i].op == RCMUTEX_CREATE) {
+            compileLValue(node->children[0], chunk, line);
+            writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
+            writeBytecodeChunk(chunk, SET_INDIRECT, line);
+        } else {
+            compileRValue(node->children[0], chunk, line);
+            writeBytecodeChunk(chunk, (uint8_t)kSections[i].op, line);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* A static array or a record on the stack for a by-value parameter: the
+ * parameter may not go on sharing the variable's storage where the program
+ * takes addresses inside such variables (__pas_value_array). A `const`
+ * parameter is not written, and stays shared. */
+static void emitPascalValueAggregate(AST* param_type, AST* arg, BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !arg || arg->type == AST_PROCEDURE_CALL) return;
+    AST* type = resolveTypeAlias(param_type);
+    if (type && ((type->type == AST_ARRAY_TYPE && type->child_count > 0) || type->type == AST_RECORD_TYPE)) {
+        emitPascalCastBuiltin(chunk, "__pas_value_array", 1, getLine(arg) > 0 ? getLine(arg) : line);
+    }
+}
+
+/* Whether the program takes an address inside an array or a record. */
+static bool pascal_interior_refs = false;
+
+static bool pascalIsInteriorLValue(const AST* node) {
+    return node && (node->type == AST_ARRAY_ACCESS || node->type == AST_FIELD_ACCESS);
+}
+
+/* A user routine's var argument. */
+static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool user_routine) {
+    if (user_routine && pascalIsInteriorLValue(arg)) pascal_interior_refs = true;
+    compileLValue(arg, chunk, line);
+}
+
+/* The same question about statements not compiled yet. */
+static bool pascalTakesInteriorRef(AST* node) {
+    if (!node) return false;
+    if (node->type == AST_ADDR_OF && pascalIsInteriorLValue(node->left)) return true;
+    if (node->type == AST_PROCEDURE_CALL && node->token && node->token->value) {
+        bool interior = false;
+        for (int i = 0; i < node->child_count && !interior; i++) interior = pascalIsInteriorLValue(node->children[i]);
+        Symbol* sym = interior ? lookupProcedure(node->token->value) : NULL;
+        if (sym && sym->is_alias && sym->real_symbol) sym = sym->real_symbol;
+        AST* decl = sym ? sym->type_def : NULL;
+        for (int i = 0; decl && i < node->child_count && i < decl->child_count; i++) {
+            if (decl->children[i] && decl->children[i]->by_ref && pascalIsInteriorLValue(node->children[i])) return true;
+        }
+    }
+    if (pascalTakesInteriorRef(node->left) || pascalTakesInteriorRef(node->right) ||
+        pascalTakesInteriorRef(node->extra)) return true;
+    for (int i = 0; i < node->child_count; i++) {
+        if (pascalTakesInteriorRef(node->children[i])) return true;
+    }
+    return false;
+}
+
+static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, bool is_const,
                                               BytecodeChunk* chunk, int current_line_approx) {
     if (param_type_hint && isEmptyArrayLiteral(node)) {
         emitEmptyArrayLiteralForType(param_type_hint, chunk,
@@ -7538,6 +7673,7 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint,
         return;
     }
     compileCallArgumentRValue(node, chunk, current_line_approx);
+    if (!is_const) emitPascalValueAggregate(param_type_hint, node, chunk, current_line_approx);
     VarType narrowed = pascalNarrowedArgType(param_type_hint, node);
     if (narrowed != TYPE_VOID) {
         int line = getLine(node) > 0 ? getLine(node) : current_line_approx;
@@ -9176,6 +9312,10 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 // Catches a program with no declaration section at all; the
                 // call above has already handled every other case.
                 hoistStatementGlobalSlots(statements, chunk);
+
+                if (frontendIsPascal() && (pascal_interior_refs || pascalTakesInteriorRef(statements))) {
+                    emitPascalCastBuiltin(chunk, "__pas_interior_refs", 0, 0);
+                }
             }
 
             // Pass 3: Compile the main statement block.
@@ -10428,9 +10568,12 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
             const char* pname = param_name_node->token ? param_name_node->token->value : NULL;
             AST* arg_node = call_node->children[arg_index];
             if (by_ref) {
-                compileLValue(arg_node, chunk, getLine(arg_node));
+                compileVarArgument(arg_node, chunk, getLine(arg_node), true);
             } else {
                 compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
+                if (!param_group->is_const_param) {
+                    emitPascalValueAggregate(param_type_node, arg_node, chunk, getLine(arg_node));
+                }
             }
             if (!pname) continue;
             bindings[binding_count].name = pname;
@@ -11074,7 +11217,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             // Remaining arguments are destinations (L-values)
             for (int i = var_start_index; i < node->child_count; i++) {
                 AST* arg_node = node->children[i];
-                compileLValue(arg_node, chunk, getLine(arg_node));
+                compileVarArgument(arg_node, chunk, getLine(arg_node), true);
             }
 
             // Call built-in 'read'
@@ -11096,7 +11239,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             // Compile all subsequent arguments as L-Values (addresses).
             for (int i = var_start_index; i < node->child_count; i++) {
                 AST* arg_node = node->children[i];
-                compileLValue(arg_node, chunk, getLine(arg_node));
+                compileVarArgument(arg_node, chunk, getLine(arg_node), true);
             }
 
             // Call the built-in `readln` procedure.
@@ -11722,6 +11865,10 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 break;
             }
 
+            if (!proc_symbol && frontendIsPascal() && compilePascalThreadCall(node, calleeName, chunk, line, false)) {
+                break;
+            }
+
             // A user routine that shares a builtin's name (an Aether `fn rename(xs:
             // Int[])`, a Pascal `procedure Swap`) keeps its own parameter modes:
             // the by-name VAR-parameter table below describes the builtins only.
@@ -12109,7 +12256,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         if (param_node && param_node->by_ref) is_var_param = true;
                     }
                     if (is_var_param) {
-                        compileLValue(arg_node, chunk, getLine(arg_node));
+                        compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                     } else {
                         compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
                     }
@@ -12194,6 +12341,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 for (int i = interfaceArgStart; i < node->child_count; i++) {
                     AST* arg_node = node->children[i];
                     bool is_var_param = false;
+                    bool is_const_param = false;
                     AST* param_type_hint = NULL;
 
                     if (haveParamMetadata) {
@@ -12217,6 +12365,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                                 is_var_param = true;
                             }
                             if (param_node) {
+                                is_const_param = param_node->is_const_param;
                                 param_type_hint = param_node->type_def ? param_node->type_def
                                                                       : (param_node->right ? param_node->right : param_node);
                             }
@@ -12234,9 +12383,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                             }
                             break;
                         }
-                        compileLValue(arg_node, chunk, getLine(arg_node));
+                        compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                     } else {
-                        compileCallArgumentRValueForParam(arg_node, param_type_hint, chunk, getLine(arg_node));
+                        compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
                         maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                     }
                     writeBytecodeChunk(chunk, SWAP, line);
@@ -12268,6 +12417,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     AST* arg_node = node->children[i];
                     int param_index = i - receiver_offset;
                     bool is_var_param = false;
+                    bool is_const_param = false;
                     AST* param_type_hint = NULL;
                     if (is_read_proc && (param_index > 0 || (param_index == 0 && arg_node->var_type != TYPE_FILE))) {
                         is_var_param = true;
@@ -12279,6 +12429,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         (param_index == 0 && node->child_count - receiver_offset == 2 &&
                          (strcasecmp(calleeName, "getmem") == 0 || strcasecmp(calleeName, "allocmem") == 0)) ||
                         (param_index <= 1 && strcasecmp(calleeName, "settextbuf") == 0) ||
+                        (param_index == 0 && strncasecmp(calleeName, "interlocked", 11) == 0) ||
                         (param_index == 1 && (strcasecmp(calleeName, "fileread") == 0 ||
                                               strcasecmp(calleeName, "__pas_md5_into") == 0)) ||
                         (strcasecmp(calleeName, "readln") == 0 && (param_index > 0 || (param_index == 0 && arg_node->var_type != TYPE_FILE))) ||
@@ -12344,6 +12495,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                             is_var_param = true;
                         }
                         if (param_node) {
+                            is_const_param = param_node->is_const_param;
                             param_type_hint = param_node->right ? param_node->right : param_node;
                         }
                     }
@@ -12353,15 +12505,16 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                             is_var_param = true;
                         }
                         if (param_node) {
+                            is_const_param = param_node->is_const_param;
                             param_type_hint = param_node->type_def ? param_node->type_def
                                                                    : (param_node->right ? param_node->right : param_node);
                         }
                     }
 
                     if (is_var_param) {
-                        compileLValue(arg_node, chunk, getLine(arg_node));
+                        compileVarArgument(arg_node, chunk, getLine(arg_node), proc_symbol || procPtrParams);
                     } else {
-                        compileCallArgumentRValueForParam(arg_node, param_type_hint, chunk, getLine(arg_node));
+                        compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
                         maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                     }
                 }
@@ -12936,6 +13089,8 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             }
 
             compileLValue(node->left, chunk, line);
+            emitPascalElementPointerOwner(node->left, chunk, line);
+            if (pascalIsInteriorLValue(node->left)) pascal_interior_refs = true;
             break;
         }
         case AST_THREAD_SPAWN: {
@@ -13695,6 +13850,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
                 break;
             }
+            if (frontendIsPascal() &&
+                !resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot) &&
+                compilePascalThreadCall(node, functionName, chunk, line, true)) {
+                break;
+            }
             // (indirect function pointer calls are handled later in the fallback path)
             if (strcasecmp(functionName, "lock") == 0) {
                 if (node->child_count != 1) {
@@ -13855,7 +14015,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             if (param_node && param_node->by_ref) is_var_param = true;
                         }
                         if (is_var_param) {
-                            compileLValue(arg_node, chunk, getLine(arg_node));
+                            compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                         } else {
                             compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
                         }
@@ -13928,6 +14088,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 for (int i = interfaceArgStart; i < node->child_count; i++) {
                     AST* arg_node = node->children[i];
                     bool is_var_param = false;
+                    bool is_const_param = false;
                     AST* param_type_hint = NULL;
                     int meta_index = i + metadataOffset;
                     if (methodSignature &&
@@ -13935,14 +14096,15 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         AST* param_node = methodSignature->children[meta_index];
                         if (param_node && param_node->by_ref) is_var_param = true;
                         if (param_node) {
+                            is_const_param = param_node->is_const_param;
                             param_type_hint = param_node->type_def ? param_node->type_def
                                                                    : (param_node->right ? param_node->right : param_node);
                         }
                     }
                     if (is_var_param) {
-                        compileLValue(arg_node, chunk, getLine(arg_node));
+                        compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                     } else {
-                        compileCallArgumentRValueForParam(arg_node, param_type_hint, chunk, getLine(arg_node));
+                        compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
                         maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                     }
                     writeBytecodeChunk(chunk, SWAP, line);
@@ -14084,6 +14246,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 
                         int param_index = i - receiver_offset;
                         bool is_var_param = false;
+                        bool is_const_param = false;
                         AST* param_type_hint = NULL;
                         if (func_symbol && func_symbol->type_def && param_index < func_symbol->type_def->child_count) {
                             AST* param_node = func_symbol->type_def->children[param_index];
@@ -14091,6 +14254,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                 is_var_param = true;
                             }
                             if (param_node) {
+                                is_const_param = param_node->is_const_param;
                                 param_type_hint = param_node->type_def ? param_node->type_def
                                                                        : (param_node->right ? param_node->right : param_node);
                             }
@@ -14103,6 +14267,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                     // (`ok := ...`, `if (...)`) as often as a statement;
                                     // the statement path's var-param list has it too.
                                     strcasecmp(functionName, "mstreamloadfromfile") == 0)) {
+                            is_var_param = true;
+                        } else if (frontendIsPascal() && functionName && param_index == 0 &&
+                                   strncasecmp(functionName, "interlocked", 11) == 0) {
                             is_var_param = true;
                         } else if (functionName && param_index == 1 &&
                                    (strcasecmp(functionName, "fileread") == 0 ||
@@ -14126,9 +14293,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                 }
                                 break;
                             }
-                            compileLValue(arg_node, chunk, getLine(arg_node));
+                            compileVarArgument(arg_node, chunk, getLine(arg_node), func_symbol != NULL);
                         } else {
-                            compileCallArgumentRValueForParam(arg_node, param_type_hint, chunk, getLine(arg_node));
+                            compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
                             maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                         }
                     }
@@ -14186,6 +14353,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             writeBytecodeChunk(chunk, POP, line);
                         }
                         emitConstant(chunk, addNilConstant(chunk), line);
+                    } else if (frontendIsPascal() && resolvedCast && resolvedCast->type == AST_POINTER_TYPE &&
+                               node->children[receiver_offset] &&
+                               isIntegerFamilyType(node->children[receiver_offset]->var_type)) {
+                        /* PNode(i): a pointer that carries the integer. */
+                        emitPascalCastBuiltin(chunk, "__pas_to_pointer", 1, line);
                     } else if (resolvedCast && resolvedCast->type == AST_ENUM_TYPE &&
                                resolvedCast->child_count > 0 && resolvedCast->children[0] &&
                                resolvedCast->children[0]->token) {
@@ -14239,6 +14411,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
                 /* An argument whose type the annotation pass could not name is
                  * left to Ord at run time. */
+                /* PtrUInt(p), LongWord(p): the integer Pointer(i) carried, or
+                 * the address. */
+                if (from == TYPE_POINTER && isIntegerFamilyType(target)) {
+                    emitPascalCastBuiltin(chunk, "__pas_pointer_value", 1, line);
+                    from = TYPE_UINT64;
+                }
                 bool from_ordinal = isOrdinalType(from) || from == TYPE_VOID || from == TYPE_UNKNOWN;
                 if (!from_ordinal && !(isRealType(target) && isRealType(from))) {
                     fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs %s value, got %s.%s\n",

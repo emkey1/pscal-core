@@ -42,6 +42,7 @@
 #include <wordexp.h>
 #include <stdio.h>   // For printf, fprintf
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -2723,6 +2724,47 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_md5_into", vmBuiltinPascalMd5Into},
     {"fillchar", vmBuiltinPascalFillChar},
     {"gettickcount64", vmBuiltinPascalGetTickCount},
+    {"bsfbyte", vmBuiltinPascalBsfByte},
+    {"bsfword", vmBuiltinPascalBsfWord},
+    {"bsfdword", vmBuiltinPascalBsfDWord},
+    {"bsfqword", vmBuiltinPascalBsfQWord},
+    {"bsrbyte", vmBuiltinPascalBsrByte},
+    {"bsrword", vmBuiltinPascalBsrWord},
+    {"bsrdword", vmBuiltinPascalBsrDWord},
+    {"bsrqword", vmBuiltinPascalBsrQWord},
+    {"rolbyte", vmBuiltinPascalRolByte},
+    {"rolword", vmBuiltinPascalRolWord},
+    {"roldword", vmBuiltinPascalRolDWord},
+    {"rolqword", vmBuiltinPascalRolQWord},
+    {"rorbyte", vmBuiltinPascalRorByte},
+    {"rorword", vmBuiltinPascalRorWord},
+    {"rordword", vmBuiltinPascalRorDWord},
+    {"rorqword", vmBuiltinPascalRorQWord},
+    {"sarshortint", vmBuiltinPascalSarShortInt},
+    {"sarsmallint", vmBuiltinPascalSarSmallInt},
+    {"sarlongint", vmBuiltinPascalSarLongInt},
+    {"sarint64", vmBuiltinPascalSarInt64},
+    {"popcnt", vmBuiltinPascalPopCnt},
+    {"swapendian", vmBuiltinPascalSwapEndian},
+    {"__pas_element_pointer", vmBuiltinPascalElementPointer},
+    {"__pas_value_array", vmBuiltinPascalValueArray},
+    {"__pas_to_pointer", vmBuiltinPascalToPointer},
+    {"__pas_pointer_value", vmBuiltinPascalPointerValue},
+    {"__pas_interior_refs", vmBuiltinPascalInteriorRefs},
+    {"getcurrentthreadid", vmBuiltinPascalGetCurrentThreadId},
+    {"waitforthreadterminate", vmBuiltinPascalWaitForThreadTerminate},
+    {"closethread", vmBuiltinPascalCloseThread},
+    {"threadswitch", vmBuiltinPascalThreadSwitch},
+    {"interlockedincrement", vmBuiltinPascalInterlockedIncrement},
+    {"interlockeddecrement", vmBuiltinPascalInterlockedDecrement},
+    {"interlockedexchange", vmBuiltinPascalInterlockedExchange},
+    {"interlockedexchangeadd", vmBuiltinPascalInterlockedExchangeAdd},
+    {"interlockedcompareexchange", vmBuiltinPascalInterlockedCompareExchange},
+    {"interlockedincrement64", vmBuiltinPascalInterlockedIncrement},
+    {"interlockeddecrement64", vmBuiltinPascalInterlockedDecrement},
+    {"interlockedexchange64", vmBuiltinPascalInterlockedExchange},
+    {"interlockedexchangeadd64", vmBuiltinPascalInterlockedExchangeAdd},
+    {"interlockedcompareexchange64", vmBuiltinPascalInterlockedCompareExchange},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2834,6 +2876,52 @@ static const struct {
     {"settextbuf", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"fileread", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"fillchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsfbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsfword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsfdword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsfqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsrbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsrword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsrdword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsrqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rolbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rolword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"roldword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rolqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rorbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rorword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rordword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"rorqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"sarshortint", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"sarsmallint", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"sarlongint", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"sarint64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"popcnt", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"swapendian", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_element_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_value_array", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_to_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_pointer_value", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_interior_refs", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"getcurrentthreadid", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"waitforthreadterminate", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"closethread", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"threadswitch", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedincrement", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockeddecrement", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedexchange", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedexchangeadd", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedcompareexchange", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedincrement64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockeddecrement64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedexchange64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedexchangeadd64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"interlockedcompareexchange64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"beginthread", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"initcriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"entercriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"leavecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"donecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
@@ -3155,6 +3243,7 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"thread_get_result", FX_PROC}, {"thread_get_status", FX_PROC},
     {"thread_lookup", FX_PROC}, {"thread_stats", FX_PROC},
     {"threadspawnbuiltin", FX_PROC}, {"waitforthread", FX_PROC},
+    {"waitforthreadterminate", FX_PROC},
     /* the raw spellings of the thread_* rows above; only the aliases were
      * classified, so threadpoolsubmit passed --deny proc as FX_PURE */
     {"threadpoolsubmit", FX_PROC}, {"threadgetresult", FX_PROC},
@@ -4565,6 +4654,335 @@ static Value pascalRadixStr(VM* vm, int arg_count, Value* args, int shift, const
 
 Value vmBuiltinPascalHexStr(VM* vm, int arg_count, Value* args) { return pascalRadixStr(vm, arg_count, args, 4, "HexStr"); }
 Value vmBuiltinPascalBinStr(VM* vm, int arg_count, Value* args) { return pascalRadixStr(vm, arg_count, args, 1, "BinStr"); }
+
+/* The System unit's bit routines. Each name fixes the width its argument is
+ * taken at; the results are Free Pascal's. */
+static bool pascalBitArgs(VM* vm, int arg_count, Value* args, int max_args, const char* name) {
+    bool ok = arg_count >= 1 && arg_count <= max_args;
+    for (int i = 0; ok && i < arg_count; i++) ok = IS_INTLIKE(args[i]);
+    if (!ok) {
+        runtimeError(vm, max_args == 1 ? "%s expects an integer argument."
+                                       : "%s expects an integer and an optional number of bits.", name);
+    }
+    return ok;
+}
+
+static unsigned long long pascalLowBits(Value v, int bits) {
+    unsigned long long u = (unsigned long long)AS_INTEGER(v);
+    return bits == 64 ? u : u & ((1ULL << bits) - 1ULL);
+}
+
+static Value pascalUnsignedOf(int bits, unsigned long long u) {
+    switch (bits) {
+        case 8: return makeByte((unsigned char)u);
+        case 16: return makeWord((unsigned)(u & 0xFFFFu));
+        case 32: return makeUInt32((uint32_t)u);
+        default: return makeUInt64(u);
+    }
+}
+
+/* Index of the lowest or highest set bit; 255 when there is none. */
+static Value pascalBitScan(VM* vm, int arg_count, Value* args, int bits, bool highest, const char* name) {
+    if (!pascalBitArgs(vm, arg_count, args, 1, name)) return makeInt(0);
+    unsigned long long u = pascalLowBits(args[0], bits);
+    if (u == 0) return makeInt(255);
+    return makeInt(highest ? 63 - __builtin_clzll(u) : __builtin_ctzll(u));
+}
+
+/* Rol/Ror: one bit, or the number given, modulo the width. */
+static Value pascalRotate(VM* vm, int arg_count, Value* args, int bits, bool right, const char* name) {
+    if (!pascalBitArgs(vm, arg_count, args, 2, name)) return makeInt(0);
+    unsigned long long u = pascalLowBits(args[0], bits);
+    unsigned n = (arg_count == 2 ? (unsigned)AS_INTEGER(args[1]) : 1u) & (unsigned)(bits - 1);
+    if (n != 0) {
+        unsigned left = right ? (unsigned)bits - n : n;
+        u = (u << left) | (u >> ((unsigned)bits - left));
+        if (bits < 64) u &= (1ULL << bits) - 1ULL;
+    }
+    return pascalUnsignedOf(bits, u);
+}
+
+/* Sar: the arithmetic shift right `shr` is not. */
+static Value pascalSar(VM* vm, int arg_count, Value* args, int bits, const char* name) {
+    if (!pascalBitArgs(vm, arg_count, args, 2, name)) return makeInt(0);
+    unsigned n = (arg_count == 2 ? (unsigned)AS_INTEGER(args[1]) : 1u) & (unsigned)(bits - 1);
+    long long v = AS_INTEGER(args[0]);
+    switch (bits) {
+        case 8: return makeInt8((int8_t)((int8_t)v >> n));
+        case 16: return makeInt16((int16_t)((int16_t)v >> n));
+        case 32: return makeInt((int32_t)v >> n);
+        default: return makeInt64(v >> n);
+    }
+}
+
+static int pascalIntegerBits(VarType t) {
+    switch (t) {
+        case TYPE_INT64: case TYPE_UINT64: return 64;
+        case TYPE_BYTE: case TYPE_UINT8: case TYPE_INT8: return 8;
+        case TYPE_WORD: case TYPE_UINT16: case TYPE_INT16: return 16;
+        default: return 32;
+    }
+}
+
+Value vmBuiltinPascalPopCnt(VM* vm, int arg_count, Value* args) {
+    if (!pascalBitArgs(vm, arg_count, args, 1, "PopCnt")) return makeInt(0);
+    return makeInt(__builtin_popcountll(pascalLowBits(args[0], pascalIntegerBits(VALUE_TYPE(args[0])))));
+}
+
+Value vmBuiltinPascalSwapEndian(VM* vm, int arg_count, Value* args) {
+    if (!pascalBitArgs(vm, arg_count, args, 1, "SwapEndian")) return makeInt(0);
+    VarType t = VALUE_TYPE(args[0]);
+    unsigned long long u = (unsigned long long)AS_INTEGER(args[0]);
+    switch (pascalIntegerBits(t)) {
+        case 8: return args[0];
+        case 16: {
+            uint16_t r = __builtin_bswap16((uint16_t)u);
+            return t == TYPE_INT16 ? makeInt16((int16_t)r) : makeWord(r);
+        }
+        case 32: {
+            uint32_t r = __builtin_bswap32((uint32_t)u);
+            return t == TYPE_UINT32 ? makeUInt32(r) : makeInt((int32_t)r);
+        }
+        default: {
+            uint64_t r = __builtin_bswap64(u);
+            return t == TYPE_UINT64 ? makeUInt64(r) : makeInt64((long long)r);
+        }
+    }
+}
+
+Value vmBuiltinPascalBsfByte(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 8, false, "BsfByte"); }
+Value vmBuiltinPascalBsfWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 16, false, "BsfWord"); }
+Value vmBuiltinPascalBsfDWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 32, false, "BsfDWord"); }
+Value vmBuiltinPascalBsfQWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 64, false, "BsfQWord"); }
+Value vmBuiltinPascalBsrByte(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 8, true, "BsrByte"); }
+Value vmBuiltinPascalBsrWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 16, true, "BsrWord"); }
+Value vmBuiltinPascalBsrDWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 32, true, "BsrDWord"); }
+Value vmBuiltinPascalBsrQWord(VM* vm, int arg_count, Value* args) { return pascalBitScan(vm, arg_count, args, 64, true, "BsrQWord"); }
+Value vmBuiltinPascalRolByte(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 8, false, "RolByte"); }
+Value vmBuiltinPascalRolWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 16, false, "RolWord"); }
+Value vmBuiltinPascalRolDWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 32, false, "RolDWord"); }
+Value vmBuiltinPascalRolQWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 64, false, "RolQWord"); }
+Value vmBuiltinPascalRorByte(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 8, true, "RorByte"); }
+Value vmBuiltinPascalRorWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 16, true, "RorWord"); }
+Value vmBuiltinPascalRorDWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 32, true, "RorDWord"); }
+Value vmBuiltinPascalRorQWord(VM* vm, int arg_count, Value* args) { return pascalRotate(vm, arg_count, args, 64, true, "RorQWord"); }
+Value vmBuiltinPascalSarShortInt(VM* vm, int arg_count, Value* args) { return pascalSar(vm, arg_count, args, 8, "SarShortInt"); }
+Value vmBuiltinPascalSarSmallInt(VM* vm, int arg_count, Value* args) { return pascalSar(vm, arg_count, args, 16, "SarSmallInt"); }
+Value vmBuiltinPascalSarLongInt(VM* vm, int arg_count, Value* args) { return pascalSar(vm, arg_count, args, 32, "SarLongInt"); }
+Value vmBuiltinPascalSarInt64(VM* vm, int arg_count, Value* args) { return pascalSar(vm, arg_count, args, 64, "SarInt64"); }
+
+/* __pas_element_pointer(@a[k], @a): the element's address, holding on to the
+ * static array it is in, so the pointer can be indexed (p[i]) and stays good
+ * for as long as it is used. The compiler emits it for a written `@a[k]`;
+ * a dynamic array's element address has its array already. */
+Value vmBuiltinPascalElementPointer(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 2 || VALUE_TYPE(args[0]) != TYPE_POINTER) {
+        runtimeError(vm, "VM Error: '@' expects an element of an array.");
+        return makeNil();
+    }
+    Value result = makeCopyOfValue(&args[0]);
+    PointerObj *po = PSCAL_VALUE_PTR(result, PointerObj);
+    const Value *cell = VALUE_TYPE(args[1]) == TYPE_POINTER ? (const Value *)AS_POINTER(args[1]) : NULL;
+    if (!po || po->retained_array || !po->address || !cell || VALUE_TYPE(*cell) != TYPE_ARRAY) return result;
+    ArrayObj *a = PSCAL_VALUE_PTR(*cell, ArrayObj);
+    if (!a || a->is_dynamic || a->view_of || !a->elements || !a->lower_bounds || !a->upper_bounds) {
+        return result;
+    }
+    long long total = 1;
+    for (int d = 0; d < a->dimensions; d++) {
+        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
+        total *= span > 0 ? span : 0;
+    }
+    const char *at = (const char *)po->address;
+    const char *first = a->is_packed ? (const char *)a->raw : (const char *)a->elements;
+    if (at >= first && at < first + (size_t)total * (a->is_packed ? 1 : sizeof(Value))) {
+        pscalPointerRetainArray(a);
+        po->retained_array = a;
+    }
+    return result;
+}
+
+/* Set by a program that takes the address of an array element or a record
+ * field, with @ or as a var argument (__pas_interior_refs, which the compiler
+ * emits at the program's start). */
+static _Atomic bool s_pascalInteriorRefs = false;
+
+Value vmBuiltinPascalInteriorRefs(VM* vm, int arg_count, Value* args) {
+    (void)vm; (void)arg_count; (void)args;
+    atomic_store(&s_pascalInteriorRefs, true);
+    return makeVoid();
+}
+
+/* __pas_value_array(a): a static array or a record passed by value. It is
+ * normally shared with the argument until one of the two is written, and a
+ * write to the argument's variable then gives the variable new storage. An
+ * address inside the variable (@a[k], or a var parameter bound to a[k])
+ * would be left with the old storage, which goes when the parameter does.
+ * So where a program takes such addresses the parameter is a copy at once. */
+Value vmBuiltinPascalValueArray(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "VM Error: a by-value array or record expects 1 argument.");
+        return makeNil();
+    }
+    ObjHeader *shared = NULL;
+    if (VALUE_TYPE(args[0]) == TYPE_ARRAY) {
+        ArrayObj *a = PSCAL_VALUE_PTR(args[0], ArrayObj);
+        if (a && !a->is_dynamic && !a->view_of && atomic_load_explicit(&a->pins, memory_order_acquire) == 0) {
+            shared = &a->header;
+        }
+    } else if (VALUE_TYPE(args[0]) == TYPE_RECORD) {
+        RecordObj *r = PSCAL_VALUE_PTR(args[0], RecordObj);
+        if (r) shared = &r->header;
+    }
+    if (shared && !atomic_load_explicit(&s_pascalInteriorRefs, memory_order_relaxed)) {
+        Value same = args[0];
+        pscalObjRetain(shared);
+        return same;
+    }
+    return makeCopyOfValue(&args[0]);
+}
+
+/* Pointer(x): a pointer as it is, or one that carries an integer
+ * (vmIntegerAddress): UInt32(Pointer(i)) is i again, and using it as an
+ * address is an error. */
+Value vmBuiltinPascalToPointer(VM* vm, int arg_count, Value* args) {
+    if (arg_count == 1) {
+        if (VALUE_TYPE(args[0]) == TYPE_POINTER) return makeCopyOfValue(&args[0]);
+        if (VALUE_TYPE(args[0]) == TYPE_NIL) return makePointer(NULL, NULL);
+        if (IS_INTLIKE(args[0])) {
+            unsigned long long n = (unsigned long long)AS_INTEGER(args[0]);
+            Value *address = vmIntegerAddress(n);
+            if (n != 0 && !address) runtimeError(vm, "Pointer: out of memory.");
+            return makePointer(address, NULL);
+        }
+    }
+    runtimeError(vm, "Pointer(x) converts a pointer or an integer, not %s.",
+                 arg_count == 1 ? varTypeToString(VALUE_TYPE(args[0])) : "this");
+    return makeNil();
+}
+
+/* PtrUInt(p): the integer a pointer carries, or its address. */
+Value vmBuiltinPascalPointerValue(VM* vm, int arg_count, Value* args) {
+    if (arg_count == 1) {
+        if (VALUE_TYPE(args[0]) == TYPE_NIL) return makeUInt64(0);
+        if (IS_INTLIKE(args[0])) return makeUInt64((unsigned long long)AS_INTEGER(args[0]));
+        if (VALUE_TYPE(args[0]) == TYPE_POINTER) {
+            unsigned long long n = 0;
+            const void *address = AS_POINTER(args[0]);
+            if (vmAddressIsInteger(address, &n)) return makeUInt64(n);
+            return makeUInt64((unsigned long long)(uintptr_t)address);
+        }
+    }
+    runtimeError(vm, "An integer cast of a pointer expects a pointer, got %s.",
+                 arg_count == 1 ? varTypeToString(VALUE_TYPE(args[0])) : "nothing");
+    return makeUInt64(0);
+}
+
+Value vmBuiltinPascalGetCurrentThreadId(VM* vm, int arg_count, Value* args) {
+    (void)args;
+    if (arg_count != 0) runtimeError(vm, "GetCurrentThreadId takes no arguments.");
+    return makeUInt64(vm ? (unsigned long long)vm->threadId : 0);
+}
+
+Value vmBuiltinPascalThreadSwitch(VM* vm, int arg_count, Value* args) {
+    (void)args;
+    if (arg_count != 0) runtimeError(vm, "ThreadSwitch takes no arguments.");
+    sched_yield();
+    return makeVoid();
+}
+
+/* WaitForThreadTerminate(id, timeout): waits for the thread and gives its
+ * function's result. The timeout is not used, as in Free Pascal on Unix. */
+Value vmBuiltinPascalWaitForThreadTerminate(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
+        runtimeError(vm, "WaitForThreadTerminate expects (thread id, timeout in milliseconds).");
+        return makeUInt32(0);
+    }
+    int id = (int)AS_INTEGER(args[0]);
+    bool status = true, haveStatus = false;
+    if (!vmJoinThreadByIdWithStatus(vm, id, &status, &haveStatus)) {
+        VM *pool = vm->threadOwner ? vm->threadOwner : vm;
+        if (!(pool->abort_requested || pool->exit_requested || vm->abort_requested || vm->exit_requested)) {
+            runtimeError(vm, "WaitForThreadTerminate received invalid thread id %d.", id);
+        }
+        return makeUInt32(0);
+    }
+    Value result = makeNil();
+    unsigned long long code = 0;
+    if (vmThreadTakeResult(vm->threadOwner ? vm->threadOwner : vm, id, &result, true, &status, false) &&
+        IS_INTLIKE(result)) {
+        code = (unsigned long long)AS_INTEGER(result);
+    }
+    freeValue(&result);
+    return makeUInt32((uint32_t)code);
+}
+
+/* CloseThread(id): a finished thread's slot is reused without it. */
+Value vmBuiltinPascalCloseThread(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) runtimeError(vm, "CloseThread expects a thread id.");
+    return makeUInt32(0);
+}
+
+/* The Interlocked routines: one atomic step on an integer variable's cell,
+ * wrapping at the variable's own width. */
+typedef enum { PAS_ATOMIC_ADD, PAS_ATOMIC_SET, PAS_ATOMIC_COMPARE } PascalAtomicOp;
+
+static Value pascalInterlocked(VM* vm, int arg_count, Value* args, int expected, PascalAtomicOp op,
+                               long long operand, bool give_new, const char* name) {
+    Value *cell = (arg_count >= 1 && VALUE_TYPE(args[0]) == TYPE_POINTER) ? (Value *)AS_POINTER(args[0]) : NULL;
+    bool ok = arg_count == expected && cell && PTR_BASE_TYPE_NODE(args[0]) != BYTE_ARRAY_PTR_SENTINEL &&
+              PTR_BASE_TYPE_NODE(args[0]) != STRING_CHAR_PTR_SENTINEL;
+    for (int i = 1; ok && i < arg_count; i++) ok = IS_INTLIKE(args[i]);
+    if (!ok || !IS_INTLIKE(*cell)) {
+        runtimeError(vm, "%s expects an integer variable%s.", name, expected > 1 ? " and integer values" : "");
+        return makeInt(0);
+    }
+    Value before = *cell;
+    before.bits = __atomic_load_n(&cell->bits, __ATOMIC_SEQ_CST);
+    for (;;) {
+        Value after = before;
+        if (op == PAS_ATOMIC_COMPARE) {
+            Value comparand = before;
+            SET_INT_VALUE(&comparand, AS_INTEGER(args[2]));
+            if (comparand.bits != before.bits) return before;
+            SET_INT_VALUE(&after, AS_INTEGER(args[1]));
+        } else if (op == PAS_ATOMIC_SET) {
+            SET_INT_VALUE(&after, operand);
+        } else {
+            SET_INT_VALUE(&after, (long long)((unsigned long long)AS_INTEGER(before) + (unsigned long long)operand));
+        }
+        if (__atomic_compare_exchange_n(&cell->bits, &before.bits, after.bits, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            return give_new ? after : before;
+        }
+    }
+}
+
+static long long pascalAtomicOperand(int arg_count, Value* args) {
+    return (arg_count >= 2 && IS_INTLIKE(args[1])) ? AS_INTEGER(args[1]) : 0;
+}
+
+Value vmBuiltinPascalInterlockedIncrement(VM* vm, int arg_count, Value* args) {
+    return pascalInterlocked(vm, arg_count, args, 1, PAS_ATOMIC_ADD, 1, true, "InterlockedIncrement");
+}
+
+Value vmBuiltinPascalInterlockedDecrement(VM* vm, int arg_count, Value* args) {
+    return pascalInterlocked(vm, arg_count, args, 1, PAS_ATOMIC_ADD, -1, true, "InterlockedDecrement");
+}
+
+Value vmBuiltinPascalInterlockedExchange(VM* vm, int arg_count, Value* args) {
+    return pascalInterlocked(vm, arg_count, args, 2, PAS_ATOMIC_SET, pascalAtomicOperand(arg_count, args), false,
+                             "InterlockedExchange");
+}
+
+Value vmBuiltinPascalInterlockedExchangeAdd(VM* vm, int arg_count, Value* args) {
+    return pascalInterlocked(vm, arg_count, args, 2, PAS_ATOMIC_ADD, pascalAtomicOperand(arg_count, args), false,
+                             "InterlockedExchangeAdd");
+}
+
+Value vmBuiltinPascalInterlockedCompareExchange(VM* vm, int arg_count, Value* args) {
+    return pascalInterlocked(vm, arg_count, args, 3, PAS_ATOMIC_COMPARE, 0, false, "InterlockedCompareExchange");
+}
 
 static int pascalCurrentLine(VM* vm) {
     if (vm && vm->chunk && vm->lastInstruction && vm->chunk->code && vm->chunk->lines &&
@@ -15381,6 +15799,52 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Assert", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("FillChar", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsfByte", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsfWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsfDWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsfQWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsrByte", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsrWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsrDWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BsrQWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RolByte", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RolWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RolDWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RolQWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RorByte", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RorWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RorDWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RorQWord", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SarShortInt", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SarSmallInt", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SarLongInt", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SarInt64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("PopCnt", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SwapEndian", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_element_pointer", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_value_array", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_to_pointer", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_pointer_value", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_interior_refs", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("GetCurrentThreadId", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("WaitForThreadTerminate", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("CloseThread", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("ThreadSwitch", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedIncrement", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedDecrement", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedExchange", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedExchangeAdd", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedCompareExchange", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedIncrement64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedDecrement64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedExchange64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedExchangeAdd64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InterlockedCompareExchange64", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BeginThread", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("InitCriticalSection", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("EnterCriticalSection", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("LeaveCriticalSection", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("DoneCriticalSection", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_enter", AST_FUNCTION_DECL, NULL);

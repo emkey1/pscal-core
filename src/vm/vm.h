@@ -567,6 +567,8 @@ bool vmChannelIsClosed(ChannelObj* ch);
 int vmSpawnBuiltinThread(VM* vm, int builtinId, const char* builtinName, int argCount,
                          const Value* args, bool submitOnly, const char* threadName);
 void vmThreadStoreResult(VM* vm, const Value* result, bool success);
+Value* vmIntegerAddress(unsigned long long number);
+bool vmAddressIsInteger(const void* address, unsigned long long* out_number);
 bool vmThreadTakeResult(VM* vm, int threadId, Value* outResult, bool takeValue, bool* outStatus, bool takeStatus);
 bool vmJoinThreadById(struct VM_s* vm, int id);
 bool vmJoinThreadByIdWithStatus(struct VM_s* vm, int id, bool* outStatus, bool* outHaveStatus);
