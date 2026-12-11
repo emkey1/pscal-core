@@ -501,6 +501,10 @@ Value pscalMapShareValue(const Value *v);
 void pscalMapPrint(FILE *stream, const MapObj *m);
 // Python repr of a double: the shortest round-trip digits (D74).
 void pscalFormatRealRepr(double x, char *out, size_t n);
+// Free Pascal's real text (Pascal front end): Write(x) / Write(x:w) and
+// Write(x:w:d). Both return malloc'd text.
+char *pscalFormatFpcRealScientific(long double x, bool is_single, int width);
+char *pscalFormatFpcRealFixed(long double x, int width, int decimals);
 Value makeVoid(void);
 Value makeValueForType(VarType type, AST *type_def, Symbol* context_symbol);
 // owner_type must be TYPE_CLOSURE or TYPE_INTERFACE -- both share this

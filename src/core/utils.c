@@ -1172,6 +1172,69 @@ MapObj *pscalMapClone(const MapObj *src) {
     return m;
 }
 
+/* Free Pascal's text for a real written without decimals: Write(x),
+ * Write(x:w), Str(x, s). A sign column (' ' or '-'), one digit, the point,
+ * then 16 digits for a double (9 for a single), 'E', the exponent's sign
+ * and 3 exponent digits (2 for a single): ' 1.2100000000000000E+003'.
+ * A width keeps as many digits as fit in it, 1 at least and the full
+ * count at most, right-justified. Extended is a double here, as in Free
+ * Pascal on arm64. Width < 0 means none. Returns malloc'd text. */
+char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
+    int exp_digits = is_single ? 2 : 3;
+    int max_digits = is_single ? 9 : 16;
+    int digits = max_digits;
+    if (width >= 0) {
+        digits = width - (5 + exp_digits);
+        if (digits < 1) digits = 1;
+        if (digits > max_digits) digits = max_digits;
+    }
+    char body[96];
+    double dv = is_single ? (double)(float)x : (double)x;
+    if (isnan(dv)) {
+        snprintf(body, sizeof(body), "Nan");
+    } else if (isinf(dv)) {
+        snprintf(body, sizeof(body), dv < 0 ? "-Inf" : "+Inf");
+    } else {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "%.*E", digits, fabs(dv));
+        char *e = strchr(tmp, 'E');
+        int ex = e ? atoi(e + 1) : 0;
+        if (e) *e = '\0';
+        snprintf(body, sizeof(body), "%c%sE%c%0*d", signbit(dv) && dv != 0 ? '-' : ' ',
+                 tmp, ex < 0 ? '-' : '+', exp_digits, ex < 0 ? -ex : ex);
+    }
+    size_t len = strlen(body);
+    size_t total = (width > 0 && (size_t)width > len) ? (size_t)width : len;
+    char *out = (char *)malloc(total + 1);
+    if (!out) return NULL;
+    memset(out, ' ', total - len);
+    memcpy(out + (total - len), body, len + 1);
+    return out;
+}
+
+/* Free Pascal's Write(x:w:d): fixed notation with d decimals, right-justified
+ * in w. An exact half rounds away from zero, as Free Pascal rounds it
+ * (2.5:0:0 is 3, where printf's round-half-even gives 2). */
+char *pscalFormatFpcRealFixed(long double x, int width, int decimals) {
+    if (decimals < 0) decimals = 0;
+    long double v = x;
+    if (isfinite((double)x) && decimals <= 18) {
+        long double scale = powl(10.0L, (long double)decimals);
+        long double scaled = fabsl(x) * scale;
+        long double whole = floorl(scaled);
+        if (scaled - whole == 0.5L) {
+            v = (whole + 1.0L) / scale;
+            if (x < 0) v = -v;
+        }
+    }
+    int need = snprintf(NULL, 0, "%*.*Lf", width, decimals, v);
+    if (need < 0) return NULL;
+    char *out = (char *)malloc((size_t)need + 1);
+    if (!out) return NULL;
+    snprintf(out, (size_t)need + 1, "%*.*Lf", width, decimals, v);
+    return out;
+}
+
 /* Python's repr for a float: the shortest digits that read back to the same
  * double, fixed notation for exponents -4..15, otherwise d.ddde+XX; a whole
  * number keeps ".0" (decision D74). */
@@ -4886,6 +4949,11 @@ void printValueToStream(Value v, FILE *stream) {
                 char rb[64];
                 pscalFormatRealRepr(dv, rb, sizeof(rb));
                 fputs(rb, stream);
+            } else if (frontendIsPascal()) {
+                long double lv = v.type == TYPE_FLOAT ? (long double)VAL_REAL32(v)
+                               : v.type == TYPE_DOUBLE ? (long double)VAL_REAL64(v) : VAL_REAL_LD(v);
+                char *txt = pscalFormatFpcRealScientific(lv, v.type == TYPE_FLOAT, -1);
+                if (txt) { fputs(txt, stream); free(txt); }
             } else if (v.type == TYPE_FLOAT) {
                 fprintf(stream, "%f", (double)VAL_REAL32(v));
             } else if (v.type == TYPE_DOUBLE) {

@@ -13,6 +13,8 @@ typedef struct {
     size_t text_len;
     bool has_pending_builtin_override;
     char *pending_builtin_override_names;
+    /* Free Pascal's {$C+} / {$ASSERTIONS ON}: Assert is checked. */
+    bool assertions_enabled;
 } Lexer;
 
 /* Keyword mapping */

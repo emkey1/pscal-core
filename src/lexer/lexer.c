@@ -95,6 +95,34 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
     }
     normalized[trimmed_len] = '\0';
 
+    /* Free Pascal's assertion switch: {$C+} / {$C-} (also in a list such as
+     * {$C+,R-}) and {$ASSERTIONS ON} / {$ASSERTIONS OFF}. */
+    if (normalized[0] == '$') {
+        const char *sw = normalized + 1;
+        if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
+            const char *arg = sw + 10;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') lexer->assertions_enabled = true;
+            else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') lexer->assertions_enabled = false;
+        } else {
+            for (const char *q = sw; *q; ) {
+                while (*q == ' ' || *q == ',') q++;
+                if (q[0] == 'c' && (q[1] == '+' || q[1] == '-') &&
+                    (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
+                    lexer->assertions_enabled = (q[1] == '+');
+                }
+                if (q[0] == '\0' || !isalpha((unsigned char)q[0]) ||
+                    !(q[1] == '+' || q[1] == '-')) {
+                    break; /* not a switch list: {$mode objfpc}, {$I file} */
+                }
+                q += 2;
+            }
+        }
+        free(normalized);
+        free(buffer);
+        return;
+    }
+
     const char *directive = "override builtin";
     size_t directive_len = strlen(directive);
 

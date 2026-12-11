@@ -1898,7 +1898,8 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "tanh")   == 0 ||
         strcasecmp(name, "max")    == 0 ||
         strcasecmp(name, "min")    == 0 ||
-        strcasecmp(name, "clamp")  == 0) {
+        strcasecmp(name, "clamp")  == 0 ||
+        strcasecmp(name, "frac")   == 0) {
         return TYPE_REAL;
     }
 
@@ -1926,7 +1927,9 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "mutex")     == 0 ||
         strcasecmp(name, "rcmutex")   == 0 ||
         strcasecmp(name, "floor")     == 0 ||
-        strcasecmp(name, "ceil")      == 0) {
+        strcasecmp(name, "ceil")      == 0 ||
+        strcasecmp(name, "lo")        == 0 ||
+        strcasecmp(name, "hi")        == 0) {
         return TYPE_INTEGER;
     }
 
@@ -1938,6 +1941,9 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "copy")      == 0 ||
         strcasecmp(name, "trim")      == 0 ||
         strcasecmp(name, "stringofchar") == 0 ||
+        strcasecmp(name, "hexstr")    == 0 ||
+        strcasecmp(name, "concat")    == 0 ||
+        strcasecmp(name, "binstr")    == 0 ||
         strcasecmp(name, "mstreambuffer") == 0) {
         return TYPE_STRING;
     }

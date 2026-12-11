@@ -2569,6 +2569,14 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"insert", vmBuiltinPascalInsert},
     {"assigned", vmBuiltinPascalAssigned},
     {"gettickcount", vmBuiltinPascalGetTickCount},
+    {"frac", vmBuiltinPascalFrac},
+    {"concat", vmBuiltinPascalConcat},
+    {"lo", vmBuiltinPascalLo},
+    {"hi", vmBuiltinPascalHi},
+    {"hexstr", vmBuiltinPascalHexStr},
+    {"binstr", vmBuiltinPascalBinStr},
+    {"runerror", vmBuiltinPascalRunError},
+    {"assert", vmBuiltinPascalAssert},
     {"move", vmBuiltinPascalMove},
     {"__pascal_to_ordinal", vmBuiltinPascalToOrdinal},
     /* CLike's and Rea's string insert/delete; see languageOnlyBuiltins. */
@@ -2664,6 +2672,14 @@ static const struct {
     {"insert", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"assigned", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"gettickcount", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"frac", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"concat", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"lo", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"hi", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"hexstr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"binstr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"runerror", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"assert", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"move", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"pred", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4314,6 +4330,161 @@ Value vmBuiltinPascalAssigned(VM* vm, int arg_count, Value* args) {
         default:
             return makeBoolean(true);
     }
+}
+
+/* ---- Free Pascal System routines: Frac, Lo, Hi, HexStr, BinStr, RunError,
+ * Assert. ---- */
+
+/* Frac(X): the fractional part, with X's sign. */
+Value vmBuiltinPascalFrac(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1 || !IS_NUMERIC(args[0])) {
+        runtimeError(vm, "Frac expects 1 numeric argument.");
+        return makeReal(0.0);
+    }
+    if (!isRealType(VALUE_TYPE(args[0]))) return makeReal(0.0);
+    long double x = AS_REAL(args[0]);
+    return makeReal(x - truncl(x));
+}
+
+/* The width in bits Lo and Hi split by: half of the argument's own size, as
+ * Free Pascal's overloads do (a Byte gives nibbles, a Word bytes, a LongInt
+ * words, an Int64 LongWords). */
+static int pascalLoHiHalfBits(VarType t) {
+    switch (t) {
+        case TYPE_INT64: case TYPE_UINT64: return 32;
+        case TYPE_INT32: case TYPE_UINT32: return 16;
+        case TYPE_BYTE: case TYPE_UINT8: case TYPE_INT8: return 4;
+        default: return 8;
+    }
+}
+
+static Value pascalLoHi(VM* vm, int arg_count, Value* args, bool hi) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) {
+        runtimeError(vm, hi ? "Hi expects 1 integer argument." : "Lo expects 1 integer argument.");
+        return makeInt(0);
+    }
+    int bits = pascalLoHiHalfBits(VALUE_TYPE(args[0]));
+    unsigned long long v = (unsigned long long)AS_INTEGER(args[0]);
+    unsigned long long mask = (1ULL << bits) - 1ULL;
+    unsigned long long r = hi ? (v >> bits) & mask : v & mask;
+    switch (bits) {
+        case 32: return makeUInt32((uint32_t)r);
+        case 16: return makeWord((unsigned)r);
+        default: return makeByte((unsigned char)r); /* 8 or 4 */
+    }
+}
+
+Value vmBuiltinPascalLo(VM* vm, int arg_count, Value* args) { return pascalLoHi(vm, arg_count, args, false); }
+Value vmBuiltinPascalHi(VM* vm, int arg_count, Value* args) { return pascalLoHi(vm, arg_count, args, true); }
+
+/* HexStr(Value, Digits) and BinStr(Value, Digits): the low Digits digits of
+ * Value in base 16 or 2, zero-padded, upper case. */
+static Value pascalRadixStr(VM* vm, int arg_count, Value* args, int shift, const char* name) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
+        runtimeError(vm, "%s expects (integer value, integer digits).", name);
+        return makeString("");
+    }
+    unsigned long long v = (unsigned long long)AS_INTEGER(args[0]);
+    long long digits = AS_INTEGER(args[1]);
+    if (digits < 0) digits = 0;
+    if (digits > 64) digits = 64;
+    char buf[65];
+    unsigned mask = (1u << shift) - 1u;
+    for (long long i = digits - 1; i >= 0; i--) {
+        buf[i] = "0123456789ABCDEF"[v & mask];
+        v >>= shift;
+    }
+    buf[digits] = '\0';
+    return makeString(buf);
+}
+
+Value vmBuiltinPascalHexStr(VM* vm, int arg_count, Value* args) { return pascalRadixStr(vm, arg_count, args, 4, "HexStr"); }
+Value vmBuiltinPascalBinStr(VM* vm, int arg_count, Value* args) { return pascalRadixStr(vm, arg_count, args, 1, "BinStr"); }
+
+static int pascalCurrentLine(VM* vm) {
+    if (vm && vm->chunk && vm->lastInstruction && vm->chunk->code && vm->chunk->lines &&
+        vm->lastInstruction >= vm->chunk->code) {
+        size_t off = (size_t)(vm->lastInstruction - vm->chunk->code);
+        if (off < (size_t)vm->chunk->count) return vm->chunk->lines[off];
+    }
+    return 0;
+}
+
+/* Ends the program as Halt(code) does. */
+static void pascalEndProgram(VM* vm, int code) {
+    fflush(stdout);
+    Value status = makeInt(code);
+    vmBuiltinHalt(vm, 1, &status);
+}
+
+/* RunError(Code): ends the program with Free Pascal's message on standard
+ * error and Code (0 means 0) as the exit status. */
+Value vmBuiltinPascalRunError(VM* vm, int arg_count, Value* args) {
+    long long code = 0;
+    if (arg_count == 1 && IS_INTLIKE(args[0])) {
+        code = AS_INTEGER(args[0]);
+    } else if (arg_count != 0) {
+        runtimeError(vm, "RunError expects 0 or 1 integer argument.");
+        return makeVoid();
+    }
+    fflush(stdout);
+    fprintf(stderr, "Runtime error %lld (line %d)\n", code, pascalCurrentLine(vm));
+    pascalEndProgram(vm, (int)(code & 0xFF));
+    return makeVoid();
+}
+
+/* Assert(Condition [, Message]): a false condition ends the program with
+ * the message (or "Assertion failed") and its line on standard error, and
+ * exit status 227, Free Pascal's runtime error for a failed assertion. */
+Value vmBuiltinPascalAssert(VM* vm, int arg_count, Value* args) {
+    if (arg_count < 1 || arg_count > 2 || VALUE_TYPE(args[0]) != TYPE_BOOLEAN) {
+        runtimeError(vm, "Assert expects (Boolean condition [, string message]).");
+        return makeVoid();
+    }
+    if (AS_BOOLEAN(args[0])) return makeVoid();
+    const char* msg = "Assertion failed";
+    if (arg_count == 2 && isPascalStringType(VALUE_TYPE(args[1])) && AS_STRING(args[1]) &&
+        AS_STRING(args[1])[0]) {
+        msg = AS_STRING(args[1]);
+    }
+    fflush(stdout);
+    fprintf(stderr, "%s (line %d).\n", msg, pascalCurrentLine(vm));
+    pascalEndProgram(vm, 227);
+    return makeVoid();
+}
+
+/* Concat(S1, S2, ...): the strings and characters joined. */
+Value vmBuiltinPascalConcat(VM* vm, int arg_count, Value* args) {
+    size_t total = 0;
+    for (int i = 0; i < arg_count; i++) {
+        if (isPascalStringType(VALUE_TYPE(args[i]))) {
+            total += AS_STRING(args[i]) ? strlen(AS_STRING(args[i])) : 0;
+        } else if (VALUE_TYPE(args[i]) == TYPE_CHAR) {
+            total += 1;
+        } else {
+            runtimeError(vm, "Concat expects strings or characters.");
+            return makeString("");
+        }
+    }
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) {
+        runtimeError(vm, "Concat: out of memory.");
+        return makeString("");
+    }
+    size_t at = 0;
+    for (int i = 0; i < arg_count; i++) {
+        if (VALUE_TYPE(args[i]) == TYPE_CHAR) {
+            buf[at++] = (char)AS_CHAR(args[i]);
+        } else if (AS_STRING(args[i])) {
+            size_t n = strlen(AS_STRING(args[i]));
+            memcpy(buf + at, AS_STRING(args[i]), n);
+            at += n;
+        }
+    }
+    buf[at] = '\0';
+    Value out = makeString(buf);
+    free(buf);
+    return out;
 }
 
 /* GetTickCount: milliseconds on a clock that never goes back, for timing. */
@@ -12195,6 +12366,8 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
             char repr[64];
             pscalFormatRealRepr((double)AS_REAL(val), repr, sizeof(repr)); /* D74 */
             new_buf = strdup(repr);
+        } else if (frontendIsPascal()) {
+            new_buf = pscalFormatFpcRealScientific(AS_REAL(val), VALUE_TYPE(val) == TYPE_FLOAT, -1);
         } else if (VALUE_TYPE(val) == TYPE_LONG_DOUBLE) {
             new_buf = builtinAsprintf("%Lf", AS_REAL(val));
         } else {
@@ -14202,6 +14375,14 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Insert", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Assigned", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("GetTickCount", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Frac", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Concat", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Lo", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Hi", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("HexStr", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("BinStr", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("RunError", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("Assert", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("Move", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);

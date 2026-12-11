@@ -16066,8 +16066,13 @@ comparison_error_label:
                 if (isRealType(VALUE_TYPE(raw_val))) {
                     long double rv = AS_REAL(raw_val);
                     int width_int = width;
-                    if (precision >= 0) {
+                    if (precision >= 0 && frontendIsPascal()) {
+                        buf = pscalFormatFpcRealFixed(rv, width_int, precision);
+                    } else if (precision >= 0) {
                         buf = vmFormatAlloc("%*.*Lf", width_int, precision, rv);
+                    } else if (frontendIsPascal()) {
+                        buf = pscalFormatFpcRealScientific(rv, VALUE_TYPE(raw_val) == TYPE_FLOAT,
+                                                           width_int);
                     } else if (frontendIsAether()) {
                         /* D33: a width is a minimum and changes no value's
                          * form, so a Real with a width alone prints as println
