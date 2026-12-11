@@ -6423,6 +6423,10 @@ Value evaluateCompileTimeValue(AST* node) {
             if (node->token && node->token->value) {
                 size_t len = (node->i_val > 0) ? (size_t)node->i_val
                                                : strlen(node->token->value);
+                /* #0 / ^@: the token keeps the length strlen misses. */
+                if (node->i_val <= 0 && node->token->length > len) {
+                    len = node->token->length;
+                }
                 uint32_t codepoint = 0;
                 size_t advance = 0;
                 if (len > 1 &&
@@ -12166,6 +12170,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 
             size_t len = (node->i_val > 0) ? (size_t)node->i_val
                                            : strlen(node_token->value);
+            /* A literal holding NUL (Pascal #0 or ^@) is longer than strlen
+             * says; the token keeps its real length. */
+            if (node->i_val <= 0 && node_token->length > len) {
+                len = node_token->length;
+            }
             uint32_t codepoint = 0;
             size_t advance = 0;
             if (len > 1 &&
