@@ -9588,9 +9588,6 @@ static ArrayBoundsResult resolveFirstDimBounds(Value* arg) {
  * the VarType spelling the compiler passes for a variable's type (INT8,
  * UINT16, INT64, UINT64, ...). TYPE_VOID if it names no integer type. */
 static VarType lowHighIntegerTypeFromName(const char* name) {
-    /* LongInt values are 64-bit here, but High(LongInt) and Low(LongInt) are
-     * Free Pascal's 32-bit bounds, as the constant folder gives them. */
-    if (frontendIsPascal() && name && strcasecmp(name, "longint") == 0) return TYPE_INT32;
     VarType t = lookupBuiltinPascalTypeName(name);
     if (isIntlikeType(t)) {
         return t;

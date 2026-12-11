@@ -1294,8 +1294,8 @@ static VarType vmDeclaredVarType(AST* type_node) {
         case AST_TYPE_IDENTIFIER:
             if (type_node->token && type_node->token->value) {
                 const char* tn = type_node->token->value;
-                if (strcasecmp(tn, "integer") == 0 || strcasecmp(tn, "int") == 0) return TYPE_INT32;
-                if (strcasecmp(tn, "longint") == 0 || strcasecmp(tn, "int64") == 0) return TYPE_INT64;
+                if (strcasecmp(tn, "integer") == 0 || strcasecmp(tn, "int") == 0 || strcasecmp(tn, "longint") == 0) return TYPE_INT32;
+                if (strcasecmp(tn, "int64") == 0) return TYPE_INT64;
                 if (strcasecmp(tn, "cardinal") == 0) return TYPE_UINT32;
                 if (strcasecmp(tn, "char") == 0) return TYPE_CHAR;
                 if (strcasecmp(tn, "widechar") == 0) return TYPE_WIDECHAR;
@@ -8594,7 +8594,8 @@ static AST* vmBuiltinPointerBaseNode(const char* tn) {
     else if (strcasecmp(tn, "boolean") == 0 || strcasecmp(tn, "bool") == 0) setTypeAST(node, TYPE_BOOLEAN);
     else if (strcasecmp(tn, "byte")    == 0) setTypeAST(node, TYPE_BYTE);
     else if (strcasecmp(tn, "word")    == 0) setTypeAST(node, TYPE_WORD);
-    else if (strcasecmp(tn, "int64")   == 0 || strcasecmp(tn, "longint") == 0) setTypeAST(node, TYPE_INT64);
+    else if (strcasecmp(tn, "longint") == 0) setTypeAST(node, TYPE_INT32);
+    else if (strcasecmp(tn, "int64")   == 0) setTypeAST(node, TYPE_INT64);
     else if (strcasecmp(tn, "cardinal")== 0) setTypeAST(node, TYPE_UINT32);
     else setTypeAST(node, TYPE_VOID);
     freeToken(baseTok);
@@ -10176,7 +10177,8 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
                 else if (strcasecmp(tn, "boolean") == 0 || strcasecmp(tn, "bool") == 0) setTypeAST(type_def_node, TYPE_BOOLEAN);
                 else if (strcasecmp(tn, "byte")    == 0) setTypeAST(type_def_node, TYPE_BYTE);
                 else if (strcasecmp(tn, "word")    == 0) setTypeAST(type_def_node, TYPE_WORD);
-                else if (strcasecmp(tn, "int64")   == 0 || strcasecmp(tn, "longint") == 0) setTypeAST(type_def_node, TYPE_INT64);
+                else if (strcasecmp(tn, "longint") == 0) setTypeAST(type_def_node, TYPE_INT32);
+                else if (strcasecmp(tn, "int64")   == 0) setTypeAST(type_def_node, TYPE_INT64);
                 else if (strcasecmp(tn, "cardinal")== 0) setTypeAST(type_def_node, TYPE_UINT32);
                 else setTypeAST(type_def_node, TYPE_VOID);
                 freeToken(baseTok);

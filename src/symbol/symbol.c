@@ -36,7 +36,7 @@ static VarType deduceLocalSymbolTypeFromName(const char *name) {
         return TYPE_UNKNOWN;
     }
     if (strcasecmp(name, "integer") == 0) return TYPE_INT32;
-    if (strcasecmp(name, "longint") == 0) return TYPE_INT64;
+    if (strcasecmp(name, "longint") == 0) return TYPE_INT32; /* Free Pascal: 32-bit */
     if (strcasecmp(name, "cardinal") == 0) return TYPE_UINT32;
     // FPC's other spellings of the fixed-width integers.
     if (strcasecmp(name, "longword") == 0) return TYPE_UINT32;
