@@ -10602,6 +10602,41 @@ static bool pascalStepByteElement(VM* vm, const Value* arg, long long delta, con
     return true;
 }
 
+// The common Inc/Dec, for CALL_BUILTIN_PROC's shortcut: an Integer, Cardinal,
+// Int64 or UInt64 variable and an ordinal amount, done exactly as the builtins
+// below do it. Returns false, having changed nothing, for anything else (a
+// byte or character address, another type, an error to report), and the
+// builtin then runs as usual.
+bool vmBuiltinIncDecFast(int arg_count, Value* args, bool is_dec) {
+    if (arg_count < 1 || arg_count > 2) return false;
+    if (VALUE_TYPE(args[0]) != TYPE_POINTER || AS_POINTER(args[0]) == NULL) return false;
+    AST* base = PTR_BASE_TYPE_NODE(args[0]);
+    if (base == STRING_CHAR_PTR_SENTINEL || base == BYTE_ARRAY_PTR_SENTINEL) return false;
+    PointerObj* po = PSCAL_VALUE_PTR(args[0], PointerObj);
+    if (po && po->retained_array && po->retained_array->is_packed) return false;
+    return vmIncDecValueFast((Value*)AS_POINTER(args[0]), arg_count == 2 ? &args[1] : NULL, is_dec);
+}
+
+// The same on a variable's own storage, the amount NULL for 1.
+bool vmIncDecValueFast(Value* target, const Value* amount, bool is_dec) {
+    switch (VALUE_TYPE(*target)) {
+        case TYPE_INTEGER:
+        case TYPE_UINT32:
+        case TYPE_INT64:
+        case TYPE_UINT64:
+            break;
+        default:
+            return false;
+    }
+    long long delta = 1;
+    if (amount) {
+        if (!isOrdinalDelta(amount)) return false;
+        delta = coerceDeltaToI64(amount);
+    }
+    SET_INT_VALUE(target, is_dec ? VAL_INT(*target) - delta : VAL_INT(*target) + delta);
+    return true;
+}
+
 Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Inc expects 1 or 2 arguments.");

@@ -10457,6 +10457,19 @@ static inline bool vmLocalSlotInFrame(VM* vm, uint8_t slot) {
     return true;
 }
 
+// vmLocalSlotInFrame's test without the report, with `pushed` more values on
+// the stack than now (a shortcut asking about an opcode it runs ahead of).
+static inline bool vmLocalSlotInFrameQuiet(VM* vm, uint8_t slot, ptrdiff_t pushed) {
+    CallFrame* frame = &vm->frames[vm->frameCount - 1];
+    size_t declared_window = frame->slotCount;
+    ptrdiff_t live = vm->stackTop - frame->slots + pushed;
+    size_t frame_window = live > 0 ? (size_t)live : 0;
+    if (frame->function_symbol && declared_window < frame_window) {
+        frame_window = declared_window;
+    }
+    return slot < frame_window;
+}
+
 static bool vmSizeForVarType(VarType type, long long* out_bytes) {
     if (!out_bytes) {
         return false;
@@ -11154,6 +11167,47 @@ static InterpretResult vmApplyFxPolicy(VM* vm, int effective_id, const char* eff
     return INTERPRET_OK;
 }
 
+// SET_INDIRECT through a byte address (BYTE_ARRAY_PTR_SENTINEL): an element
+// of a packed array of bytes. Also GET_ELEMENT_ADDRESS's fused store.
+static bool vmStoreByteThroughAddress(VM* vm, uint8_t* byte_target_addr, const Value* value_to_set) {
+    if (byte_target_addr == NULL) {
+        runtimeError(vm, "VM Error: Attempting to assign to a NULL byte address.");
+        return false;
+    }
+    unsigned long long stored = 0;
+    bool range_error = false;
+    if (isRealType(VALUE_TYPE(*value_to_set))) {
+        long double real_val = AS_REAL(*value_to_set);
+        if (real_val < 0.0L) {
+            range_error = true;
+            stored = 0;
+        } else if (real_val > (long double)UINT8_MAX) {
+            range_error = true;
+            stored = UINT8_MAX;
+        } else {
+            stored = (unsigned long long)real_val;
+        }
+    } else if (isIntlikeType(VALUE_TYPE(*value_to_set))) {
+        long long val = AS_INTEGER(*value_to_set);
+        if (val < 0 || val > 255) {
+            range_error = true;
+        }
+        stored = (unsigned long long)(val & 0xFF);
+    } else {
+        runtimeError(vm, "VM Error: Type mismatch for byte assignment. Expected numeric type, got %s.",
+                     varTypeToString(VALUE_TYPE(*value_to_set)));
+        return false;
+    }
+    if (range_error) {
+        runtimeWarning(vm, "Warning: Range check error assigning to BYTE.");
+    }
+    *byte_target_addr = (uint8_t)stored;
+    return true;
+}
+
+static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
+                                      bool have_resolved, AST* resolved, Value* value_to_set);
+
 // SET_INDIRECT's store into an ordinary Value cell: the address's target
 // `target_lvalue_ptr`, whose pointer carried `declaredTypeNode` (the target's
 // declared type, a sentinel, or NULL). It may take over *value_to_set's
@@ -11161,6 +11215,13 @@ static InterpretResult vmApplyFxPolicy(VM* vm, int effective_id, const char* eff
 // Returns false after a runtime error that ends the instruction.
 static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
                                   Value* value_to_set) {
+    return vmStoreThroughAddressImpl(vm, target_lvalue_ptr, declaredTypeNode, false, NULL, value_to_set);
+}
+
+// vmStoreThroughAddress, with the declared type already resolved when
+// have_resolved (GET_ELEMENT_ADDRESS's fused store resolves it to decide).
+static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
+                                      bool have_resolved, AST* resolved, Value* value_to_set) {
     if (!target_lvalue_ptr) {
         runtimeError(vm, "VM Error: SET_INDIRECT called with a nil LValue pointer.");
         return false;
@@ -11188,7 +11249,7 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
         }
         declaredTypeNode = NULL;
     }
-    AST* resolvedDeclaredType = vmResolveTypeAlias(declaredTypeNode);
+    AST* resolvedDeclaredType = have_resolved ? resolved : vmResolveTypeAlias(declaredTypeNode);
     VarType declaredType = vmDeclaredVarTypeOfResolved(resolvedDeclaredType);
     if (declaredType != TYPE_VOID) {
         bool needs_reset = false;
@@ -11563,6 +11624,107 @@ static bool vmPushTextCharacter(VM* vm, const Value* text, long long index) {
     }
     push(vm, makeWideChar((int)codepoint));
     return true;
+}
+
+// `name` is `lower` (all lowercase ASCII) in any case. strcasecmp follows the
+// locale, which costs more than the call it guards.
+static inline bool vmAsciiNameIs(const char* name, const char* lower) {
+    for (; *lower; name++, lower++) {
+        char c = *name;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != *lower) return false;
+    }
+    return *name == '\0';
+}
+
+// CALL_BUILTIN_PROC of Inc (1) or Dec (-1) that the shortcuts may run in
+// place: the id and the compiled name agree, it takes no lock and no effect
+// policy applies to it. 0 otherwise.
+static int vmIncDecBuiltinKind(VM* vm, uint16_t builtin_id, uint16_t name_const_idx) {
+    if (name_const_idx >= vm->chunk->constants_count) return 0;
+    const Value* name_val = &vm->chunk->constants[name_const_idx];
+    if (VALUE_TYPE(*name_val) != TYPE_STRING || !AS_STRING(*name_val)) return 0;
+    const char* name = AS_STRING(*name_val);
+    VmBuiltinFn fn = getVmBuiltinHandlerById((int)builtin_id);
+    int kind = (fn == vmBuiltinInc && vmAsciiNameIs(name, "inc")) ? 1
+             : (fn == vmBuiltinDec && vmAsciiNameIs(name, "dec")) ? -1 : 0;
+    if (!kind || vmBuiltinNeedsGlobalLockCached((int)builtin_id, name)) return 0;
+    if (pscalFxPolicyActive() && getVmBuiltinEffectMaskById((int)builtin_id) != FX_PURE) return 0;
+    return kind;
+}
+
+// GET_LOCAL_ADDRESS s followed by CALL_BUILTIN_PROC inc/dec (1 argument), or
+// by GET_LOCAL t, PUSH_IMMEDIATE_INT8 n or CONST_1 and then the call (2): runs
+// the call on the slot and returns true, or returns false, having changed
+// nothing, so the plain path runs it.
+static bool vmFuseLocalIncDec(VM* vm, CallFrame* frame, Value* target) {
+    const uint8_t* at = vm->ip;
+    const uint8_t* end = vm->chunk->code + vm->chunk->count;
+    if (at >= end) return false;
+    Value imm;
+    const Value* amount = NULL;
+    size_t pre = 0;
+    uint8_t argc = 1;
+    if (at[0] == GET_LOCAL) {
+        if (at + 2 > end || !vmLocalSlotInFrameQuiet(vm, at[1], 1)) return false;
+        amount = &frame->slots[at[1]];
+        pre = 2;
+        argc = 2;
+    } else if (at[0] == PUSH_IMMEDIATE_INT8) {
+        if (at + 2 > end) return false;
+        uint8_t raw = at[1];
+        imm = makeInt((raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL));
+        amount = &imm;
+        pre = 2;
+        argc = 2;
+    } else if (at[0] == CONST_1) {
+        imm = makeInt(1);
+        amount = &imm;
+        pre = 1;
+        argc = 2;
+    }
+    const uint8_t* call = at + pre;
+    if (call + 6 > end || call[0] != CALL_BUILTIN_PROC || call[5] != argc) return false;
+    uint16_t builtin_id = (uint16_t)((call[1] << 8) | call[2]);
+    uint16_t name_idx = (uint16_t)((call[3] << 8) | call[4]);
+    int kind = vmIncDecBuiltinKind(vm, builtin_id, name_idx);
+    if (!kind || !vmIncDecValueFast(target, amount, kind < 0)) return false;
+    vm->lastInstruction = (uint8_t*)call;
+    vm->ip = (uint8_t*)call + 6;
+    return true;
+}
+
+// GET_ELEMENT_ADDRESS's fused store: an element whose SET_INDIRECT would go
+// straight to vmStoreThroughAddress (an inline scalar, not an array view or a
+// sentinel-typed address).
+// *resolved_out gets the resolved type, for vmFusedElementStore.
+static bool vmFusedStoreScalarElement(const Value* element, AST* element_base_type, AST** resolved_out) {
+    VarType t = VALUE_TYPE(*element);
+    *resolved_out = NULL;
+    if (!(isIntlikeType(t) || isRealType(t) || t == TYPE_BOOLEAN || t == TYPE_CHAR)) return false;
+    if (!element_base_type) return true;
+    if (isPointerSentinel(element_base_type)) return false;
+    // An array type would make the address a view (vmPointerArrayViewType).
+    AST* resolved = vmResolveTypeAlias(element_base_type);
+    *resolved_out = resolved;
+    return !resolved || resolved->type != AST_ARRAY_TYPE;
+}
+
+// Runs the SWAP; SET_INDIRECT that follow GET_ELEMENT_ADDRESS (vm->ip points
+// at the SWAP) against the element's storage: `element` with its declared
+// type, or a packed byte. Same checks, messages and location as SET_INDIRECT.
+static bool vmFusedElementStore(VM* vm, Value* element, uint8_t* byte_addr, AST* element_base_type,
+                                AST* resolved_type) {
+    vm->lastInstruction = vm->ip + 1;
+    vm->ip += 2;
+    Value value_to_set = pop(vm);
+    bool ok = true;
+    if (!vmPasExceptionPending(vm)) {
+        ok = element ? vmStoreThroughAddressImpl(vm, element, element_base_type, true, resolved_type, &value_to_set)
+                     : vmStoreByteThroughAddress(vm, byte_addr, &value_to_set);
+    }
+    freeValue(&value_to_set);
+    return ok;
 }
 
 // GET_LOCAL's shortcut (see there): runs the field opcode at vm->ip with
@@ -12562,6 +12724,13 @@ dispatch_switch:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     VM_NEXT_SIMPLE();
+                    break;
+                }
+                // inc(v) / inc(v, k) on a local whose type the compiler left
+                // to the builtin (Cardinal, UInt64, an amount): do it in
+                // place, without the address the builtin call would free.
+                if (!vm->opt_disabled && !opcode_profile_enabled && vm->trace_head_instructions <= 0 &&
+                    !gVmBuiltinProfileEnabled && vmFuseLocalIncDec(vm, frame, &frame->slots[slot])) {
                     break;
                 }
                 push(vm, makePointer(&frame->slots[slot], NULL));
@@ -13649,6 +13818,14 @@ comparison_error_label:
             }
             case GET_ELEMENT_ADDRESS: {
                 uint8_t dimension_count = READ_BYTE();
+                // `a[i] := v` compiles to v; i; &a; GET_ELEMENT_ADDRESS; SWAP;
+                // SET_INDIRECT. For a scalar or byte element, store v there
+                // directly instead of making the element pointer that
+                // SET_INDIRECT frees at once (see vmFusedElementStore).
+                bool fuse_store = !vm->opt_disabled && !opcode_profile_enabled &&
+                                  vm->trace_head_instructions <= 0 &&
+                                  vm->ip + 1 < vm->chunk->code + vm->chunk->count &&
+                                  vm->ip[0] == SWAP && vm->ip[1] == SET_INDIRECT;
 
                 // Pop the base operand first so type checking does not
                 // depend on stack offsets.
@@ -13836,6 +14013,22 @@ comparison_error_label:
                             return INTERPRET_RUNTIME_ERROR;
                         }
                         PointerObj* src_po = PSCAL_VALUE_PTR(*candidate, PointerObj);
+                        // p[i] := v through a typed pointer: as above, store
+                        // instead of making the element pointer, for a byte
+                        // (the pointer's own byte view) or a scalar Value.
+                        if (fuse_store) {
+                            AST* elem_type = src_po->base_type_node;
+                            bool byte_elem = elem_type == BYTE_ARRAY_PTR_SENTINEL;
+                            AST* fused_type = NULL;
+                            if (byte_elem || (!owner->is_packed &&
+                                              vmFusedStoreScalarElement((Value*)target, elem_type, &fused_type))) {
+                                bool stored = byte_elem ? vmFusedElementStore(vm, NULL, (uint8_t*)target, NULL, NULL)
+                                                        : vmFusedElementStore(vm, (Value*)target, NULL, elem_type, fused_type);
+                                freeValue(&operand);
+                                if (!stored) return INTERPRET_RUNTIME_ERROR;
+                                break;
+                            }
+                        }
                         pscalPointerRetainArray(owner);
                         Value element = makeRetainedArrayElementPointer(target, src_po->base_type_node, owner);
                         if (owner->is_packed) {
@@ -14016,6 +14209,14 @@ comparison_error_label:
                     // as the pointer does, even across a concurrent
                     // SetLength() on the live global this snapshot was
                     // taken from.
+                    if (fuse_store) {
+                        bool stored = vmFusedElementStore(vm, NULL, &AS_ARRAY_RAW(*array_val_ptr)[offset], NULL, NULL);
+                        if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
+                        if (using_wrapper) vmFreeArrayIndexWrapper(&temp_wrapper);
+                        if (using_snapshot) freeValue(&shared_snapshot);
+                        if (!stored) return INTERPRET_RUNTIME_ERROR;
+                        break;
+                    }
                     Value byte_ptr;
                     if (using_snapshot) {
                         byte_ptr = makeRetainedArrayElementPointer(&AS_ARRAY_RAW(*array_val_ptr)[offset],
@@ -14033,6 +14234,16 @@ comparison_error_label:
                     PSCAL_VALUE_PTR(byte_ptr, PointerObj)->extent = (size_t)(total_size - (int)offset);
                     push(vm, byte_ptr);
                 } else {
+                    Value* element = &AS_ARRAY(*array_val_ptr)[offset];
+                    AST* fused_type = NULL;
+                    if (fuse_store && vmFusedStoreScalarElement(element, element_base_type, &fused_type)) {
+                        bool stored = vmFusedElementStore(vm, element, NULL, element_base_type, fused_type);
+                        if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
+                        if (using_wrapper) vmFreeArrayIndexWrapper(&temp_wrapper);
+                        if (using_snapshot) freeValue(&shared_snapshot);
+                        if (!stored) return INTERPRET_RUNTIME_ERROR;
+                        break;
+                    }
                     if (using_snapshot) {
                         push(vm, makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset],
                                                                   element_base_type,
@@ -14866,44 +15077,11 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                 } else if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == BYTE_ARRAY_PTR_SENTINEL) {
-                    uint8_t* byte_target_addr = (uint8_t*)AS_POINTER(pointer_to_lvalue);
-                    if (byte_target_addr == NULL) {
-                        runtimeError(vm, "VM Error: Attempting to assign to a NULL byte address.");
+                    if (!vmStoreByteThroughAddress(vm, (uint8_t*)AS_POINTER(pointer_to_lvalue), &value_to_set)) {
                         freeValue(&value_to_set);
                         freeValue(&pointer_to_lvalue);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-
-                    unsigned long long stored = 0;
-                    bool range_error = false;
-                    if (isRealType(VALUE_TYPE(value_to_set))) {
-                        long double real_val = AS_REAL(value_to_set);
-                        if (real_val < 0.0L) {
-                            range_error = true;
-                            stored = 0;
-                        } else if (real_val > (long double)UINT8_MAX) {
-                            range_error = true;
-                            stored = UINT8_MAX;
-                        } else {
-                            stored = (unsigned long long)real_val;
-                        }
-                    } else if (isIntlikeType(VALUE_TYPE(value_to_set))) {
-                        long long val = AS_INTEGER(value_to_set);
-                        if (val < 0 || val > 255) {
-                            range_error = true;
-                        }
-                        stored = (unsigned long long)(val & 0xFF);
-                    } else {
-                        runtimeError(vm, "VM Error: Type mismatch for byte assignment. Expected numeric type, got %s.",
-                                     varTypeToString(VALUE_TYPE(value_to_set)));
-                        freeValue(&value_to_set);
-                        freeValue(&pointer_to_lvalue);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    if (range_error) {
-                        runtimeWarning(vm, "Warning: Range check error assigning to BYTE.");
-                    }
-                    *byte_target_addr = (uint8_t)stored;
                 } else if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == STRING_LENGTH_SENTINEL) {
                     if (!frontendIsZeroBasedStrings()) {
                         runtimeError(vm, "VM Error: Cannot assign to string length.");
@@ -16046,6 +16224,21 @@ comparison_error_label:
                 Value* args = vm->stackTop - arg_count;
                 for (int i = 0; i < arg_count; i++) {
                     if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
+                }
+                // Inc/Dec of an integer variable: run it here, skipping the
+                // lookups below, when the full path would do just that (the
+                // id and name agree, no lock, no effect policy for it, no
+                // profile to count it in).
+                if (!vm->opt_disabled && !gVmBuiltinProfileEnabled && encoded_name &&
+                    (arg_count == 1 || arg_count == 2)) {
+                    int kind = vmIncDecBuiltinKind(vm, builtin_id, name_const_idx);
+                    if (kind && vmBuiltinIncDecFast(arg_count, args, kind < 0)) {
+                        vm->stackTop -= arg_count;
+                        for (int i = 0; i < arg_count; i++) {
+                            freeValue(&args[i]);
+                        }
+                        break;
+                    }
                 }
                 const char* builtin_name = getVmBuiltinNameById((int)builtin_id);
                 VmBuiltinFn handler = getVmBuiltinHandlerById((int)builtin_id);

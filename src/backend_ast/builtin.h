@@ -165,6 +165,8 @@ Value vmBuiltinExit(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinOrd(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinInc(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDec(struct VM_s* vm, int arg_count, Value* args);
+bool vmBuiltinIncDecFast(int arg_count, Value* args, bool is_dec);
+bool vmIncDecValueFast(Value* target, const Value* amount, bool is_dec);
 Value vmBuiltinLow(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinHigh(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinScreencols(struct VM_s* vm, int arg_count, Value* args);

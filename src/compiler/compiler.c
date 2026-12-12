@@ -14324,6 +14324,19 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         freeValue(&bv);
                         break;
                     }
+                    /* Low/High of a static array with integer bounds: the
+                     * builtin returns the same bound (resolveFirstDimBounds,
+                     * as an Int) every call, so push it instead of copying the
+                     * whole array onto the stack to ask (`until j > High(a)`
+                     * in a sieve's inner loop). */
+                    if (!gPscalOptDisabled && isIntlikeType(VALUE_TYPE(bv))) {
+                        Value iv = makeInt(AS_INTEGER(bv));
+                        int cidx = addConstantToChunk(chunk, &iv);
+                        emitConstant(chunk, cidx, line);
+                        freeValue(&iv);
+                        freeValue(&bv);
+                        break;
+                    }
                     freeValue(&bv);
                 }
             }
