@@ -1181,7 +1181,13 @@ static bool vmResolveStringIndex(VM* vm, long long raw_index, size_t len, size_t
 // one alive) or shortened in place since the address was taken. A raw one
 // made elsewhere uses its address. Reports and returns NULL when there is no
 // such character any more.
+static char* vmStringCharTargetFor(VM* vm, const Value* pointer, const char* null_message, bool for_read);
 static char* vmStringCharTarget(VM* vm, const Value* pointer, const char* null_message) {
+    return vmStringCharTargetFor(vm, pointer, null_message, false);
+}
+/* For a read, the string's terminating #0 is a character too: a PChar
+ * walked to the end of a string (while p^ <> #0 do Inc(p)) reads it. */
+static char* vmStringCharTargetFor(VM* vm, const Value* pointer, const char* null_message, bool for_read) {
     PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
     if (!po || !po->retained_string) {
         char* addr = po ? (char*)po->address : NULL;
@@ -1193,11 +1199,128 @@ static char* vmStringCharTarget(VM* vm, const Value* pointer, const char* null_m
     char* buf = po->retained_string->buffer;
     // memchr finds a terminator at or before string_index iff the string
     // is now too short to hold that character.
-    if (!buf || memchr(buf, '\0', po->string_index + 1) != NULL) {
+    if (!buf || memchr(buf, '\0', po->string_index + (for_read ? 0 : 1)) != NULL) {
         runtimeError(vm, "Runtime Error: String index out of range: the string was shortened after the character was addressed.");
         return NULL;
     }
     return buf + po->string_index;
+}
+
+/* A PChar into a string's bytes, moved `delta` characters along (Inc(p),
+ * p[i]): the same string, still pinned, at a checked position. Positions run
+ * from the first character to the terminating #0. */
+static bool vmStringCharPointerStep(VM* vm, const Value* pointer, long long delta, Value* out) {
+    PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
+    if (!po || !po->retained_string || po->string_index_is_codepoint) {
+        runtimeError(vm, "Runtime Error: this character pointer cannot be moved: it does not point into a string's bytes.");
+        return false;
+    }
+    const char* buf = po->retained_string->buffer;
+    long long len = buf ? (long long)strlen(buf) : 0;
+    long long pos = (long long)po->string_index + delta;
+    if (pos < 0 || pos > len) {
+        runtimeError(vm, "Runtime Error: PChar position %lld is outside its string (%lld characters and the #0 after them).",
+                     pos, len);
+        return false;
+    }
+    *out = makeStringObjCharPointer(po->retained_string, (size_t)pos);
+    return true;
+}
+
+static long long vmArrayElementTotal(const ArrayObj* a);
+/* A pointer to a byte of an array kept packed (a byte array's element, or a
+ * view of one): its target is raw storage, never read as a Value. */
+static bool vmPointerToRawByte(const Value* v) {
+    if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return false;
+    if (PTR_BASE_TYPE_NODE(*v) == BYTE_ARRAY_PTR_SENTINEL) return true;
+    PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
+    ArrayObj* a = po ? po->retained_array : NULL;
+    if (!a || !a->is_packed || !a->raw || !po->address || !a->lower_bounds || !a->upper_bounds) return false;
+    const uint8_t* at = (const uint8_t*)po->address;
+    return at >= a->raw && at <= a->raw + vmArrayElementTotal(a);
+}
+static bool vmIsStringBytePointer(const Value* v) {
+    if (!v || VALUE_TYPE(*v) != TYPE_POINTER || PTR_BASE_TYPE_NODE(*v) != STRING_CHAR_PTR_SENTINEL) return false;
+    PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
+    return po && po->retained_string && !po->string_index_is_codepoint;
+}
+
+/* Where a pointer into an array's elements is: its element number in the
+ * array it keeps alive, or -1. */
+static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
+    if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return -1;
+    PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
+    ArrayObj* a = po ? po->retained_array : NULL;
+    if (!a || !po->address || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return -1;
+    AST* base = po->base_type_node;
+    if (isPointerSentinel(base) && base != BYTE_ARRAY_PTR_SENTINEL) return -1;
+    const char* first = a->is_packed ? (const char*)a->raw : (const char*)a->elements;
+    size_t step = a->is_packed ? 1 : sizeof(Value);
+    long long total = 1;
+    for (int d = 0; d < a->dimensions; d++) {
+        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
+        total *= span > 0 ? span : 0;
+    }
+    const char* at = (const char*)po->address;
+    if (!first || at < first || at > first + (size_t)total * step) return -1;
+    *owner_out = a;
+    return (long long)((size_t)(at - first) / step);
+}
+
+/* Free Pascal's pointer arithmetic, for a typed pointer into a string's bytes
+ * (a PChar) or into an array: p + n and p - n move n elements, q - p is how
+ * many elements apart two such pointers into the same string or array are.
+ * 1 when done, 0 when the operands are not such pointers, -1 on an error. */
+static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, Value* out) {
+    bool ap = VALUE_TYPE(*a) == TYPE_POINTER, bp = VALUE_TYPE(*b) == TYPE_POINTER;
+    if (ap && bp) {
+        if (op != SUBTRACT) return 0;
+        if (vmIsStringBytePointer(a) && vmIsStringBytePointer(b)) {
+            PointerObj* pa = PSCAL_VALUE_PTR(*a, PointerObj);
+            PointerObj* pb = PSCAL_VALUE_PTR(*b, PointerObj);
+            if (pa->retained_string != pb->retained_string) {
+                runtimeError(vm, "Runtime Error: subtracting two PChars that point into different strings.");
+                return -1;
+            }
+            *out = makeInt64((long long)pa->string_index - (long long)pb->string_index);
+            return 1;
+        }
+        ArrayObj *oa = NULL, *ob = NULL;
+        long long ia = vmArrayPointerPosition(a, &oa), ib = vmArrayPointerPosition(b, &ob);
+        if (ia < 0 || ib < 0) return 0;
+        if (oa != ob) {
+            runtimeError(vm, "Runtime Error: subtracting two pointers that point into different arrays.");
+            return -1;
+        }
+        *out = makeInt64(ia - ib);
+        return 1;
+    }
+    const Value* ptr = ap ? a : b;
+    const Value* num = ap ? b : a;
+    if (!IS_INTLIKE(*num) || (!ap && op == SUBTRACT)) return 0;
+    long long delta = AS_INTEGER(*num);
+    if (op == SUBTRACT) delta = -delta;
+    if (vmIsStringBytePointer(ptr)) {
+        return vmStringCharPointerStep(vm, ptr, delta, out) ? 1 : -1;
+    }
+    ArrayObj* owner = NULL;
+    long long pos = vmArrayPointerPosition(ptr, &owner);
+    if (pos < 0) return 0;
+    long long total = vmArrayElementTotal(owner);
+    if (pos + delta < 0 || pos + delta > total) {
+        runtimeError(vm, "Runtime Error: pointer arithmetic leaves the array it points into (element %lld of %lld).",
+                     pos + delta, total);
+        return -1;
+    }
+    *out = makeCopyOfValue(ptr);
+    PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
+    npo->address = owner->is_packed ? (Value*)((uint8_t*)owner->raw + pos + delta)
+                                    : owner->elements + pos + delta;
+    if (owner->is_packed && npo->extent) {
+        long long left = total - (pos + delta);
+        npo->extent = left > 0 ? (size_t)left : 0;
+    }
+    return 1;
 }
 
 // Byte span of character `index` of a UnicodeString's UTF-8 `buf`. Text that is
@@ -1957,7 +2080,8 @@ static bool vmLoadPointerArrayView(VM* vm, const Value* pointer, AST* arrayType,
     PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
     long long total = calculateArrayTotalSize(&view);
     if (ARRAY_IS_PACKED(view)) {
-        memcpy(AS_ARRAY_RAW(view), po->address, (size_t)total);
+        /* po->address is a byte address here, never a Value's. */
+        memcpy(AS_ARRAY_RAW(view), (const void*)(uintptr_t)po->address, (size_t)total);
     } else {
         const Value* src = (const Value*)po->address;
         for (long long i = 0; i < total; i++) {
@@ -1983,7 +2107,7 @@ static bool vmStorePointerArrayView(VM* vm, const Value* pointer, AST* arrayType
     if (ok) {
         PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
         if (ARRAY_IS_PACKED(view)) {
-            memmove(po->address, AS_ARRAY_RAW(*value), (size_t)total);
+            memmove((void*)(uintptr_t)po->address, AS_ARRAY_RAW(*value), (size_t)total);
         } else {
             Value* dst = (Value*)po->address;
             for (long long i = 0; i < total; i++) {
@@ -9027,6 +9151,21 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
     if (VALUE_TYPE(raw_val) == TYPE_CURRENCY && frontendIsPascal()) {
         return pscalFormatFpcCurrency((int64_t)raw_val.bits, width, precision);
     }
+    if (VALUE_TYPE(raw_val) == TYPE_POINTER && frontendIsPascal() && AS_POINTER(raw_val) &&
+        pascalValueIsPChar(&raw_val)) {
+        /* p:width of a PChar: its characters, right-aligned. */
+        char* text = pascalPCharToCString(NULL, &raw_val);
+        if (!text) return NULL;
+        size_t len = strlen(text);
+        size_t pad = width > 0 && (size_t)width > len ? (size_t)width - len : 0;
+        char* out = (char*)malloc(pad + len + 1);
+        if (out) {
+            memset(out, ' ', pad);
+            memcpy(out + pad, text, len + 1);
+        }
+        free(text);
+        return out;
+    }
     if (isRealType(VALUE_TYPE(raw_val))) {
         long double rv = AS_REAL(raw_val);
         int width_int = width;
@@ -11118,6 +11257,13 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
                 nil_po->retained_array = NULL;
                 pscalPointerReleaseArray(old);
             }
+            if (nil_po && nil_po->retained_string) {
+                StringObj* old_str = nil_po->retained_string;
+                nil_po->retained_string = NULL;
+                nil_po->string_index = 0;
+                atomic_fetch_sub_explicit(&old_str->pins, 1u, memory_order_relaxed);
+                pscalObjRelease(&old_str->header);
+            }
         } else {
             AS_POINTER(*target_lvalue_ptr) = AS_POINTER(*value_to_set);
             /* p := @Bytes[k] where p is a pointer to an array type of bytes
@@ -11140,6 +11286,10 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
                 PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = keep_base;
             } else if (PTR_BASE_TYPE_NODE(*value_to_set)) {
                 PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = PTR_BASE_TYPE_NODE(*value_to_set);
+            } else if (isPointerSentinel(PTR_BASE_TYPE_NODE(*target_lvalue_ptr))) {
+                /* The variable last held a character or byte address (a
+                 * PChar into a string); this one is to a Value. */
+                PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = NULL;
             }
             /* p := @a[k] into a pointer variable: the dynamic array the
              * address is in goes with it, so p keeps it alive (and p[i] can
@@ -11151,6 +11301,22 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
                 pscalPointerRetainArray(src_po->retained_array);
                 dst_po->retained_array = src_po->retained_array;
                 pscalPointerReleaseArray(old);
+            }
+            /* A character pointer (a PChar into a string) brings the string
+             * it pins and its place in it. */
+            if (dst_po && src_po && dst_po != src_po) {
+                StringObj* old_str = dst_po->retained_string;
+                if (src_po->retained_string) {
+                    pscalObjRetain(&src_po->retained_string->header);
+                    atomic_fetch_add_explicit(&src_po->retained_string->pins, 1u, memory_order_relaxed);
+                }
+                dst_po->retained_string = src_po->retained_string;
+                dst_po->string_index = src_po->string_index;
+                dst_po->string_index_is_codepoint = src_po->string_index_is_codepoint;
+                if (old_str) {
+                    atomic_fetch_sub_explicit(&old_str->pins, 1u, memory_order_relaxed);
+                    pscalObjRelease(&old_str->header);
+                }
             }
         }
     }
@@ -11529,7 +11695,10 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
                  } \
                  result_val = pscalIntResultNarrow(iresult); \
                  op_is_handled = true; \
-            } else { \
+            } else if (!(frontendIsPascal() && \
+                         ((VALUE_TYPE(a_val_popped) == TYPE_POINTER && IS_INTLIKE(b_val_popped)) || \
+                          (VALUE_TYPE(b_val_popped) == TYPE_POINTER && IS_INTLIKE(a_val_popped))))) { \
+                /* (Pascal's pointer + integer is pointer arithmetic, below.) */ \
                 /* Optimization: Resolve pointers without deep copying for string/char operands */ \
                 Value* final_a = &a_val_popped; \
                 while (VALUE_TYPE(*final_a) == TYPE_POINTER && AS_POINTER(*final_a)) { \
@@ -11766,6 +11935,17 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             } \
         } \
         \
+        /* Pascal pointer arithmetic: p + n, p - n, q - p. */ \
+        if (!op_is_handled && frontendIsPascal() && \
+            (current_instruction_code == ADD || current_instruction_code == SUBTRACT) && \
+            (VALUE_TYPE(a_val_popped) == TYPE_POINTER || VALUE_TYPE(b_val_popped) == TYPE_POINTER)) { \
+            int parith = vmPascalPointerArith(vm, current_instruction_code, &a_val_popped, &b_val_popped, &result_val); \
+            if (parith < 0) { \
+                freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                return INTERPRET_RUNTIME_ERROR; \
+            } \
+            if (parith > 0) op_is_handled = true; \
+        } \
         /* Currency (Free Pascal): exact fixed point, see vmCurrencyArith. */ \
         if (!op_is_handled && vmCurrencyInvolved(&a_val_popped, &b_val_popped) && \
             (current_instruction_code == ADD || current_instruction_code == SUBTRACT || \
@@ -13360,7 +13540,7 @@ comparison_error_label:
                 // popped operand directly and reusing it if it represents a
                 // string.
                 if (dimension_count == 1 && VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* base_val = (Value*)AS_POINTER(operand);
+                    Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
                         Value index_val = pop(vm);
                         if (!isIntlikeType(VALUE_TYPE(index_val))) {
@@ -13423,14 +13603,17 @@ comparison_error_label:
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
                     Value* candidate = (Value*)AS_POINTER(operand);
-                    if (!candidate || vmValueIsDisposed(candidate)) {
+                    /* A byte view (p := @Bytes[k] for a pointer to an array
+                     * of bytes) points at a raw byte, not at a Value. */
+                    bool raw_target = vmPointerToRawByte(&operand);
+                    if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
                         runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
                                                    : "VM Error: Array access through a nil pointer.");
                         if (indices != indices_inline) free(indices);
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    if (VALUE_TYPE(*candidate) == TYPE_ARRAY) {
+                    if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
                         // VM 2.0 follow-up to dynamic_array_fresh_publish_race
                         // (pscal-core f65432e): `candidate` here can alias a
                         // shared global's live Value cell. This opcode always
@@ -13508,7 +13691,16 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
-                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
+                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
+                        /* p[i] := c for a PChar into a string. */
+                        Value element;
+                        bool ok = vmStringCharPointerStep(vm, candidate, indices[0], &element);
+                        if (indices != indices_inline) free(indices);
+                        freeValue(&operand);
+                        if (!ok) return INTERPRET_RUNTIME_ERROR;
+                        push(vm, element);
+                        break;
+                    } else if (!raw_target && VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
                         ArrayObj* owner = NULL;
                         void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
                         if (indices != indices_inline) free(indices);
@@ -13748,7 +13940,7 @@ comparison_error_label:
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* base_val = (Value*)AS_POINTER(operand);
+                    Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
                         aetherTextCell(base_val);
                         const char* str = AS_STRING(*base_val) ? AS_STRING(*base_val) : "";
@@ -13791,13 +13983,16 @@ comparison_error_label:
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
                     Value* candidate = (Value*)AS_POINTER(operand);
-                    if (!candidate || vmValueIsDisposed(candidate)) {
+                    /* A byte view (p := @Bytes[k] for a pointer to an array
+                     * of bytes) points at a raw byte, not at a Value. */
+                    bool raw_target = vmPointerToRawByte(&operand);
+                    if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
                         runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
                                                    : "VM Error: Array access through a nil pointer.");
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    if (VALUE_TYPE(*candidate) == TYPE_ARRAY) {
+                    if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
                         // VM 2.0 follow-up to dynamic_array_fresh_publish_race
                         // (pscal-core f65432e): see the matching comment in
                         // GET_ELEMENT_ADDRESS -- same hazard, same fix.
@@ -13974,7 +14169,7 @@ comparison_error_label:
                 }
 
                 if (dimension_count == 1 && VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* base_val = (Value*)AS_POINTER(operand);
+                    Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
                         Value index_val = pop(vm);
                         if (!isIntlikeType(VALUE_TYPE(index_val))) {
@@ -14046,14 +14241,17 @@ comparison_error_label:
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
                     Value* candidate = (Value*)AS_POINTER(operand);
-                    if (!candidate || vmValueIsDisposed(candidate)) {
+                    /* A byte view (p := @Bytes[k] for a pointer to an array
+                     * of bytes) points at a raw byte, not at a Value. */
+                    bool raw_target = vmPointerToRawByte(&operand);
+                    if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
                         runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
                                                    : "VM Error: Array access through a nil pointer.");
                         if (indices != indices_inline) free(indices);
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    if (VALUE_TYPE(*candidate) == TYPE_ARRAY) {
+                    if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
                         // Checking ARRAY_IS_DYNAMIC(*candidate) here first,
                         // before any lock, would itself race a concurrent
                         // SetLength publish (dynamic_array_fresh_publish_race
@@ -14126,7 +14324,23 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
-                    } else if (VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
+                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
+                        /* p[i] for a PChar into a string: its character, or
+                         * the #0 after the last one. */
+                        PointerObj* cpo = PSCAL_VALUE_PTR(*candidate, PointerObj);
+                        const char* buf = cpo->retained_string->buffer;
+                        long long len = buf ? (long long)strlen(buf) : 0;
+                        long long pos = (long long)cpo->string_index + indices[0];
+                        if (indices != indices_inline) free(indices);
+                        freeValue(&operand);
+                        if (pos < 0 || pos > len) {
+                            runtimeError(vm, "Runtime Error: PChar index reaches position %lld, outside its string (%lld characters and the #0 after them).",
+                                         pos, len);
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
+                        push(vm, makeChar(pos < len ? (unsigned char)buf[pos] : 0));
+                        break;
+                    } else if (!raw_target && VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
                         ArrayObj* owner = NULL;
                         void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
                         if (indices != indices_inline) free(indices);
@@ -14270,7 +14484,7 @@ comparison_error_label:
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* base_val = (Value*)AS_POINTER(operand);
+                    Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
                         const char* str = AS_STRING(*base_val) ? AS_STRING(*base_val) : "";
                         size_t len = strlen(str);
@@ -14302,13 +14516,16 @@ comparison_error_label:
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
                     Value* candidate = (Value*)AS_POINTER(operand);
-                    if (!candidate || vmValueIsDisposed(candidate)) {
+                    /* A byte view (p := @Bytes[k] for a pointer to an array
+                     * of bytes) points at a raw byte, not at a Value. */
+                    bool raw_target = vmPointerToRawByte(&operand);
+                    if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
                         runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
                                                    : "VM Error: Array access through a nil pointer.");
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    if (VALUE_TYPE(*candidate) == TYPE_ARRAY) {
+                    if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
                         // Checking ARRAY_IS_DYNAMIC(*candidate) here first,
                         // before any lock, would itself race a concurrent
                         // SetLength publish (dynamic_array_fresh_publish_race
@@ -14698,8 +14915,8 @@ comparison_error_label:
                         }
                         push(vm, ch);
                     } else {
-                        char* char_target_addr = vmStringCharTarget(vm, &pointer_val,
-                                                                    "VM Error: Attempting to dereference a NULL character address.");
+                        char* char_target_addr = vmStringCharTargetFor(vm, &pointer_val,
+                                                                    "VM Error: Attempting to dereference a NULL character address.", true);
                         if (char_target_addr == NULL) {
                             freeValue(&pointer_val);
                             return INTERPRET_RUNTIME_ERROR;

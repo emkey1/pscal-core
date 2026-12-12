@@ -482,6 +482,9 @@ void pscalPointerDropOwners(PointerObj *po);
 // (see PointerObj.retained_string) so the character stays addressable for as
 // long as the pointer lives, whatever later happens to `*string_val`.
 Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codepoint, char* address);
+// The same for byte `index` of a StringObj itself (a PChar stepped along a
+// string: Inc(p), p[i]). Index may be the string's length: its terminating #0.
+Value makeStringObjCharPointer(StringObj* s, size_t index);
 Value makeString(const char *val);
 Value makeStringLen(const char *val, size_t len);
 Value makeChar(int c);

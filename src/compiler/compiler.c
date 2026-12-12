@@ -7521,6 +7521,65 @@ static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int ar
     writeBytecodeChunk(chunk, (uint8_t)argc, line);
 }
 
+/* A pointer type whose target is Char: PChar, PAnsiChar, a program's ^Char. */
+static bool pascalIsCharPointerType(AST* t) {
+    t = resolveTypeAlias(t);
+    if (!t || t->type != AST_POINTER_TYPE || !t->right) return false;
+    AST* base = t->right;
+    if (base->var_type == TYPE_CHAR) return true;
+    if (base->token && base->token->value) {
+        AST* looked = resolveTypeAlias(lookupType(base->token->value));
+        if (looked && looked->var_type == TYPE_CHAR) return true;
+        return strcasecmp(base->token->value, "char") == 0 || strcasecmp(base->token->value, "ansichar") == 0;
+    }
+    return false;
+}
+
+/* An expression whose type is a pointer to Char (a PChar). */
+static bool pascalIsPCharExpr(AST* n) {
+    if (!n || !frontendIsPascal()) return false;
+    if (n->type == AST_PROCEDURE_CALL && n->token && n->token->value &&
+        (strcasecmp(n->token->value, "pchar") == 0 || strcasecmp(n->token->value, "pansichar") == 0) &&
+        !lookupType(n->token->value)) {
+        return true;
+    }
+    if (n->var_type != TYPE_POINTER) return false;
+    if (n->type == AST_PROCEDURE_CALL && n->token && n->token->value && !n->type_def &&
+        strncasecmp(n->token->value, "str", 3) == 0 && isBuiltin(n->token->value)) {
+        return true;   /* StrScan, StrPos, StrCopy...: a PChar */
+    }
+    if (n->type == AST_BINARY_OP && n->left && pascalIsPCharExpr(n->left)) return true;   /* p + 1 */
+    return n->type_def && pascalIsCharPointerType(n->type_def);
+}
+
+static bool pascalIsCharPointerType(AST* t);
+static bool pascalIsPCharSource(AST* n);
+/* A value argument a PChar parameter takes (a string, a Char, an array of
+ * Char or another PChar), or a PChar a string parameter takes. */
+static bool pascalPCharArgMatches(AST* param_type, AST* param_node, AST* arg) {
+    if (!frontendIsPascal() || !param_type || !arg || (param_node && param_node->by_ref)) return false;
+    if (pascalIsCharPointerType(param_type)) return pascalIsPCharExpr(arg) || pascalIsPCharSource(arg);
+    AST* pt = resolveTypeAlias(param_type);
+    return pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) && pascalIsPCharExpr(arg);
+}
+
+/* An expression PChar(x) converts rather than keeps: a string, a Char or an
+ * array of Char. */
+static bool pascalIsPCharSource(AST* n) {
+    if (!n) return false;
+    if (n->var_type == TYPE_STRING || n->var_type == TYPE_CHAR) return true;
+    if (n->var_type == TYPE_ARRAY) return true;
+    return false;
+}
+
+/* The argument (already on the stack) as a PChar: __pas_to_pchar(x, fresh),
+ * fresh for a literal, which gets its own copy. */
+static void emitPascalToPChar(BytecodeChunk* chunk, AST* arg, int line) {
+    bool literal = arg && arg->type == AST_STRING;
+    writeBytecodeChunk(chunk, literal ? CONST_1 : CONST_0, line);
+    emitPascalCastBuiltin(chunk, "__pas_to_pchar", 2, line);
+}
+
 /* Whether evaluating `node` a second time could do anything: a call might. */
 static bool expressionHasCall(const AST* node) {
     if (!node) return false;
@@ -7679,6 +7738,18 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
         return;
     }
     compileCallArgumentRValue(node, chunk, current_line_approx);
+    if (frontendIsPascal() && param_type_hint && node) {
+        int pline = getLine(node) > 0 ? getLine(node) : current_line_approx;
+        AST* pt = resolveTypeAlias(param_type_hint);
+        if (pascalIsCharPointerType(param_type_hint) && !pascalIsPCharExpr(node) && pascalIsPCharSource(node)) {
+            emitPascalToPChar(chunk, node, pline);   /* f('text'), f(buf) for f(p: PChar) */
+            return;
+        }
+        if (pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) && pascalIsPCharExpr(node)) {
+            emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, pline);   /* g(p) for g(s: string) */
+            return;
+        }
+    }
     if (!is_const) emitPascalValueAggregate(param_type_hint, node, chunk, current_line_approx);
     VarType narrowed = pascalNarrowedArgType(param_type_hint, node);
     if (narrowed != TYPE_VOID) {
@@ -11383,6 +11454,17 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     emitEmptyArrayLiteralForType(lvalue->type_def, chunk, getLine(rvalue));
                 } else {
                     compileRValue(rvalue, chunk, getLine(rvalue));
+                    /* Pascal PChar conversions: p := 'text' / p := s points p
+                     * at the characters; s := p takes them up to the #0. */
+                    if (frontendIsPascal() && rvalue) {
+                        if (lvalue->var_type == TYPE_POINTER && pascalIsPCharExpr(lvalue) &&
+                            pascalIsPCharSource(rvalue)) {
+                            emitPascalToPChar(chunk, rvalue, line);
+                        } else if ((lvalue->var_type == TYPE_STRING || lvalue->var_type == TYPE_UNICODE_STRING) &&
+                                   pascalIsPCharExpr(rvalue)) {
+                            emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
+                        }
+                    }
                 }
                 maybeAutoBoxInterfaceForExpression(lvalue, rvalue, chunk, line, false);
 
@@ -11965,7 +12047,8 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         if (isInterfaceParameterNode(param_node, param_type)) {
                             continue;
                         }
-                        bool match = typesMatch(param_type, arg_node, false);
+                        bool match = typesMatch(param_type, arg_node, false) ||
+                                 pascalPCharArgMatches(param_type, param_node, arg_node);
                         if (!match) {
                             /* Integer-family coercion for arguments: a value of one
                              * integer type (e.g. length()'s INTEGER == INT32) passed to
@@ -12122,7 +12205,8 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     if (!param_node->by_ref && !callee_is_builtin) {
                         pascalWarnConstantArgRange(param_type, arg_node, line);
                     }
-                    bool match = typesMatch(param_type, arg_node, callee_is_builtin);
+                    bool match = typesMatch(param_type, arg_node, callee_is_builtin) ||
+                                 pascalPCharArgMatches(param_type, param_node, arg_node);
                     /* Aether: `show(quarter(p));` and `show(split(t, ","));`. A list
                      * from another call carries no declared type here, so the statement
                      * call was refused, "expects type ARRAY but got ARRAY". The front
@@ -13622,8 +13706,22 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 writeBytecodeChunk(chunk, XOR, line);
             }
             else { // Original logic for all other operators
+                /* Pascal: a PChar beside a string or a Char (s + p, p = 'x')
+                 * stands for its characters up to the #0. */
+                bool pchar_text = frontendIsPascal() && node_token &&
+                    (node_token->type == TOKEN_PLUS || node_token->type == TOKEN_EQUAL ||
+                     node_token->type == TOKEN_NOT_EQUAL || node_token->type == TOKEN_LESS ||
+                     node_token->type == TOKEN_GREATER || node_token->type == TOKEN_LESS_EQUAL ||
+                     node_token->type == TOKEN_GREATER_EQUAL);
+                bool left_text = node->left && (node->left->var_type == TYPE_STRING || node->left->var_type == TYPE_CHAR);
+                bool right_text = node->right && (node->right->var_type == TYPE_STRING || node->right->var_type == TYPE_CHAR);
                 compileRValue(node->left, chunk, getLine(node->left));
+                if (pchar_text && right_text && pascalIsPCharExpr(node->left))
+                    emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
                 compileRValue(node->right, chunk, getLine(node->right));
+                if (pchar_text && (left_text || pascalIsPCharExpr(node->left)) && pascalIsPCharExpr(node->right) &&
+                    !(pascalIsPCharExpr(node->left) && node_token->type != TOKEN_PLUS))
+                    emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
                 if (node_token) { // node_token is the operator
                     switch (node_token->type) {
                         case TOKEN_PLUS:          writeBytecodeChunk(chunk, ADD, line); break;
@@ -14385,6 +14483,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                isIntegerFamilyType(node->children[receiver_offset]->var_type)) {
                         /* PNode(i): a pointer that carries the integer. */
                         emitPascalCastBuiltin(chunk, "__pas_to_pointer", 1, line);
+                    } else if (frontendIsPascal() && resolvedCast && pascalIsCharPointerType(resolvedCast) &&
+                               node->children[receiver_offset] &&
+                               pascalIsPCharSource(node->children[receiver_offset])) {
+                        /* PC(s) for a type PC = ^Char: a PChar to s's characters. */
+                        emitPascalToPChar(chunk, node->children[receiver_offset], line);
                     } else if (resolvedCast && resolvedCast->type == AST_ENUM_TYPE &&
                                resolvedCast->child_count > 0 && resolvedCast->children[0] &&
                                resolvedCast->children[0]->token) {
@@ -14417,6 +14520,16 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     }
                     break;
                 }
+            }
+
+            /* PChar(x) / PAnsiChar(x): a C-string pointer to a string's
+             * characters, to an array of Char, or a pointer kept as it is. */
+            if (!func_symbol && frontendIsPascal() && functionName && call_arg_count == 1 &&
+                (strcasecmp(functionName, "pchar") == 0 || strcasecmp(functionName, "pansichar") == 0) &&
+                !lookupType(functionName)) {
+                AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
+                emitPascalToPChar(chunk, argNode, line);
+                break;
             }
 
             /* Pascal value typecast to a standard type: Integer('A'), Char(65),

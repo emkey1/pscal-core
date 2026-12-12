@@ -2774,6 +2774,27 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"interlockedexchangeadd64", vmBuiltinPascalInterlockedExchangeAdd},
     {"interlockedcompareexchange64", vmBuiltinPascalInterlockedCompareExchange},
     {"__pas_overflow_checks", vmBuiltinPascalOverflowChecks},
+    {"__pas_to_pchar", vmBuiltinPascalToPChar},
+    {"__pas_pchar_to_string", vmBuiltinPascalPCharToString},
+    {"strpas", vmBuiltinPascalPCharToString},
+    {"strlen", vmBuiltinPascalStrLen},
+    {"strcopy", vmBuiltinPascalStrCopy},
+    {"strpcopy", vmBuiltinPascalStrPCopy},
+    {"strlcopy", vmBuiltinPascalStrLCopy},
+    {"strplcopy", vmBuiltinPascalStrLCopy},
+    {"strcat", vmBuiltinPascalStrCat},
+    {"strcomp", vmBuiltinPascalStrComp},
+    {"stricomp", vmBuiltinPascalStrIComp},
+    {"strlcomp", vmBuiltinPascalStrLComp},
+    {"strlicomp", vmBuiltinPascalStrLIComp},
+    {"strend", vmBuiltinPascalStrEnd},
+    {"strscan", vmBuiltinPascalStrScan},
+    {"strpos", vmBuiltinPascalStrPos},
+    {"strupper", vmBuiltinPascalStrUpper},
+    {"strlower", vmBuiltinPascalStrLower},
+    {"strnew", vmBuiltinPascalStrNew},
+    {"stralloc", vmBuiltinPascalStrAlloc},
+    {"strdispose", vmBuiltinPascalStrDispose},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2933,6 +2954,27 @@ static const struct {
     {"donecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_overflow_checks", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strlen", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strcopy", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strpcopy", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strlcopy", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strplcopy", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strcat", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strcomp", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"stricomp", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strlcomp", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strlicomp", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strend", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strscan", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strpos", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strupper", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strlower", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strnew", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"stralloc", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"strdispose", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -4824,6 +4866,396 @@ static _Atomic bool s_pascalInteriorRefs = false;
 Value vmBuiltinPascalInteriorRefs(VM* vm, int arg_count, Value* args) {
     (void)vm; (void)arg_count; (void)args;
     atomic_store(&s_pascalInteriorRefs, true);
+    return makeVoid();
+}
+
+/* Free Pascal's PChar: a pointer to a character, read as the run of
+ * characters from there to the first #0. In PSCAL it points either into a
+ * string's bytes (PChar(s), a literal assigned to a PChar; the pointer pins
+ * the string, so writes through it change s, as in fpc) or at an element of
+ * an array of Char (p := @a[0], p := a). A view of one of the two: */
+typedef struct {
+    StringObj* str;    /* the string, or NULL */
+    Value* cells;      /* the array's element cells (or the one Char cell) */
+    long long pos;     /* where the pointer is: byte or element index */
+    long long limit;   /* string length, or element count */
+} PascalPCharView;
+
+static bool pascalPCharOpen(const Value* p, PascalPCharView* view) {
+    memset(view, 0, sizeof(*view));
+    if (p && VALUE_TYPE(*p) == TYPE_ARRAY) {
+        /* An array of Char where a PChar is wanted: its first element. */
+        ArrayObj* a = PSCAL_VALUE_PTR(*p, ArrayObj);
+        if (!a || a->is_packed || !a->elements || a->dimensions != 1 || !a->lower_bounds ||
+            !a->upper_bounds || a->element_type != TYPE_CHAR) {
+            return false;
+        }
+        long long total = (long long)a->upper_bounds[0] - a->lower_bounds[0] + 1;
+        view->cells = a->elements;
+        view->limit = total > 0 ? total : 0;
+        return true;
+    }
+    if (!p || VALUE_TYPE(*p) != TYPE_POINTER) return false;
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    if (!po || !po->address) return false;
+    if (po->base_type_node == STRING_CHAR_PTR_SENTINEL) {
+        if (!po->retained_string || po->string_index_is_codepoint) return false;
+        view->str = po->retained_string;
+        view->pos = (long long)po->string_index;
+        view->limit = view->str->buffer ? (long long)strlen(view->str->buffer) : 0;
+        if (view->pos > view->limit) view->pos = view->limit;
+        return true;
+    }
+    if (isPointerSentinel(po->base_type_node)) return false;
+    ArrayObj* a = po->retained_array;
+    if (a && !a->is_packed && a->elements && a->dimensions == 1 && a->lower_bounds && a->upper_bounds &&
+        a->element_type == TYPE_CHAR) {
+        long long total = (long long)a->upper_bounds[0] - a->lower_bounds[0] + 1;
+        Value* at = po->address;
+        if (total < 0 || at < a->elements || at > a->elements + total) return false;
+        view->cells = a->elements;
+        view->pos = (long long)(at - a->elements);
+        view->limit = total;
+        return true;
+    }
+    if (!a && VALUE_TYPE(*po->address) == TYPE_CHAR) {
+        view->cells = po->address;
+        view->limit = 1;
+        return true;
+    }
+    return false;
+}
+
+/* The character i places on from the pointer; the #0 after a string's
+ * last character reads as #0. False past the end. */
+static bool pascalPCharGet(const PascalPCharView* v, long long i, unsigned char* out) {
+    long long at = v->pos + i;
+    if (at < 0) return false;
+    if (v->str) {
+        if (at > v->limit) return false;
+        *out = at < v->limit ? (unsigned char)v->str->buffer[at] : 0;
+        return true;
+    }
+    if (at >= v->limit) return false;
+    *out = (unsigned char)AS_CHAR(v->cells[at]);
+    return true;
+}
+
+static bool pascalPCharSet(const PascalPCharView* v, long long i, unsigned char c) {
+    long long at = v->pos + i;
+    if (at < 0) return false;
+    if (v->str) {
+        if (at == v->limit) return c == 0;   /* the terminator stays #0 */
+        if (at > v->limit) return false;
+        v->str->buffer[at] = (char)c;
+        return true;
+    }
+    if (at >= v->limit) return false;
+    SET_INT_VALUE(&v->cells[at], c);
+    return true;
+}
+
+/* The characters from a PChar to its #0 (or the end of its array), as a
+ * malloc'd string; "" for nil. NULL, with an error raised, for a pointer
+ * that is not a PChar. */
+char* pascalPCharToCString(VM* vm, const Value* p) {
+    if (p && (VALUE_TYPE(*p) == TYPE_NIL ||
+              (VALUE_TYPE(*p) == TYPE_POINTER && !AS_POINTER(*p)))) {
+        return strdup("");
+    }
+    PascalPCharView v;
+    if (!pascalPCharOpen(p, &v)) {
+        runtimeError(vm, "Runtime Error: this pointer is not a PChar: it points neither into a string nor into an array of Char.");
+        return NULL;
+    }
+    long long n = 0;
+    unsigned char c;
+    while (pascalPCharGet(&v, n, &c) && c != 0) n++;
+    char* out = (char*)malloc((size_t)n + 1);
+    if (!out) return NULL;
+    for (long long i = 0; i < n; i++) {
+        pascalPCharGet(&v, i, &c);
+        out[i] = (char)c;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+bool pascalValueIsPChar(const Value* p) {
+    PascalPCharView v;
+    return pascalPCharOpen(p, &v);
+}
+
+/* __pas_pchar_to_string(p): a PChar's characters as a string (StrPas). */
+Value vmBuiltinPascalPCharToString(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "StrPas expects 1 argument.");
+        return makeString("");
+    }
+    if (isPascalStringType(VALUE_TYPE(args[0]))) return makeCopyOfValue(&args[0]);
+    char* text = pascalPCharToCString(vm, &args[0]);
+    if (!text) return makeString("");
+    Value r = makeString(text);
+    free(text);
+    return r;
+}
+
+/* __pas_to_pchar(x, fresh): PChar(x). A string gives a pointer to its first
+ * character, sharing the string (fresh: a literal, which gets its own copy
+ * so a write through the pointer cannot change the program's constant); an
+ * array of Char gives a pointer to its first element; a pointer is kept. */
+Value vmBuiltinPascalToPChar(VM* vm, int arg_count, Value* args) {
+    if (arg_count < 1) {
+        runtimeError(vm, "PChar expects 1 argument.");
+        return makeNil();
+    }
+    Value* x = &args[0];
+    bool fresh = arg_count > 1 && IS_INTLIKE(args[1]) && AS_INTEGER(args[1]) != 0;
+    if (VALUE_TYPE(*x) == TYPE_POINTER && AS_POINTER(*x) && PTR_BASE_TYPE_NODE(*x) != STRING_CHAR_PTR_SENTINEL &&
+        VALUE_TYPE(*(Value*)AS_POINTER(*x)) == TYPE_ARRAY) {
+        x = (Value*)AS_POINTER(*x);   /* PChar(@a) / an array passed by address */
+    }
+    if (VALUE_TYPE(*x) == TYPE_NIL || VALUE_TYPE(*x) == TYPE_POINTER) return makeCopyOfValue(x);
+    if (VALUE_TYPE(*x) == TYPE_CHAR) {
+        char one[2] = { (char)AS_CHAR(*x), 0 };
+        Value s = makeString(one);
+        Value r = makeStringObjCharPointer(PSCAL_VALUE_PTR(s, StringObj), 0);
+        freeValue(&s);
+        return r;
+    }
+    if (VALUE_TYPE(*x) == TYPE_STRING) {
+        StringObj* so = PSCAL_VALUE_PTR(*x, StringObj);
+        if (fresh || !so || !so->buffer) {
+            Value s = makeString(AS_STRING(*x) ? AS_STRING(*x) : "");
+            Value r = makeStringObjCharPointer(PSCAL_VALUE_PTR(s, StringObj), 0);
+            freeValue(&s);
+            return r;
+        }
+        return makeStringObjCharPointer(so, 0);
+    }
+    if (VALUE_TYPE(*x) == TYPE_ARRAY) {
+        ArrayObj* a = PSCAL_VALUE_PTR(*x, ArrayObj);
+        if (a && !a->is_packed && a->elements && a->dimensions == 1 && a->element_type == TYPE_CHAR) {
+            pscalPointerRetainArray(a);
+            AST* charType = lookupType("char");
+            return makeRetainedArrayElementPointer(a->elements, charType, a);
+        }
+    }
+    runtimeError(vm, "Runtime Error: PChar needs a string, an array of Char or a pointer, got %s.",
+                 varTypeToString(VALUE_TYPE(*x)));
+    return makeNil();
+}
+
+/* Free Pascal's C-string routines (units Strings and SysUtils) on PChars. */
+static bool pascalPCharArg(VM* vm, const Value* p, PascalPCharView* v, const char* who) {
+    if (pascalPCharOpen(p, v)) return true;
+    if (p && (VALUE_TYPE(*p) == TYPE_NIL || (VALUE_TYPE(*p) == TYPE_POINTER && !AS_POINTER(*p)))) {
+        runtimeError(vm, "Runtime Error: %s was given a nil PChar.", who);
+    } else {
+        runtimeError(vm, "Runtime Error: %s needs a PChar (a pointer into a string or an array of Char).", who);
+    }
+    return false;
+}
+
+static long long pascalPCharLength(const PascalPCharView* v) {
+    long long n = 0;
+    unsigned char c;
+    while (pascalPCharGet(v, n, &c) && c != 0) n++;
+    return n;
+}
+
+/* StrLen(p): characters before the #0; 0 for nil. */
+Value vmBuiltinPascalStrLen(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) { runtimeError(vm, "StrLen expects 1 argument."); return makeInt64(0); }
+    if (VALUE_TYPE(args[0]) == TYPE_NIL || (VALUE_TYPE(args[0]) == TYPE_POINTER && !AS_POINTER(args[0])))
+        return makeInt64(0);
+    if (isPascalStringType(VALUE_TYPE(args[0])))
+        return makeInt64(AS_STRING(args[0]) ? (long long)strlen(AS_STRING(args[0])) : 0);
+    PascalPCharView v;
+    if (!pascalPCharArg(vm, &args[0], &v, "StrLen")) return makeInt64(0);
+    return makeInt64(pascalPCharLength(&v));
+}
+
+/* Writes `n` characters of `src` (and a #0) at dest; false if dest runs out. */
+static bool pascalPCharWrite(VM* vm, const PascalPCharView* d, long long at, const char* src, long long n, const char* who) {
+    for (long long i = 0; i < n; i++) {
+        if (!pascalPCharSet(d, at + i, (unsigned char)src[i])) {
+            runtimeError(vm, "Runtime Error: %s writes past the end of its destination (%lld characters).", who, d->limit - d->pos);
+            return false;
+        }
+    }
+    if (!pascalPCharSet(d, at + n, 0)) {
+        runtimeError(vm, "Runtime Error: %s has no room for the #0 after %lld characters.", who, at + n);
+        return false;
+    }
+    return true;
+}
+
+static char* pascalPCharSourceText(VM* vm, const Value* src) {
+    if (isPascalStringType(VALUE_TYPE(*src))) return strdup(AS_STRING(*src) ? AS_STRING(*src) : "");
+    if (VALUE_TYPE(*src) == TYPE_CHAR) { char one[2] = { (char)AS_CHAR(*src), 0 }; return strdup(one); }
+    return pascalPCharToCString(vm, src);
+}
+
+/* StrCopy(dest, src) / StrPCopy(dest, s) / StrLCopy(dest, src, n) /
+ * StrPLCopy(dest, s, n): src's characters and a #0 into dest; dest back. */
+static Value pascalStrCopyCommon(VM* vm, int arg_count, Value* args, bool limited, const char* who) {
+    if (arg_count != (limited ? 3 : 2)) {
+        runtimeError(vm, "%s expects %d arguments.", who, limited ? 3 : 2);
+        return makeNil();
+    }
+    Value dest = makeNil();
+    PascalPCharView d;
+    Value destPtr = vmBuiltinPascalToPChar(vm, 1, &args[0]);
+    if (!pascalPCharArg(vm, &destPtr, &d, who)) { freeValue(&destPtr); return makeNil(); }
+    char* text = pascalPCharSourceText(vm, &args[1]);
+    if (!text) { freeValue(&destPtr); return makeNil(); }
+    long long n = (long long)strlen(text);
+    if (limited && IS_INTLIKE(args[2]) && AS_INTEGER(args[2]) < n) n = AS_INTEGER(args[2]) < 0 ? 0 : AS_INTEGER(args[2]);
+    bool ok = pascalPCharWrite(vm, &d, 0, text, n, who);
+    free(text);
+    if (!ok) { freeValue(&destPtr); return makeNil(); }
+    dest = destPtr;
+    return dest;
+}
+Value vmBuiltinPascalStrCopy(VM* vm, int arg_count, Value* args) { return pascalStrCopyCommon(vm, arg_count, args, false, "StrCopy"); }
+Value vmBuiltinPascalStrPCopy(VM* vm, int arg_count, Value* args) { return pascalStrCopyCommon(vm, arg_count, args, false, "StrPCopy"); }
+Value vmBuiltinPascalStrLCopy(VM* vm, int arg_count, Value* args) { return pascalStrCopyCommon(vm, arg_count, args, true, "StrLCopy"); }
+
+/* StrCat(dest, src): src after dest's characters; dest back. */
+Value vmBuiltinPascalStrCat(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 2) { runtimeError(vm, "StrCat expects 2 arguments."); return makeNil(); }
+    Value destPtr = vmBuiltinPascalToPChar(vm, 1, &args[0]);
+    PascalPCharView d;
+    if (!pascalPCharArg(vm, &destPtr, &d, "StrCat")) { freeValue(&destPtr); return makeNil(); }
+    char* text = pascalPCharSourceText(vm, &args[1]);
+    if (!text) { freeValue(&destPtr); return makeNil(); }
+    bool ok = pascalPCharWrite(vm, &d, pascalPCharLength(&d), text, (long long)strlen(text), "StrCat");
+    free(text);
+    if (!ok) { freeValue(&destPtr); return makeNil(); }
+    return destPtr;
+}
+
+static int pascalPCharCompare(VM* vm, int arg_count, Value* args, bool nocase, bool limited, const char* who) {
+    if (arg_count != (limited ? 3 : 2)) { runtimeError(vm, "%s expects %d arguments.", who, limited ? 3 : 2); return 0; }
+    char* a = pascalPCharSourceText(vm, &args[0]);
+    char* b = a ? pascalPCharSourceText(vm, &args[1]) : NULL;
+    if (!a || !b) { free(a); free(b); return 0; }
+    long long limit = limited && IS_INTLIKE(args[2]) ? AS_INTEGER(args[2]) : -1;
+    int r = 0;
+    for (long long i = 0; limit < 0 || i < limit; i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (nocase) { ca = (unsigned char)toupper(ca); cb = (unsigned char)toupper(cb); }
+        if (ca != cb) { r = (int)ca - (int)cb; break; }
+        if (ca == 0) break;
+    }
+    free(a); free(b);
+    return r;
+}
+Value vmBuiltinPascalStrComp(VM* vm, int n, Value* a) { return makeInt(pascalPCharCompare(vm, n, a, false, false, "StrComp")); }
+Value vmBuiltinPascalStrIComp(VM* vm, int n, Value* a) { return makeInt(pascalPCharCompare(vm, n, a, true, false, "StrIComp")); }
+Value vmBuiltinPascalStrLComp(VM* vm, int n, Value* a) { return makeInt(pascalPCharCompare(vm, n, a, false, true, "StrLComp")); }
+Value vmBuiltinPascalStrLIComp(VM* vm, int n, Value* a) { return makeInt(pascalPCharCompare(vm, n, a, true, true, "StrLIComp")); }
+
+/* A PChar `k` characters on from p (StrEnd, StrScan, StrPos). */
+static Value pascalPCharAt(VM* vm, const Value* p, long long k) {
+    Value base = vmBuiltinPascalToPChar(vm, 1, (Value*)p);
+    PointerObj* po = VALUE_TYPE(base) == TYPE_POINTER ? PSCAL_VALUE_PTR(base, PointerObj) : NULL;
+    if (!po) return base;
+    if (po->base_type_node == STRING_CHAR_PTR_SENTINEL && po->retained_string) {
+        Value r = makeStringObjCharPointer(po->retained_string, po->string_index + (size_t)k);
+        freeValue(&base);
+        return r;
+    }
+    po->address += k;
+    return base;
+}
+
+Value vmBuiltinPascalStrEnd(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) { runtimeError(vm, "StrEnd expects 1 argument."); return makeNil(); }
+    PascalPCharView v;
+    if (!pascalPCharArg(vm, &args[0], &v, "StrEnd")) return makeNil();
+    long long n = pascalPCharLength(&v);
+    if (!v.str && v.pos + n >= v.limit) {
+        runtimeError(vm, "Runtime Error: StrEnd: the array of Char has no #0.");
+        return makeNil();
+    }
+    return pascalPCharAt(vm, &args[0], n);
+}
+
+/* StrScan(p, c): the first c in p, or nil (c = #0 finds the #0). */
+Value vmBuiltinPascalStrScan(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 2) { runtimeError(vm, "StrScan expects 2 arguments."); return makeNil(); }
+    PascalPCharView v;
+    if (!pascalPCharArg(vm, &args[0], &v, "StrScan")) return makeNil();
+    unsigned char want = (unsigned char)(VALUE_TYPE(args[1]) == TYPE_CHAR ? AS_CHAR(args[1]) : AS_INTEGER(args[1]));
+    unsigned char c;
+    for (long long i = 0; pascalPCharGet(&v, i, &c); i++) {
+        if (c == want) return pascalPCharAt(vm, &args[0], i);
+        if (c == 0) break;
+    }
+    return makeNil();
+}
+
+/* StrPos(p, sub): where sub first starts in p, or nil. */
+Value vmBuiltinPascalStrPos(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 2) { runtimeError(vm, "StrPos expects 2 arguments."); return makeNil(); }
+    PascalPCharView v;
+    if (!pascalPCharArg(vm, &args[0], &v, "StrPos")) return makeNil();
+    char* hay = pascalPCharToCString(vm, &args[0]);
+    char* needle = hay ? pascalPCharSourceText(vm, &args[1]) : NULL;
+    if (!hay || !needle) { free(hay); free(needle); return makeNil(); }
+    char* at = strstr(hay, needle);
+    long long k = at ? (long long)(at - hay) : -1;
+    free(hay); free(needle);
+    return k < 0 ? makeNil() : pascalPCharAt(vm, &args[0], k);
+}
+
+/* StrUpper(p) / StrLower(p): in place; p back. */
+static Value pascalPCharCase(VM* vm, int arg_count, Value* args, bool upper, const char* who) {
+    if (arg_count != 1) { runtimeError(vm, "%s expects 1 argument.", who); return makeNil(); }
+    PascalPCharView v;
+    if (!pascalPCharArg(vm, &args[0], &v, who)) return makeNil();
+    unsigned char c;
+    for (long long i = 0; pascalPCharGet(&v, i, &c) && c != 0; i++) {
+        pascalPCharSet(&v, i, (unsigned char)(upper ? toupper(c) : tolower(c)));
+    }
+    return makeCopyOfValue(&args[0]);
+}
+Value vmBuiltinPascalStrUpper(VM* vm, int n, Value* a) { return pascalPCharCase(vm, n, a, true, "StrUpper"); }
+Value vmBuiltinPascalStrLower(VM* vm, int n, Value* a) { return pascalPCharCase(vm, n, a, false, "StrLower"); }
+
+/* StrNew(p): a new PChar holding a copy of p's characters (nil for an empty
+ * one, as in fpc); StrAlloc(n): room for n characters, all #0; StrDispose:
+ * nothing to do, the string goes when no pointer holds it. */
+Value vmBuiltinPascalStrNew(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) { runtimeError(vm, "StrNew expects 1 argument."); return makeNil(); }
+    char* text = pascalPCharSourceText(vm, &args[0]);
+    if (!text) return makeNil();
+    if (!text[0]) { free(text); return makeNil(); }
+    Value s = makeString(text);
+    free(text);
+    Value r = makeStringObjCharPointer(PSCAL_VALUE_PTR(s, StringObj), 0);
+    freeValue(&s);
+    return r;
+}
+
+Value vmBuiltinPascalStrAlloc(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0]) || AS_INTEGER(args[0]) < 0) {
+        runtimeError(vm, "StrAlloc expects a size.");
+        return makeNil();
+    }
+    long long n = AS_INTEGER(args[0]);
+    Value arr = makeArrayND(1, (int[]){0}, (int[]){(int)(n > 0 ? n - 1 : 0)}, TYPE_CHAR, lookupType("char"));
+    ArrayObj* a = PSCAL_VALUE_PTR(arr, ArrayObj);
+    for (long long i = 0; a && i < (n > 0 ? n : 1); i++) SET_INT_VALUE(&a->elements[i], 0);
+    Value r = vmBuiltinPascalToPChar(vm, 1, &arr);
+    freeValue(&arr);
+    return r;
+}
+
+Value vmBuiltinPascalStrDispose(VM* vm, int arg_count, Value* args) {
+    (void)vm; (void)arg_count; (void)args;
     return makeVoid();
 }
 
@@ -10076,6 +10508,23 @@ static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char
         runtimeError(vm, "Cannot %s a nil pointer.", op);
         return false;
     }
+    if (po->base_type_node == STRING_CHAR_PTR_SENTINEL && po->retained_string &&
+        !po->string_index_is_codepoint) {
+        /* A PChar into a string: the next (or an earlier) character, as far
+         * as the #0 after the last one. */
+        const char* buf = po->retained_string->buffer;
+        long long len = buf ? (long long)strlen(buf) : 0;
+        long long pos = (long long)po->string_index + delta;
+        if (pos < 0 || pos > len) {
+            runtimeError(vm, "Cannot %s this PChar to position %lld: its string has %lld characters and the #0 after them.",
+                         op, pos, len);
+            return false;
+        }
+        Value stepped = makeStringObjCharPointer(po->retained_string, (size_t)pos);
+        freeValue(target);
+        *target = stepped;
+        return true;
+    }
     if (po->base_type_node == STRING_CHAR_PTR_SENTINEL || po->retained_string ||
         po->base_type_node == OWNED_POINTER_SENTINEL ||
         po->base_type_node == SHELL_FUNCTION_PTR_SENTINEL) {
@@ -12809,7 +13258,13 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         if (trace_stdout) {
             vmTraceDescribeValue(&val);
         }
-        if (suppress_spacing_flag && VALUE_TYPE(val) == TYPE_BOOLEAN) {
+        if (frontendIsPascal() && VALUE_TYPE(val) == TYPE_POINTER && AS_POINTER(val) &&
+            pascalValueIsPChar(&val)) {
+            /* Write(p) of a PChar: its characters up to the #0. */
+            char* text = pascalPCharToCString(vm, &val);
+            if (text) writePascalText(output_stream, text, strlen(text));
+            free(text);
+        } else if (suppress_spacing_flag && VALUE_TYPE(val) == TYPE_BOOLEAN) {
             fputs(VAL_INT(val) ? "1" : "0", output_stream);
         } else if (VALUE_TYPE(val) == TYPE_STRING) {
             const char *text = AS_STRING(val) ? AS_STRING(val) : "";
@@ -13961,6 +14416,17 @@ Value vmBuiltinLength(VM* vm, int arg_count, Value* args) {
     }
 
     Value arg = args[0];
+
+    /* Length(p) of a PChar: its characters before the #0 (0 for nil). */
+    if (frontendIsPascal() && VALUE_TYPE(arg) == TYPE_POINTER &&
+        (!AS_POINTER(arg) || PTR_BASE_TYPE_NODE(arg) == STRING_CHAR_PTR_SENTINEL ||
+         (PSCAL_VALUE_PTR(arg, PointerObj)->retained_array && pascalValueIsPChar(&arg)))) {
+        if (!AS_POINTER(arg)) return makeInt(0);
+        char* text = pascalPCharToCString(vm, &arg);
+        long long n = text ? (long long)strlen(text) : 0;
+        free(text);
+        return makeInt(n);
+    }
 
     if (VALUE_TYPE(arg) == TYPE_POINTER) {
         if (!AS_POINTER(arg)) {
@@ -15964,6 +16430,27 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_pointer_value", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_interior_refs", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_overflow_checks", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strlen", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strcopy", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strpcopy", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strlcopy", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strplcopy", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strcat", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strcomp", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("stricomp", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strlcomp", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strlicomp", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strend", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strscan", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strpos", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strupper", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strlower", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strnew", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("stralloc", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("strdispose", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("GetCurrentThreadId", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("WaitForThreadTerminate", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("CloseThread", AST_FUNCTION_DECL, NULL);

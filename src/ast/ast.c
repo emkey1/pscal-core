@@ -1970,6 +1970,17 @@ VarType getBuiltinReturnType(const char* name) {
     static const struct { const char *name; VarType type; } kBitRoutines[] = {
         {"__pas_to_pointer", TYPE_POINTER},
         {"__pas_pointer_value", TYPE_UINT64},
+        /* Free Pascal's PChar routines (Strings, SysUtils) */
+        {"__pas_to_pchar", TYPE_POINTER},   {"__pas_pchar_to_string", TYPE_STRING},
+        {"strpas", TYPE_STRING},            {"strlen", TYPE_INT64},
+        {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
+        {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
+        {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},
+        {"strscan", TYPE_POINTER},          {"strpos", TYPE_POINTER},
+        {"strupper", TYPE_POINTER},         {"strlower", TYPE_POINTER},
+        {"strnew", TYPE_POINTER},           {"stralloc", TYPE_POINTER},
+        {"strcomp", TYPE_INTEGER},          {"stricomp", TYPE_INTEGER},
+        {"strlcomp", TYPE_INTEGER},         {"strlicomp", TYPE_INTEGER},
         {"beginthread", TYPE_UINT64},
         {"getcurrentthreadid", TYPE_UINT64},
         {"waitforthreadterminate", TYPE_UINT32},

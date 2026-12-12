@@ -3789,6 +3789,20 @@ Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codep
     return v;
 }
 
+Value makeStringObjCharPointer(StringObj* s, size_t index) {
+    char* address = (s && s->buffer) ? s->buffer + index : NULL;
+    Value v = makePointer(address, STRING_CHAR_PTR_SENTINEL);
+    if (s) {
+        PointerObj *po = PSCAL_VALUE_PTR(v, PointerObj);
+        pscalObjRetain(&s->header);
+        atomic_fetch_add_explicit(&s->pins, 1u, memory_order_relaxed);
+        po->retained_string = s;
+        po->string_index = index;
+        po->string_index_is_codepoint = false;
+    }
+    return v;
+}
+
 // Drops a character pointer's pin and reference (see StringObj.pins).
 static void releaseStringCharPin(StringObj *s) {
     if (!s) return;
