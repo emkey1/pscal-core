@@ -399,7 +399,8 @@ meaning):
 
 | Group | Builtins |
 | ----- | -------- |
-| Strings and ordinals | `Delete`, `Insert`, `Pred`, `Concat`, `Lo`, `Hi`, `HexStr`, `BinStr`, `Frac` |
+| Strings and ordinals | `Delete`, `Insert`, `Pred`, `Concat`, `Lo`, `Hi`, `HexStr`, `BinStr`, `Frac`, `CompareStr`, `CompareText`, `AnsiCompareStr`, `AnsiCompareText` |
+| Errors | `SysErrorMessage` |
 | Program control | `RunError`, `Assert` |
 | Files | `Seek`, `FilePos`, `Eoln`, `SeekEof`, `SeekEoln`, `SetTextBuf`, `FileRead` |
 | Memory | `Assigned`, `Move`, `GetMem`, `AllocMem`, `FreeMem`, `FillChar` |
