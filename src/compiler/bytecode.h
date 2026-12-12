@@ -133,6 +133,12 @@ typedef struct TypeDefaultProto {
     struct TypeDefaultProto* next;
 } TypeDefaultProto;
 
+// One entry of BytecodeChunk.field_hints (see there).
+typedef struct FieldIndexHint {
+    _Atomic uint32_t index_plus_one; // 0: no hint yet
+    _Atomic(const char*) name;       // the field's interned name
+} FieldIndexHint;
+
 // --- Bytecode Chunk Structure ---
 // A "chunk" represents a compiled piece of code (e.g., a procedure, function, or the main program block)
 typedef struct {
@@ -171,6 +177,15 @@ typedef struct {
     int cache_count;    // Number of GET/SET_GLOBAL[16] cache sites the compiler emitted (compile-time constant);
                         // always 0 for chunks compiled post-Phase-2b (no opcode carries a 'c' operand anymore)
     CacheSlot* caches;  // Per-chunk runtime side table, sized cache_count; allocated lazily on first execution
+    // Field lookups by name (GET_FIELD_ADDRESS*, LOAD_FIELD_VALUE_BY_NAME*):
+    // one hint per constant-pool entry, the index the named field had in the
+    // last record searched and that field's interned name. A hint is used only
+    // when the field at that index still has that interned name, so a racy or
+    // stale one costs a search, never a wrong field. Allocated with `caches`
+    // on first execution (sized field_hint_count = constants_count then);
+    // unused under -O0.
+    struct FieldIndexHint* field_hints;
+    int field_hint_count;
     // PUSH_TYPE_DEFAULT prototypes, built at runtime (vm.c): chains indexed
     // by type-name constant, sized type_defaults_count. An entry never moves
     // once built, so a VM can use it after dropping the lock.

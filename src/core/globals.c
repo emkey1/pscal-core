@@ -35,6 +35,14 @@ PSCAL_THREAD_LOCAL HashTable *current_procedure_table = NULL; // Pointer to curr
 // This remains a linked list of TypeEntry structs.
 PSCAL_THREAD_LOCAL TypeEntry *type_table = NULL; // Initialized to NULL.
 
+// True when the front end was given -O0: the compiler emits its plain
+// sequences and each VM made afterwards (initVM) runs without its hot-path
+// caches, reproducing the unoptimized behaviour for debugging and A/B timing.
+// Optimization is the default. A VM keeps its own copy (VM.opt_disabled),
+// which worker VMs inherit, and interpretBytecode puts it back here on the
+// running thread for code that has no VM at hand.
+PSCAL_THREAD_LOCAL bool gPscalOptDisabled = false;
+
 
 // --- CRT State Variable Definitions & Defaults ---
 // These variables hold the current state for console/text rendering (colors, bold).

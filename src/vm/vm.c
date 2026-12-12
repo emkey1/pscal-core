@@ -1462,13 +1462,19 @@ static bool vmPushStringCharAddress(VM* vm, Value* string_val, long long raw_ind
     return true;
 }
 
+// lookupType for the VM: cached per thread unless -O0 asked for none
+// (gPscalOptDisabled mirrors the running VM's opt_disabled).
+static inline AST* vmLookupType(const char* name) {
+    return gPscalOptDisabled ? lookupType(name) : lookupTypeCached(name);
+}
+
 static AST* vmResolveTypeAlias(AST* type_node) {
     AST* last = NULL;
     while (type_node && type_node != last) {
         last = type_node;
         if ((type_node->type == AST_TYPE_REFERENCE || type_node->type == AST_VARIABLE) &&
             type_node->token && type_node->token->value) {
-            AST* looked = lookupType(type_node->token->value);
+            AST* looked = vmLookupType(type_node->token->value);
             if (!looked || looked == type_node) {
                 break;
             }
@@ -1484,8 +1490,9 @@ static AST* vmResolveTypeAlias(AST* type_node) {
     return type_node;
 }
 
-static VarType vmDeclaredVarType(AST* type_node) {
-    type_node = vmResolveTypeAlias(type_node);
+// The VarType a declared type node stands for, given the node after
+// vmResolveTypeAlias (the caller resolves once and uses both).
+static VarType vmDeclaredVarTypeOfResolved(AST* type_node) {
     if (!type_node) {
         return TYPE_VOID;
     }
@@ -1665,6 +1672,40 @@ static FieldValue* findRecordFieldByName(Value* record_struct_ptr, const char* f
     return NULL;
 }
 
+// findRecordFieldByName for an opcode whose field name is constant
+// `name_idx`: tries the chunk's hint for that constant first (see
+// BytecodeChunk.field_hints), so a field access in a loop is an index and a
+// pointer compare rather than a strcmp per field. Only exact-case matches are
+// hinted; the case-insensitive fallback always searches. -O0 never hints.
+static FieldValue* vmFindRecordField(VM* vm, Value* record_struct_ptr, const char* field_name,
+                                     uint32_t name_idx) {
+    BytecodeChunk* chunk = vm ? vm->chunk : NULL;
+    if (!chunk || vm->opt_disabled || !chunk->field_hints || name_idx >= (uint32_t)chunk->field_hint_count ||
+        !record_struct_ptr || VALUE_TYPE(*record_struct_ptr) != TYPE_RECORD || !field_name) {
+        return findRecordFieldByName(record_struct_ptr, field_name);
+    }
+    RecordObj* ro = PSCAL_VALUE_PTR(*record_struct_ptr, RecordObj);
+    if (!ro || ro->fields != ro->field_block) {
+        return findRecordFieldByName(record_struct_ptr, field_name);
+    }
+    FieldIndexHint* hint = &chunk->field_hints[name_idx];
+    const char* hinted_name = atomic_load_explicit(&hint->name, memory_order_relaxed);
+    uint32_t hinted = atomic_load_explicit(&hint->index_plus_one, memory_order_relaxed);
+    if (hinted_name && hinted && hinted - 1 < ro->field_count &&
+        ro->field_block[hinted - 1].name == hinted_name) {
+        return &ro->field_block[hinted - 1];
+    }
+    for (uint32_t i = 0; i < ro->field_count; i++) {
+        FieldValue* f = &ro->field_block[i];
+        if (f->name && strcmp(f->name, field_name) == 0) {
+            atomic_store_explicit(&hint->name, f->name, memory_order_relaxed);
+            atomic_store_explicit(&hint->index_plus_one, i + 1, memory_order_relaxed);
+            return f;
+        }
+    }
+    return findRecordFieldByName(record_struct_ptr, field_name);
+}
+
 // The field name GET_FIELD_ADDRESS[16]/_KEEP[16] read from the constant pool,
 // or NULL after a runtime error when that constant is not a string (the
 // verifier rejects such a chunk; this keeps a chunk that skipped it from
@@ -1682,7 +1723,31 @@ static const char* vmFieldNameOperand(VM* vm, uint16_t field_name_idx) {
     return field_name;
 }
 
-static bool pushFieldValueByName(VM* vm, Value* base_val_ptr, const char* field_name) {
+// Pushes a field's value as LOAD_FIELD_VALUE_BY_NAME does.
+static void vmPushFieldStorageValue(VM* vm, Value* fieldStorage) {
+    // VM 2.0 follow-up to dynamic_array_fresh_publish_race (pscal-core
+    // f65432e): checking ARRAY_IS_DYNAMIC(*fieldStorage) here first,
+    // before any lock, would itself race a concurrent SetLength publish
+    // on this same field -- same "peek before lock" shape as
+    // LOAD_ELEMENT_VALUE had before f65432e, just for a record field
+    // instead of a plain global. copyDynamicArraySnapshotValue() takes
+    // the whole-struct copy, the is_dynamic check, and the conditional
+    // retain all under one critical section, so call it unconditionally
+    // first and only branch on dynamic-vs-static from the now-safe
+    // local copy.
+    if (fieldStorage && VALUE_TYPE(*fieldStorage) == TYPE_ARRAY) {
+        Value snapshot = copyDynamicArraySnapshotValue(fieldStorage);
+        if (ARRAY_IS_DYNAMIC(snapshot)) {
+            push(vm, snapshot);
+        } else {
+            push(vm, copyValueForStack(fieldStorage));
+        }
+    } else {
+        push(vm, copyValueForStack(fieldStorage));
+    }
+}
+
+static bool pushFieldValueByName(VM* vm, Value* base_val_ptr, const char* field_name, uint32_t name_idx) {
     if (!field_name) {
         runtimeError(vm, "VM Error: Field name constant is invalid or NULL.");
         return false;
@@ -1693,29 +1758,9 @@ static bool pushFieldValueByName(VM* vm, Value* base_val_ptr, const char* field_
         return false;
     }
 
-    FieldValue* current = findRecordFieldByName(record_struct_ptr, field_name);
+    FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, name_idx);
     if (current) {
-        Value* fieldStorage = fieldValueStorage(current);
-        // VM 2.0 follow-up to dynamic_array_fresh_publish_race (pscal-core
-        // f65432e): checking ARRAY_IS_DYNAMIC(*fieldStorage) here first,
-        // before any lock, would itself race a concurrent SetLength publish
-        // on this same field -- same "peek before lock" shape as
-        // LOAD_ELEMENT_VALUE had before f65432e, just for a record field
-        // instead of a plain global. copyDynamicArraySnapshotValue() takes
-        // the whole-struct copy, the is_dynamic check, and the conditional
-        // retain all under one critical section, so call it unconditionally
-        // first and only branch on dynamic-vs-static from the now-safe
-        // local copy.
-        if (fieldStorage && VALUE_TYPE(*fieldStorage) == TYPE_ARRAY) {
-            Value snapshot = copyDynamicArraySnapshotValue(fieldStorage);
-            if (ARRAY_IS_DYNAMIC(snapshot)) {
-                push(vm, snapshot);
-            } else {
-                push(vm, copyValueForStack(fieldStorage));
-            }
-        } else {
-            push(vm, copyValueForStack(fieldStorage));
-        }
+        vmPushFieldStorageValue(vm, fieldValueStorage(current));
         return true;
     }
 
@@ -1873,7 +1918,7 @@ static VarType vmResolveArrayElementType(AST* arrayType) {
         return TYPE_UNKNOWN;
     }
     if (elem->type == AST_TYPE_REFERENCE && elem->token && elem->token->value) {
-        AST* looked = lookupType(elem->token->value);
+        AST* looked = vmLookupType(elem->token->value);
         if (looked) {
             if (looked->type == AST_TYPE_DECL && looked->left) {
                 elem = looked->left;
@@ -2044,9 +2089,12 @@ static bool vmPointerArrayViewFits(VM* vm, const Value* pointer, Value* view) {
 static AST* vmPointerArrayViewType(const Value* pointer) {
     AST* base = PTR_BASE_TYPE_NODE(*pointer);
     if (!base || isPointerSentinel(base)) return NULL;
-    base = vmResolveTypeAlias(base);
     PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
-    if (!base || isPointerSentinel(base) || base->type != AST_ARRAY_TYPE || !po || !po->retained_array) {
+    // Only an address that holds on to an array can be a view: test that
+    // before resolving the type by name.
+    if (!po || !po->retained_array) return NULL;
+    base = vmResolveTypeAlias(base);
+    if (!base || isPointerSentinel(base) || base->type != AST_ARRAY_TYPE) {
         return NULL;
     }
     ArrayObj* owner = po->retained_array;
@@ -2377,15 +2425,20 @@ static void replaceValueCell(Value* target, Value replacement, AST* preserved_ba
      * intermittent "Array element index out of bounds" crashes. Lock order
      * (value_cell_mutex, then dynamic_array_refcount_mutex) matches the
      * nesting already used by copyValueForStack -> makeCopyOfValue. */
-    pthread_mutex_lock(&value_cell_mutex);
-    pthread_mutex_lock(&dynamic_array_refcount_mutex);
+    bool lock = pscalCellLocksNeeded();
+    if (lock) {
+        pthread_mutex_lock(&value_cell_mutex);
+        pthread_mutex_lock(&dynamic_array_refcount_mutex);
+    }
     Value old_value = *target;
     *target = replacement;
     if (VALUE_TYPE(*target) == TYPE_POINTER && PTR_BASE_TYPE_NODE(*target) == NULL && preserved_base_type) {
         PTR_BASE_TYPE_NODE(*target) = preserved_base_type;
     }
-    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
-    pthread_mutex_unlock(&value_cell_mutex);
+    if (lock) {
+        pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+        pthread_mutex_unlock(&value_cell_mutex);
+    }
     freeValue(&old_value);
 }
 
@@ -2403,12 +2456,14 @@ static bool vmPasExceptionPending(VM* vm) {
     }
 
     bool pending = false;
-    pthread_mutex_lock(&globals_mutex);
+    // No other thread to tear the read while the process has one.
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&globals_mutex);
     Symbol* sym = vm->chunk->global_slots[vm->chunk->global_pas_exc_pending_slot].symbol;
     if (sym && sym->value && IS_BOOLEAN(*sym->value)) {
         pending = AS_BOOLEAN(*sym->value);
     }
-    pthread_mutex_unlock(&globals_mutex);
+    if (lock) pthread_mutex_unlock(&globals_mutex);
     return pending;
 }
 
@@ -3383,12 +3438,14 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = sourceVm->trace_head_instructions;
         thread->vm->pascal_overflow_checks = sourceVm->pascal_overflow_checks;
+        thread->vm->opt_disabled = sourceVm->opt_disabled;
     } else {
         thread->vm->chunk = (job && job->chunk) ? job->chunk : owner->chunk;
         thread->vm->mutexOwner = owner;
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = owner->trace_head_instructions;
         thread->vm->pascal_overflow_checks = owner->pascal_overflow_checks;
+        thread->vm->opt_disabled = owner->opt_disabled;
     }
 #if defined(PSCAL_TARGET_IOS)
     globalSymbols = thread->vm->vmGlobalSymbols;
@@ -7659,6 +7716,10 @@ static Value copyValueForStack(const Value* src) {
         return snapshot;
     }
 
+    if (!pscalCellLocksNeeded()) {
+        // One thread in the process: no VM threads either (see below).
+        return copyValueForStackUnlocked(src);
+    }
     pthread_mutex_lock(&value_cell_mutex);
     if (atomic_load(&gVmThreadJobsRunning) == 0 || !vmTypeClonesOnWrite(VALUE_TYPE(*src))) {
         Value shared = copyValueForStackUnlocked(src);
@@ -8315,7 +8376,7 @@ static AST* vmResolveInterfaceAST(AST* interfaceType) {
             continue;
         }
         if (current->type == AST_TYPE_REFERENCE && current->token && current->token->value) {
-            AST* looked = lookupType(current->token->value);
+            AST* looked = vmLookupType(current->token->value);
             if (!looked || looked == current) {
                 break;
             }
@@ -8596,7 +8657,7 @@ static Value vmHostBoxInterface(VM* vm) {
         return makeNil();
     }
 
-    AST* interfaceType = lookupType(AS_STRING(typeNameVal));
+    AST* interfaceType = vmLookupType(AS_STRING(typeNameVal));
     if (!interfaceType) {
         // Report before the frees: freeValue clears the name being printed.
         runtimeError(vm, "VM Error: Unknown interface type '%s'.", AS_STRING(typeNameVal));
@@ -9816,6 +9877,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     // Default: tracing disabled
     vm->trace_head_instructions = 0;
     vm->trace_executed = 0;
+    vm->opt_disabled = gPscalOptDisabled;
 
     vmProcRegister(vm);
 }
@@ -10519,7 +10581,7 @@ static const Value* vmTypeDefaultPrototype(VM* vm, VarType type, uint16_t name_i
     if (name_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING) {
         type_name = AS_STRING(chunk->constants[name_idx]);
     }
-    AST* type_def = (type_name && type_name[0]) ? lookupType(type_name) : NULL;
+    AST* type_def = (type_name && type_name[0]) ? vmLookupType(type_name) : NULL;
     if (!type_def) {
         runtimeError(vm, "VM Error: Type '%s' not found for PUSH_TYPE_DEFAULT.", type_name ? type_name : "?");
         return NULL;
@@ -10664,7 +10726,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         Value elem_name_val = vm->chunk->constants[elem_name_idx];
         AST* elem_type_def = NULL;
         if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-            elem_type_def = lookupType(AS_STRING(elem_name_val));
+            elem_type_def = vmLookupType(AS_STRING(elem_name_val));
         }
 
         Value array_value;
@@ -10767,7 +10829,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
             setRight(type_def_node, lenNode);
         } else if (VALUE_TYPE(typeNameVal) == TYPE_STRING && AS_STRING(typeNameVal)) {
             // Prefer user-defined type resolution if available
-            AST* looked = lookupType(AS_STRING(typeNameVal));
+            AST* looked = vmLookupType(AS_STRING(typeNameVal));
             if (declaredType == TYPE_POINTER && looked) {
                 type_def_node = looked; // Will be a POINTER_TYPE or TYPE_REFERENCE
             } else if (declaredType == TYPE_POINTER) {
@@ -10853,7 +10915,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
             if (file_element_name_idx != 0xFFFF && file_element_name_idx < vm->chunk->constants_count) {
                 Value elem_name_val = vm->chunk->constants[file_element_name_idx];
                 if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-                    AST* elem_def = lookupType(AS_STRING(elem_name_val));
+                    AST* elem_def = vmLookupType(AS_STRING(elem_name_val));
                     if (elem_def) {
                         FILE_ELEMENT_TYPE_DEF(*sym->value) = elem_def;
                     }
@@ -11126,8 +11188,8 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
         }
         declaredTypeNode = NULL;
     }
-    VarType declaredType = vmDeclaredVarType(declaredTypeNode);
     AST* resolvedDeclaredType = vmResolveTypeAlias(declaredTypeNode);
+    VarType declaredType = vmDeclaredVarTypeOfResolved(resolvedDeclaredType);
     if (declaredType != TYPE_VOID) {
         bool needs_reset = false;
         if (declaredType == TYPE_POINTER) {
@@ -11503,6 +11565,60 @@ static bool vmPushTextCharacter(VM* vm, const Value* text, long long index) {
     return true;
 }
 
+// GET_LOCAL's shortcut (see there): runs the field opcode at vm->ip with
+// `local`, a pointer slot, as its base, and returns true; or returns false,
+// having changed nothing, when the next opcode is not a field access or the
+// access would fail, so the plain path runs it and reports the error.
+static bool vmFuseLocalPointerField(VM* vm, Value* local) {
+    const uint8_t* op_at = vm->ip;
+    const uint8_t* code_end = vm->chunk->code + vm->chunk->count;
+    if (op_at >= code_end) {
+        return false;
+    }
+    uint8_t op = op_at[0];
+    bool wide = (op == GET_FIELD_ADDRESS16 || op == LOAD_FIELD_VALUE_BY_NAME16);
+    bool load = (op == LOAD_FIELD_VALUE_BY_NAME || op == LOAD_FIELD_VALUE_BY_NAME16);
+    if (!wide && !load && op != GET_FIELD_ADDRESS) {
+        return false;
+    }
+    size_t len = wide ? 3 : 2;
+    if (op_at + len > code_end) {
+        return false;
+    }
+    uint16_t name_idx = wide ? (uint16_t)((op_at[1] << 8) | op_at[2]) : op_at[1];
+    if (name_idx >= (uint16_t)vm->chunk->constants_count ||
+        VALUE_TYPE(vm->chunk->constants[name_idx]) != TYPE_STRING) {
+        return false;
+    }
+    const char* field_name = AS_STRING(vm->chunk->constants[name_idx]);
+    if (!field_name) {
+        return false;
+    }
+    bool invalid_type = false;
+    Value* record_struct_ptr = resolveRecord(local, &invalid_type);
+    if (invalid_type || !record_struct_ptr || VALUE_TYPE(*record_struct_ptr) != TYPE_RECORD) {
+        return false;
+    }
+    if (!load) {
+        // As GET_FIELD_ADDRESS: unshare the record before handing out an
+        // address into it.
+        valueEnsureUnique(record_struct_ptr);
+    }
+    FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, name_idx);
+    if (!current) {
+        return false;
+    }
+    vm->lastInstruction = (uint8_t*)op_at;
+    vm->ip = (uint8_t*)op_at + len;
+    if (load) {
+        vmPushFieldStorageValue(vm, fieldValueStorage(current));
+    } else {
+        ArrayObj* owner = vmRetainPointerOwner(local);
+        push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+    }
+    return true;
+}
+
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
     if (!vm || !chunk) return INTERPRET_RUNTIME_ERROR;
 
@@ -11548,6 +11664,12 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             if (chunk->cache_count > 0 && !chunk->caches) {
                 chunk->caches = (CacheSlot*)calloc((size_t)chunk->cache_count, sizeof(CacheSlot));
             }
+            if (!chunk->field_hints && chunk->constants_count > 0) {
+                // Optional: without it field lookups search, as under -O0.
+                chunk->field_hints = (FieldIndexHint*)calloc((size_t)chunk->constants_count,
+                                                             sizeof(FieldIndexHint));
+                chunk->field_hint_count = chunk->field_hints ? chunk->constants_count : 0;
+            }
             bool caches_ok = (chunk->cache_count == 0) || (chunk->caches != NULL);
             bool protect_ok = caches_ok && pscalProtectChunkCode(chunk);
             if (caches_ok && protect_ok) {
@@ -11576,6 +11698,11 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     // too: the reset above must not swallow the request.
     vmTaskRearmStopRequest(vm);
     vm->zeroBasedIndexing = frontendIsZeroBasedStrings();
+    // Helpers with no VM at hand read the switch from here; a worker thread
+    // on iOS starts with its own copy, so set it from the VM it runs.
+    if (gPscalOptDisabled != vm->opt_disabled) {
+        gPscalOptDisabled = vm->opt_disabled;
+    }
 
     vm->vmGlobalSymbols = globals;    // Store globals table (ensure this is the intended one)
     vm->vmConstGlobalSymbols = const_globals; // Table of constant globals (no locking)
@@ -13341,7 +13468,7 @@ comparison_error_label:
                 // resolving the field's storage address.
                 valueEnsureUnique(record_struct_ptr);
 
-                FieldValue* current = findRecordFieldByName(record_struct_ptr, field_name);
+                FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
                     // A field of a dynamic array's element: the new address keeps
                     // that array alive as the element pointer did (retained_array).
@@ -13394,7 +13521,7 @@ comparison_error_label:
                 // resolving the field's storage address.
                 valueEnsureUnique(record_struct_ptr);
 
-                FieldValue* current = findRecordFieldByName(record_struct_ptr, field_name);
+                FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
                     // A field of a dynamic array's element: the new address keeps
                     // that array alive as the element pointer did (retained_array).
@@ -13440,7 +13567,7 @@ comparison_error_label:
                 // resolving the field's storage address.
                 valueEnsureUnique(record_struct_ptr);
 
-                FieldValue* current = findRecordFieldByName(record_struct_ptr, field_name);
+                FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
                     push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def,
                                                               vmRetainPointerOwner(base_val_ptr)));
@@ -13482,7 +13609,7 @@ comparison_error_label:
                 // resolving the field's storage address.
                 valueEnsureUnique(record_struct_ptr);
 
-                FieldValue* current = findRecordFieldByName(record_struct_ptr, field_name);
+                FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
                     push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def,
                                                               vmRetainPointerOwner(base_val_ptr)));
@@ -13501,7 +13628,7 @@ comparison_error_label:
                 const char* field_name = (name_val && VALUE_TYPE(*name_val) == TYPE_STRING)
                                           ? AS_STRING(*name_val)
                                           : NULL;
-                bool ok = pushFieldValueByName(vm, &base_val, field_name);
+                bool ok = pushFieldValueByName(vm, &base_val, field_name, field_name_idx);
                 freeValue(&base_val);
                 if (!ok) return INTERPRET_RUNTIME_ERROR;
                 break;
@@ -13515,7 +13642,7 @@ comparison_error_label:
                 const char* field_name = (name_val && VALUE_TYPE(*name_val) == TYPE_STRING)
                                           ? AS_STRING(*name_val)
                                           : NULL;
-                bool ok = pushFieldValueByName(vm, &base_val, field_name);
+                bool ok = pushFieldValueByName(vm, &base_val, field_name, field_name_idx);
                 freeValue(&base_val);
                 if (!ok) return INTERPRET_RUNTIME_ERROR;
                 break;
@@ -15185,7 +15312,20 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 CallFrame* frame = &vm->frames[vm->frameCount - 1];
-                push(vm, copyValueForStack(&frame->slots[slot]));
+                Value* local = &frame->slots[slot];
+                // A pointer local (a VAR record parameter, a ^record) read
+                // only to reach a field: GET_LOCAL p; GET_FIELD_ADDRESS f or
+                // LOAD_FIELD_VALUE_BY_NAME f. Use the slot as the base instead
+                // of copying the pointer, which allocates a pointer object the
+                // field opcode frees at once. Same result; anything unusual
+                // (an error to report, a missing field) takes the plain path.
+                if (VALUE_TYPE(*local) == TYPE_POINTER && !vm->opt_disabled &&
+                    !opcode_profile_enabled && vm->trace_head_instructions <= 0 &&
+                    vmFuseLocalPointerField(vm, local)) {
+                    VM_NEXT_SIMPLE();
+                    break;
+                }
+                push(vm, copyValueForStack(local));
                 VM_NEXT_SIMPLE();
                 break;
             }
@@ -15498,7 +15638,7 @@ comparison_error_label:
                 Value elem_name_val = vm->chunk->constants[elem_name_idx];
                 AST* elem_type_def = NULL;
                 if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-                    elem_type_def = lookupType(AS_STRING(elem_name_val));
+                    elem_type_def = vmLookupType(AS_STRING(elem_name_val));
                 }
 
                 Value array_value;
@@ -15617,7 +15757,7 @@ comparison_error_label:
                 Value elem_name_val = vm->chunk->constants[elem_name_idx];
                 AST* elem_type_def = NULL;
                 if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-                    elem_type_def = lookupType(AS_STRING(elem_name_val));
+                    elem_type_def = vmLookupType(AS_STRING(elem_name_val));
                 }
 
                 Value array_value;
@@ -15735,7 +15875,7 @@ comparison_error_label:
                 if (type_name_index != 0xFFFF && type_name_index < vm->chunk->constants_count) {
                     Value type_name_val = vm->chunk->constants[type_name_index];
                     if (VALUE_TYPE(type_name_val) == TYPE_STRING && AS_STRING(type_name_val) && AS_STRING(type_name_val)[0] != '\0') {
-                        element_type_def = lookupType(AS_STRING(type_name_val));
+                        element_type_def = vmLookupType(AS_STRING(type_name_val));
                     }
                 }
 
@@ -15765,7 +15905,7 @@ comparison_error_label:
                 Value type_name_val = vm->chunk->constants[type_name_idx];
                 if (VALUE_TYPE(type_name_val) == TYPE_STRING && AS_STRING(type_name_val) && AS_STRING(type_name_val)[0] != '\0') {
                     // Prefer a named type if available (e.g., pointer to record type)
-                    AST* looked = lookupType(AS_STRING(type_name_val));
+                    AST* looked = vmLookupType(AS_STRING(type_name_val));
                     if (looked) {
                         type_def = looked;
                     } else {

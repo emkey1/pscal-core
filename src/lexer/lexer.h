@@ -28,6 +28,12 @@ typedef struct {
  * the whole program instead of wrapping). Per thread: iOS tabs compile at
  * once. */
 bool pscalLexerTakeOverflowChecks(void);
+/* True once any source of this compile turned overflow checks on, whether or
+ * not the compiler has taken the flag yet; cleared only by the reset, which a
+ * front end calls before it parses. The compiler's -O shortcuts that would
+ * check differently under {$Q+} stay off when it is set. */
+bool pscalLexerOverflowChecksSeen(void);
+void pscalLexerResetOverflowChecksSeen(void);
 
 /* Keyword mapping */
 typedef struct {

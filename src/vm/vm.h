@@ -468,6 +468,11 @@ typedef struct VM_s {
     // {$OVERFLOWCHECKS ON} makes it a runtime error (the compiler emits
     // __pas_overflow_checks, which sets this). Worker VMs inherit it.
     bool pascal_overflow_checks;
+
+    // -O0 (gPscalOptDisabled when initVM ran): run without the hot-path
+    // caches (resolved types, field indexes, pointer-copy shortcuts), as the
+    // VM did before them. Worker VMs inherit it.
+    bool opt_disabled;
 } VM;
 
 // --- Public VM Interface ---

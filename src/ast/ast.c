@@ -2343,6 +2343,7 @@ bool verifyASTLinks(AST *node, AST *expectedParent) {
 
 void freeTypeTableASTNodes(void) {
      TypeEntry *entry = type_table;
+     pscalNoteTypeTablesChanged(); // lookupTypeCached results may name these nodes
      #ifdef DEBUG
      fprintf(stderr, "[DEBUG] freeTypeTableASTNodes: Starting cleanup of type definition ASTs.\n");
      #endif

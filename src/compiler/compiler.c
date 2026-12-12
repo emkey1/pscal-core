@@ -10857,6 +10857,61 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line) {
     writeBytecodeChunk(chunk, (uint8_t)HOST_FN_PRINTF, line);
 }
 
+// Inc(x) / Dec(x) where x is an Integer or Int64 local of the routine being
+// compiled: INC_LOCAL / DEC_LOCAL instead of the address and a CALL_BUILTIN_PROC
+// to the inc/dec builtin. For those two types the opcode and the builtin do the
+// same thing (one add, narrowed by SET_INT_VALUE) except on Int64 overflow
+// under {$Q+}, so a program that turns overflow checks on keeps the call.
+// Off under -O0, and whenever the argument does not compile to exactly one
+// GET_LOCAL_ADDRESS (a VAR parameter, a captured variable, a field of a
+// `with`): then the normal path compiles the call.
+static bool compileIncDecLocalDirect(AST* node, BytecodeChunk* chunk, int line) {
+    if (gPscalOptDisabled || !frontendIsPascal() || !current_function_compiler ||
+        !node || !node->token || !node->token->value || node->left || node->child_count != 1) {
+        return false;
+    }
+    const char* name = node->token->value;
+    bool is_inc = strcasecmp(name, "inc") == 0;
+    if (!is_inc && strcasecmp(name, "dec") != 0) {
+        return false;
+    }
+    AST* arg = node->children[0];
+    if (!arg || arg->type != AST_VARIABLE || arg->left || !arg->token || !arg->token->value ||
+        (arg->var_type != TYPE_INT32 && arg->var_type != TYPE_INT64)) {
+        return false;
+    }
+    if (pscalLexerOverflowChecksSeen() || !isBuiltin(name) || findReadOnlyLoopControlTarget(arg)) {
+        return false;
+    }
+    // A routine of the program's own named Inc or Dec is called instead.
+    char lower[MAX_SYMBOL_LENGTH];
+    strncpy(lower, name, sizeof(lower) - 1);
+    lower[sizeof(lower) - 1] = '\0';
+    toLowerString(lower);
+    if (lookupProcedure(lower)) {
+        return false;
+    }
+    if (current_compilation_unit_name) {
+        char qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+        snprintf(qualified, sizeof(qualified), "%s.%s", current_compilation_unit_name, lower);
+        toLowerString(qualified);
+        if (lookupProcedure(qualified)) {
+            return false;
+        }
+    }
+    int start = chunk->count;
+    bool had_error = compiler_had_error;
+    compileLValue(arg, chunk, line);
+    if (compiler_had_error != had_error || chunk->count != start + 2 ||
+        chunk->code[start] != GET_LOCAL_ADDRESS) {
+        chunk->count = start;
+        compiler_had_error = had_error;
+        return false;
+    }
+    chunk->code[start] = is_inc ? INC_LOCAL : DEC_LOCAL;
+    return true;
+}
+
 static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     if (!node) return;
     int line = getLine(node);
@@ -11662,6 +11717,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             break;
         }
         case AST_PROCEDURE_CALL: {
+            if (compileIncDecLocalDirect(node, chunk, line)) {
+                break;
+            }
             bool treat_as_literal = false;
             if (node->child_count == 0 && node->token && node->token->value) {
                 if (node->type_def &&

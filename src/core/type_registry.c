@@ -6,6 +6,8 @@
 
 #include "core/utils.h"
 
+#include <stdint.h>
+
 TypeEntry *findTypeEntry(const char *name) {
     if (!name) {
         return NULL;
@@ -131,4 +133,53 @@ AST *lookupType(const char *name) {
         entry = entry->next;
     }
     return NULL;
+}
+
+/* lookupTypeCached: a direct-mapped cache keyed by the name pointer (the VM
+ * passes the same AST token text each time). A hit also needs the same text,
+ * so a freed and reused name buffer cannot match, and the same type table:
+ * its generation (bumped by every insert and by freeing the table) and its
+ * head (front ends that swap whole tables in and out). Misses are cached too:
+ * built-in type names such as Integer are not in the table, and those were the
+ * slowest lookups, a walk of the whole list.
+ *
+ * _Thread_local, not PSCAL_THREAD_LOCAL: on desktop builds type_table is one
+ * list for every thread but this cache must still be per thread, since entries
+ * are written without a lock. Small on purpose (it is per thread). */
+#define TYPE_LOOKUP_CACHE_SIZE 32
+#define TYPE_LOOKUP_CACHE_NAME 24
+
+typedef struct {
+    const char *key;
+    AST *result;
+    TypeEntry *head;
+    uint64_t generation;
+    char name[TYPE_LOOKUP_CACHE_NAME];
+} TypeLookupCacheEntry;
+
+static _Thread_local TypeLookupCacheEntry tls_type_lookup_cache[TYPE_LOOKUP_CACHE_SIZE];
+
+AST *lookupTypeCached(const char *name) {
+    if (!name) {
+        return NULL;
+    }
+    uintptr_t h = (uintptr_t)name;
+    h ^= h >> 4;
+    h ^= h >> 9;
+    TypeLookupCacheEntry *e = &tls_type_lookup_cache[h & (TYPE_LOOKUP_CACHE_SIZE - 1)];
+    uint64_t generation = pscalTypeTablesGeneration();
+    if (e->key == name && e->generation == generation && e->head == type_table &&
+        strcmp(e->name, name) == 0) {
+        return e->result;
+    }
+    AST *result = lookupType(name);
+    size_t len = strlen(name);
+    if (len < TYPE_LOOKUP_CACHE_NAME) {
+        memcpy(e->name, name, len + 1);
+        e->key = name;
+        e->result = result;
+        e->head = type_table;
+        e->generation = generation;
+    }
+    return result;
 }

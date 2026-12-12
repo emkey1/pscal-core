@@ -1724,6 +1724,10 @@ void pscalNoteTypeTablesChanged(void) {
     atomic_fetch_add_explicit(&g_type_tables_generation, 1u, memory_order_relaxed);
 }
 
+uint64_t pscalTypeTablesGeneration(void) {
+    return atomic_load_explicit(&g_type_tables_generation, memory_order_acquire);
+}
+
 static void recordObjDestroy(ObjHeader *header) {
     RecordObj *r = (RecordObj *)header;
     for (uint32_t i = 0; i < r->field_count; i++) {
@@ -4136,6 +4140,7 @@ void freeTypeTable(void) {
         entry = next;
     }
     type_table = NULL;
+    pscalNoteTypeTablesChanged(); // lookupTypeCached results may name freed nodes
 }
 
 void freeValue(Value *v) {
@@ -6016,7 +6021,8 @@ void valueEnsureUnique(Value *target) {
     // under a multithreaded stress test before this lock was added).
     // Character pointers into a string (`pins`) keep it alive without
     // owning its text; only another Value sharing it forces the clone.
-    pthread_mutex_lock(&value_cell_mutex);
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&value_cell_mutex);
 
     uint32_t pins = 0;
     ObjHeader *hdr = valueCowHeader(target, &pins);
@@ -6026,7 +6032,7 @@ void valueEnsureUnique(Value *target) {
         *target = fresh;
     }
 
-    pthread_mutex_unlock(&value_cell_mutex);
+    if (lock) pthread_mutex_unlock(&value_cell_mutex);
 }
 
 // Types whose whole value lives in `bits`: no payload to copy or free.
@@ -6185,13 +6191,14 @@ Value copyDynamicArraySnapshotValue(const Value *src) {
         return makeNil();
     }
 
-    pthread_mutex_lock(&dynamic_array_refcount_mutex);
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&dynamic_array_refcount_mutex);
     Value snapshot = *src;
     ArrayObj *a = PSCAL_VALUE_PTR(snapshot, ArrayObj);
     if (snapshot.type == TYPE_ARRAY && a && a->is_dynamic) {
         pscalObjRetain(&a->header);
     }
-    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+    if (lock) pthread_mutex_unlock(&dynamic_array_refcount_mutex);
     return snapshot;
 }
 

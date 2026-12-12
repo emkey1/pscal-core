@@ -88,6 +88,8 @@ void initBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     chunk->builtin_resolved_ids = NULL;
     chunk->cache_count = 0;
     chunk->caches = NULL;
+    chunk->field_hints = NULL;
+    chunk->field_hint_count = 0;
     chunk->type_defaults = NULL;
     chunk->type_defaults_count = 0;
     chunk->global_slot_count = 0;
@@ -142,6 +144,7 @@ void freeBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     free(chunk->builtin_lowercase_indices);
     free(chunk->builtin_resolved_ids);
     free(chunk->caches);
+    free(chunk->field_hints);
     for (int i = 0; i < chunk->type_defaults_count; i++) {
         for (TypeDefaultProto* proto = chunk->type_defaults[i]; proto;) {
             TypeDefaultProto* next = proto->next;

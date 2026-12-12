@@ -68,6 +68,7 @@ extern PSCAL_THREAD_LOCAL Symbol *current_function_symbol;
 extern PSCAL_THREAD_LOCAL HashTable *procedure_table; // Procedure table is now a HashTable
 extern PSCAL_THREAD_LOCAL HashTable *current_procedure_table; // Pointer to current procedure scope
 extern PSCAL_THREAD_LOCAL TypeEntry *type_table;      // TypeEntry definition comes from types.h
+extern PSCAL_THREAD_LOCAL bool gPscalOptDisabled;      // -O0: no compiler or VM hot-path optimizations
 
 // --- CRT State Variables ---
 extern PSCAL_THREAD_LOCAL int gCurrentTextColor;

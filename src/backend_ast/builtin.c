@@ -2981,6 +2981,11 @@ static const struct {
 #define LANGUAGE_ONLY_BUILTIN_COUNT (sizeof(languageOnlyBuiltins) / sizeof(languageOnlyBuiltins[0]))
 static int g_language_only_ids[LANGUAGE_ONLY_BUILTIN_COUNT];
 static pthread_once_t g_language_only_once = PTHREAD_ONCE_INIT;
+// For each dispatch-table id, 1 + its languageOnlyBuiltins index, or 0:
+// vmBuiltinHiddenFromFrontend's answer in one load instead of a scan of that
+// list on every builtin call. Built once with g_language_only_ids.
+static unsigned char g_language_only_slot[sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0])];
+_Static_assert(LANGUAGE_ONLY_BUILTIN_COUNT < 255, "g_language_only_slot holds an index in a byte");
 
 /* They are static dispatch-table entries, whose id is their index there. */
 static void initLanguageOnlyIds(void) {
@@ -2990,6 +2995,9 @@ static void initLanguageOnlyIds(void) {
         for (size_t i = 0; i < table_count; ++i) {
             if (strcasecmp(vmBuiltinDispatchTable[i].name, languageOnlyBuiltins[k].name) == 0) {
                 g_language_only_ids[k] = (int)i;
+                if (!g_language_only_slot[i]) {
+                    g_language_only_slot[i] = (unsigned char)(k + 1);
+                }
                 break;
             }
         }
@@ -3010,6 +3018,14 @@ bool vmBuiltinHiddenFromFrontend(int id) {
             return false;
     }
     pthread_once(&g_language_only_once, initLanguageOnlyIds);
+    if (!gPscalOptDisabled) {
+        // Only dispatch-table ids can be language-only (see initLanguageOnlyIds).
+        if ((size_t)id >= sizeof(g_language_only_slot)) {
+            return false;
+        }
+        unsigned char slot = g_language_only_slot[id];
+        return slot && (languageOnlyBuiltins[slot - 1].kinds & LANG_BIT(kind)) == 0;
+    }
     for (size_t k = 0; k < LANGUAGE_ONLY_BUILTIN_COUNT; ++k) {
         if (g_language_only_ids[k] == id) {
             return (languageOnlyBuiltins[k].kinds & LANG_BIT(kind)) == 0;

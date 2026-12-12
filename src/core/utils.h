@@ -267,6 +267,8 @@ const char *pscalInternName(const char *name);
 // each compile's start and end. A record type's cached layout (see
 // createEmptyRecord) is only reused while this is unchanged.
 void pscalNoteTypeTablesChanged(void);
+// The current value of that counter (lookupTypeCached keys on it).
+uint64_t pscalTypeTablesGeneration(void);
 
 // VM 2.0 Phase 4d. `fields` is a builder list (separately allocated nodes,
 // interned names, each owning or aliasing storage within the list) or NULL
@@ -655,6 +657,41 @@ extern pthread_mutex_t dynamic_array_refcount_mutex;
  * under a multithreaded stress test (two threads concurrently cloning the
  * same shared TYPE_RECORD). See vm.c for the definition. */
 extern pthread_mutex_t value_cell_mutex;
+
+/* Whether value_cell_mutex and dynamic_array_refcount_mutex must be taken
+ * around a cell copy, clone or swap. They only order threads against each
+ * other, so while the process has never had a second thread nothing can race
+ * and they are skipped. "Never had a second thread" comes from libc, which
+ * sees every thread however it was made (pthread_create, GCD, a framework's
+ * own): Darwin's pthread_is_threaded_np() and glibc's __libc_single_threaded.
+ * It is not a VM count: exsh's pipeline stages run on threads of their own
+ * that share the shell's VM, and the iOS app runs several front ends at once,
+ * so there the answer is always "lock". Only the thread that is about to
+ * create the second thread can see the answer change, and it does so outside
+ * any of these critical sections. -O0 always locks. Elsewhere (no such flag
+ * in libc), always lock. */
+#if defined(__APPLE__)
+extern int pthread_is_threaded_np(void);
+#elif defined(__GLIBC__) && defined(__has_include)
+#if __has_include(<sys/single_threaded.h>)
+#include <sys/single_threaded.h>
+#define PSCAL_HAVE_LIBC_SINGLE_THREADED 1
+#endif
+#endif
+static inline bool pscalCellLocksNeeded(void) {
+#if defined(__APPLE__)
+    if (pthread_is_threaded_np()) {
+        return true;
+    }
+#elif defined(PSCAL_HAVE_LIBC_SINGLE_THREADED)
+    if (!__libc_single_threaded) {
+        return true;
+    }
+#else
+    return true;
+#endif
+    return gPscalOptDisabled;
+}
 
 // Set operations
 Value setUnion(Value setA, Value setB);

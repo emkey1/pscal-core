@@ -767,6 +767,7 @@ static void resetChunk(BytecodeChunk* chunk, int read_consts) {
     free(chunk->builtin_lowercase_indices);
     free(chunk->builtin_resolved_ids); // pre-existing leak, fixed alongside the field this function is being touched for
     free(chunk->caches);
+    free(chunk->field_hints);
     initBytecodeChunk(chunk);
 }
 
@@ -1643,6 +1644,8 @@ static bool readChunkCoreInline(Cursor* in, BytecodeChunk* chunk, uint32_t versi
     chunk->builtin_resolved_ids = NULL;
     chunk->cache_count = 0;
     chunk->caches = NULL;
+    chunk->field_hints = NULL;
+    chunk->field_hint_count = 0;
 
     uint32_t prev_version = g_astCacheVersion;
     g_astCacheVersion = version;
@@ -2843,6 +2846,8 @@ static bool psb3ReadChunk(const Psb3File* pf, BytecodeChunk* chunk) {
     chunk->builtin_resolved_ids = NULL;
     chunk->cache_count = 0;
     chunk->caches = NULL;
+    chunk->field_hints = NULL;
+    chunk->field_hint_count = 0;
 
     Cursor code_c, lines_c, const_c, bmap_c, procs_c, types_c;
     static const uint32_t required[] = {
