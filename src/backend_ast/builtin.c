@@ -10074,6 +10074,45 @@ static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char
     return true;
 }
 
+/* Inc/Dec of an element of a packed byte array (`Inc(Bytes[k])`, `Inc(p^[i])`):
+ * the argument is the address of a raw byte, not of a Value. */
+static bool pascalStepByteElement(VM* vm, const Value* arg, long long delta, const char* verb) {
+    if (PTR_BASE_TYPE_NODE(*arg) == STRING_CHAR_PTR_SENTINEL) {
+        /* Inc(s[i]): the character of a string, by byte position. */
+        PointerObj* po = PSCAL_VALUE_PTR(*arg, PointerObj);
+        char* at = po ? (char*)po->address : NULL;
+        if (po && po->retained_string) {
+            if (po->string_index_is_codepoint) {
+                runtimeError(vm, "Cannot %s a character of a UnicodeString in place.",
+                             delta >= 0 ? "Inc" : "Dec");
+                return true;
+            }
+            char* buf = po->retained_string->buffer;
+            at = (buf && !memchr(buf, '\0', po->string_index + 1)) ? buf + po->string_index : NULL;
+        }
+        if (!at) {
+            runtimeError(vm, "Runtime Error: String index out of range: the string was shortened after the character was addressed.");
+            return true;
+        }
+        long long next = (long long)(unsigned char)*at + delta;
+        if (next < 0 || next > PASCAL_CHAR_MAX) {
+            runtimeWarning(vm, "Warning: Range check error %s CHAR to %lld.", verb, next);
+        }
+        *at = (char)(next & 0xFF);
+        return true;
+    }
+    if (PTR_BASE_TYPE_NODE(*arg) != BYTE_ARRAY_PTR_SENTINEL) {
+        return false;
+    }
+    uint8_t* b = (uint8_t*)AS_POINTER(*arg);
+    long long next = (long long)*b + delta;
+    if (next < 0 || next > 255) {
+        runtimeWarning(vm, "Warning: Range check error %s BYTE to %lld.", verb, next);
+    }
+    *b = (uint8_t)(next & 0xFF);
+    return true;
+}
+
 Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Inc expects 1 or 2 arguments.");
@@ -10093,6 +10132,10 @@ Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
             return makeVoid();
         }
         delta = coerceDeltaToI64(&args[1]);
+    }
+
+    if (pascalStepByteElement(vm, &args[0], delta, "incrementing")) {
+        return makeVoid();
     }
 
     switch (VALUE_TYPE(*target)) {
@@ -10206,6 +10249,10 @@ Value vmBuiltinDec(VM* vm, int arg_count, Value* args) {
             return makeVoid();
         }
         delta = coerceDeltaToI64(&args[1]);
+    }
+
+    if (pascalStepByteElement(vm, &args[0], -delta, "decrementing")) {
+        return makeVoid();
     }
 
     switch (VALUE_TYPE(*target)) {
@@ -11954,6 +12001,46 @@ static bool readTokenAlloc(VM* vm, FILE* stream, char** out, size_t* out_len) {
     return true;
 }
 
+/* Read(Bytes[k]) / Readln(Bytes[k]): an element of a packed byte array is
+ * passed as the address of a raw byte, not of a Value. For the call, each such
+ * argument is swapped for a pointer to a Byte cell, and the cells are stored
+ * back afterwards. */
+typedef struct {
+    uint8_t *raw;
+    Value cell;
+    Value original;
+} ByteVarArg;
+
+static ByteVarArg *byteVarArgsBegin(Value *args, int start, int count) {
+    ByteVarArg *shims = NULL;
+    for (int i = start; i < count; i++) {
+        if (VALUE_TYPE(args[i]) != TYPE_POINTER || !AS_POINTER(args[i]) ||
+            PTR_BASE_TYPE_NODE(args[i]) != BYTE_ARRAY_PTR_SENTINEL) {
+            continue;
+        }
+        if (!shims) {
+            shims = calloc((size_t)count, sizeof(ByteVarArg));
+            if (!shims) return NULL;
+        }
+        shims[i].raw = (uint8_t *)AS_POINTER(args[i]);
+        shims[i].cell = makeByte(*shims[i].raw);
+        shims[i].original = args[i];
+        args[i] = makePointer(&shims[i].cell, NULL);
+    }
+    return shims;
+}
+
+static void byteVarArgsEnd(ByteVarArg *shims, Value *args, int start, int count) {
+    if (!shims) return;
+    for (int i = start; i < count; i++) {
+        if (!shims[i].raw) continue;
+        *shims[i].raw = (uint8_t)AS_INTEGER(shims[i].cell);
+        freeValue(&args[i]);
+        args[i] = shims[i].original;
+    }
+    free(shims);
+}
+
 Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
     FILE* input_stream = stdin;
     bool default_input = true;
@@ -12008,6 +12095,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         vmPrepareCanonicalInput();
     }
 
+    ByteVarArg *byteArgs = byteVarArgsBegin(args, var_start_index, arg_count);
     for (int i = var_start_index; i < arg_count; i++) {
         if (VALUE_TYPE(args[i]) != TYPE_POINTER || !AS_POINTER(args[i])) {
             runtimeError(vm, "Read requires VAR parameters to read into.");
@@ -12148,6 +12236,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         }
     }
 
+    byteVarArgsEnd(byteArgs, args, var_start_index, arg_count);
     if (!io_error && ferror(input_stream)) io_error = 1;
 
     if (input_stream == stdin) {
@@ -12219,6 +12308,7 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
 
     // 3) Parse vars from buffer
     const char* p = line_buffer;
+    ByteVarArg *byteArgs = byteVarArgsBegin(args, var_start_index, arg_count);
     for (int i = var_start_index; i < arg_count; i++) {
         if (VALUE_TYPE(args[i]) != TYPE_POINTER || !AS_POINTER(args[i])) {
             runtimeError(vm, "Readln requires VAR parameters to read into.");
@@ -12348,6 +12438,7 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
     }
 
     free(line.data);
+    byteVarArgsEnd(byteArgs, args, var_start_index, arg_count);
     if (!io_error && ferror(input_stream)) io_error = 1;
 
     if (input_stream == stdin) {
@@ -13034,6 +13125,15 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
 
     Value* dst = (Value*)AS_POINTER(dstPtr);
     Value* code = noCode ? NULL : (Value*)AS_POINTER(codePtr);
+    /* Val(s, Bytes[k], code): the variable is a raw byte of a packed byte
+     * array. Scan into a Byte and store it back. */
+    uint8_t* rawByte = NULL;
+    Value byteCell;
+    if (PTR_BASE_TYPE_NODE(dstPtr) == BYTE_ARRAY_PTR_SENTINEL) {
+        rawByte = (uint8_t*)AS_POINTER(dstPtr);
+        byteCell = makeByte(*rawByte);
+        dst = &byteCell;
+    }
     // A Char is a one-character string (Pascal passes Val('-', ...) a Char
     // literal); a character outside ASCII is never part of a number.
     char charText[2] = {0, 0};
@@ -13092,6 +13192,9 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
     } else {
         runtimeError(vm, "Val expects a numeric variable, got %s.", varTypeToString(VALUE_TYPE(*dst)));
         return makeVoid();
+    }
+    if (rawByte) {
+        *rawByte = (uint8_t)AS_INTEGER(byteCell);
     }
     if (noCode) {
         return makeVoid();

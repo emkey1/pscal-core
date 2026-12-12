@@ -1915,6 +1915,85 @@ static bool vmPointerArrayViewFits(VM* vm, const Value* pointer, Value* view) {
     return true;
 }
 
+/* A pointer to an array type set from an element's address (p := @a[k]): its
+ * address lies inside the storage of the array it holds on to, rather than
+ * being the address of an array variable. Returns that array type, or NULL. */
+static AST* vmPointerArrayViewType(const Value* pointer) {
+    AST* base = PTR_BASE_TYPE_NODE(*pointer);
+    if (!base || isPointerSentinel(base)) return NULL;
+    base = vmResolveTypeAlias(base);
+    PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
+    if (!base || isPointerSentinel(base) || base->type != AST_ARRAY_TYPE || !po || !po->retained_array) {
+        return NULL;
+    }
+    ArrayObj* owner = po->retained_array;
+    if (!owner->lower_bounds || !owner->upper_bounds) return NULL;
+    long long total = 1;
+    for (int d = 0; d < owner->dimensions; d++) {
+        long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
+        total *= span > 0 ? span : 0;
+    }
+    size_t width = owner->is_packed ? 1 : sizeof(Value);
+    const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
+    const char* at = (const char*)po->address;
+    if (!first || at < first || at >= first + (size_t)total * width) return NULL;
+    return base;
+}
+
+/* p^ as a whole, for such a pointer: a copy of the array type's elements
+ * starting at the addressed element. */
+static bool vmLoadPointerArrayView(VM* vm, const Value* pointer, AST* arrayType, Value* out) {
+    Value view = makeValueForType(TYPE_ARRAY, arrayType, NULL);
+    if (VALUE_TYPE(view) != TYPE_ARRAY || !vmPointerArrayViewFits(vm, pointer, &view)) {
+        if (VALUE_TYPE(view) != TYPE_ARRAY) {
+            runtimeError(vm, "VM Error: Could not build the array a pointer points to.");
+        }
+        freeValue(&view);
+        return false;
+    }
+    PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
+    long long total = calculateArrayTotalSize(&view);
+    if (ARRAY_IS_PACKED(view)) {
+        memcpy(AS_ARRAY_RAW(view), po->address, (size_t)total);
+    } else {
+        const Value* src = (const Value*)po->address;
+        for (long long i = 0; i < total; i++) {
+            freeValue(&AS_ARRAY(view)[i]);
+            AS_ARRAY(view)[i] = makeCopyOfValue(&src[i]);
+        }
+    }
+    *out = view;
+    return true;
+}
+
+/* p^ := arr for such a pointer: arr's elements are stored from the addressed
+ * element on. */
+static bool vmStorePointerArrayView(VM* vm, const Value* pointer, AST* arrayType, const Value* value) {
+    Value view = makeValueForType(TYPE_ARRAY, arrayType, NULL);
+    bool ok = VALUE_TYPE(view) == TYPE_ARRAY && vmPointerArrayViewFits(vm, pointer, &view);
+    long long total = ok ? calculateArrayTotalSize(&view) : 0;
+    if (ok && (VALUE_TYPE(*value) != TYPE_ARRAY || calculateArrayTotalSize(value) != total ||
+               ARRAY_IS_PACKED(*value) != ARRAY_IS_PACKED(view))) {
+        runtimeError(vm, "Runtime Error: Cannot assign a value of a different shape to the array a pointer points to.");
+        ok = false;
+    }
+    if (ok) {
+        PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
+        if (ARRAY_IS_PACKED(view)) {
+            memmove(po->address, AS_ARRAY_RAW(*value), (size_t)total);
+        } else {
+            Value* dst = (Value*)po->address;
+            for (long long i = 0; i < total; i++) {
+                Value copy = makeCopyOfValue(&AS_ARRAY(*value)[i]);
+                freeValue(&dst[i]);
+                dst[i] = copy;
+            }
+        }
+    }
+    freeValue(&view);
+    return ok;
+}
+
 static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char* opcode_name) {
     if (!slot) {
         runtimeError(vm, "VM Error: %s encountered a null local slot pointer.", opcode_name);
@@ -10931,7 +11010,25 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
             }
         } else {
             AS_POINTER(*target_lvalue_ptr) = AS_POINTER(*value_to_set);
-            if (PTR_BASE_TYPE_NODE(*value_to_set)) {
+            /* p := @Bytes[k] where p is a pointer to an array type of bytes
+             * (^packed array of Byte): p keeps its array type, so p^[i] views
+             * the bytes from element k on (vmPointerArrayViewFits checks the
+             * view stays inside Bytes). */
+            AST* keep_base = NULL;
+            if (PTR_BASE_TYPE_NODE(*value_to_set) == BYTE_ARRAY_PTR_SENTINEL) {
+                AST* declared_base = PTR_BASE_TYPE_NODE(*target_lvalue_ptr);
+                if (declared_base && !isPointerSentinel(declared_base)) {
+                    declared_base = vmResolveTypeAlias(declared_base);
+                }
+                if (declared_base && !isPointerSentinel(declared_base) &&
+                    declared_base->type == AST_ARRAY_TYPE &&
+                    isPackedByteElementType(vmResolveArrayElementType(declared_base))) {
+                    keep_base = declared_base;
+                }
+            }
+            if (keep_base) {
+                PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = keep_base;
+            } else if (PTR_BASE_TYPE_NODE(*value_to_set)) {
                 PTR_BASE_TYPE_NODE(*target_lvalue_ptr) = PTR_BASE_TYPE_NODE(*value_to_set);
             }
             /* p := @a[k] into a pointer variable: the dynamic array the
@@ -14190,6 +14287,14 @@ comparison_error_label:
                     freeValue(&pointer_to_lvalue);
                     return INTERPRET_RUNTIME_ERROR;
                 }
+                AST* store_view_type = vmPointerArrayViewType(&pointer_to_lvalue);
+                if (store_view_type) {
+                    bool stored = vmStorePointerArrayView(vm, &pointer_to_lvalue, store_view_type, &value_to_set);
+                    freeValue(&value_to_set);
+                    freeValue(&pointer_to_lvalue);
+                    if (!stored) return INTERPRET_RUNTIME_ERROR;
+                    break;
+                }
 
                 if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == STRING_CHAR_PTR_SENTINEL ||
                     PTR_BASE_TYPE_NODE(pointer_to_lvalue) == SERIALIZED_CHAR_PTR_SENTINEL) {
@@ -14405,6 +14510,15 @@ comparison_error_label:
                 if (VALUE_TYPE(pointer_val) != TYPE_POINTER) {
                     runtimeError(vm, "VM Error: GET_INDIRECT requires an address on the stack.");
                     return INTERPRET_RUNTIME_ERROR;
+                }
+                AST* load_view_type = vmPointerArrayViewType(&pointer_val);
+                if (load_view_type) {
+                    Value view;
+                    bool loaded = vmLoadPointerArrayView(vm, &pointer_val, load_view_type, &view);
+                    freeValue(&pointer_val);
+                    if (!loaded) return INTERPRET_RUNTIME_ERROR;
+                    push(vm, view);
+                    break;
                 }
 
                 if (PTR_BASE_TYPE_NODE(pointer_val) == STRING_CHAR_PTR_SENTINEL ||
