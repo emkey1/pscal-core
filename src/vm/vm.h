@@ -464,6 +464,10 @@ typedef struct VM_s {
     int trace_head_instructions;
     int trace_executed;
 
+    // Pascal integer overflow: Free Pascal wraps by default; {$Q+} /
+    // {$OVERFLOWCHECKS ON} makes it a runtime error (the compiler emits
+    // __pas_overflow_checks, which sets this). Worker VMs inherit it.
+    bool pascal_overflow_checks;
 } VM;
 
 // --- Public VM Interface ---

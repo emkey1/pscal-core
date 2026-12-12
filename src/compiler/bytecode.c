@@ -876,6 +876,12 @@ static void printConstantValue(const Value* value) {
         case TYPE_THREAD:
             fprintf(stderr, "%lld", VAL_INT(*value));
             break;
+        case TYPE_CURRENCY: {
+            char *text = pscalFormatFpcCurrency((int64_t)value->bits, 0, 4);
+            fprintf(stderr, "%s", text ? text : "?");
+            free(text);
+            break;
+        }
         case TYPE_UINT8:
         case TYPE_UINT16:
         case TYPE_UINT32:

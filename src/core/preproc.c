@@ -516,6 +516,9 @@ static void pasPredefine(PasDefs *d) {
         "FPC", "PSCAL", "VER3", "VER3_2", "VER3_2_2", "ENDIAN_LITTLE", "FPC_LITTLE_ENDIAN",
         "CPU64", "CPUINT64", "UNIX", "FPC_HAS_FEATURE_CONSOLEIO", "FPC_HAS_FEATURE_TEXTIO",
         "FPC_HAS_TYPE_DOUBLE", "FPC_HAS_TYPE_SINGLE",
+        /* Currency is a 64-bit count of ten-thousandths on every target, as in
+         * Free Pascal on arm64. */
+        "FPC_CURRENCY_IS_INT64",
 #if defined(__APPLE__)
         "DARWIN", "BSD",
 #elif defined(__linux__)

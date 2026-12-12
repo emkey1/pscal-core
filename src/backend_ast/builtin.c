@@ -1559,6 +1559,7 @@ static bool builtinSizeForVarType(VarType type, long long *out_bytes) {
             return true;
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
             *out_bytes = 8;
             return true;
         case TYPE_FLOAT:
@@ -1629,6 +1630,9 @@ static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes)
     }
     if (strcasecmp(type_name, "word") == 0) {
         return builtinSizeForVarType(TYPE_WORD, out_bytes);
+    }
+    if (strcasecmp(type_name, "currency") == 0) {
+        return builtinSizeForVarType(TYPE_CURRENCY, out_bytes);
     }
 
     AST *type_def = lookupType(type_name);
@@ -2239,6 +2243,10 @@ static Value vmBuiltinToInt(VM* vm, int arg_count, Value* args) {
     }
     Value v = args[0];
     long long i = 0;
+    if (isRealType(VALUE_TYPE(v)) && frontendIsPascal()) {
+        /* Pascal's Int(x) is the integer part as a real: Int(-7.5) = -7.0. */
+        return makeReal(truncl(AS_REAL(v)));
+    }
     if (isRealType(VALUE_TYPE(v))) {
         return vmRealToIntResult(vm, "int", truncl(AS_REAL(v))); // toward zero, like a C cast
     } else if (IS_INTLIKE(v)) {
@@ -2765,6 +2773,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"interlockedexchange64", vmBuiltinPascalInterlockedExchange},
     {"interlockedexchangeadd64", vmBuiltinPascalInterlockedExchangeAdd},
     {"interlockedcompareexchange64", vmBuiltinPascalInterlockedCompareExchange},
+    {"__pas_overflow_checks", vmBuiltinPascalOverflowChecks},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -2923,6 +2932,7 @@ static const struct {
     {"leavecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"donecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_overflow_checks", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
 };
@@ -3745,8 +3755,12 @@ Value vmBuiltinSqr(VM* vm, int arg_count, Value* args) {
         long long v = AS_INTEGER(arg);
         long long r;
         if (__builtin_mul_overflow(v, v, &r)) {
-            runtimeError(vm, "Runtime Error: Integer overflow.");
-            return makeInt(0);
+            if (frontendIsPascal() && !(vm && vm->pascal_overflow_checks)) {
+                r = (long long)((unsigned long long)v * (unsigned long long)v);  /* wraps, as in fpc */
+            } else {
+                runtimeError(vm, "Runtime Error: Integer overflow.");
+                return makeInt(0);
+            }
         }
         return pscalIntResultLike1(arg, r);
     } else if (isRealType(VALUE_TYPE(arg))) {
@@ -4813,6 +4827,14 @@ Value vmBuiltinPascalInteriorRefs(VM* vm, int arg_count, Value* args) {
     return makeVoid();
 }
 
+/* Emitted at the start of a program compiled with {$Q+} / {$OVERFLOWCHECKS
+ * ON}: integer overflow is a runtime error instead of wrapping. */
+Value vmBuiltinPascalOverflowChecks(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm) vm->pascal_overflow_checks = true;
+    return makeVoid();
+}
+
 /* __pas_value_array(a): a static array or a record passed by value. It is
  * normally shared with the argument until one of the two is written, and a
  * write to the argument's variable then gives the variable new storage. An
@@ -5171,8 +5193,9 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
         return true;
     }
     ArrayObj *arr = PSCAL_VALUE_PTR(*cell, ArrayObj);
-    if (!arr || arr->dimensions != 1) {
-        runtimeError(vm, "Move: the %s must be a one-dimensional array or one of its elements.", which);
+    /* A whole array of any rank is one run of elements, row after row. */
+    if (!arr || (arr->dimensions != 1 && VALUE_TYPE(index[0]) != TYPE_NIL)) {
+        runtimeError(vm, "Move: the %s must be a whole array, or an element of a one-dimensional one.", which);
         return false;
     }
     out->is_array = true;
@@ -9968,6 +9991,7 @@ Value vmBuiltinTrunc(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) { runtimeError(vm, "trunc expects 1 argument."); return makeInt(0); }
     Value arg = args[0];
     if (IS_INTLIKE(arg)) return pscalIntResultLike1(arg, AS_INTEGER(arg));
+    if (VALUE_TYPE(arg) == TYPE_CURRENCY) return makeInt64((int64_t)arg.bits / 10000);
     if (isRealType(VALUE_TYPE(arg))) return vmRealToIntResult(vm, "trunc", truncl(AS_REAL(arg)));
     runtimeError(vm, "trunc expects a numeric argument.");
     return makeInt(0);
@@ -13874,6 +13898,8 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
     if (isPascalStringType(VALUE_TYPE(val))) {
         const char* src = AS_STRING(val) ? AS_STRING(val) : "";
         new_buf = strdup(src);
+    } else if (VALUE_TYPE(val) == TYPE_CURRENCY && frontendIsPascal()) {
+        new_buf = pscalFormatFpcCurrency((int64_t)val.bits, -1, -1);
     } else if (isRealType(VALUE_TYPE(val))) {
         // The text Write gives the same real with no width (printValueToStream),
         // sized to fit: a 64-byte buffer cut Str(1e300) to its first 63 digits,
@@ -14031,6 +14057,14 @@ Value vmBuiltinAbs(VM* vm, int arg_count, Value* args) {
 
 Value vmBuiltinRound(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) { runtimeError(vm, "Round expects 1 argument."); return makeInt(0); }
+    if (VALUE_TYPE(args[0]) == TYPE_CURRENCY) {
+        /* Free Pascal rounds a Currency's half up: 2.5 is 3, -2.5 is -2. */
+        int64_t raw = (int64_t)args[0].bits;
+        int64_t q = raw / 10000, r = raw % 10000;
+        if (r >= 5000) q++;
+        else if (r < -5000) q--;
+        return makeInt64(q);
+    }
     if (isRealType(VALUE_TYPE(args[0]))) return vmRealToIntResult(vm, "round", roundl(AS_REAL(args[0])));
     if (IS_INTLIKE(args[0])) return pscalIntResultLike1(args[0], AS_INTEGER(args[0]));
     runtimeError(vm, "Round expects a numeric argument.");
@@ -15929,6 +15963,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_to_pointer", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pointer_value", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_interior_refs", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_overflow_checks", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("GetCurrentThreadId", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("WaitForThreadTerminate", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("CloseThread", AST_FUNCTION_DECL, NULL);

@@ -1118,6 +1118,9 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                             case TYPE_INT64:
                                 builtinName = "int64";
                                 break;
+                            case TYPE_CURRENCY:
+                                builtinName = "currency";
+                                break;
                             case TYPE_UINT64:
                                 builtinName = "uint64";
                                 break;

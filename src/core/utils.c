@@ -474,6 +474,7 @@ const char *varTypeToString(VarType type) {
         case TYPE_UINT32:       return "UINT32";
         case TYPE_INT64:        return "INT64";
         case TYPE_UINT64:       return "UINT64";
+        case TYPE_CURRENCY:     return "CURRENCY";
         case TYPE_FLOAT:        return "REAL";
         case TYPE_LONG_DOUBLE:  return "LONG_DOUBLE";
         case TYPE_NIL:          return "NIL";
@@ -493,6 +494,7 @@ const char *builtinPascalTypeName(VarType type) {
         case TYPE_INT64:         return "int64";
         case TYPE_UINT32:        return "cardinal";
         case TYPE_UINT64:        return "uint64";
+        case TYPE_CURRENCY:      return "currency";
         case TYPE_FLOAT:         return "single";
         case TYPE_DOUBLE:        return "double";
         case TYPE_LONG_DOUBLE:   return "extended";
@@ -1315,6 +1317,105 @@ char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int
 
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals) {
     return pscalFormatFpcRealFixedTyped(x, false, width, decimals);
+}
+
+/* Free Pascal's text for a Currency, written from its exact count of
+ * ten-thousandths. decimals < 0 is Write(c) / Write(c:w) / Str(c, s): like a
+ * double's, but with 18 digits after the point and 2 exponent digits
+ * (' 1.234600000000000000E+00'); a width keeps width-7 of those digits, 1 at
+ * least. Otherwise c:w:d, fixed with d decimals. Digits dropped round half
+ * away from zero. Returns malloc'd text. */
+char *pscalFormatFpcCurrency(int64_t raw, int width, int decimals) {
+    bool neg = raw < 0;
+    uint64_t mag = neg ? (uint64_t)0 - (uint64_t)raw : (uint64_t)raw;
+    char dig[48];
+    int nd = 0;
+    int point = 0;
+    if (mag != 0) {
+        nd = snprintf(dig, sizeof(dig), "%llu", (unsigned long long)mag);
+        point = nd - 4;   /* value = 0.dig x 10^point */
+    }
+    char body[320];
+    if (decimals < 0) {
+        int digits = 18;
+        if (width >= 0) {
+            digits = width - 7;
+            if (digits < 1) digits = 1;
+            if (digits > 18) digits = 18;
+        }
+        int ex = 0;
+        if (nd > 0) {
+            fpcRoundDigits(dig, &nd, &point, digits + 1);
+            ex = point - 1;
+        }
+        int w = 0;
+        body[w++] = neg ? '-' : ' ';
+        body[w++] = nd > 0 ? dig[0] : '0';
+        body[w++] = '.';
+        for (int i = 1; i <= digits; i++) body[w++] = (i < nd) ? dig[i] : '0';
+        w += snprintf(body + w, sizeof(body) - (size_t)w, "E%c%02d", ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+        body[w] = '\0';
+    } else {
+        if (decimals > 216) decimals = 216;
+        if (nd > 0) fpcRoundDigits(dig, &nd, &point, point + decimals);
+        int int_len = point > 0 ? point : 1;
+        int w = 0;
+        if (neg) body[w++] = '-';
+        for (int i = 0; i < int_len; i++) {
+            int k = i - (int_len - point);
+            body[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
+        }
+        if (decimals > 0) {
+            body[w++] = '.';
+            for (int i = 0; i < decimals; i++) {
+                int k = point + i;
+                body[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
+            }
+        }
+        body[w] = '\0';
+    }
+    size_t len = strlen(body);
+    size_t total = (width > 0 && (size_t)width > len) ? (size_t)width : len;
+    char *out = (char *)malloc(total + 1);
+    if (!out) return NULL;
+    memset(out, ' ', total - len);
+    memcpy(out + (total - len), body, len + 1);
+    return out;
+}
+
+bool pscalCurrencyFromDecimalText(const char *text, bool negative, int64_t *out_raw) {
+    if (!text || !out_raw) return false;
+    __int128 raw = 0;
+    int decimals = -1;          /* digits after the point so far, -1 before it */
+    int first_dropped = -1;     /* the fifth decimal, -1 if none */
+    bool rest_nonzero = false;  /* any digit after the fifth decimal */
+    bool any_digit = false;
+    for (const char *p = text; *p; p++) {
+        if (*p == '_') continue;
+        if (*p == '.') {
+            if (decimals >= 0) return false;
+            decimals = 0;
+            continue;
+        }
+        if (*p < '0' || *p > '9') return false;
+        any_digit = true;
+        int d = *p - '0';
+        if (decimals >= 4) {
+            if (first_dropped < 0) first_dropped = d;
+            else if (d) rest_nonzero = true;
+            continue;
+        }
+        raw = raw * 10 + d;
+        if (raw > (__int128)INT64_MAX * 10) return false;
+        if (decimals >= 0) decimals++;
+    }
+    if (!any_digit) return false;
+    for (int k = decimals < 0 ? 0 : decimals; k < 4; k++) raw *= 10;
+    if (first_dropped > 5 || (first_dropped == 5 && (rest_nonzero || (raw & 1)))) raw++;
+    if (negative) raw = -raw;
+    if (raw > INT64_MAX || raw < INT64_MIN) return false;
+    *out_raw = (int64_t)raw;
+    return true;
 }
 
 /* Python's repr for a float: the shortest digits that read back to the same
@@ -2220,6 +2321,7 @@ VarType lookupBuiltinPascalTypeName(const char *name) {
     if (strcasecmp(name, "double") == 0) return TYPE_DOUBLE;
     if (strcasecmp(name, "extended") == 0) return TYPE_LONG_DOUBLE;
     if (strcasecmp(name, "real") == 0) return TYPE_DOUBLE;
+    if (strcasecmp(name, "currency") == 0) return TYPE_CURRENCY;
     if (strcasecmp(name, "char") == 0) return TYPE_CHAR;
     if (strcasecmp(name, "widechar") == 0) return TYPE_WIDECHAR;
     if (strcasecmp(name, "byte") == 0) return TYPE_BYTE;
@@ -2342,6 +2444,7 @@ static bool pascalVarTypeSize(VarType type, long long *out_bytes) {
             return true;
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
             *out_bytes = 8;
             return true;
         case TYPE_FLOAT:
@@ -3300,6 +3403,7 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
         case TYPE_UINT64:
             SET_INT_VALUE(&v, 0);
             break;
+        case TYPE_CURRENCY:
         case TYPE_FLOAT:
         case TYPE_DOUBLE:
         case TYPE_LONG_DOUBLE:
@@ -4048,6 +4152,7 @@ void freeValue(Value *v) {
             break;
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
             break; // stored inline in bits
         // long_double_box is the only heap data TYPE_LONG_DOUBLE owns.
         case TYPE_LONG_DOUBLE: {
@@ -5165,6 +5270,14 @@ void printValueToStream(Value v, FILE *stream) {
         case TYPE_INT64:
             fprintf(stream, "%lld", VAL_INT(v));
             break;
+        case TYPE_CURRENCY: {
+            char *text = pscalFormatFpcCurrency((int64_t)v.bits, -1, -1);
+            if (text) {
+                fputs(text, stream);
+                free(text);
+            }
+            break;
+        }
         case TYPE_UINT64:
             fprintf(stream, "%llu", VAL_UINT(v));
             break;
@@ -5907,7 +6020,7 @@ static bool valueTypeIsImmediate(VarType t) {
     switch (t) {
         case TYPE_INT8: case TYPE_UINT8: case TYPE_INT16: case TYPE_UINT16:
         case TYPE_INT32: case TYPE_UINT32: case TYPE_BYTE: case TYPE_WORD:
-        case TYPE_INT64: case TYPE_UINT64:
+        case TYPE_INT64: case TYPE_UINT64: case TYPE_CURRENCY:
         case TYPE_BOOLEAN: case TYPE_CHAR: case TYPE_WIDECHAR:
         case TYPE_FLOAT: case TYPE_DOUBLE: case TYPE_NIL: case TYPE_VOID:
             return true;

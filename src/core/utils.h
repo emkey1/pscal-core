@@ -114,6 +114,7 @@ static inline bool isIntlikeType(VarType t) {
 
 static inline bool isRealType(VarType t) {
     switch (t) {
+        case TYPE_CURRENCY:
         case TYPE_FLOAT:
         case TYPE_DOUBLE:
         case TYPE_LONG_DOUBLE:
@@ -220,6 +221,8 @@ static inline long double asLd(Value v) {
              * three kept in sync simultaneously.
              */
             return VAL_REAL_LD(v);
+        case TYPE_CURRENCY:
+            return (long double)(int64_t)v.bits / 10000.0L;
         case TYPE_UINT64:
             // asI64() is the signed reading of the bits; a qword of 2^63
             // or more must not turn negative when widened to a real.
@@ -518,6 +521,20 @@ void pscalFormatRealRepr(double x, char *out, size_t n);
 // Write(x:w:d). Both return malloc'd text.
 char *pscalFormatFpcRealScientific(long double x, bool is_single, int width);
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals);
+// A Currency's text from its count of ten-thousandths: decimals < 0 for
+// Write(c) / Write(c:w), otherwise Write(c:w:d).
+char *pscalFormatFpcCurrency(int64_t raw, int width, int decimals);
+// A decimal literal's text ("922337203685477.5807") as a Currency's count of
+// ten-thousandths, exactly; digits past the fourth decimal round half to
+// even. False for text with an exponent or out of range.
+bool pscalCurrencyFromDecimalText(const char *text, bool negative, int64_t *out_raw);
+static inline Value makeCurrencyRaw(int64_t raw) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = TYPE_CURRENCY;
+    v.bits = (uint64_t)raw;
+    return v;
+}
 char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int decimals);
 Value makeVoid(void);
 Value makeValueForType(VarType type, AST *type_def, Symbol* context_symbol);

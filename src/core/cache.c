@@ -1149,6 +1149,8 @@ static bool writeValue(ByteBuf* out, const Value* v) {
         case TYPE_INT16:
         case TYPE_INT64:
             bufU64LE(out, (uint64_t)VAL_INT(*v)); break;
+        case TYPE_CURRENCY:
+            bufU64LE(out, v->bits); break;
         case TYPE_UINT8:
         case TYPE_UINT16:
         case TYPE_UINT32:
@@ -1819,8 +1821,9 @@ static void hashValue(uint64_t* hash, const Value* v, ChunkHashContext* ctx) {
         case TYPE_UINT16:
         case TYPE_UINT32:
         case TYPE_INT64:
-        case TYPE_UINT64: {
-            long long i_val = VAL_INT(*v);
+        case TYPE_UINT64:
+        case TYPE_CURRENCY: {
+            long long i_val = VALUE_TYPE(*v) == TYPE_CURRENCY ? (long long)v->bits : VAL_INT(*v);
             fnv1aUpdate(&(*hash), &i_val, sizeof(i_val));
             break;
         }
@@ -2006,6 +2009,9 @@ static bool readValueNested(Cursor* in, Value* out) {
         case TYPE_INT16:
         case TYPE_INT64:
             SET_INT_VALUE(out, (long long)curU64LE(in));
+            break;
+        case TYPE_CURRENCY:
+            out->bits = curU64LE(in);
             break;
         case TYPE_UINT8:
         case TYPE_UINT16:

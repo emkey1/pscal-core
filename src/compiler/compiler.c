@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "compiler/compiler.h"
+#include "lexer/lexer.h"
 #include "backend_ast/builtin.h" // For isBuiltin
 #include "core/utils.h"
 #include "core/types.h"
@@ -7227,7 +7228,8 @@ static bool pascalSizeOfTypeArgument(AST* call, const char** out_name) {
         strncpy(lower, name, sizeof(lower) - 1);
         lower[sizeof(lower) - 1] = '\0';
         toLowerString(lower);
-        is_type = lookupType(lower) != NULL || lookupType(name) != NULL;
+        is_type = lookupType(lower) != NULL || lookupType(name) != NULL ||
+                  lookupBuiltinPascalTypeName(name) == TYPE_CURRENCY;
     }
     if (!is_type) return false;
     *out_name = name;
@@ -9320,6 +9322,9 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 if (frontendIsPascal() && (pascal_interior_refs || pascalTakesInteriorRef(statements))) {
                     emitPascalCastBuiltin(chunk, "__pas_interior_refs", 0, 0);
                 }
+                if (frontendIsPascal() && pscalLexerTakeOverflowChecks()) {
+                    emitPascalCastBuiltin(chunk, "__pas_overflow_checks", 0, 0);
+                }
             }
 
             // Pass 3: Compile the main statement block.
@@ -10435,9 +10440,27 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
 static PSCAL_THREAD_LOCAL Symbol* inline_routine_stack[MAX_INLINE_NESTING];
 static PSCAL_THREAD_LOCAL int inline_routine_depth = 0;
 
+/* A statement the front end lowers before compiling (Pascal's WITH and
+ * FOR ... IN) still in a routine's declaration: the copy the routine's symbol
+ * holds was taken before that lowering, so it cannot be inlined from. */
+static bool inlineBodyHasUnloweredStatement(const AST* node, int depth) {
+    if (!node || depth > 4000) return false;
+    if (node->type == AST_WITH || node->type == AST_FOR_IN) return true;
+    if (inlineBodyHasUnloweredStatement(node->left, depth + 1) ||
+        inlineBodyHasUnloweredStatement(node->right, depth + 1) ||
+        inlineBodyHasUnloweredStatement(node->extra, depth + 1)) {
+        return true;
+    }
+    for (int i = 0; i < node->child_count; i++) {
+        if (inlineBodyHasUnloweredStatement(node->children[i], depth + 1)) return true;
+    }
+    return false;
+}
+
 static bool inlineRoutineAllowed(Symbol* sym) {
     if (!sym || !current_function_compiler) return false;
     Symbol* target = sym->is_alias && sym->real_symbol ? sym->real_symbol : sym;
+    if (inlineBodyHasUnloweredStatement(target->type_def, 0)) return false;
     Symbol* cur = current_function_compiler->function_symbol;
     if (cur && (cur == sym || cur == target ||
                 (cur->type_def && cur->type_def == target->type_def))) {

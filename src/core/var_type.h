@@ -67,7 +67,14 @@ typedef enum {
     // with copy-on-write sharing, like the engine's records and strings.
     // Appended for the same append-only reason as TYPE_TASK/TYPE_CHANNEL;
     // core/obj_header.c sizes its destructor table off this last member.
-    TYPE_MAP
+    TYPE_MAP,
+    // Free Pascal's Currency: a fixed-point number with four decimals, held
+    // exactly as a 64-bit integer count of ten-thousandths in `bits` (like
+    // TYPE_INT64). isRealType() counts it as a real, so it converts and
+    // prints wherever a real does; the VM's arithmetic, comparisons, stores
+    // and text conversions treat it exactly. Appended for the append-only
+    // reason above; core/obj_header.c sizes its destructor table off it.
+    TYPE_CURRENCY
 } VarType;
 
 /*

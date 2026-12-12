@@ -23,6 +23,12 @@ typedef struct {
     bool min_fp_const_double;
 } Lexer;
 
+/* Set when a Pascal source turns on {$Q+} / {$OVERFLOWCHECKS ON} anywhere;
+ * the compiler reads and clears it (integer overflow is then an error for
+ * the whole program instead of wrapping). Per thread: iOS tabs compile at
+ * once. */
+bool pscalLexerTakeOverflowChecks(void);
+
 /* Keyword mapping */
 typedef struct {
     const char *keyword;

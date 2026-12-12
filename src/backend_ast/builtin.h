@@ -229,6 +229,7 @@ Value vmBuiltinPascalValueArray(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalToPointer(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPointerValue(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalInteriorRefs(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalOverflowChecks(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalGetCurrentThreadId(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalWaitForThreadTerminate(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalCloseThread(struct VM_s* vm, int arg_count, Value* args);

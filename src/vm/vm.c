@@ -1928,6 +1928,9 @@ static AST* vmPointerArrayViewType(const Value* pointer) {
     }
     ArrayObj* owner = po->retained_array;
     if (!owner->lower_bounds || !owner->upper_bounds) return NULL;
+    /* The array's elements must be the array type's elements: an element
+     * that is itself an array (m[1] of an array of arrays) is not a view. */
+    if (owner->element_type != vmResolveArrayElementType(base)) return NULL;
     long long total = 1;
     for (int d = 0; d < owner->dimensions; d++) {
         long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
@@ -1994,6 +1997,102 @@ static bool vmStorePointerArrayView(VM* vm, const Value* pointer, AST* arrayType
     return ok;
 }
 
+/* Integer overflow wraps in Pascal (two's complement), as in Free Pascal
+ * without {$Q+}; everywhere else, and under {$Q+}, it is a runtime error. */
+static inline bool vmIntOverflowWraps(const VM* vm) {
+    return frontendIsPascal() && !(vm && vm->pascal_overflow_checks);
+}
+
+/* Free Pascal's Currency (TYPE_CURRENCY, a count of ten-thousandths).
+ * An operand of +, -, * or a comparison with a Currency becomes Currency
+ * first: an integer exactly, a real rounded to four decimals (ties to even).
+ * Returns false (with an error) when it is out of Currency's range. */
+static bool vmCurrencyOperand(VM* vm, const Value* v, int64_t* out) {
+    VarType t = VALUE_TYPE(*v);
+    if (t == TYPE_CURRENCY) {
+        *out = (int64_t)v->bits;
+        return true;
+    }
+    if (isIntlikeType(t)) {
+        long long n = asI64(*v);
+        long long raw;
+        if (__builtin_mul_overflow(n, 10000LL, &raw)) {
+            runtimeError(vm, "Runtime Error: %lld is out of the Currency range.", n);
+            return false;
+        }
+        *out = (int64_t)raw;
+        return true;
+    }
+    double scaled = (double)AS_REAL(*v) * 10000.0;
+    if (!(scaled > -9223372036854775808.0 && scaled < 9223372036854775808.0)) {
+        runtimeError(vm, "Runtime Error: %g is out of the Currency range.", (double)AS_REAL(*v));
+        return false;
+    }
+    *out = (int64_t)llrint(scaled);
+    return true;
+}
+
+static bool vmCurrencyInvolved(const Value* a, const Value* b) {
+    return (VALUE_TYPE(*a) == TYPE_CURRENCY && IS_NUMERIC(*b)) ||
+           (VALUE_TYPE(*b) == TYPE_CURRENCY && IS_NUMERIC(*a));
+}
+
+/* +, - and * with a Currency operand give a Currency, as in Free Pascal; the
+ * product of two is truncated to four decimals. / gives a Double, each side
+ * converted to a real first. Returns false after reporting an error. */
+static bool vmCurrencyArith(VM* vm, int op, const Value* a, const Value* b, Value* out) {
+    if (op == DIVIDE) {
+        double x = VALUE_TYPE(*a) == TYPE_CURRENCY ? (double)(int64_t)a->bits / 10000.0 : (double)AS_REAL(*a);
+        double y = VALUE_TYPE(*b) == TYPE_CURRENCY ? (double)(int64_t)b->bits / 10000.0 : (double)AS_REAL(*b);
+        if (y == 0.0) {
+            runtimeError(vm, "Runtime Error: Division by zero.");
+            return false;
+        }
+        *out = makeDouble(x / y);
+        return true;
+    }
+    int64_t ra, rb;
+    if (!vmCurrencyOperand(vm, a, &ra) || !vmCurrencyOperand(vm, b, &rb)) {
+        return false;
+    }
+    int64_t r = 0;
+    bool overflow = false;
+    switch (op) {
+        case ADD:      overflow = __builtin_add_overflow(ra, rb, &r); break;
+        case SUBTRACT: overflow = __builtin_sub_overflow(ra, rb, &r); break;
+        case MULTIPLY: {
+            __int128 p = (__int128)ra * (__int128)rb / 10000;
+            overflow = p > INT64_MAX || p < INT64_MIN;
+            r = (int64_t)p;
+            break;
+        }
+        default:
+            runtimeError(vm, "Runtime Error: This operator does not apply to Currency.");
+            return false;
+    }
+    if (overflow) {
+        runtimeError(vm, "Runtime Error: Currency overflow.");
+        return false;
+    }
+    *out = makeCurrencyRaw(r);
+    return true;
+}
+
+/* Stores a number into a Currency variable: an integer exactly, a real
+ * rounded to four decimals. */
+static bool vmStoreCurrency(VM* vm, Value* target, const Value* value) {
+    if (!IS_NUMERIC(*value)) {
+        runtimeError(vm, "Type mismatch: Cannot assign %s to currency.", varTypeToString(VALUE_TYPE(*value)));
+        return false;
+    }
+    int64_t raw;
+    if (!vmCurrencyOperand(vm, value, &raw)) {
+        return false;
+    }
+    __atomic_store_n(&target->bits, (uint64_t)raw, __ATOMIC_RELAXED);
+    return true;
+}
+
 static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char* opcode_name) {
     if (!slot) {
         runtimeError(vm, "VM Error: %s encountered a null local slot pointer.", opcode_name);
@@ -2015,8 +2114,11 @@ static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char*
         // sequence this opcode replaces.
         long long new_val;
         if (__builtin_add_overflow(AS_INTEGER(*slot), delta, &new_val)) {
-            runtimeError(vm, "Runtime Error: Integer overflow.");
-            return false;
+            if (!vmIntOverflowWraps(vm)) {
+                runtimeError(vm, "Runtime Error: Integer overflow.");
+                return false;
+            }
+            new_val = (long long)((unsigned long long)AS_INTEGER(*slot) + (unsigned long long)delta);
         }
         switch (VALUE_TYPE(*slot)) {
             case TYPE_BOOLEAN:
@@ -2106,6 +2208,7 @@ static inline bool vmTypeIsInlineScalar(VarType type) {
         case TYPE_UINT32:
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
         case TYPE_FLOAT:
         case TYPE_NIL:
             return true;
@@ -3155,11 +3258,13 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         // spawned the job.
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = sourceVm->trace_head_instructions;
+        thread->vm->pascal_overflow_checks = sourceVm->pascal_overflow_checks;
     } else {
         thread->vm->chunk = (job && job->chunk) ? job->chunk : owner->chunk;
         thread->vm->mutexOwner = owner;
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = owner->trace_head_instructions;
+        thread->vm->pascal_overflow_checks = owner->pascal_overflow_checks;
     }
 #if defined(PSCAL_TARGET_IOS)
     globalSymbols = thread->vm->vmGlobalSymbols;
@@ -7297,6 +7402,7 @@ static Value copyValueForStackUnlocked(const Value* src) {
         case TYPE_UINT32:
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
         case TYPE_FLOAT:
         case TYPE_NIL:
             return *src;
@@ -8918,6 +9024,9 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
     // characters, and a string may be any length.
     char* buf = NULL;
 
+    if (VALUE_TYPE(raw_val) == TYPE_CURRENCY && frontendIsPascal()) {
+        return pscalFormatFpcCurrency((int64_t)raw_val.bits, width, precision);
+    }
     if (isRealType(VALUE_TYPE(raw_val))) {
         long double rv = AS_REAL(raw_val);
         int width_int = width;
@@ -10170,6 +10279,7 @@ static bool vmSizeForVarType(VarType type, long long* out_bytes) {
             return true;
         case TYPE_INT64:
         case TYPE_UINT64:
+        case TYPE_CURRENCY:
             *out_bytes = 8;
             return true;
         case TYPE_FLOAT:
@@ -11044,6 +11154,9 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
             }
         }
     }
+    else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_CURRENCY && IS_NUMERIC(*value_to_set)) {
+        if (!vmStoreCurrency(vm, target_lvalue_ptr, value_to_set)) return false;
+    }
     else if (isRealType(VALUE_TYPE(*target_lvalue_ptr)) && isRealType(VALUE_TYPE(*value_to_set))) {
         long double tmp = AS_REAL(*value_to_set);
         SET_REAL_VALUE(target_lvalue_ptr, tmp);
@@ -11653,6 +11766,16 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             } \
         } \
         \
+        /* Currency (Free Pascal): exact fixed point, see vmCurrencyArith. */ \
+        if (!op_is_handled && vmCurrencyInvolved(&a_val_popped, &b_val_popped) && \
+            (current_instruction_code == ADD || current_instruction_code == SUBTRACT || \
+             current_instruction_code == MULTIPLY || current_instruction_code == DIVIDE)) { \
+            if (!vmCurrencyArith(vm, current_instruction_code, &a_val_popped, &b_val_popped, &result_val)) { \
+                freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                return INTERPRET_RUNTIME_ERROR; \
+            } \
+            op_is_handled = true; \
+        } \
         /* Numeric arithmetic (INTEGER/BYTE/WORD/REAL) */ \
         if (!op_is_handled) { \
             if (IS_NUMERIC(a_val_popped) && IS_NUMERIC(b_val_popped)) { \
@@ -11762,6 +11885,15 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
                             runtimeError(vm, "Runtime Error: Invalid arithmetic opcode %d for integers.", current_instruction_code); \
                             freeValue(&a_val_popped); freeValue(&b_val_popped); \
                             return INTERPRET_RUNTIME_ERROR; \
+                    } \
+                    if (overflow && current_instruction_code != DIVIDE && current_instruction_code != MOD && \
+                        vmIntOverflowWraps(vm)) { \
+                        /* Free Pascal without {$Q+}: the result wraps. */ \
+                        unsigned long long ua = (unsigned long long)ia, ub = (unsigned long long)ib; \
+                        unsigned long long wrapped = current_instruction_code == ADD ? ua + ub : \
+                                                     current_instruction_code == SUBTRACT ? ua - ub : ua * ub; \
+                        overflow = false; \
+                        if (uint64_op) uresult = wrapped; else iresult = (long long)wrapped; \
                     } \
                     if (current_instruction_code == DIVIDE) { \
                         /* result_val already set for division */ \
@@ -12138,12 +12270,20 @@ dispatch_switch:
                 Value result_val;
                 if (IS_INTEGER(val_popped)) {
                     long long iv = AS_INTEGER(val_popped);
-                    if (iv == LLONG_MIN && VALUE_TYPE(val_popped) != TYPE_UINT64) {
+                    if (iv == LLONG_MIN && VALUE_TYPE(val_popped) != TYPE_UINT64 && !vmIntOverflowWraps(vm)) {
                         runtimeError(vm, "Runtime Error: Integer overflow.");
                         freeValue(&val_popped);
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     result_val = pscalIntResultLike1(val_popped, (long long)(0ULL - (unsigned long long)iv));
+                }
+                else if (VALUE_TYPE(val_popped) == TYPE_CURRENCY) {
+                    int64_t raw = (int64_t)val_popped.bits;
+                    if (raw == INT64_MIN) {
+                        runtimeError(vm, "Runtime Error: Currency overflow.");
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                    result_val = makeCurrencyRaw(-raw);
                 }
                 else if (IS_REAL(val_popped)) {
                     if (VALUE_TYPE(val_popped) == TYPE_LONG_DOUBLE) result_val = makeLongDouble(-AS_REAL(val_popped));
@@ -12290,6 +12430,11 @@ dispatch_switch:
                         break;
                     }
                     if (ia == LLONG_MIN && ib == -1) {
+                        if (vmIntOverflowWraps(vm)) {
+                            push(vm, pscalIntResultLike2(a_val, b_val, LLONG_MIN));
+                            freeValue(&a_val); freeValue(&b_val);
+                            break;
+                        }
                         runtimeError(vm, "Runtime Error: Integer overflow.");
                         freeValue(&a_val); freeValue(&b_val);
                         return INTERPRET_RUNTIME_ERROR;
@@ -12412,6 +12557,26 @@ dispatch_switch:
                         case GREATER_EQUAL: result_val = makeBoolean(ia >= ib); break;
                         case LESS:          result_val = makeBoolean(ia <  ib); break;
                         case LESS_EQUAL:    result_val = makeBoolean(ia <= ib); break;
+                        default: goto comparison_error_label;
+                    }
+                    comparison_succeeded = true;
+                } else
+                if (vmCurrencyInvolved(&a_val, &b_val)) {
+                    /* A Currency compares exactly, the other side made Currency
+                     * first, as in Free Pascal where Currency is an int64. */
+                    int64_t ca, cb;
+                    if (!vmCurrencyOperand(vm, &a_val, &ca) || !vmCurrencyOperand(vm, &b_val, &cb)) {
+                        freeValue(&a_val);
+                        freeValue(&b_val);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                    switch (instruction_val) {
+                        case EQUAL:         result_val = makeBoolean(ca == cb); break;
+                        case NOT_EQUAL:     result_val = makeBoolean(ca != cb); break;
+                        case GREATER:       result_val = makeBoolean(ca >  cb); break;
+                        case GREATER_EQUAL: result_val = makeBoolean(ca >= cb); break;
+                        case LESS:          result_val = makeBoolean(ca <  cb); break;
+                        case LESS_EQUAL:    result_val = makeBoolean(ca <= cb); break;
                         default: goto comparison_error_label;
                     }
                     comparison_succeeded = true;
@@ -14894,6 +15059,11 @@ comparison_error_label:
                     strncpy(AS_STRING(*target_slot), source_str, STRING_MAX_LENGTH(*target_slot));
                     AS_STRING(*target_slot)[STRING_MAX_LENGTH(*target_slot)] = '\0';
 
+                } else if (VALUE_TYPE(*target_slot) == TYPE_CURRENCY && IS_NUMERIC(value_from_stack)) {
+                    if (!vmStoreCurrency(vm, target_slot, &value_from_stack)) {
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
                 } else if (isRealType(VALUE_TYPE(*target_slot))) {
                     if (isRealType(VALUE_TYPE(value_from_stack))) {
                         long double tmp = AS_REAL(value_from_stack);
@@ -15022,6 +15192,11 @@ comparison_error_label:
                     }
                     strncpy(AS_STRING(*target_slot), source_str, STRING_MAX_LENGTH(*target_slot));
                     AS_STRING(*target_slot)[STRING_MAX_LENGTH(*target_slot)] = '\0';
+                } else if (VALUE_TYPE(*target_slot) == TYPE_CURRENCY && IS_NUMERIC(value_from_stack)) {
+                    if (!vmStoreCurrency(vm, target_slot, &value_from_stack)) {
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
                 } else if (isRealType(VALUE_TYPE(*target_slot))) {
                     if (IS_NUMERIC(value_from_stack)) {
                         long double tmp = asLd(value_from_stack);

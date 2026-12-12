@@ -9,6 +9,14 @@
 #include <stdlib.h>
 #include <limits.h>
 
+static PSCAL_THREAD_LOCAL bool sLexerOverflowChecks = false;
+
+bool pscalLexerTakeOverflowChecks(void) {
+    bool on = sLexerOverflowChecks;
+    sLexerOverflowChecks = false;
+    return on;
+}
+
 static inline bool isIdentifierStartChar(unsigned char c) {
     return (c == '_') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
@@ -114,6 +122,10 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
             const char *arg = sw + 4;
             while (*arg == ' ' || *arg == '\t') arg++;
             lexer->long_strings = (strncmp(arg, "delphi", 6) == 0);
+        } else if (strncmp(sw, "overflowchecks", 14) == 0 && (sw[14] == ' ' || sw[14] == '\t')) {
+            const char *arg = sw + 14;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') sLexerOverflowChecks = true;
         } else if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
             const char *arg = sw + 10;
             while (*arg == ' ' || *arg == '\t') arg++;
@@ -125,6 +137,10 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
                 if (q[0] == 'c' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
                     lexer->assertions_enabled = (q[1] == '+');
+                }
+                if (q[0] == 'q' && q[1] == '+' &&
+                    (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
+                    sLexerOverflowChecks = true;
                 }
                 if (q[0] == 'h' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {

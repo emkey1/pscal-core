@@ -594,12 +594,24 @@ static inline void pscalValueSetIntBits(Value *dest, long long val) {
         // what kind of word it holds.
         case TYPE_INT64:
         case TYPE_UINT64:   dest->bits = (uint64_t)val; break;
+        // Currency holds ten-thousandths: the integer n is n * 10000.
+        case TYPE_CURRENCY: dest->bits = (uint64_t)((int64_t)val * 10000); break;
         default: break;
     }
 }
 
+// A real as Currency's count of ten-thousandths: x * 10000 in double
+// precision, rounded to the nearest (ties to even), as Free Pascal does.
+static inline int64_t pscalCurrencyRawFromReal(long double val) {
+    double scaled = (double)val * 10000.0;
+    if (!(scaled > -9223372036854775808.0)) return INT64_MIN;
+    if (!(scaled < 9223372036854775808.0)) return INT64_MAX;
+    return (int64_t)__builtin_llrint(scaled);
+}
+
 static inline void pscalValueSetRealBits(Value *dest, long double val) {
     switch (dest->type) {
+        case TYPE_CURRENCY: dest->bits = (uint64_t)pscalCurrencyRawFromReal(val); break;
         case TYPE_FLOAT:  dest->bits = pscalTagFloat((float)val); break;
         case TYPE_DOUBLE: dest->bits = pscalBoxDouble((double)val); break;
         // VM 2.0 Phase 4i checkpoint 3c/3d: same release-then-allocate
@@ -668,7 +680,8 @@ static inline void pscalValueResetBitsForType(Value *dest, VarType t) {
         case TYPE_DOUBLE:   dest->bits = pscalBoxDouble(0.0); break;
         case TYPE_THREAD:   dest->bits = pscalTagInt32(0); break;
         case TYPE_INT64:
-        case TYPE_UINT64:   dest->bits = 0; break;
+        case TYPE_UINT64:
+        case TYPE_CURRENCY: dest->bits = 0; break;
         // VM 2.0 Phase 4i checkpoint 3b: heap-pointer types get a real
         // nil-pointer placeholder (not bare 0) the moment a Value is
         // retyped to one of these, matching the scalar precedent of
@@ -742,6 +755,7 @@ static inline long long pscalValueDecodeInt(Value v) {
         case TYPE_THREAD:   return pscalUntagInt32(v.bits);
         case TYPE_INT64:
         case TYPE_UINT64:   return (long long)v.bits;
+        case TYPE_CURRENCY: return (long long)((int64_t)v.bits / 10000);
         default: return 0;
     }
 }
@@ -772,6 +786,7 @@ static inline float pscalValueDecodeReal32(Value v) {
         case TYPE_DOUBLE: return (float)pscalUnboxDouble(v.bits);
         case TYPE_LONG_DOUBLE:
             return (float)((LongDoubleBox *)pscalUntagPointer(v.bits))->value;
+        case TYPE_CURRENCY: return (float)((double)(int64_t)v.bits / 10000.0);
         default: return 0.0f;
     }
 }
@@ -782,6 +797,7 @@ static inline double pscalValueDecodeReal64(Value v) {
         case TYPE_DOUBLE: return pscalUnboxDouble(v.bits);
         case TYPE_LONG_DOUBLE:
             return (double)((LongDoubleBox *)pscalUntagPointer(v.bits))->value;
+        case TYPE_CURRENCY: return (double)(int64_t)v.bits / 10000.0;
         default: return 0.0;
     }
 }
@@ -792,6 +808,7 @@ static inline long double pscalValueDecodeRealLD(Value v) {
         case TYPE_DOUBLE: return (long double)pscalUnboxDouble(v.bits);
         case TYPE_LONG_DOUBLE:
             return ((LongDoubleBox *)pscalUntagPointer(v.bits))->value;
+        case TYPE_CURRENCY: return (long double)(int64_t)v.bits / 10000.0L;
         default: return 0.0L;
     }
 }

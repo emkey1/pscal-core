@@ -1245,6 +1245,16 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             }
             break;
 
+        case TYPE_CURRENCY:
+            if (VALUE_TYPE(val) == TYPE_CURRENCY) {
+                sym->value->bits = val.bits;
+            } else if (isIntlikeType(VALUE_TYPE(val))) {
+                SET_INT_VALUE(sym->value, asI64(val));
+            } else if (isRealType(VALUE_TYPE(val))) {
+                SET_REAL_VALUE(sym->value, asLd(val));
+            }
+            break;
+
         case TYPE_BYTE: {
             if (isIntlikeType(VALUE_TYPE(val))) {
                 long long tmp = asI64(val);
