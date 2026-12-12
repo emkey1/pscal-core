@@ -308,7 +308,7 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 
 // --- Load-time fused instructions (superinstructions) ---
 // NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
-// verifier rejects every opcode from LOCAL_LOCAL_OP to TOP_CONST_OP.
+// verifier rejects every opcode from LOCAL_LOCAL_OP to ELEMFIELD_STORE_PTR.
 // interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
 // writes them over the FIRST opcode byte of a matching run of ordinary
 // instructions, after the .bc cache has been written and before the code is
@@ -343,6 +343,14 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 //                                 SWAP; SET_INDIRECT        a[i] (a[i, j]) := pop
 //   (n is the number of index GET_LOCALs, 1 or 2; the handler tells them
 //   apart by the run's third byte.)
+//   ELEMENT_{LOAD,STORE}_PTR      the same with GET_LOCAL p, a pointer to the
+//                                 array (a var parameter), as the base
+//   ELEMFIELD_LOAD_{LOCAL,GLOBAL,PTR}   an element form's index and base, then
+//                                 GET_ELEMENT_ADDRESS n; LOAD_FIELD_VALUE_BY_NAME[16] f
+//                                 push a[i].f
+//   ELEMFIELD_STORE_{LOCAL,GLOBAL,PTR}  ... GET_ELEMENT_ADDRESS n;
+//                                 GET_FIELD_ADDRESS[16] f; SWAP; SET_INDIRECT
+//                                 a[i].f := pop
 //   TOP_LOCAL_OP         GET_LOCAL b; OP           top := top OP b
 //   TOP_CONST_OP         CONSTANT k; OP            top := top OP k
 //   (Either may also take a following SET_LOCAL c, as the *_OP_STORE forms
@@ -371,3 +379,11 @@ OP(ELEMENT_STORE_LOCAL,        0x7D, "b",    0,  1)
 OP(ELEMENT_STORE_GLOBAL,       0x7E, "b",    0,  1)
 OP(TOP_LOCAL_OP,               0x7F, "b",    0,  1)
 OP(TOP_CONST_OP,               0x80, "k",    0,  1)
+OP(ELEMENT_LOAD_PTR,           0x81, "b",    0,  1)
+OP(ELEMENT_STORE_PTR,          0x82, "b",    0,  1)
+OP(ELEMFIELD_LOAD_LOCAL,       0x83, "b",    0,  1)
+OP(ELEMFIELD_LOAD_GLOBAL,      0x84, "b",    0,  1)
+OP(ELEMFIELD_LOAD_PTR,         0x85, "b",    0,  1)
+OP(ELEMFIELD_STORE_LOCAL,      0x86, "b",    0,  1)
+OP(ELEMFIELD_STORE_GLOBAL,     0x87, "b",    0,  1)
+OP(ELEMFIELD_STORE_PTR,        0x88, "b",    0,  1)
