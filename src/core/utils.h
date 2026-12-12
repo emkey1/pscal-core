@@ -189,6 +189,7 @@ static inline long long coerceToI64(const Value* v, VM* vm, const char* who) {
 #define IS_NUMERIC(v) (IS_INTLIKE(v) || isRealType((v).type))
 
 VarType lookupBuiltinPascalTypeName(const char *name);
+int pascalRecordTypePack(struct AST *recordType);
 VarType pascalCastTargetType(const char *name);
 const char *builtinPascalTypeName(VarType type);
 

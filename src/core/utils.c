@@ -1780,6 +1780,8 @@ RecordObj *pscalRecordObjCreate(FieldValue *fields) {
         dst->declared_type = src->declared_type;
         dst->slot_index = src->slot_index;
         dst->variant_shared = src->variant_shared;
+        dst->variant_section = src->variant_section;
+        dst->variant_arm = src->variant_arm;
 
         Value *storage = src->storage ? src->storage : &src->value;
         if (storage == &src->value) {
@@ -1832,6 +1834,7 @@ RecordObj *pscalRecordObjCreateAnonymous(uint32_t field_count) {
 RecordObj *pscalRecordObjCopy(const RecordObj *src) {
     uint32_t count = src ? src->field_count : 0;
     RecordObj *r = recordObjAllocate(count);
+    r->pack_align = src ? src->pack_align : 0;
     for (uint32_t i = 0; i < count; i++) {
         const FieldValue *s = &src->field_block[i];
         FieldValue *d = &r->field_block[i];
@@ -1840,6 +1843,8 @@ RecordObj *pscalRecordObjCopy(const RecordObj *src) {
         d->declared_type = s->declared_type;
         d->slot_index = s->slot_index;
         d->variant_shared = s->variant_shared;
+        d->variant_section = s->variant_section;
+        d->variant_arm = s->variant_arm;
 
         // A field sharing an earlier field's storage (a variant or a
         // redeclared slot) shares the copy of it.
@@ -2196,6 +2201,22 @@ static AST* resolveTypeAliasForRecord(AST* typeNode) {
     return typeNode;
 }
 
+/* A Pascal record type's alignment limit (RecordObj.pack_align): the
+ * parser spells a packed record's token "packed record" and a record under
+ * {$packrecords N} "record/N". */
+int pascalRecordTypePack(AST *recordType) {
+    AST *t = resolveTypeAliasForRecord(recordType);
+    if (!t || t->type != AST_RECORD_TYPE || !t->token || !t->token->value) return 0;
+    const char *v = t->token->value;
+    if (strncasecmp(v, "packed", 6) == 0) return 1;
+    const char *slash = strchr(v, '/');
+    if (slash) {
+        int n = atoi(slash + 1);
+        return n > 0 && n <= 64 ? n : 0;
+    }
+    return 0;
+}
+
 static const char* getTypeNameForRecord(AST* typeAst) {
     for (TypeEntry* entry = type_table; entry; entry = entry->next) {
         if (entry->typeAST == typeAst) {
@@ -2494,6 +2515,8 @@ typedef struct RecordLayoutField {
     int owner;          // field whose storage this one uses (itself when it owns it)
     bool is_vtable;     // the hidden __vtable field, which starts as nil
     bool shared;        // its storage is shared with another field (a variant)
+    uint16_t variant_section; // FieldValue's: the variant part and arm it is in
+    uint16_t variant_arm;
 } RecordLayoutField;
 
 typedef struct RecordTypeLayout {
@@ -2687,6 +2710,9 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
                 .slot_index = slotIndex,
                 .owner = b->count,
                 .is_vtable = false,
+                /* the parser's (section << 16 | arm) on the field group */
+                .variant_section = (uint16_t)((unsigned)fieldDecl->i_val >> 16),
+                .variant_arm = (uint16_t)((unsigned)fieldDecl->i_val & 0xFFFFu),
             };
             if (slotIndex >= 0 && slotOwners[slotIndex] >= 0) {
                 // A variant or redeclared slot: share the storage of the
@@ -2839,6 +2865,7 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
 
     t_record_embed_depth++;
     RecordObj *r = recordObjAllocate((uint32_t)layout->field_count);
+    r->pack_align = (uint8_t)pascalRecordTypePack(recordType);
     for (int i = 0; i < layout->field_count; i++) {
         const RecordLayoutField *lf = &layout->fields[i];
         FieldValue *f = &r->field_block[i];
@@ -2847,6 +2874,8 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
         f->declared_type = lf->declared_type;
         f->slot_index = lf->slot_index;
         f->variant_shared = lf->shared;
+        f->variant_section = lf->variant_section;
+        f->variant_arm = lf->variant_arm;
         if (lf->owner == i) {
             // Recursively create the default value for this field's type
             f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);

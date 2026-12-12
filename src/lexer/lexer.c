@@ -24,6 +24,11 @@ bool pscalLexerTakeOverflowChecks(void) {
  * elements need, as Delphi's do, for SizeOf; other modes give 4 bytes for
  * elements up to 31 and 32 beyond. */
 static PSCAL_THREAD_LOCAL bool sLexerPackedSets = false;
+/* {$packrecords N} / {$A N}: a record's largest field alignment, 0 for the
+ * natural one. {$packenum N} / {$Z N}: an enumeration's least size in
+ * bytes, 4 unless Delphi mode (1). */
+static PSCAL_THREAD_LOCAL int sLexerPackRecords = 0;
+static PSCAL_THREAD_LOCAL int sLexerPackEnum = 4;
 
 bool pscalLexerPackedSets(void) {
     return sLexerPackedSets;
@@ -31,6 +36,25 @@ bool pscalLexerPackedSets(void) {
 
 void pscalLexerResetPackedSets(void) {
     sLexerPackedSets = false;
+    sLexerPackRecords = 0;
+    sLexerPackEnum = 4;
+}
+
+int pscalLexerPackRecords(void) {
+    return sLexerPackRecords;
+}
+
+int pscalLexerPackEnum(void) {
+    return sLexerPackEnum;
+}
+
+/* The number after a {$packrecords}, {$align}, {$packenum} or {$minenumsize}
+ * switch: 0 for C, DEFAULT, NORMAL or ON (the natural layout). */
+static int lexerLayoutSwitchValue(const char *arg) {
+    while (*arg == ' ' || *arg == '\t') arg++;
+    if (isdigit((unsigned char)arg[0])) return atoi(arg);
+    if (strncmp(arg, "off", 3) == 0) return 1;
+    return 0;
 }
 
 bool pscalLexerOverflowChecksSeen(void) {
@@ -147,6 +171,21 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
             while (*arg == ' ' || *arg == '\t') arg++;
             lexer->long_strings = (strncmp(arg, "delphi", 6) == 0);
             sLexerPackedSets = lexer->long_strings;
+            sLexerPackEnum = lexer->long_strings ? 1 : 4;
+        } else if (strncmp(sw, "packrecords", 11) == 0 && (sw[11] == ' ' || sw[11] == '\t')) {
+            sLexerPackRecords = lexerLayoutSwitchValue(sw + 11);
+        } else if (strncmp(sw, "align", 5) == 0 && (sw[5] == ' ' || sw[5] == '\t')) {
+            sLexerPackRecords = lexerLayoutSwitchValue(sw + 5);
+        } else if ((strncmp(sw, "packenum", 8) == 0 && (sw[8] == ' ' || sw[8] == '\t')) ||
+                   (strncmp(sw, "minenumsize", 11) == 0 && (sw[11] == ' ' || sw[11] == '\t'))) {
+            int n = lexerLayoutSwitchValue(sw + (sw[1] == 'a' ? 8 : 11));
+            sLexerPackEnum = (n == 1 || n == 2 || n == 4) ? n : 4;
+        } else if ((sw[0] == 'a' || sw[0] == 'z') && isdigit((unsigned char)sw[1]) &&
+                   (sw[2] == '\0' || sw[2] == ' ' || sw[2] == '}')) {
+            /* {$A4} (record alignment), {$Z1} (enumeration size) */
+            int n = sw[1] - '0';
+            if (sw[0] == 'a') sLexerPackRecords = n;
+            else sLexerPackEnum = (n == 1 || n == 2 || n == 4) ? n : 4;
         } else if (strncmp(sw, "packset", 7) == 0 && (sw[7] == ' ' || sw[7] == '\t')) {
             const char *arg = sw + 7;
             while (*arg == ' ' || *arg == '\t') arg++;
@@ -174,6 +213,10 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
                 if (q[0] == 'h' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
                     lexer->long_strings = (q[1] == '+');
+                }
+                if (q[0] == 'a' && (q[1] == '+' || q[1] == '-') &&
+                    (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
+                    sLexerPackRecords = (q[1] == '+') ? 0 : 1;   /* {$A-}: records packed */
                 }
                 if (q[0] == '\0' || !isalpha((unsigned char)q[0]) ||
                     !(q[1] == '+' || q[1] == '-')) {

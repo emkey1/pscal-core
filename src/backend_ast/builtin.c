@@ -1780,9 +1780,180 @@ bool pscalSizeOfTypeName(const char *type_name, long long *out_bytes) {
     return computeSizeFromTypeName(type_name, out_bytes);
 }
 
+/* ---- Free Pascal's record layout, for SizeOf ----
+ * Each field sits at the next multiple of its alignment (its size up to 8
+ * for a number, its widest field's for a record, its element's for an
+ * array), capped by the record's {$packrecords} limit (1 for a packed
+ * record); each variant part starts at the alignment of its widest field
+ * and its arms overlay one another from there; the record's size is rounded
+ * up to its own alignment. */
+static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long long *size, long long *align);
+
+static long long layoutAlignUp(long long n, long long a) {
+    return a > 1 ? (n + a - 1) / a * a : n;
+}
+
+/* Bytes an enumeration takes: {$packenum}'s least (1 in Delphi mode, else
+ * 4), more when it has more values than that holds. */
+static long long pascalEnumSize(const Value *v) {
+    long long need = 1;
+    AST *def = AS_ENUM(*v).enum_type_def;
+    while (def && def->type == AST_TYPE_DECL && def->left) def = def->left;
+    if (def && def->type == AST_TYPE_REFERENCE && def->token && def->token->value) {
+        AST *looked = lookupType(def->token->value);
+        if (looked) def = looked;
+        while (def && def->type == AST_TYPE_DECL && def->left) def = def->left;
+    }
+    if (def && def->type == AST_ENUM_TYPE) {
+        int count = def->child_count;
+        need = count > 65536 ? 4 : count > 256 ? 2 : 1;
+    }
+    long long least = pscalLexerPackEnum();
+    return need > least ? need : least;
+}
+
+static bool pascalFieldLayout(const FieldValue *f, int depth, long long *size, long long *align) {
+    const Value *stored = fieldValueStorageConst(f);
+    /* A variant field's storage may hold another arm's value: measure the
+     * field's own declared type. */
+    if (f->variant_section != 0 || f->variant_shared || !stored) {
+        Value temp = makeValueForType(f->declared_type, f->type_def, NULL);
+        bool ok = pascalValueLayout(&temp, f->type_def, depth + 1, size, align);
+        freeValue(&temp);
+        return ok;
+    }
+    return pascalValueLayout(stored, f->type_def, depth + 1, size, align);
+}
+
+static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, long long *align) {
+    long long cap = r->pack_align > 0 ? r->pack_align : 1 << 30;
+    long long offset = 0, ralign = 1;
+    uint32_t n = r->field_count;
+    const FieldValue *fields = r->field_block;
+    for (uint32_t i = 0; i < n; ) {
+        const FieldValue *f = &fields[i];
+        if (f->variant_section == 0) {
+            long long fs = 0, fa = 1;
+            if (!pascalFieldLayout(f, depth, &fs, &fa)) return false;
+            if (fa > cap) fa = cap;
+            offset = layoutAlignUp(offset, fa) + fs;
+            if (fa > ralign) ralign = fa;
+            i++;
+            continue;
+        }
+        /* A variant part: its fields run on while the section is the same. */
+        uint16_t section = f->variant_section;
+        uint32_t end = i;
+        long long part_align = 1;
+        long long sizes[64], aligns[64];
+        while (end < n && fields[end].variant_section == section) {
+            long long fs = 0, fa = 1;
+            if (!pascalFieldLayout(&fields[end], depth, &fs, &fa)) return false;
+            if (fa > cap) fa = cap;
+            if (end - i < 64) { sizes[end - i] = fs; aligns[end - i] = fa; }
+            if (fa > part_align) part_align = fa;
+            end++;
+        }
+        if (end - i > 64) return false;
+        long long start = layoutAlignUp(offset, part_align);
+        long long part_end = start, arm_off = start;
+        uint16_t arm = 0;
+        for (uint32_t k = i; k < end; k++) {
+            if (fields[k].variant_arm != arm) {
+                arm = fields[k].variant_arm;
+                arm_off = start;
+            }
+            arm_off = layoutAlignUp(arm_off, aligns[k - i]) + sizes[k - i];
+            if (arm_off > part_end) part_end = arm_off;
+        }
+        offset = part_end;
+        if (part_align > ralign) ralign = part_align;
+        i = end;
+    }
+    *size = layoutAlignUp(offset, ralign);
+    *align = ralign;
+    return true;
+}
+
+static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long long *size, long long *align) {
+    if (!v || depth > 32) return false;
+    switch (VALUE_TYPE(*v)) {
+        case TYPE_RECORD:
+            if (!AS_RECORD(*v)) { *size = 0; *align = 1; return true; }
+            return pascalRecordLayout(PSCAL_VALUE_PTR(*v, RecordObj), depth, size, align);
+        case TYPE_ENUM:
+            *size = pascalEnumSize(v);
+            *align = *size;
+            return true;
+        case TYPE_SET:
+            if (!pascalSetTypeSize(type_def, size)) return false;
+            *align = (*size == 1 || *size == 2 || *size == 4 || *size == 8) ? *size : 8;
+            return true;
+        case TYPE_STRING:
+            if (STRING_MAX_LENGTH(*v) > 0) {
+                *size = (long long)STRING_MAX_LENGTH(*v) + 1;   /* a ShortString: bytes */
+                *align = 1;
+                return true;
+            }
+            *size = *align = (long long)sizeof(void *);
+            return true;
+        case TYPE_LONG_DOUBLE:
+#if defined(__x86_64__) || defined(__i386__)
+            *size = 10;
+            *align = 16;
+#else
+            *size = *align = 8;
+#endif
+            return true;
+        case TYPE_ARRAY: {
+            ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+            if (!a || a->is_dynamic) {
+                *size = *align = (long long)sizeof(void *);   /* a dynamic array is a pointer */
+                return true;
+            }
+            long long total = calculateArrayTotalSize(v);
+            if (total < 0) total = 0;
+            long long es = 0, ea = 1;
+            if (a->is_packed) {
+                es = ea = 1;
+            } else if (a->element_type == TYPE_SET) {
+                if (!pascalSetTypeSize(a->element_type_def, &es)) return false;
+                ea = (es == 1 || es == 2 || es == 4 || es == 8) ? es : 8;
+            } else if (total > 0) {
+                if (!pascalValueLayout(&a->elements[0], a->element_type_def, depth + 1, &es, &ea)) return false;
+            } else {
+                Value temp = makeValueForType(a->element_type, a->element_type_def, NULL);
+                bool ok = pascalValueLayout(&temp, a->element_type_def, depth + 1, &es, &ea);
+                freeValue(&temp);
+                if (!ok) return false;
+            }
+            *size = es * total;
+            *align = ea;
+            return true;
+        }
+        default: {
+            long long bytes = 0;
+            if (!computeValueSizeBytesInternal(v, &bytes, depth + 1)) return false;
+            *size = bytes;
+            *align = bytes >= 8 ? 8 : (bytes == 4 || bytes == 2 || bytes == 1) ? bytes : 1;
+            return true;
+        }
+    }
+}
+
 static bool computeValueSizeBytesInternal(const Value *value, long long *out_bytes, int depth) {
     if (!value || !out_bytes || depth > 16) {
         return false;
+    }
+    if (frontendIsPascal()) {
+        VarType vt = VALUE_TYPE(*value);
+        if (vt == TYPE_RECORD || vt == TYPE_ENUM ||
+            (vt == TYPE_ARRAY && PSCAL_VALUE_PTR(*value, ArrayObj) && PSCAL_VALUE_PTR(*value, ArrayObj)->is_dynamic) ||
+            (vt == TYPE_ARRAY && PSCAL_VALUE_PTR(*value, ArrayObj) &&
+             PSCAL_VALUE_PTR(*value, ArrayObj)->element_type == TYPE_RECORD)) {
+            long long a = 1;
+            return pascalValueLayout(value, NULL, depth, out_bytes, &a);
+        }
     }
 
     switch (VALUE_TYPE(*value)) {

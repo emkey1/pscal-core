@@ -1054,6 +1054,11 @@ typedef struct FieldValue {
     int slot_index;
     bool owns_storage;
     bool variant_shared; // a variant arm: its storage is shared with other fields
+    // Pascal variant parts, for Free Pascal's SizeOf: the variant part
+    // (case ... of) the field is in, numbered within its record from 1, and
+    // its arm there from 1; 0 and 0 for a field of the fixed part.
+    uint16_t variant_section;
+    uint16_t variant_arm;
     struct FieldValue *next;
 } FieldValue;
 
@@ -1076,6 +1081,10 @@ typedef struct RecordObj {
     ObjHeader header; // header.type is always TYPE_RECORD
     FieldValue *fields;
     uint32_t field_count;
+    // A Pascal record's largest field alignment, for SizeOf: 0 for Free
+    // Pascal's natural alignment, 1 for a packed record, N under
+    // {$packrecords N} or {$A N}.
+    uint8_t pack_align;
     FieldValue field_block[];
 } RecordObj;
 

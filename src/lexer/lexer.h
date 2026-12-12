@@ -35,6 +35,8 @@ bool pscalLexerTakeOverflowChecks(void);
 bool pscalLexerOverflowChecksSeen(void);
 bool pscalLexerPackedSets(void);
 void pscalLexerResetPackedSets(void);
+int pscalLexerPackRecords(void);
+int pscalLexerPackEnum(void);
 void pscalLexerResetOverflowChecksSeen(void);
 
 /* Keyword mapping */
