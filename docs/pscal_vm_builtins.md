@@ -383,6 +383,36 @@ begin
 end.
 ```
 
+## Language-only builtins
+
+Some builtins belong to one or two front ends. `languageOnlyBuiltins` in
+`src/backend_ast/builtin.c` lists them with the languages that see them; every
+other front end, and exsh, gets "no such builtin" for the name, so a program
+there can use it for its own routine or variable. A worker thread with no front
+end sees them all, which is harmless because names are resolved when compiling.
+
+CLike and Rea only: `strinsert(s, pos, t)` and `strdelete(s, pos, n)`.
+
+Pascal only (Free Pascal's System, SysUtils and Strings routines; the Pascal
+reference, `components/pascal/docs/pascal_language_reference.md`, gives their
+meaning):
+
+| Group | Builtins |
+| ----- | -------- |
+| Strings and ordinals | `Delete`, `Insert`, `Pred`, `Concat`, `Lo`, `Hi`, `HexStr`, `BinStr`, `Frac` |
+| Program control | `RunError`, `Assert` |
+| Files | `Seek`, `FilePos`, `Eoln`, `SeekEof`, `SeekEoln`, `SetTextBuf`, `FileRead` |
+| Memory | `Assigned`, `Move`, `GetMem`, `AllocMem`, `FreeMem`, `FillChar` |
+| Time | `GetTickCount`, `GetTickCount64` (monotonic milliseconds) |
+| Bits | `BsfByte`..`BsfQWord`, `BsrByte`..`BsrQWord`, `RolByte`..`RolQWord`, `RorByte`..`RorQWord`, `SarShortInt`, `SarSmallInt`, `SarLongInt`, `SarInt64`, `PopCnt`, `SwapEndian` |
+| Threads | `GetCurrentThreadId`, `WaitForThreadTerminate`, `CloseThread`, `ThreadSwitch`; `BeginThread` and `Init`/`Enter`/`Leave`/`DoneCriticalSection` are compiled to the VM's thread and mutex opcodes rather than called |
+| Atomics | `InterlockedIncrement`, `InterlockedDecrement`, `InterlockedExchange`, `InterlockedExchangeAdd`, `InterlockedCompareExchange`, and each with a `64` suffix |
+| PChar (Strings unit) | `StrLen`, `StrPas`, `StrCopy`, `StrPCopy`, `StrLCopy`, `StrPLCopy`, `StrCat`, `StrComp`, `StrIComp`, `StrLComp`, `StrLIComp`, `StrEnd`, `StrScan`, `StrPos`, `StrUpper`, `StrLower`, `StrNew`, `StrAlloc`, `StrDispose` |
+
+Names beginning `__pas_` or `__pascal_` are emitted by the Pascal compiler for
+its own use (exceptions, PChar and pointer conversions, overflow checks, the md5
+unit) and are not meant to be called from source.
+
 ## Examples
 
 ### Pascal
