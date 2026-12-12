@@ -13142,7 +13142,12 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
 
     if (arg_count > 1) {
         const Value* first = &args[1];
-        if (VALUE_TYPE(*first) == TYPE_POINTER && AS_POINTER(*first)) first = (const Value*)AS_POINTER(*first);
+        /* A file passed by address; a character or byte address (a PChar)
+         * is not a Value and is never a file. */
+        if (VALUE_TYPE(*first) == TYPE_POINTER && AS_POINTER(*first) &&
+            !isPointerSentinel(PTR_BASE_TYPE_NODE(*first)) && !pascalValueIsPChar(first)) {
+            first = (const Value*)AS_POINTER(*first);
+        }
         if (VALUE_TYPE(*first) == TYPE_FILE) {
             if (!AS_FILE(*first)) {
                 runtimeError(vm, "File not open for writing.");
