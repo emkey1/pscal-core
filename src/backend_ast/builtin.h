@@ -89,6 +89,8 @@ bool vmFrontendHidesShellBuiltins(void);
 bool vmBuiltinHiddenFromFrontend(int id);
 /* SizeOf(TypeName) in bytes, for the compiler to fold; false for no such type. */
 bool pscalSizeOfTypeName(const char *type_name, long long *out_bytes);
+long long pascalStandardTypeSize(const char *name);
+bool pascalSetTypeSize(struct AST *set_type, long long *out_bytes);
 /* The app's shell files its commands under the "shell" extended-builtin
  * category, in the one registry every front end shares; to a language that
  * category does not exist, as on a Mac or Linux, where only exsh registers

@@ -1451,6 +1451,13 @@ resolved_field: ;
             }
             case AST_UNARY_OP:
                 node->var_type = (node->token && node->token->type == TOKEN_NOT) ? TYPE_BOOLEAN : (node->left ? node->left->var_type : TYPE_VOID);
+                /* Pascal's not of an integer is bitwise and keeps its type;
+                 * typed Boolean, `x and not m` compiled as a logical and (1). */
+                if (frontendIsPascal() && node->token && node->token->type == TOKEN_NOT && node->left &&
+                    isIntegerFamilyType(node->left->var_type)) {
+                    node->var_type = node->left->var_type;
+                    if (node->left->type_def) node->type_def = node->left->type_def;
+                }
                 break;
             case AST_PROCEDURE_CALL: {
                  Symbol *procSymbol = node->token ? resolveProcedureSymbolInScope(node->token->value, node, globalProgramNode) : NULL;

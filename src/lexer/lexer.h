@@ -33,6 +33,8 @@ bool pscalLexerTakeOverflowChecks(void);
  * front end calls before it parses. The compiler's -O shortcuts that would
  * check differently under {$Q+} stay off when it is set. */
 bool pscalLexerOverflowChecksSeen(void);
+bool pscalLexerPackedSets(void);
+void pscalLexerResetPackedSets(void);
 void pscalLexerResetOverflowChecksSeen(void);
 
 /* Keyword mapping */

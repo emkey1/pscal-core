@@ -20,6 +20,19 @@ bool pscalLexerTakeOverflowChecks(void) {
     return on;
 }
 
+/* {$mode delphi} (or {$packset 1}): a set takes only the bytes its
+ * elements need, as Delphi's do, for SizeOf; other modes give 4 bytes for
+ * elements up to 31 and 32 beyond. */
+static PSCAL_THREAD_LOCAL bool sLexerPackedSets = false;
+
+bool pscalLexerPackedSets(void) {
+    return sLexerPackedSets;
+}
+
+void pscalLexerResetPackedSets(void) {
+    sLexerPackedSets = false;
+}
+
 bool pscalLexerOverflowChecksSeen(void) {
     return sLexerOverflowChecksSeen;
 }
@@ -133,6 +146,11 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
             const char *arg = sw + 4;
             while (*arg == ' ' || *arg == '\t') arg++;
             lexer->long_strings = (strncmp(arg, "delphi", 6) == 0);
+            sLexerPackedSets = lexer->long_strings;
+        } else if (strncmp(sw, "packset", 7) == 0 && (sw[7] == ' ' || sw[7] == '\t')) {
+            const char *arg = sw + 7;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            sLexerPackedSets = (arg[0] == '1' && !isdigit((unsigned char)arg[1]));
         } else if (strncmp(sw, "overflowchecks", 14) == 0 && (sw[14] == ' ' || sw[14] == '\t')) {
             const char *arg = sw + 14;
             while (*arg == ' ' || *arg == '\t') arg++;

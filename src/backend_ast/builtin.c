@@ -4,6 +4,8 @@
 #undef fcntl
 #endif
 #include "backend_ast/builtin.h"
+#include "lexer/lexer.h"
+#include "compiler/compiler.h"
 #include "core/utils.h"
 #include "core/version.h"
 #include "symbol/symbol.h"
@@ -1605,6 +1607,111 @@ static bool computeValueSizeBytes(const Value *value, long long *out_bytes) {
     return computeValueSizeBytesInternal(value, out_bytes, 0);
 }
 
+/* Free Pascal's sizes for its standard type names (SizeOf(UInt32),
+ * SizeOf(NativeUInt)), on a 64-bit target; 0 for any other name. */
+long long pascalStandardTypeSize(const char *name) {
+    static const struct { const char *name; int bytes; } kSizes[] = {
+        {"shortint", 1}, {"int8", 1}, {"uint8", 1}, {"byte", 1}, {"char", 1}, {"ansichar", 1},
+        {"boolean", 1}, {"bytebool", 1},
+        {"smallint", 2}, {"int16", 2}, {"uint16", 2}, {"word", 2}, {"widechar", 2}, {"wordbool", 2},
+        {"integer", 4}, {"longint", 4}, {"int32", 4}, {"uint32", 4}, {"longword", 4}, {"cardinal", 4},
+        {"dword", 4}, {"single", 4}, {"longbool", 4},
+        {"int64", 8}, {"uint64", 8}, {"qword", 8}, {"nativeint", 8}, {"nativeuint", 8},
+        {"ptrint", 8}, {"ptruint", 8}, {"sizeint", 8}, {"sizeuint", 8}, {"double", 8}, {"real", 8},
+        {"comp", 8}, {"currency", 8}, {"pointer", 8}, {"pchar", 8}, {"ansistring", 8},
+        {"unicodestring", 8}, {"widestring", 8},
+#if defined(__x86_64__) || defined(__i386__)
+        {"extended", 10},
+#else
+        {"extended", 8},
+#endif
+        {"shortstring", 256},
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+        if (strcasecmp(name, kSizes[i].name) == 0) return kSizes[i].bytes;
+    }
+    return 0;
+}
+
+/* An ordinal type's first and last ordinal values (a subrange of numbers
+ * or characters, an enumeration, Char, Byte, Boolean...). */
+static bool pascalOrdinalTypeRange(AST *t, long long *lo, long long *hi, int depth) {
+    if (!t || depth > 16) return false;
+    if (t->type == AST_TYPE_DECL && t->left) return pascalOrdinalTypeRange(t->left, lo, hi, depth + 1);
+    if (t->type == AST_SUBRANGE) {
+        long long b[2];
+        AST *ends[2] = { t->left, t->right };
+        for (int i = 0; i < 2; i++) {
+            AST *e = ends[i];
+            if (!e) return false;
+            if (e->type == AST_NUMBER && e->token && e->token->value) {
+                b[i] = strtoll(e->token->value, NULL, e->token->type == TOKEN_HEX_CONST ? 16 : 10);
+            } else if (e->type == AST_STRING && e->token && e->token->value && strlen(e->token->value) == 1) {
+                b[i] = (unsigned char)e->token->value[0];
+            } else {
+                /* a constant expression: 0..(1 shl Bits) - 1, 'a'..LastCh */
+                Value cv = evaluateCompileTimeValue(e);
+                bool ok = true;
+                if (IS_INTLIKE(cv) || VALUE_TYPE(cv) == TYPE_BOOLEAN) b[i] = AS_INTEGER(cv);
+                else if (VALUE_TYPE(cv) == TYPE_CHAR) b[i] = (unsigned char)AS_CHAR(cv);
+                else if (VALUE_TYPE(cv) == TYPE_ENUM) b[i] = AS_ENUM(cv).ordinal;
+                else ok = false;
+                freeValue(&cv);
+                if (!ok) return false;
+            }
+        }
+        *lo = b[0];
+        *hi = b[1];
+        return true;
+    }
+    if (t->type == AST_ENUM_TYPE) {
+        *lo = 0;
+        *hi = t->child_count - 1;
+        return t->child_count > 0;
+    }
+    switch (t->var_type) {
+        case TYPE_CHAR: case TYPE_BYTE: case TYPE_UINT8: *lo = 0; *hi = 255; return true;
+        case TYPE_INT8: *lo = -128; *hi = 127; return true;
+        case TYPE_BOOLEAN: *lo = 0; *hi = 1; return true;
+        default: break;
+    }
+    if (t->token && t->token->value) {
+        AST *looked = lookupType(t->token->value);
+        if (looked && looked != t) return pascalOrdinalTypeRange(looked, lo, hi, depth + 1);
+        VarType vt = lookupBuiltinPascalTypeName(t->token->value);
+        if (vt == TYPE_CHAR || vt == TYPE_BYTE || vt == TYPE_UINT8) { *lo = 0; *hi = 255; return true; }
+        if (vt == TYPE_BOOLEAN) { *lo = 0; *hi = 1; return true; }
+    }
+    return false;
+}
+
+/* Free Pascal's SizeOf for a set type: in Delphi mode (or {$packset 1}) the
+ * bytes from its first element's to its last's (3 rounds to 4); otherwise 4
+ * when no element is past 31, else 32. */
+bool pascalSetTypeSize(AST *set_type, long long *out_bytes) {
+    for (int hops = 0; set_type && hops < 16; hops++) {
+        if (set_type->type == AST_TYPE_DECL && set_type->left) { set_type = set_type->left; continue; }
+        if (set_type->type == AST_TYPE_REFERENCE && set_type->token && set_type->token->value) {
+            AST *looked = lookupType(set_type->token->value);
+            if (!looked || looked == set_type) return false;
+            set_type = looked;
+            continue;
+        }
+        break;
+    }
+    if (!set_type || set_type->var_type != TYPE_SET || !set_type->right) return false;
+    long long lo, hi;
+    if (!pascalOrdinalTypeRange(set_type->right, &lo, &hi, 0) || lo < 0 || hi > 255 || hi < lo) return false;
+    if (pscalLexerPackedSets()) {
+        long long n = hi / 8 - lo / 8 + 1;
+        *out_bytes = (n == 3) ? 4 : n;
+    } else {
+        *out_bytes = hi <= 31 ? 4 : 32;
+    }
+    return true;
+}
+
 static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes) {
     if (!type_name || !*type_name || !out_bytes) {
         return false;
@@ -1636,6 +1743,16 @@ static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes)
     }
 
     AST *type_def = lookupType(type_name);
+    if (type_def && pascalSetTypeSize(type_def, out_bytes)) {
+        return true;
+    }
+    if (!type_def) {
+        long long fixed = pascalStandardTypeSize(type_name);
+        if (fixed > 0) {
+            *out_bytes = fixed;
+            return true;
+        }
+    }
     if (!type_def) {
         return false;
     }
@@ -1689,7 +1806,11 @@ static bool computeValueSizeBytesInternal(const Value *value, long long *out_byt
             bool have_elem = false;
             // arrayUsesPackedBytes must be checked before AS_ARRAY(*value):
             // raw/elements are a union inside ArrayObj (VM 2.0 Phase 4e/4f).
-            if (!arrayUsesPackedBytes(value) && AS_ARRAY(*value) && total > 0) {
+            if (ARRAY_ELEMENT_TYPE(*value) == TYPE_SET &&
+                pascalSetTypeSize(ARRAY_ELEMENT_TYPE_DEF(*value), &elem_size)) {
+                have_elem = true;   /* a set's size is its type's, not its contents' */
+            }
+            if (!have_elem && !arrayUsesPackedBytes(value) && AS_ARRAY(*value) && total > 0) {
                 for (int i = 0; i < total; ++i) {
                     if (computeValueSizeBytesInternal(&AS_ARRAY(*value)[i], &elem_size, depth + 1)) {
                         have_elem = true;
@@ -1732,7 +1853,10 @@ static bool computeValueSizeBytesInternal(const Value *value, long long *out_byt
                     continue;
                 }
                 long long field_size = 0;
-                if (!computeValueSizeBytesInternal(fieldValue, &field_size, depth + 1)) {
+                if (VALUE_TYPE(*fieldValue) == TYPE_SET && field->type_def &&
+                    pascalSetTypeSize(field->type_def, &field_size)) {
+                    /* a set field: its type's size */
+                } else if (!computeValueSizeBytesInternal(fieldValue, &field_size, depth + 1)) {
                     return false;
                 }
                 if (seen_count < (int)(sizeof(seen_storage) / sizeof(seen_storage[0]))) {
@@ -1744,12 +1868,10 @@ static bool computeValueSizeBytesInternal(const Value *value, long long *out_byt
             return true;
         }
         case TYPE_SET:
-            if (AS_SET(*value).set_size > 0) {
-                *out_bytes = (long long)AS_SET(*value).set_size * (long long)sizeof(long long);
-            } else {
-                *out_bytes = 0;
-            }
-            return true;
+            /* A set's size is its type's (pascalSetTypeSize); a set value
+             * alone does not say which type that is, and the count of what
+             * it holds is not a size. */
+            return false;
         case TYPE_NIL:
             *out_bytes = (long long)sizeof(void*);
             return true;
@@ -5766,7 +5888,9 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
         out->via_pointer = true;
         out->start = pos;
         out->avail = total - pos;
-        if (!(total > 0 && computeValueSizeBytes(&pa->elements[pos < total ? pos : 0], &out->elem_size)) &&
+        if (pa->element_type == TYPE_SET && pascalSetTypeSize(pa->element_type_def, &out->elem_size)) {
+            /* a set's size comes from its type, not from what it holds */
+        } else if (!(total > 0 && computeValueSizeBytes(&pa->elements[pos < total ? pos : 0], &out->elem_size)) &&
             !builtinSizeForVarType(pa->element_type, &out->elem_size)) {
             out->elem_size = 0;
         }
@@ -5833,6 +5957,8 @@ static bool pascalMoveSide(VM *vm, const Value *ref, const Value *index, PascalM
     out->avail = total - out->start;
     if (out->packed) {
         out->elem_size = 1;
+    } else if (arr->element_type == TYPE_SET && pascalSetTypeSize(arr->element_type_def, &out->elem_size)) {
+        /* a set's size comes from its type, not from what it holds */
     } else if (total > 0 && computeValueSizeBytes(&arr->elements[out->start < total ? out->start : 0], &out->elem_size)) {
         /* sized from an element */
     } else if (!builtinSizeForVarType(arr->element_type, &out->elem_size)) {
@@ -6011,6 +6137,17 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
  * pointer, an enumeration). */
 static bool pascalFillValue(VM *vm, Value *v, unsigned char b) {
     VarType t = VALUE_TYPE(*v);
+    if (t == TYPE_SET) {
+        /* All-zero bytes are the empty set; other bytes would need the set's
+         * element range, which a set value does not carry. */
+        if (b != 0) {
+            runtimeError(vm, "FillChar: a set can be filled only with 0 (the empty set).");
+            return false;
+        }
+        freeValue(v);
+        *v = makeValueForType(TYPE_SET, NULL, NULL);
+        return true;
+    }
     if (t == TYPE_ARRAY) {
         valueEnsureUnique(v);
         ArrayObj *arr = PSCAL_VALUE_PTR(*v, ArrayObj);
@@ -6077,6 +6214,13 @@ Value vmBuiltinPascalFillChar(VM* vm, int arg_count, Value* args) {
     long long count = AS_INTEGER(args[2]);
     if (count <= 0) return makeVoid();
     unsigned char b = (unsigned char)AS_INTEGER(args[3]);
+    if (VALUE_TYPE(args[0]) == TYPE_POINTER && VALUE_TYPE(args[1]) == TYPE_NIL) {
+        Value *whole = (Value *)AS_POINTER(args[0]);
+        if (whole && VALUE_TYPE(*whole) == TYPE_SET) {
+            pascalFillValue(vm, whole, b);   /* FillChar(aSet, SizeOf(aSet), 0) */
+            return makeVoid();
+        }
+    }
     PascalMoveSide dst;
     if (!pascalMoveSide(vm, &args[0], &args[1], &dst, "destination")) {
         return makeVoid();

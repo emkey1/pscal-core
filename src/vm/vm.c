@@ -9574,7 +9574,9 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
         /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. */
         const char* source_str = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
         size_t len = strlen(source_str);
-        int prec = (width > 0 && (size_t)width < len) ? width : (int)len;
+        /* Free Pascal's width is a minimum: a longer string is written
+         * whole (ISO Pascal cuts it to the width). */
+        int prec = (!frontendIsPascal() && width > 0 && (size_t)width < len) ? width : (int)len;
         buf = vmFormatAlloc("%*.*s", width, prec, source_str);
     } else {
         buf = vmFormatAlloc("%*s", width, "?");

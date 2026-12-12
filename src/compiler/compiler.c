@@ -7229,7 +7229,7 @@ static bool pascalSizeOfTypeArgument(AST* call, const char** out_name) {
         lower[sizeof(lower) - 1] = '\0';
         toLowerString(lower);
         is_type = lookupType(lower) != NULL || lookupType(name) != NULL ||
-                  lookupBuiltinPascalTypeName(name) == TYPE_CURRENCY;
+                  pascalStandardTypeSize(name) > 0;
     }
     if (!is_type) return false;
     *out_name = name;
@@ -13957,6 +13957,20 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
                 freeValue(&sz);
                 break;
+            }
+            /* SizeOf of a set variable: its type's size (the runtime would
+             * count the elements it holds). */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && strcasecmp(node->token->value, "sizeof") == 0 &&
+                node->children[0] && node->children[0]->var_type == TYPE_SET &&
+                node->children[0]->type != AST_SET && node->children[0]->type_def) {
+                long long set_bytes = 0;
+                if (pascalSetTypeSize(node->children[0]->type_def, &set_bytes)) {
+                    Value sz = makeInt64(set_bytes);
+                    emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
+                    freeValue(&sz);
+                    break;
+                }
             }
             /* SizeOf of a string variable: the runtime builtin would take its
              * text for a type name. A string[N] (and a ShortString) is N + 1
