@@ -1181,6 +1181,11 @@ static bool vmResolveStringIndex(VM* vm, long long raw_index, size_t len, size_t
 // one alive) or shortened in place since the address was taken. A raw one
 // made elsewhere uses its address. Reports and returns NULL when there is no
 // such character any more.
+/* A PChar's character position in its string. Stored unsigned, it may be
+ * before the first character (Dec(p) from the start), so read it signed. */
+static inline long long vmPCharPosition(const PointerObj* po) {
+    return (long long)(ptrdiff_t)po->string_index;
+}
 static char* vmStringCharTargetFor(VM* vm, const Value* pointer, const char* null_message, bool for_read);
 static char* vmStringCharTarget(VM* vm, const Value* pointer, const char* null_message) {
     return vmStringCharTargetFor(vm, pointer, null_message, false);
@@ -1197,13 +1202,25 @@ static char* vmStringCharTargetFor(VM* vm, const Value* pointer, const char* nul
         return addr;
     }
     char* buf = po->retained_string->buffer;
-    // memchr finds a terminator at or before string_index iff the string
-    // is now too short to hold that character.
-    if (!buf || memchr(buf, '\0', po->string_index + (for_read ? 0 : 1)) != NULL) {
-        runtimeError(vm, "Runtime Error: String index out of range: the string was shortened after the character was addressed.");
+    /* A PChar may be stepped before or past its string, as in Free Pascal;
+     * only a character it reads or writes must be there. memchr finds a
+     * terminator at or before the position iff the string is too short to
+     * hold that character. */
+    long long pos = vmPCharPosition(po);
+    if (!buf || pos < 0 || memchr(buf, '\0', (size_t)pos + (for_read ? 0 : 1)) != NULL) {
+        long long len = buf ? (long long)strlen(buf) : 0;
+        if (pos < 0) {
+            runtimeError(vm, "Runtime Error: PChar position %lld is before the start of its string.", pos);
+        } else if (!for_read && pos == len) {
+            runtimeError(vm, "Runtime Error: a PChar cannot write the #0 after its string's last character (position %lld).", pos);
+        } else {
+            runtimeError(vm, "Runtime Error: String index out of range: position %lld is past the end of the string (%lld characters); "
+                             "the string was shortened after the character was addressed, or the pointer was moved past its end.",
+                         pos, len);
+        }
         return NULL;
     }
-    return buf + po->string_index;
+    return buf + pos;
 }
 
 /* A PChar into a string's bytes, moved `delta` characters along (Inc(p),
@@ -1217,13 +1234,15 @@ static bool vmStringCharPointerStep(VM* vm, const Value* pointer, long long delt
     }
     const char* buf = po->retained_string->buffer;
     long long len = buf ? (long long)strlen(buf) : 0;
-    long long pos = (long long)po->string_index + delta;
-    if (pos < 0 || pos > len) {
-        runtimeError(vm, "Runtime Error: PChar position %lld is outside its string (%lld characters and the #0 after them).",
+    long long pos = vmPCharPosition(po) + delta;
+    /* Free Pascal lets a PChar move anywhere; reading or writing through it
+     * is checked (vmStringCharTargetFor). Far outside is surely a bug. */
+    if (pos < -len - 1 || pos > 2 * len + 1) {
+        runtimeError(vm, "Runtime Error: PChar position %lld is far outside its string (%lld characters and the #0 after them).",
                      pos, len);
         return false;
     }
-    *out = makeStringObjCharPointer(po->retained_string, (size_t)pos);
+    *out = makeStringObjCharPointer(po->retained_string, (size_t)(ptrdiff_t)pos);
     return true;
 }
 
@@ -1267,6 +1286,24 @@ static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
     return (long long)((size_t)(at - first) / step);
 }
 
+/* A pointer into an array's elements that is at or past the end (made by
+ * @a[High(a)+1] or by stepping): it may be indexed back into the array but
+ * not read or written through as it is. */
+static bool vmPointerPastArrayEnd(const Value* v) {
+    if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return false;
+    PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
+    ArrayObj* a = po ? po->retained_array : NULL;
+    if (!a || !po->address || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return false;
+    const char* first = a->is_packed ? (const char*)a->raw : (const char*)a->elements;
+    if (!first) return false;
+    size_t step = a->is_packed ? 1 : sizeof(Value);
+    const char* at = (const char*)po->address;
+    /* Exactly one past: a pointer into storage nested in an element (a
+     * record's field, an inner array) keeps the outer array too, and its
+     * address is elsewhere. */
+    return at == first + (size_t)vmArrayElementTotal(a) * step;
+}
+
 /* Free Pascal's pointer arithmetic, for a typed pointer into a string's bytes
  * (a PChar) or into an array: p + n and p - n move n elements, q - p is how
  * many elements apart two such pointers into the same string or array are.
@@ -1282,7 +1319,7 @@ static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, 
                 runtimeError(vm, "Runtime Error: subtracting two PChars that point into different strings.");
                 return -1;
             }
-            *out = makeInt64((long long)pa->string_index - (long long)pb->string_index);
+            *out = makeInt64(vmPCharPosition(pa) - vmPCharPosition(pb));
             return 1;
         }
         ArrayObj *oa = NULL, *ob = NULL;
@@ -1895,7 +1932,8 @@ static void* vmPointerIndexTarget(VM* vm, const Value* cell, int index, ArrayObj
     const char* first = !a ? NULL : a->is_packed ? (const char*)a->raw : (const char*)a->elements;
     size_t step = a && a->is_packed ? 1 : sizeof(Value);
     long long total = first && a->dimensions >= 1 && a->lower_bounds && a->upper_bounds ? vmArrayElementTotal(a) : 0;
-    if (!first || at < first || at >= first + (size_t)total * step) {
+    /* p may be just past the last element (p := @a[High(a)+1]; p[-1]). */
+    if (!first || at < first || at > first + (size_t)total * step) {
         runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer to an element of an array (p := @a[k]).");
         return NULL;
     }
@@ -13825,7 +13863,12 @@ comparison_error_label:
                 bool fuse_store = !vm->opt_disabled && !opcode_profile_enabled &&
                                   vm->trace_head_instructions <= 0 &&
                                   vm->ip + 1 < vm->chunk->code + vm->chunk->count &&
-                                  vm->ip[0] == SWAP && vm->ip[1] == SET_INDIRECT;
+                                  vm->ip[0] == SWAP && vm->ip[1] == SET_INDIRECT &&
+                                  !vm->pascal_addr_one_past;
+                /* Set by __pas_addr_one_past for a written @a[i]; consumed
+                 * here whatever path this address takes. */
+                bool addr_one_past = vm->pascal_addr_one_past;
+                vm->pascal_addr_one_past = false;
 
                 // Pop the base operand first so type checking does not
                 // depend on stack offsets.
@@ -14137,10 +14180,20 @@ comparison_error_label:
                     break;
                 }
 
+                /* @a[High(a)+1] (see __pas_addr_one_past): the place just past
+                 * a one-dimensional array's last element. */
+                bool one_past_end = false;
+                if (addr_one_past) {
+                    ArrayObj* opa = PSCAL_VALUE_PTR(*array_val_ptr, ArrayObj);
+                    one_past_end = opa && opa->dimensions == 1 && opa->upper_bounds &&
+                                   indices[0] == opa->upper_bounds[0] + 1 &&
+                                   opa->upper_bounds[0] < INT_MAX;
+                }
+
                 /* Bounds-check before computeFlatOffset(), which would otherwise
                  * print a location-less line and exit. See
                  * vmCheckArrayIndexBounds(). */
-                if (!vmCheckArrayIndexBounds(vm, array_val_ptr, indices)) {
+                if (!one_past_end && !vmCheckArrayIndexBounds(vm, array_val_ptr, indices)) {
                     if (indices != indices_inline) free(indices);
                     freeValue(&operand);
                     if (using_wrapper) {
@@ -14152,11 +14205,11 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
-                int offset = computeFlatOffset(array_val_ptr, indices);
+                int total_size = calculateArrayTotalSize(array_val_ptr);
+                int offset = one_past_end ? total_size : computeFlatOffset(array_val_ptr, indices);
                 if (indices != indices_inline) free(indices);
 
-                int total_size = calculateArrayTotalSize(array_val_ptr);
-                if (offset < 0 || offset >= total_size) {
+                if (offset < 0 || (offset >= total_size && !(one_past_end && offset == total_size))) {
                     vmReportArrayElementOutOfBounds(vm);
                     freeValue(&operand);
                     if (using_wrapper) {
@@ -14268,6 +14321,9 @@ comparison_error_label:
             }
             case GET_ELEMENT_ADDRESS_CONST: {
                 uint32_t flat_offset = READ_UINT32(vm);
+                /* Consumed here whatever path this address takes. */
+                bool addr_one_past = vm->pascal_addr_one_past;
+                vm->pascal_addr_one_past = false;
                 Value operand = pop(vm);
 
                 // See GET_ELEMENT_ADDRESS: such an address is not a Value.
@@ -14410,7 +14466,13 @@ comparison_error_label:
                 valueEnsureUnique(array_val_ptr);
 
                 int total_size = calculateArrayTotalSize(array_val_ptr);
-                if (flat_offset >= (uint32_t)total_size) {
+                bool one_past_end = false;
+                if (addr_one_past) {
+                    /* @a[High(a)+1]: see GET_ELEMENT_ADDRESS. */
+                    ArrayObj* opa = PSCAL_VALUE_PTR(*array_val_ptr, ArrayObj);
+                    one_past_end = opa && opa->dimensions == 1 && flat_offset == (uint32_t)total_size;
+                }
+                if (flat_offset >= (uint32_t)total_size && !one_past_end) {
                     vmReportArrayElementOutOfBounds(vm);
                     if (VALUE_TYPE(operand) == TYPE_POINTER) {
                         freeValue(&operand);
@@ -14668,7 +14730,7 @@ comparison_error_label:
                         PointerObj* cpo = PSCAL_VALUE_PTR(*candidate, PointerObj);
                         const char* buf = cpo->retained_string->buffer;
                         long long len = buf ? (long long)strlen(buf) : 0;
-                        long long pos = (long long)cpo->string_index + indices[0];
+                        long long pos = vmPCharPosition(cpo) + indices[0];
                         if (indices != indices_inline) free(indices);
                         freeValue(&operand);
                         if (pos < 0 || pos > len) {
@@ -15015,6 +15077,12 @@ comparison_error_label:
                     if (!stored) return INTERPRET_RUNTIME_ERROR;
                     break;
                 }
+                if (vmPointerPastArrayEnd(&pointer_to_lvalue)) {
+                    runtimeError(vm, "Runtime Error: writing through a pointer past the end of its array.");
+                    freeValue(&value_to_set);
+                    freeValue(&pointer_to_lvalue);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
 
                 if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == STRING_CHAR_PTR_SENTINEL ||
                     PTR_BASE_TYPE_NODE(pointer_to_lvalue) == SERIALIZED_CHAR_PTR_SENTINEL) {
@@ -15228,6 +15296,10 @@ comparison_error_label:
                         }
                         push(vm, makeChar(*char_target_addr));
                     }
+                } else if (vmPointerPastArrayEnd(&pointer_val)) {
+                    runtimeError(vm, "Runtime Error: reading through a pointer past the end of its array.");
+                    freeValue(&pointer_val);
+                    return INTERPRET_RUNTIME_ERROR;
                 } else if (PTR_BASE_TYPE_NODE(pointer_val) == BYTE_ARRAY_PTR_SENTINEL) {
                     uint8_t* byte_target_addr = (uint8_t*)AS_POINTER(pointer_val);
                     if (byte_target_addr == NULL) {

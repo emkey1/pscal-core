@@ -3794,7 +3794,9 @@ Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codep
 }
 
 Value makeStringObjCharPointer(StringObj* s, size_t index) {
-    char* address = (s && s->buffer) ? s->buffer + index : NULL;
+    /* index may be "before" the string (a PChar stepped back from its first
+     * character), so form the address without pointer arithmetic. */
+    char* address = (s && s->buffer) ? (char*)((uintptr_t)s->buffer + index) : NULL;
     Value v = makePointer(address, STRING_CHAR_PTR_SENTINEL);
     if (s) {
         PointerObj *po = PSCAL_VALUE_PTR(v, PointerObj);

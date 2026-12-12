@@ -2774,6 +2774,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"interlockedexchangeadd64", vmBuiltinPascalInterlockedExchangeAdd},
     {"interlockedcompareexchange64", vmBuiltinPascalInterlockedCompareExchange},
     {"__pas_overflow_checks", vmBuiltinPascalOverflowChecks},
+    {"__pas_addr_one_past", vmBuiltinPascalAddrOnePast},
     {"__pas_to_pchar", vmBuiltinPascalToPChar},
     {"__pas_pchar_to_string", vmBuiltinPascalPCharToString},
     {"strpas", vmBuiltinPascalPCharToString},
@@ -2954,6 +2955,7 @@ static const struct {
     {"donecriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_overflow_checks", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_addr_one_past", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4867,7 +4869,8 @@ Value vmBuiltinPascalElementPointer(VM* vm, int arg_count, Value* args) {
     }
     const char *at = (const char *)po->address;
     const char *first = a->is_packed ? (const char *)a->raw : (const char *)a->elements;
-    if (at >= first && at < first + (size_t)total * (a->is_packed ? 1 : sizeof(Value))) {
+    /* Up to and including just past the last element (@a[High(a)+1]). */
+    if (at >= first && at <= first + (size_t)total * (a->is_packed ? 1 : sizeof(Value))) {
         pscalPointerRetainArray(a);
         po->retained_array = a;
     }
@@ -4917,9 +4920,8 @@ static bool pascalPCharOpen(const Value* p, PascalPCharView* view) {
     if (po->base_type_node == STRING_CHAR_PTR_SENTINEL) {
         if (!po->retained_string || po->string_index_is_codepoint) return false;
         view->str = po->retained_string;
-        view->pos = (long long)po->string_index;
+        view->pos = (long long)(ptrdiff_t)po->string_index;   /* may be before the string */
         view->limit = view->str->buffer ? (long long)strlen(view->str->buffer) : 0;
-        if (view->pos > view->limit) view->pos = view->limit;
         return true;
     }
     if (isPointerSentinel(po->base_type_node)) return false;
@@ -4982,6 +4984,11 @@ char* pascalPCharToCString(VM* vm, const Value* p) {
     PascalPCharView v;
     if (!pascalPCharOpen(p, &v)) {
         runtimeError(vm, "Runtime Error: this pointer is not a PChar: it points neither into a string nor into an array of Char.");
+        return NULL;
+    }
+    if (v.str && (v.pos < 0 || v.pos > v.limit)) {
+        runtimeError(vm, "Runtime Error: PChar position %lld is outside its string (%lld characters and the #0 after them).",
+                     v.pos, v.limit);
         return NULL;
     }
     long long n = 0;
@@ -5280,6 +5287,15 @@ Value vmBuiltinPascalStrDispose(VM* vm, int arg_count, Value* args) {
 Value vmBuiltinPascalOverflowChecks(VM* vm, int arg_count, Value* args) {
     (void)arg_count; (void)args;
     if (vm) vm->pascal_overflow_checks = true;
+    return makeVoid();
+}
+
+/* Emitted just before the element address of a written @a[i]: Free Pascal
+ * lets i be one past a's last element (p := @a[High(a)+1], then p[-k]).
+ * The element address that follows consumes it. */
+Value vmBuiltinPascalAddrOnePast(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm) vm->pascal_addr_one_past = true;
     return makeVoid();
 }
 
@@ -7141,6 +7157,57 @@ static bool appendFormatResultChunk(char** buffer, size_t* length, size_t* capac
     return true;
 }
 
+/* x >= 0 in fixed point with `prec` decimals, rounded as Free Pascal rounds
+ * it: from the value's 15 significant decimal digits, half away from zero
+ * (99999.95 with one decimal is 100000.0, where printf's binary rounding
+ * gives 99999.9). A malloc'd string. */
+static char* pascalFixedDecimal(long double x, int prec) {
+    if (prec < 0) prec = 0;
+    if (prec > 30) prec = 30;
+    char e[64];
+    snprintf(e, sizeof(e), "%.14Le", x);          /* d.dddddddddddddde+XX */
+    char dig[17];
+    int nd = 0;
+    const char* c = e;
+    for (; *c && *c != 'e' && *c != 'E'; c++) {
+        if (isdigit((unsigned char)*c) && nd < 15) dig[nd++] = *c;
+    }
+    int ex = (*c == 'e' || *c == 'E') ? atoi(c + 1) : 0;
+    if (nd == 0 || x == 0) { nd = 1; dig[0] = '0'; ex = 0; }
+    int point = ex + 1;                           /* digits before the point */
+    int keep = point + prec;                      /* digits that are printed */
+    char buf[128];
+    if (keep < 0) {
+        memset(dig, '0', 15); nd = 15; point = 1; keep = 1 + prec;
+        dig[0] = '0';
+    } else if (keep < nd) {
+        bool up = dig[keep] >= '5';
+        nd = keep;
+        for (int k = nd - 1; up && k >= 0; k--) {
+            if (dig[k] == '9') { dig[k] = '0'; } else { dig[k]++; up = false; }
+        }
+        if (up) {                                 /* 9.99 -> 10.0 */
+            memmove(dig + 1, dig, (size_t)nd);
+            dig[0] = '1'; nd++; point++; keep++;
+        }
+    }
+    size_t b = 0;
+    if (point <= 0) {
+        buf[b++] = '0';
+    } else {
+        for (int k = 0; k < point && b < sizeof(buf) - 40; k++) buf[b++] = k < nd ? dig[k] : '0';
+    }
+    if (prec > 0) {
+        buf[b++] = '.';
+        for (int k = 0; k < prec && b < sizeof(buf) - 2; k++) {
+            int at = point + k;
+            buf[b++] = (at >= 0 && at < nd) ? dig[at] : '0';
+        }
+    }
+    buf[b] = '\0';
+    return strdup(buf);
+}
+
 Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "Format expects a format string followed by values.");
@@ -7283,15 +7350,36 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
                 piece = builtinAsprintf(fmtbuf, sv);
                 break;
             }
-            default: {
-                if (width_specified && precision >= 0) {
-                    piece = builtinAsprintf("%*.*s", width, precision, "");
-                } else if (width_specified) {
-                    piece = builtinAsprintf("%*s", width, "");
-                } else {
-                    piece = builtinAsprintf("%s", "");
+            case 'n': case 'N': {
+                /* Free Pascal's %n: fixed point (2 decimals unless given) with
+                 * a thousands separator in the integer part: 1234.5 -> 1,234.50. */
+                long double rv = isRealType(VALUE_TYPE(v)) ? AS_REAL(v) : (long double)AS_INTEGER(v);
+                bool neg = rv < 0;
+                char* digits = pascalFixedDecimal(neg ? -rv : rv, precision >= 0 ? precision : 2);
+                if (!digits) break;
+                if (neg && strspn(digits, "0.") == strlen(digits)) neg = false;   /* -0.00 is 0.00 */
+                size_t dlen = strlen(digits);
+                const char* dot = strchr(digits, '.');
+                size_t int_len = dot ? (size_t)(dot - digits) : dlen;
+                char* grouped = (char*)malloc(dlen + int_len / 3 + 2);
+                if (!grouped) { free(digits); break; }
+                size_t g = 0;
+                if (neg) grouped[g++] = '-';
+                for (size_t k = 0; k < int_len; k++) {
+                    if (k > 0 && (int_len - k) % 3 == 0) grouped[g++] = ',';
+                    grouped[g++] = digits[k];
                 }
+                memcpy(grouped + g, digits + int_len, dlen - int_len + 1);
+                free(digits);
+                bool left = strchr(flags, '-') != NULL;
+                piece = builtinAsprintf(left ? "%-*s" : "%*s", width_specified ? width : 0, grouped);
+                free(grouped);
                 break;
+            }
+            default: {
+                free(result);
+                runtimeError(vm, "Format: the conversion '%%%c' is not supported.", spec ? spec : '?');
+                return makeString("");
             }
         }
 
@@ -10530,13 +10618,16 @@ static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char
          * as the #0 after the last one. */
         const char* buf = po->retained_string->buffer;
         long long len = buf ? (long long)strlen(buf) : 0;
-        long long pos = (long long)po->string_index + delta;
-        if (pos < 0 || pos > len) {
-            runtimeError(vm, "Cannot %s this PChar to position %lld: its string has %lld characters and the #0 after them.",
+        long long pos = (long long)(ptrdiff_t)po->string_index + delta;
+        /* Free Pascal lets a PChar step before or past its string (Dec(p)
+         * from the first character, then p[1]); a read or write through it
+         * is what is checked. Far outside is surely a bug. */
+        if (pos < -len - 1 || pos > 2 * len + 1) {
+            runtimeError(vm, "Cannot %s this PChar to position %lld: it is far outside its string (%lld characters and the #0 after them).",
                          op, pos, len);
             return false;
         }
-        Value stepped = makeStringObjCharPointer(po->retained_string, (size_t)pos);
+        Value stepped = makeStringObjCharPointer(po->retained_string, (size_t)(ptrdiff_t)pos);
         freeValue(target);
         *target = stepped;
         return true;
@@ -10577,7 +10668,8 @@ static bool pascalStepByteElement(VM* vm, const Value* arg, long long delta, con
                 return true;
             }
             char* buf = po->retained_string->buffer;
-            at = (buf && !memchr(buf, '\0', po->string_index + 1)) ? buf + po->string_index : NULL;
+            long long pos = (long long)(ptrdiff_t)po->string_index;
+            at = (buf && pos >= 0 && !memchr(buf, '\0', (size_t)pos + 1)) ? buf + pos : NULL;
         }
         if (!at) {
             runtimeError(vm, "Runtime Error: String index out of range: the string was shortened after the character was addressed.");
@@ -16486,6 +16578,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_pointer_value", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_interior_refs", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_overflow_checks", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_addr_one_past", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

@@ -468,6 +468,10 @@ typedef struct VM_s {
     // {$OVERFLOWCHECKS ON} makes it a runtime error (the compiler emits
     // __pas_overflow_checks, which sets this). Worker VMs inherit it.
     bool pascal_overflow_checks;
+    /* Set by __pas_addr_one_past just before a written @a[i]: the next
+     * element address may be the one just past a one-dimensional array's
+     * last element, as Free Pascal allows (never read through). */
+    bool pascal_addr_one_past;
 
     // -O0 (gPscalOptDisabled when initVM ran): run without the hot-path
     // caches (resolved types, field indexes, pointer-copy shortcuts), as the

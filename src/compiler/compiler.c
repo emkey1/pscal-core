@@ -13257,6 +13257,13 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
             }
 
+            /* @a[i] may name the place just past a one-dimensional array's
+             * last element in Free Pascal. Only when nothing in the index can
+             * run code that takes another element address first. */
+            if (frontendIsPascal() && node->left->type == AST_ARRAY_ACCESS &&
+                node->left->child_count == 1 && !expressionHasCall(node->left)) {
+                emitPascalCastBuiltin(chunk, "__pas_addr_one_past", 0, line);
+            }
             compileLValue(node->left, chunk, line);
             emitPascalElementPointerOwner(node->left, chunk, line);
             if (pascalIsInteriorLValue(node->left)) pascal_interior_refs = true;
@@ -14304,9 +14311,10 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             bool isLowHighBuiltin = (!func_symbol && isBuiltin(functionName) &&
                                      (strcasecmp(functionName, "low") == 0 || strcasecmp(functionName, "high") == 0));
 
-            /* Low/High of a static array indexed by an enumeration are that
-             * enumeration's values (Low(x) = a for array[a..c] or array[K]),
-             * not their ordinals. */
+            /* Low/High of a static array indexed by an enumeration, a Char
+             * range or Boolean are values of that index type (Low(x) = a for
+             * array[a..c] or array[K]; 'a' for array['a'..'e']; False for
+             * array[Boolean]), not their ordinals. */
             if (isLowHighBuiltin && node->child_count == 1 && frontendIsPascal() &&
                 node->children[0] && node->children[0]->type == AST_VARIABLE) {
                 AST* arrType = resolveTypeAlias(node->children[0]->type_def);
@@ -14318,7 +14326,14 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     AST* bound = strcasecmp(functionName, "low") == 0 ? arrType->children[0]->left
                                                                        : arrType->children[0]->right;
                     Value bv = bound ? evaluateCompileTimeValue(bound) : makeVoid();
-                    if (VALUE_TYPE(bv) == TYPE_ENUM) {
+                    if (VALUE_TYPE(bv) == TYPE_STRING && AS_STRING(bv) && strlen(AS_STRING(bv)) == 1) {
+                        /* 'a' parses as a one-character string constant. */
+                        unsigned char ch = (unsigned char)AS_STRING(bv)[0];
+                        freeValue(&bv);
+                        bv = makeChar(ch);
+                    }
+                    if (VALUE_TYPE(bv) == TYPE_ENUM || VALUE_TYPE(bv) == TYPE_CHAR ||
+                        VALUE_TYPE(bv) == TYPE_BOOLEAN) {
                         int cidx = addConstantToChunk(chunk, &bv);
                         emitConstant(chunk, cidx, line);
                         freeValue(&bv);
@@ -14338,6 +14353,20 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         break;
                     }
                     freeValue(&bv);
+                } else if (arrType && arrType->type == AST_ARRAY_TYPE && arrType->child_count > 0 &&
+                           arrType->children[0]) {
+                    /* array[Boolean] / array[Char]: the index is the type itself. */
+                    AST* idx = resolveTypeAlias(arrType->children[0]);
+                    bool isLow = strcasecmp(functionName, "low") == 0;
+                    Value bv = makeVoid();
+                    if (idx && idx->var_type == TYPE_BOOLEAN) bv = makeBoolean(!isLow);
+                    else if (idx && idx->var_type == TYPE_CHAR) bv = makeChar(isLow ? 0 : 255);
+                    if (VALUE_TYPE(bv) != TYPE_VOID) {
+                        int cidx = addConstantToChunk(chunk, &bv);
+                        emitConstant(chunk, cidx, line);
+                        freeValue(&bv);
+                        break;
+                    }
                 }
             }
 

@@ -232,6 +232,7 @@ Value vmBuiltinPascalToPointer(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPointerValue(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalInteriorRefs(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalOverflowChecks(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalAddrOnePast(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPCharToString(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalStrAlloc(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalStrCat(struct VM_s* vm, int arg_count, Value* args);
