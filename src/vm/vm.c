@@ -9742,6 +9742,7 @@ void vmResetExecutionState(VM* vm) {
     vm->abort_requested = false;
     vm->runtime_error_raised = false;
     vm->suspend_unwind_requested = false;
+    vm->pascal_addr_one_past = false;
     vm->current_builtin_name = NULL;
     vm->trace_executed = 0;
     freeValue(&vm->threadMyself);
@@ -9809,6 +9810,10 @@ void vmResetExecutionState(VM* vm) {
 
 void initVM(VM* vm) { // As in all.txt, with frameCount
     if (!vm) return;
+    // Every field starts zero: clike, rea and the tools put the VM on the
+    // stack, and fields this function never names (pascal_overflow_checks,
+    // pascal_addr_one_past) kept stack garbage, which thread VMs copied.
+    memset(vm, 0, sizeof(*vm));
     // VM 2.0 Phase 4a (Docs/pscal_vm2_plan.md §5.10.1): one-time check that
     // this process's heap pointers fit the 46-bit payload budget the
     // upcoming NaN-boxed Value representation reserves. Idempotent and
@@ -11956,6 +11961,28 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
         int run = 0;
         uint8_t fused = 0;
         if (op == GET_LOCAL && pc + 2 < n) {
+            // a[i] / a[i, j] read or store, the array in a local or global.
+            int k = pc + 2;
+            int nidx = 1;
+            if (code[k] == GET_LOCAL && k + 2 < n) {
+                nidx = 2;
+                k += 2;
+            }
+            int blen = code[k] == GET_LOCAL_ADDRESS ? 2 : code[k] == GET_GSLOT_ADDRESS ? 3 : 0;
+            int e = k + blen;
+            bool global_base = code[k] == GET_GSLOT_ADDRESS;
+            if (blen > 0 && e + 2 <= n && code[e + 1] == nidx) {
+                if (code[e] == LOAD_ELEMENT_VALUE) {
+                    fused = global_base ? ELEMENT_LOAD_GLOBAL : ELEMENT_LOAD_LOCAL;
+                    run = e + 2 - pc;
+                } else if (code[e] == GET_ELEMENT_ADDRESS && e + 4 <= n && code[e + 2] == SWAP &&
+                           code[e + 3] == SET_INDIRECT) {
+                    fused = global_base ? ELEMENT_STORE_GLOBAL : ELEMENT_STORE_LOCAL;
+                    run = e + 4 - pc;
+                }
+            }
+        }
+        if (run == 0 && op == GET_LOCAL && pc + 2 < n) {
             int x = pc + 2;
             int xlen = vmFusedXLength(code[x]);
             int o = x + xlen;
@@ -12192,6 +12219,125 @@ VM_FUSED_RUNNERS(Const16, VM_FX_CONST16, 3)
 VM_FUSED_RUNNERS(One, VM_FX_ONE, 1)
 VM_FUSED_RUNNERS(Imm8, VM_FX_IMM8, 2)
 #undef VM_FUSED_RUNNERS
+
+// ELEMENT_LOAD_* / ELEMENT_STORE_*: LOAD_ELEMENT_VALUE's and
+// GET_ELEMENT_ADDRESS's paths (with the latter's fused store) for the common
+// case: one thread, an array of 1 or 2 dimensions in the cell, indices in
+// range. The cell needs no snapshot with one thread (that copy only guards
+// against a concurrent SetLength). Everything else runs unfused.
+static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, bool global, bool store) {
+    const uint8_t* at = vm->ip - 1;
+    int nidx = (at[2] == GET_LOCAL) ? 2 : 1;
+    const uint8_t* b = at + 2 * nidx;
+    const uint8_t* e = b + (global ? 3 : 2);
+    if (pscalCellLocksNeeded()) return VM_FUSED_UNFUSED;
+    if (store && (vm->pascal_addr_one_past || vm->stackTop <= vm->stack)) return VM_FUSED_UNFUSED;
+    CallFrame* frame = &vm->frames[vm->frameCount - 1];
+    int idx[2];
+    for (int k = 0; k < nidx; k++) {
+        uint8_t slot = at[1 + 2 * k];
+        long long ord;
+        if (!vmLocalSlotInFrameQuiet(vm, slot, k) || !tryValueToOrdinal(&frame->slots[slot], &ord) ||
+            ord < INT_MIN || ord > INT_MAX) {
+            return VM_FUSED_UNFUSED;
+        }
+        idx[k] = (int)ord;
+    }
+    Value* cell;
+    if (global) {
+        uint16_t gslot = (uint16_t)((b[1] << 8) | b[2]);
+        if (gslot >= (uint16_t)vm->chunk->global_slot_count ||
+            (vm->chunk->global_myself_slot >= 0 && (int)gslot == vm->chunk->global_myself_slot)) {
+            return VM_FUSED_UNFUSED;
+        }
+        Symbol* sym = vm->chunk->global_slots[gslot].symbol;
+        if (!sym || !sym->value) return VM_FUSED_UNFUSED;
+        cell = sym->value;
+    } else {
+        if (!vmLocalSlotInFrameQuiet(vm, b[1], nidx)) return VM_FUSED_UNFUSED;
+        cell = &frame->slots[b[1]];
+    }
+    if (VALUE_TYPE(*cell) == TYPE_POINTER) {
+        // p[i] through a typed pointer (vmPointerIndexTarget's case), checked
+        // without raising: a nil or stray pointer or an index outside the
+        // array runs unfused and reports there.
+        if (nidx != 1 || frontendIsAether() || vmIsStringBytePointer(cell)) return VM_FUSED_UNFUSED;
+        PointerObj* po = PSCAL_VALUE_PTR(*cell, PointerObj);
+        if (!po || !po->address || !po->retained_array) return VM_FUSED_UNFUSED;
+        ArrayObj* owner = po->retained_array;
+        const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
+        if (!first || owner->dimensions < 1 || !owner->lower_bounds || !owner->upper_bounds) return VM_FUSED_UNFUSED;
+        size_t step = owner->is_packed ? 1 : sizeof(Value);
+        long long total = vmArrayElementTotal(owner);
+        const char* pat = (const char*)po->address;
+        if (pat < first || pat > first + (size_t)total * step) return VM_FUSED_UNFUSED;
+        long long pos = (long long)((size_t)(pat - first) / step) + idx[0];
+        if (pos < 0 || pos >= total) return VM_FUSED_UNFUSED;
+        void* target = (void*)(first + (size_t)pos * step);
+        if (!store) {
+            vm->ip = (uint8_t*)e + 2;
+            push(vm, owner->is_packed ? makeByte(*(const uint8_t*)target) : makeCopyOfValue((const Value*)target));
+            return VM_FUSED_NEXT;
+        }
+        AST* elem_type = po->base_type_node;
+        bool byte_elem = elem_type == BYTE_ARRAY_PTR_SENTINEL;
+        AST* fused_type = NULL;
+        if (!byte_elem && (owner->is_packed || !vmFusedStoreScalarElement((Value*)target, elem_type, &fused_type))) {
+            return VM_FUSED_UNFUSED;
+        }
+        vm->ip = (uint8_t*)e + 2;
+        bool stored = byte_elem ? vmFusedElementStore(vm, NULL, (uint8_t*)target, NULL, NULL)
+                                : vmFusedElementStore(vm, (Value*)target, NULL, elem_type, fused_type);
+        return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
+    }
+    if (VALUE_TYPE(*cell) != TYPE_ARRAY) return VM_FUSED_UNFUSED;
+    ArrayObj* arr = PSCAL_VALUE_PTR(*cell, ArrayObj);
+    if (!arr || arr->dimensions != nidx || !arr->lower_bounds || !arr->upper_bounds) return VM_FUSED_UNFUSED;
+    int off;
+    if (idx[0] < arr->lower_bounds[0] || idx[0] > arr->upper_bounds[0]) return VM_FUSED_UNFUSED;
+    if (nidx == 1) {
+        off = idx[0] - arr->lower_bounds[0];
+    } else {
+        if (idx[1] < arr->lower_bounds[1] || idx[1] > arr->upper_bounds[1]) return VM_FUSED_UNFUSED;
+        off = (idx[0] - arr->lower_bounds[0]) * (arr->upper_bounds[1] - arr->lower_bounds[1] + 1) +
+              (idx[1] - arr->lower_bounds[1]);
+    }
+    if (!store) {
+        if (ARRAY_IS_PACKED(*cell)) {
+            if (!AS_ARRAY_RAW(*cell)) return VM_FUSED_UNFUSED;
+            vm->ip = (uint8_t*)e + 2;
+            push(vm, makeByte(AS_ARRAY_RAW(*cell)[off]));
+        } else {
+            if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+            vm->ip = (uint8_t*)e + 2;
+            push(vm, vmCopyCellForStack(&AS_ARRAY(*cell)[off]));
+        }
+        return VM_FUSED_NEXT;
+    }
+    // GET_ELEMENT_ADDRESS makes the array this cell's own before handing out
+    // an address into it (copy on write); the copy keeps the bounds.
+    valueEnsureUnique(cell);
+    AST* element_base_type = ARRAY_ELEMENT_TYPE_DEF(*cell);
+    bool stored;
+    if (ARRAY_IS_PACKED(*cell)) {
+        if (!AS_ARRAY_RAW(*cell)) return VM_FUSED_UNFUSED;
+        vm->ip = (uint8_t*)e + 2; // at the SWAP, as vmFusedElementStore expects
+        stored = vmFusedElementStore(vm, NULL, &AS_ARRAY_RAW(*cell)[off], NULL, NULL);
+    } else {
+        if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+        Value* element = &AS_ARRAY(*cell)[off];
+        AST* fused_type = NULL;
+        if (!vmFusedStoreScalarElement(element, element_base_type, &fused_type)) return VM_FUSED_UNFUSED;
+        vm->ip = (uint8_t*)e + 2;
+        stored = vmFusedElementStore(vm, element, NULL, element_base_type, fused_type);
+    }
+    return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
+}
+
+static __attribute__((noinline)) int vmFusedElementLoadLocal(VM* vm) { return vmFusedElementImpl(vm, false, false); }
+static __attribute__((noinline)) int vmFusedElementLoadGlobal(VM* vm) { return vmFusedElementImpl(vm, true, false); }
+static __attribute__((noinline)) int vmFusedElementStoreLocal(VM* vm) { return vmFusedElementImpl(vm, false, true); }
+static __attribute__((noinline)) int vmFusedElementStoreGlobal(VM* vm) { return vmFusedElementImpl(vm, true, true); }
 
 // STORE_LOCAL and DUP_STORE_LOCAL_POP: GET_LOCAL_ADDRESS's one-store path
 // (see there); in the DUP ... POP form the copy DUP made is the one POP frees.
@@ -13078,6 +13224,10 @@ dispatch_switch:
             case LOCAL_IMM8_OP_STORE:    VM_FUSED_DISPATCH(vmFusedOpStoreImm8(vm));
             case STORE_LOCAL:            VM_FUSED_DISPATCH(vmFusedStoreLocal(vm, false));
             case DUP_STORE_LOCAL_POP:    VM_FUSED_DISPATCH(vmFusedStoreLocal(vm, true));
+            case ELEMENT_LOAD_LOCAL:     VM_FUSED_DISPATCH(vmFusedElementLoadLocal(vm));
+            case ELEMENT_LOAD_GLOBAL:    VM_FUSED_DISPATCH(vmFusedElementLoadGlobal(vm));
+            case ELEMENT_STORE_LOCAL:    VM_FUSED_DISPATCH(vmFusedElementStoreLocal(vm));
+            case ELEMENT_STORE_GLOBAL:   VM_FUSED_DISPATCH(vmFusedElementStoreGlobal(vm));
 #undef VM_FUSED_DISPATCH
             case RETURN: {
                 bool halted = false;

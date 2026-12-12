@@ -308,7 +308,7 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 
 // --- Load-time fused instructions (superinstructions) ---
 // NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
-// verifier rejects every opcode from LOCAL_LOCAL_OP to DUP_STORE_LOCAL_POP.
+// verifier rejects every opcode from LOCAL_LOCAL_OP to ELEMENT_STORE_GLOBAL.
 // interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
 // writes them over the FIRST opcode byte of a matching run of ordinary
 // instructions, after the .bc cache has been written and before the code is
@@ -335,6 +335,14 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 //                                                        c := a OP x
 //   STORE_LOCAL          GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT
 //   DUP_STORE_LOCAL_POP  DUP; GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT; POP
+//   ELEMENT_LOAD_{LOCAL,GLOBAL}   GET_LOCAL i; [GET_LOCAL j;] GET_LOCAL_ADDRESS a
+//                                 (or GET_GSLOT_ADDRESS g); LOAD_ELEMENT_VALUE n
+//                                 push a[i] / a[i, j]
+//   ELEMENT_STORE_{LOCAL,GLOBAL}  GET_LOCAL i; [GET_LOCAL j;] GET_LOCAL_ADDRESS a
+//                                 (or GET_GSLOT_ADDRESS g); GET_ELEMENT_ADDRESS n;
+//                                 SWAP; SET_INDIRECT        a[i] (a[i, j]) := pop
+//   (n is the number of index GET_LOCALs, 1 or 2; the handler tells them
+//   apart by the run's third byte.)
 OP(LOCAL_LOCAL_OP,             0x6A, "b",    0,  1)
 OP(LOCAL_CONST_OP,             0x6B, "b",    0,  1)
 OP(LOCAL_CONST16_OP,           0x6C, "b",    0,  1)
@@ -352,3 +360,7 @@ OP(LOCAL_ONE_OP_STORE,         0x77, "b",    0,  1)
 OP(LOCAL_IMM8_OP_STORE,        0x78, "b",    0,  1)
 OP(STORE_LOCAL,                0x79, "b",    0,  1)
 OP(DUP_STORE_LOCAL_POP,        0x7A, "",     1,  2)
+OP(ELEMENT_LOAD_LOCAL,         0x7B, "b",    0,  1)
+OP(ELEMENT_LOAD_GLOBAL,        0x7C, "b",    0,  1)
+OP(ELEMENT_STORE_LOCAL,        0x7D, "b",    0,  1)
+OP(ELEMENT_STORE_GLOBAL,       0x7E, "b",    0,  1)
