@@ -12720,8 +12720,13 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
         PointerObj* po = PSCAL_VALUE_PTR(*cell, PointerObj);
         if (!po || !po->address || !po->retained_array) return VM_FUSED_UNFUSED;
         // A typed view over bytes (PWord(@b[k])[i]) reads and writes whole
-        // views: vmViewPointerIndex's case, unfused.
-        if (po->view_type) return VM_FUSED_UNFUSED;
+        // views: vmViewPointerIndex's case, unfused, on the condition
+        // GET_ELEMENT_ADDRESS tests. A natural view (a PByte over bytes)
+        // indexes one byte as here; sending it unfused too made orm8 1.28x
+        // slower.
+        if (po->view_type && vmPointerToRawByte(cell) && !vmViewIsNatural(cell, (VarType)po->view_type)) {
+            return VM_FUSED_UNFUSED;
+        }
         ArrayObj* owner = po->retained_array;
         const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
         if (!first || owner->dimensions < 1 || !owner->lower_bounds || !owner->upper_bounds) return VM_FUSED_UNFUSED;
