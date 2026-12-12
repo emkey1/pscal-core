@@ -53,6 +53,36 @@ static size_t g_pathTruncateMountCount = 0;
 static _Thread_local int g_pathTruncateResolving = 0;
 static pthread_mutex_t g_pathTruncateMutex = PTHREAD_MUTEX_INITIALIZER;
 static time_t g_procBootTime = 0;
+/* CLOCK_MONOTONIC when this system came up, which is when the program holding it began: the
+ * VM is the kernel here, and what ran on the device before it is not part of its uptime.
+ * /proc/uptime, btime and every process's start time count from it. They counted from the
+ * device's boot, so w said "up 19:25" in an app a minute old while uptime said "up 1 min". */
+static uint64_t g_procBootMonoNs = 0;
+
+static uint64_t pathTruncateMonoNs(void) {
+    struct timespec mono = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) {
+        return 0;
+    }
+    return (uint64_t)mono.tv_sec * 1000000000ull + (uint64_t)mono.tv_nsec;
+}
+
+__attribute__((constructor)) static void pathTruncateNoteBoot(void) {
+    if (g_procBootMonoNs == 0) {
+        g_procBootMonoNs = pathTruncateMonoNs();
+        g_procBootTime = time(NULL);
+    }
+}
+
+/* Seconds since this system came up. */
+static double pathTruncateProcUptimeSecs(void) {
+    pathTruncateNoteBoot();
+    uint64_t now_ns = pathTruncateMonoNs();
+    if (now_ns <= g_procBootMonoNs) {
+        return 0.0;
+    }
+    return (double)(now_ns - g_procBootMonoNs) / 1e9;
+}
 static char g_procBootId[37] = {0};
 static uint64_t g_procRefreshLastFullMs = 0;
 static uint64_t g_procRefreshLastNetMs = 0;
@@ -1987,14 +2017,9 @@ static void pathTruncateWriteProcVm(const char *procdir) {
 }
 
 static void pathTruncateEnsureProcBootIdentity(void) {
+    pathTruncateNoteBoot();
     if (g_procBootTime == 0) {
-        struct timespec mono = {0};
-        time_t now = time(NULL);
-        if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0 && now > (time_t)mono.tv_sec) {
-            g_procBootTime = now - (time_t)mono.tv_sec;
-        } else {
-            g_procBootTime = now;
-        }
+        g_procBootTime = time(NULL);
     }
     if (g_procBootId[0] == '\0') {
         uint64_t a = (uint64_t)time(NULL);
@@ -2233,7 +2258,9 @@ static PathTruncateProcStatFields pathTruncateProcStatFields(pid_t pid,
         fields.stime = (unsigned long long)task->rusage_stime * (unsigned long long)hz / 100ull;
     }
     if (task->start_mono_ns > 0) {
-        fields.start_ticks = (unsigned long long)(((double)task->start_mono_ns / 1e9) * (double)hz);
+        uint64_t since_boot_ns =
+            task->start_mono_ns > g_procBootMonoNs ? task->start_mono_ns - g_procBootMonoNs : 0;
+        fields.start_ticks = (unsigned long long)(((double)since_boot_ns / 1e9) * (double)hz);
     }
     return fields;
 }
@@ -2663,11 +2690,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
             if (host_ppid < 0) {
                 host_ppid = 0;
             }
-            struct timespec mono = {0};
-            double uptime_secs = 0.0;
-            if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
-                uptime_secs = (double)mono.tv_sec + ((double)mono.tv_nsec / 1e9);
-            }
+            double uptime_secs = pathTruncateProcUptimeSecs();
             uint64_t mem_total_kb = 1024ull * 1024ull;
             char self_path[PATH_MAX];
             if (snprintf(self_path, sizeof(self_path), "%s/self", procdir) > 0) {
@@ -2772,11 +2795,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
         refresh_device_entries = false;
     }
 
-    struct timespec mono = {0};
-    double uptime_secs = 0.0;
-    if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
-        uptime_secs = (double)mono.tv_sec + ((double)mono.tv_nsec / 1e9);
-    }
+    double uptime_secs = pathTruncateProcUptimeSecs();
 
     pathTruncateEnsureProcBootIdentity();
     time_t now = time(NULL);
