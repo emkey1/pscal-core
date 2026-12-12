@@ -9813,7 +9813,11 @@ static Value vmHostPrintf(VM* vm) {
         free(pending);
     }
 #endif
-    fflush(stdout);
+    /* CLike's printf. Each call was flushed, to a pipe or a file too: a write per call where
+     * C's stdout keeps a buffer. A terminal still sees each one at once. */
+    if (vmStdoutFlushEachWrite()) {
+        fflush(stdout);
+    }
     return makeInt(0);
 }
 
@@ -10022,6 +10026,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     // stack, and fields this function never names (pascal_overflow_checks,
     // pascal_addr_one_past) kept stack garbage, which thread VMs copied.
     memset(vm, 0, sizeof(*vm));
+    vmResetStdoutFlushMode();
     // VM 2.0 Phase 4a (Docs/pscal_vm2_plan.md §5.10.1): one-time check that
     // this process's heap pointers fit the 46-bit payload budget the
     // upcoming NaN-boxed Value representation reserves. Idempotent and

@@ -657,6 +657,10 @@ void registerAllBuiltins(void);
 
 /* Save and restore terminal state for the VM. */
 void vmInitTerminalState(void);
+/* A new run asks again whether stdout is a terminal (see vmBuiltinWrite). */
+void vmResetStdoutFlushMode(void);
+/* True when stdout is a terminal, which then sees each write when it is made. */
+bool vmStdoutFlushEachWrite(void);
 
 // Returns true if SIGINT was requested via pscalRuntimeRequestSigint (e.g. UI)
 // and clears any pending flag/pipe.

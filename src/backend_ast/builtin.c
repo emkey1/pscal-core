@@ -4629,7 +4629,11 @@ Value vmBuiltinPrintf(VM* vm, int arg_count, Value* args) {
         }
         fputc(c, stdout);
     }
-    fflush(stdout);
+    /* Each printf was flushed, to a pipe or a file too: a write per call where C's stdout
+     * keeps a buffer. A terminal still sees each one at once. */
+    if (vmStdoutFlushEachWrite()) {
+        fflush(stdout);
+    }
     return makeInt(0);
 }
 
@@ -4652,6 +4656,11 @@ Value vmBuiltinFprintf(VM* vm, int arg_count, Value* args) {
     if (!isPascalStringType(VALUE_TYPE(args[1])) || !AS_STRING(args[1])) {
         runtimeError(vm, "fprintf expects a format string as the second argument.");
         return makeInt(0);
+    }
+    if (output_stream == stderr) {
+        /* What was printed before an error message comes before it where both go to one
+         * place, now that printf to a pipe is buffered. */
+        fflush(stdout);
     }
     const char* fmt = AS_STRING(args[1]);
     int arg_index = 2;
@@ -8838,6 +8847,23 @@ static bool vmTerminalIsOurs(void) {
 #endif
 }
 
+/* Whether what a program writes to stdout goes out with each call that writes it: yes on a
+ * terminal, as Free Pascal's Output and C's line-buffered stdout show it there; no to a pipe
+ * or a file, which keeps its buffer. -1 until the run's first write asks, so a write to a
+ * pipe asks the system once per run, not once per call. */
+static PSCAL_THREAD_LOCAL int gVmStdoutFlushEachWrite = -1;
+
+bool vmStdoutFlushEachWrite(void) {
+    if (gVmStdoutFlushEachWrite < 0) {
+        gVmStdoutFlushEachWrite = pscalRuntimeStdoutIsInteractive() ? 1 : 0;
+    }
+    return gVmStdoutFlushEachWrite == 1;
+}
+
+void vmResetStdoutFlushMode(void) {
+    gVmStdoutFlushEachWrite = -1;
+}
+
 void vmInitTerminalState(void) {
     vmSetupTermHandlers();
     // The terminal's colours are no longer queried here: the OSC 10/11 query
@@ -8853,6 +8879,7 @@ void vmInitTerminalState(void) {
     if (isatty(STDOUT_FILENO)) {
         setvbuf(stdout, NULL, _IOFBF, 65536);
     }
+    vmResetStdoutFlushMode();
 }
 
 /*
@@ -13966,7 +13993,12 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         resetTextAttributes(output_stream);
     }
 
-    if (output_stream != stdout) {
+    /* A terminal sees each Write when it is made, as Free Pascal's Output does. stdout is
+     * fully buffered on a terminal so that a screen drawn with GotoXY and Write goes out in a
+     * few writes rather than one per escape sequence, and a program that wrote and then
+     * computed or waited showed nothing until it read input or ended; Rea's and Aether's
+     * print waited for a newline. A pipe or a file keeps its buffer, as fpc's does. */
+    if (output_stream != stdout || vmStdoutFlushEachWrite()) {
         fflush(output_stream);
     }
 #if defined(_WIN32) && !defined(__CYGWIN__)
@@ -14380,6 +14412,8 @@ Value vmBuiltinDosExec(VM* vm, int arg_count, Value* args) {
     int ret = wordexp(cmd, &p, WRDE_NOCMD);
     if (ret == 0) {
         if (p.we_wordc > 0) {
+            /* What was written before the program runs comes before its output. */
+            fflush(stdout);
             pid_t pid = fork();
             if (pid == 0) {
                 // Child process
@@ -15240,6 +15274,9 @@ Value vmBuiltinDelay(VM* vm, int arg_count, Value* args) {
     }
     long long ms = AS_INTEGER(args[0]);
     if (ms > 0) {
+        /* What was drawn before the pause is on the screen during it: GotoXY, colours and
+         * ClrEol leave their sequences in stdout's buffer. */
+        fflush(stdout);
         const long long slice_ms = 200;
         long long remaining = ms;
         while (remaining > 0) {
