@@ -477,6 +477,21 @@ typedef struct VM_s {
     // caches (resolved types, field indexes, pointer-copy shortcuts), as the
     // VM did before them. Worker VMs inherit it.
     bool opt_disabled;
+
+    // GET_LOCAL_ADDRESS / GET_GSLOT_ADDRESS hand this out, refilled each
+    // time, instead of a new PointerObj when the next opcode indexes through
+    // the address and drops it (LOAD_ELEMENT_VALUE, GET_ELEMENT_ADDRESS,
+    // GET_INDIRECT).
+    // Its refcount is pinned high, so that opcode's release never frees it.
+    // See vmBorrowedCellAddress.
+    PointerObj borrowed_cell_address;
+
+    // vmIncDecBuiltinKind's answers by builtin id (stored as id + 1, 0 for
+    // none): Inc (1) or Dec (-1), lock-free, and whether its effect mask is
+    // pure (no policy can stop it). Fixed for the process once registered.
+    int incdec_cache_id[2];
+    signed char incdec_cache_kind[2];
+    bool incdec_cache_pure[2];
 } VM;
 
 // --- Public VM Interface ---

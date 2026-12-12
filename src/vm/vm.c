@@ -2427,6 +2427,19 @@ static inline bool vmTypeIsInlineScalar(VarType type) {
     }
 }
 
+// freeValue for a popped temporary, without the call for a scalar (for
+// which freeValue does nothing).
+#define VM_FREE_TEMP(v) \
+    do { if (!vmTypeIsInlineScalar(VALUE_TYPE(*(v)))) freeValue(v); } while (0)
+
+// copyValueForStack, without the call for a scalar: the same single read of
+// the cell and the same answer.
+static inline Value vmCopyCellForStack(const Value* cell) {
+    Value snapshot = *cell;
+    if (vmTypeIsInlineScalar(VALUE_TYPE(snapshot))) return snapshot;
+    return copyValueForStack(cell);
+}
+
 // Most values the interpreter frees are scalars, which own nothing. Test for
 // them here: the out-of-line call was 6% to 13% of the time in compute loops.
 static inline void vmFreeValueInline(Value* v) {
@@ -9916,6 +9929,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->trace_head_instructions = 0;
     vm->trace_executed = 0;
     vm->opt_disabled = gPscalOptDisabled;
+    memset(vm->incdec_cache_id, 0, sizeof(vm->incdec_cache_id));
+    memset(&vm->borrowed_cell_address, 0, sizeof(vm->borrowed_cell_address));
 
     vmProcRegister(vm);
 }
@@ -11664,6 +11679,31 @@ static bool vmPushTextCharacter(VM* vm, const Value* text, long long index) {
     return true;
 }
 
+// The address of a local or global cell, for an opcode that indexes through
+// it at once and lets it go (true when the next opcode is one): the VM's own
+// borrowed_cell_address, so no PointerObj is made and freed per access.
+// Never for anything that could keep the address, or copy it to the stack
+// to outlive the next instruction: the next use refills the same object.
+static inline bool vmNextOpIndexesCell(VM* vm, bool opcode_profile_enabled) {
+    if (vm->opt_disabled || opcode_profile_enabled || vm->trace_head_instructions > 0) return false;
+    if (vm->ip >= vm->chunk->code + vm->chunk->count) return false;
+    uint8_t next = vm->ip[0];
+    return next == LOAD_ELEMENT_VALUE || next == GET_ELEMENT_ADDRESS || next == GET_INDIRECT;
+}
+
+static inline Value vmBorrowedCellAddress(VM* vm, Value* cell) {
+    PointerObj* po = &vm->borrowed_cell_address;
+    memset(po, 0, sizeof(*po));
+    pscalObjHeaderInit(&po->header, TYPE_POINTER);
+    atomic_store_explicit(&po->header.refcount, 1u << 30, memory_order_relaxed);
+    po->address = cell;
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = TYPE_POINTER;
+    pscalValueSetHeapPtrBits(&v, po);
+    return v;
+}
+
 // `name` is `lower` (all lowercase ASCII) in any case. strcasecmp follows the
 // locale, which costs more than the call it guards.
 static inline bool vmAsciiNameIs(const char* name, const char* lower) {
@@ -11683,12 +11723,44 @@ static int vmIncDecBuiltinKind(VM* vm, uint16_t builtin_id, uint16_t name_const_
     const Value* name_val = &vm->chunk->constants[name_const_idx];
     if (VALUE_TYPE(*name_val) != TYPE_STRING || !AS_STRING(*name_val)) return 0;
     const char* name = AS_STRING(*name_val);
-    VmBuiltinFn fn = getVmBuiltinHandlerById((int)builtin_id);
-    int kind = (fn == vmBuiltinInc && vmAsciiNameIs(name, "inc")) ? 1
-             : (fn == vmBuiltinDec && vmAsciiNameIs(name, "dec")) ? -1 : 0;
-    if (!kind || vmBuiltinNeedsGlobalLockCached((int)builtin_id, name)) return 0;
-    if (pscalFxPolicyActive() && getVmBuiltinEffectMaskById((int)builtin_id) != FX_PURE) return 0;
-    return kind;
+    int want = vmAsciiNameIs(name, "inc") ? 1 : vmAsciiNameIs(name, "dec") ? -1 : 0;
+    if (!want) return 0;
+    int e = want > 0 ? 0 : 1;
+    if (vm->incdec_cache_id[e] != (int)builtin_id + 1) {
+        // The handler, lock and effect mask of an id never change once it
+        // is registered: look them up once.
+        VmBuiltinFn fn = getVmBuiltinHandlerById((int)builtin_id);
+        if (fn != (want > 0 ? vmBuiltinInc : vmBuiltinDec) ||
+            vmBuiltinNeedsGlobalLockCached((int)builtin_id, name)) {
+            return 0;
+        }
+        vm->incdec_cache_pure[e] = getVmBuiltinEffectMaskById((int)builtin_id) == FX_PURE;
+        vm->incdec_cache_kind[e] = (signed char)want;
+        vm->incdec_cache_id[e] = (int)builtin_id + 1;
+    }
+    if (!vm->incdec_cache_pure[e] && pscalFxPolicyActive()) return 0;
+    return vm->incdec_cache_kind[e];
+}
+
+// vmIncDecValueFast for a plain integer amount (NULL for 1), inline; any
+// other amount goes to it.
+static inline bool vmIncDecValueInline(Value* target, const Value* amount, bool is_dec) {
+    switch (VALUE_TYPE(*target)) {
+        case TYPE_INTEGER:
+        case TYPE_UINT32:
+        case TYPE_INT64:
+        case TYPE_UINT64:
+            break;
+        default:
+            return false;
+    }
+    long long delta = 1;
+    if (amount) {
+        if (!isIntegerFamilyType(VALUE_TYPE(*amount))) return vmIncDecValueFast(target, amount, is_dec);
+        delta = AS_INTEGER(*amount);
+    }
+    SET_INT_VALUE(target, is_dec ? VAL_INT(*target) - delta : VAL_INT(*target) + delta);
+    return true;
 }
 
 // GET_LOCAL_ADDRESS s followed by CALL_BUILTIN_PROC inc/dec (1 argument), or
@@ -11726,7 +11798,7 @@ static bool vmFuseLocalIncDec(VM* vm, CallFrame* frame, Value* target) {
     uint16_t builtin_id = (uint16_t)((call[1] << 8) | call[2]);
     uint16_t name_idx = (uint16_t)((call[3] << 8) | call[4]);
     int kind = vmIncDecBuiltinKind(vm, builtin_id, name_idx);
-    if (!kind || !vmIncDecValueFast(target, amount, kind < 0)) return false;
+    if (!kind || !vmIncDecValueInline(target, amount, kind < 0)) return false;
     vm->lastInstruction = (uint8_t*)call;
     vm->ip = (uint8_t*)call + 6;
     return true;
@@ -11761,7 +11833,7 @@ static bool vmFusedElementStore(VM* vm, Value* element, uint8_t* byte_addr, AST*
         ok = element ? vmStoreThroughAddressImpl(vm, element, element_base_type, true, resolved_type, &value_to_set)
                      : vmStoreByteThroughAddress(vm, byte_addr, &value_to_set);
     }
-    freeValue(&value_to_set);
+    VM_FREE_TEMP(&value_to_set);
     return ok;
 }
 
@@ -12010,6 +12082,47 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
         Value result_val; \
         bool op_is_handled = false; \
         \
+        /* Two integers (any width or sign; two Integers added keep their \
+         * own shortcut below): the integer arithmetic at the end, without \
+         * the type tests in between, none of which takes an integer pair. \
+         * Same overflow, wrap and result type rules. */ \
+        if ((current_instruction_code == ADD || current_instruction_code == SUBTRACT || \
+             current_instruction_code == MULTIPLY) && \
+            isIntegerFamilyType(VALUE_TYPE(a_val_popped)) && isIntegerFamilyType(VALUE_TYPE(b_val_popped)) && \
+            !(current_instruction_code == ADD && VALUE_TYPE(a_val_popped) == TYPE_INT32 && \
+              VALUE_TYPE(b_val_popped) == TYPE_INT32)) { \
+            long long ia = asI64(a_val_popped); \
+            long long ib = asI64(b_val_popped); \
+            bool uint64_op = VALUE_TYPE(a_val_popped) == TYPE_UINT64 || VALUE_TYPE(b_val_popped) == TYPE_UINT64; \
+            long long iresult = 0; \
+            unsigned long long uresult = 0; \
+            bool overflow; \
+            if (uint64_op) { \
+                overflow = !vmUInt64Arith(current_instruction_code, a_val_popped, b_val_popped, &uresult); \
+            } else if (current_instruction_code == ADD) { \
+                overflow = __builtin_add_overflow(ia, ib, &iresult); \
+            } else if (current_instruction_code == SUBTRACT) { \
+                overflow = __builtin_sub_overflow(ia, ib, &iresult); \
+            } else { \
+                overflow = __builtin_mul_overflow(ia, ib, &iresult); \
+            } \
+            if (overflow && vmIntOverflowWraps(vm)) { \
+                unsigned long long ua = (unsigned long long)ia, ub = (unsigned long long)ib; \
+                unsigned long long wrapped = current_instruction_code == ADD ? ua + ub : \
+                                             current_instruction_code == SUBTRACT ? ua - ub : ua * ub; \
+                overflow = false; \
+                if (uint64_op) uresult = wrapped; else iresult = (long long)wrapped; \
+            } \
+            if (overflow) { \
+                runtimeError(vm, "Runtime Error: Integer overflow."); \
+                freeValue(&a_val_popped); \
+                freeValue(&b_val_popped); \
+                return INTERPRET_RUNTIME_ERROR; \
+            } \
+            result_val = uint64_op ? makeUInt64(uresult) \
+                                   : pscalIntResultLike2(a_val_popped, b_val_popped, iresult); \
+            op_is_handled = true; \
+        } else \
         /* String/char concatenation for ADD */ \
         if (current_instruction_code == ADD) { \
             /* Optimization: Fast path for common integer arithmetic */ \
@@ -12427,8 +12540,8 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             return INTERPRET_RUNTIME_ERROR; \
         } \
         FAST_PUSH(result_val); \
-        freeValue(&a_val_popped); \
-        freeValue(&b_val_popped); \
+        VM_FREE_TEMP(&a_val_popped); \
+        VM_FREE_TEMP(&b_val_popped); \
     } while (false)
 
     // Ends an opcode that can only stop the program through runtimeError, and
@@ -12438,6 +12551,12 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     // plain `break`. Those checks took 10% to 13% of the time in compute loops.
 #define VM_NEXT_SIMPLE() \
     if (!__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
+// VM_NEXT_SIMPLE for an opcode that took the loop-top checks before the hot
+// path work (element and indirect access, integer division, INC_LOCAL):
+// like VM_NEXT_SIMPLE it is only for an opcode that can stop the program
+// through runtimeError alone. -O0 keeps the checks after it.
+#define VM_NEXT_OPT() \
+    if (!vm->opt_disabled && !__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
 
     uint8_t instruction_val;
     for (;;) {
@@ -12729,9 +12848,12 @@ dispatch_switch:
                     if (!stored) {
                         return INTERPRET_RUNTIME_ERROR;
                     }
+                    VM_NEXT_OPT();
                     break;
                 }
-                push(vm, makePointer(global_cell, NULL));
+                push(vm, vmNextOpIndexesCell(vm, opcode_profile_enabled) ? vmBorrowedCellAddress(vm, global_cell)
+                                                 : makePointer(global_cell, NULL));
+                VM_NEXT_OPT();
                 break;
             }
             case GET_LOCAL_ADDRESS: {
@@ -12769,9 +12891,12 @@ dispatch_switch:
                 // place, without the address the builtin call would free.
                 if (!vm->opt_disabled && !opcode_profile_enabled && vm->trace_head_instructions <= 0 &&
                     !gVmBuiltinProfileEnabled && vmFuseLocalIncDec(vm, frame, &frame->slots[slot])) {
+                    VM_NEXT_OPT();
                     break;
                 }
-                push(vm, makePointer(&frame->slots[slot], NULL));
+                push(vm, vmNextOpIndexesCell(vm, opcode_profile_enabled) ? vmBorrowedCellAddress(vm, &frame->slots[slot])
+                                                 : makePointer(&frame->slots[slot], NULL));
+                VM_NEXT_OPT();
                 break;
             }
             case ADD:      BINARY_OP("+", instruction_val); VM_NEXT_SIMPLE(); break;
@@ -12962,6 +13087,7 @@ dispatch_switch:
                 }
                 freeValue(&a_val);
                 freeValue(&b_val);
+                VM_NEXT_OPT();
                 break;
             }
             case MOD: {
@@ -13007,6 +13133,7 @@ dispatch_switch:
                 }
                 freeValue(&a_val);
                 freeValue(&b_val);
+                VM_NEXT_OPT();
                 break;
             }
             case SHL:
@@ -13071,6 +13198,21 @@ dispatch_switch:
                         case GREATER_EQUAL: result_val = makeBoolean(ia >= ib); break;
                         case LESS:          result_val = makeBoolean(ia <  ib); break;
                         case LESS_EQUAL:    result_val = makeBoolean(ia <= ib); break;
+                        default: goto comparison_error_label;
+                    }
+                    comparison_succeeded = true;
+                } else
+                // Any other two integers: the numeric comparison below, which
+                // they reach with every test before it failing.
+                if (isIntegerFamilyType(VALUE_TYPE(a_val)) && isIntegerFamilyType(VALUE_TYPE(b_val))) {
+                    int cmp = vmCompareIntlike(a_val, b_val);
+                    switch (instruction_val) {
+                        case EQUAL:         result_val = makeBoolean(cmp == 0); break;
+                        case NOT_EQUAL:     result_val = makeBoolean(cmp != 0); break;
+                        case GREATER:       result_val = makeBoolean(cmp >  0); break;
+                        case GREATER_EQUAL: result_val = makeBoolean(cmp >= 0); break;
+                        case LESS:          result_val = makeBoolean(cmp <  0); break;
+                        case LESS_EQUAL:    result_val = makeBoolean(cmp <= 0); break;
                         default: goto comparison_error_label;
                     }
                     comparison_succeeded = true;
@@ -13500,8 +13642,8 @@ comparison_error_label:
                     freeValue(&a_val); freeValue(&b_val);
                     return INTERPRET_RUNTIME_ERROR;
                 }
-                freeValue(&a_val);
-                freeValue(&b_val);
+                VM_FREE_TEMP(&a_val);
+                VM_FREE_TEMP(&b_val);
                 VM_NEXT_SIMPLE();
                 break;
             }
@@ -13935,7 +14077,7 @@ comparison_error_label:
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    freeValue(&index_val);
+                    VM_FREE_TEMP(&index_val);
                 }
 
                 Value* array_val_ptr = NULL;
@@ -14069,6 +14211,7 @@ comparison_error_label:
                                                         : vmFusedElementStore(vm, (Value*)target, NULL, elem_type, fused_type);
                                 freeValue(&operand);
                                 if (!stored) return INTERPRET_RUNTIME_ERROR;
+                                VM_NEXT_OPT();
                                 break;
                             }
                         }
@@ -14268,6 +14411,7 @@ comparison_error_label:
                         if (using_wrapper) vmFreeArrayIndexWrapper(&temp_wrapper);
                         if (using_snapshot) freeValue(&shared_snapshot);
                         if (!stored) return INTERPRET_RUNTIME_ERROR;
+                        VM_NEXT_OPT();
                         break;
                     }
                     Value byte_ptr;
@@ -14295,6 +14439,7 @@ comparison_error_label:
                         if (using_wrapper) vmFreeArrayIndexWrapper(&temp_wrapper);
                         if (using_snapshot) freeValue(&shared_snapshot);
                         if (!stored) return INTERPRET_RUNTIME_ERROR;
+                        VM_NEXT_OPT();
                         break;
                     }
                     if (using_snapshot) {
@@ -14317,6 +14462,7 @@ comparison_error_label:
                 // shared_snapshot's retain was transferred into the pointer
                 // above (using_snapshot case) -- do not also free it here.
 
+                VM_NEXT_OPT();
                 break;
             }
             case GET_ELEMENT_ADDRESS_CONST: {
@@ -14626,7 +14772,7 @@ comparison_error_label:
                         freeValue(&operand);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                    freeValue(&index_val);
+                    VM_FREE_TEMP(&index_val);
                 }
 
                 Value* array_val_ptr = NULL;
@@ -14869,6 +15015,7 @@ comparison_error_label:
                     freeValue(&shared_snapshot);
                 }
 
+                VM_NEXT_OPT();
                 break;
             }
             case LOAD_ELEMENT_VALUE_CONST: {
@@ -15075,6 +15222,7 @@ comparison_error_label:
                     freeValue(&value_to_set);
                     freeValue(&pointer_to_lvalue);
                     if (!stored) return INTERPRET_RUNTIME_ERROR;
+                    VM_NEXT_OPT();
                     break;
                 }
                 if (vmPointerPastArrayEnd(&pointer_to_lvalue)) {
@@ -15187,6 +15335,7 @@ comparison_error_label:
                  */
                 freeValue(&value_to_set);
                 freeValue(&pointer_to_lvalue);
+                VM_NEXT_OPT();
                 break;
             }
             case IN: {
@@ -15338,6 +15487,7 @@ comparison_error_label:
                     push(vm, copyValueForStack(target_lvalue_ptr));
                 }
                 freeValue(&pointer_val);
+                VM_NEXT_OPT();
                 break;
             }
 
@@ -15490,7 +15640,8 @@ comparison_error_label:
                     SET_INT_VALUE(sym->value, 7);
                 }
 
-                push(vm, copyValueForStack(sym->value));
+                push(vm, vm->opt_disabled ? copyValueForStack(sym->value) : vmCopyCellForStack(sym->value));
+                VM_NEXT_OPT();
                 break;
             }
             case SET_GSLOT: {
@@ -15575,7 +15726,7 @@ comparison_error_label:
                     VM_NEXT_SIMPLE();
                     break;
                 }
-                push(vm, copyValueForStack(local));
+                push(vm, vm->opt_disabled ? copyValueForStack(local) : vmCopyCellForStack(local));
                 VM_NEXT_SIMPLE();
                 break;
             }
@@ -15746,6 +15897,7 @@ comparison_error_label:
                 if (!adjustLocalByDelta(vm, target_slot, 1, "INC_LOCAL")) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
+                VM_NEXT_OPT();
                 break;
             }
             case DEC_LOCAL: {
@@ -16250,7 +16402,7 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
-                freeValue(&condition_value);
+                VM_FREE_TEMP(&condition_value);
 
                 if (!condition_truth) {
                     vm->ip += (int32_t)offset_val;
@@ -16309,6 +16461,7 @@ comparison_error_label:
                         for (int i = 0; i < arg_count; i++) {
                             freeValue(&args[i]);
                         }
+                        VM_NEXT_OPT();
                         break;
                     }
                 }

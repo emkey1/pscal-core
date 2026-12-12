@@ -11473,8 +11473,24 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                  node->token->type == TOKEN_SLASH ||
                  node->token->type == TOKEN_INT_DIV ||
                  node->token->type == TOKEN_MOD)) {
+                int lvalue_start = chunk->count;
                 compileLValue(lvalue, chunk, getLine(lvalue));
-                writeBytecodeChunk(chunk, DUP, line);
+                // A plain local or global cell (its address one
+                // GET_LOCAL_ADDRESS or GET_GSLOT_ADDRESS): take the address
+                // again for the store instead of keeping a copy of it on the
+                // stack across the right-hand side, so the VM runs both ends
+                // without a pointer object (its borrowed-address read and its
+                // fused address-SWAP-SET_INDIRECT store).
+                int lvalue_len = chunk->count - lvalue_start;
+                bool cell_lvalue = !gPscalOptDisabled &&
+                    ((lvalue_len == 2 && chunk->code[lvalue_start] == GET_LOCAL_ADDRESS) ||
+                     (lvalue_len == 3 && chunk->code[lvalue_start] == GET_GSLOT_ADDRESS));
+                uint8_t lvalue_code[3] = {0, 0, 0};
+                if (cell_lvalue) {
+                    memcpy(lvalue_code, &chunk->code[lvalue_start], (size_t)lvalue_len);
+                } else {
+                    writeBytecodeChunk(chunk, DUP, line);
+                }
                 writeBytecodeChunk(chunk, GET_INDIRECT, line);
                 compileRValue(rvalue, chunk, getLine(rvalue));
                 switch (node->token->type) {
@@ -11500,6 +11516,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         fprintf(stderr, "L%d: Compiler error: unsupported compound assignment operator.\n", line);
                         compiler_had_error = true;
                         break;
+                }
+                if (cell_lvalue) {
+                    for (int i = 0; i < lvalue_len; i++) {
+                        writeBytecodeChunk(chunk, lvalue_code[i], line);
+                    }
+                    writeBytecodeChunk(chunk, SWAP, line);
                 }
                 writeBytecodeChunk(chunk, SET_INDIRECT, line);
             } else {
