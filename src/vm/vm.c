@@ -2140,6 +2140,11 @@ static AST* vmPointerArrayViewType(const Value* pointer) {
     /* The array's elements must be the array type's elements: an element
      * that is itself an array (m[1] of an array of arrays) is not a view. */
     if (owner->element_type != vmResolveArrayElementType(base)) return NULL;
+    /* With array elements the element types alone cannot tell a view from a
+     * plain element address: n[k] of an Int[][][] holds an Int[][] whose
+     * elements are arrays too, and storing a whole row there (Aether's
+     * `n = n + [a]`) is no view. Only arrays of scalars or records are viewed. */
+    if (owner->element_type == TYPE_ARRAY) return NULL;
     long long total = 1;
     for (int d = 0; d < owner->dimensions; d++) {
         long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
