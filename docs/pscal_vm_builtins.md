@@ -393,7 +393,18 @@ end sees them all, which is harmless because names are resolved when compiling.
 
 CLike and Rea only: `strinsert(s, pos, t)` and `strdelete(s, pos, n)`.
 
-Pascal only (Free Pascal's System, SysUtils and Strings routines; the Pascal
+Pascal, CLike and Rea (Free Pascal's names; the languages' references give
+their meaning): `Pred`, `Frac`, `HexStr`, `BinStr`, `PopCnt`, `SwapEndian`,
+the `Bsf`, `Bsr`, `Rol` and `Ror` families, `Assert`, `GetCurrentThreadId`,
+`ThreadSwitch`, the ten `Interlocked` atomics, `CompareStr` and
+`CompareText`. Pascal and CLike: `SysErrorMessage` (CLike's `strerror`).
+CLike also reaches `CompareStr` and `CompareText` as `strcmp` and `strcasecmp`.
+
+Aether has its own spellings for four of these routines' jobs, registered as
+`aether_*` engine builtins: `monotonic_ms()`, `int_to_hex(n, digits)`,
+`int_to_bin(n, digits)` and `bit_count(n)` (Aether 1.2.1).
+
+Every Free Pascal routine, by group; each is Pascal's, and only those named above are other languages' too (Free Pascal's System, SysUtils and Strings routines; the Pascal
 reference, `components/pascal/docs/pascal_language_reference.md`, gives their
 meaning):
 

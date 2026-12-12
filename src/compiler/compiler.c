@@ -14515,8 +14515,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                     // the statement path's var-param list has it too.
                                     strcasecmp(functionName, "mstreamloadfromfile") == 0)) {
                             is_var_param = true;
-                        } else if (frontendIsPascal() && functionName && param_index == 0 &&
+                        } else if (functionName && param_index == 0 &&
                                    strncasecmp(functionName, "interlocked", 11) == 0) {
+                            /* Pascal, CLike and Rea; the others cannot see them. */
                             is_var_param = true;
                         } else if (functionName && param_index == 1 &&
                                    (strcasecmp(functionName, "fileread") == 0 ||

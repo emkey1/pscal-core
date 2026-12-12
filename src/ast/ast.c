@@ -2047,6 +2047,7 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "aether_try_read_file_text") == 0 ||
         strcasecmp(name, "aether_read_line") == 0 || strcasecmp(name, "aether_read_all_stdin") == 0 ||
         strcasecmp(name, "aether_now_text") == 0 || strcasecmp(name, "aether_json_escape") == 0 ||
+        strcasecmp(name, "aether_int_to_hex") == 0 || strcasecmp(name, "aether_int_to_bin") == 0 ||
         strcasecmp(name, "aether_toon_encode") == 0) {
         return TYPE_STRING;
     }
@@ -2064,6 +2065,7 @@ VarType getBuiltinReturnType(const char* name) {
     }
     if (strcasecmp(name, "aether_index_of") == 0 || strcasecmp(name, "aether_count") == 0 ||
         strcasecmp(name, "aether_clock_ms") == 0 || strcasecmp(name, "aether_mstream_length") == 0 ||
+        strcasecmp(name, "aether_monotonic_ms") == 0 || strcasecmp(name, "aether_bit_count") == 0 ||
         strcasecmp(name, "aetherparseintvalue") == 0 ||
         strcasecmp(name, "aether_try_sqlite_exec") == 0 ||
         strcasecmp(name, "aether_try_sqlite_prepare") == 0 ||

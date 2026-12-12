@@ -1363,6 +1363,66 @@ static Value vmBuiltinStdClockMs(struct VM_s *vm, int arg_count, Value *args) {
     return makeInt64((long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000));
 }
 
+/* Aether 1.2.1 (build 35), from the Free Pascal parity work.
+ *
+ * aether_monotonic_ms(): milliseconds on a monotonic clock, for timing. Unlike
+ * clock_ms it never steps when the wall clock is set. */
+static Value vmBuiltinStdMonotonicMs(struct VM_s *vm, int arg_count, Value *args) {
+    (void)args;
+    if (arg_count != 0) {
+        runtimeError(vm, "monotonic_ms expects no arguments.");
+        return makeInt64(0);
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return makeInt64((long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L));
+}
+
+/* aether_int_to_hex(n [, digits]) and aether_int_to_bin(n [, digits]): n in
+ * base 16 (upper case) or base 2, zero-padded to at least `digits` digits and
+ * never cut short. A negative n is shown as its 64-bit two's complement. */
+static Value stdIntToRadix(struct VM_s *vm, int arg_count, Value *args, unsigned shift, const char *name) {
+    if (arg_count < 1 || arg_count > 2 || !IS_INTLIKE(args[0]) ||
+        (arg_count == 2 && !IS_INTLIKE(args[1]))) {
+        runtimeError(vm, "%s expects (n: Int [, digits: Int]).", name);
+        return makeString("");
+    }
+    unsigned long long v = (unsigned long long)AS_INTEGER(args[0]);
+    long long digits = arg_count == 2 ? AS_INTEGER(args[1]) : 1;
+    if (digits < 1) digits = 1;
+    if (digits > 64) digits = 64;
+    char buf[65];
+    int len = 0;
+    unsigned mask = (1u << shift) - 1u;
+    do {
+        buf[len++] = "0123456789ABCDEF"[v & mask];
+        v >>= shift;
+    } while (v != 0 && len < 64);
+    while (len < digits) buf[len++] = '0';
+    for (int i = 0, j = len - 1; i < j; i++, j--) {
+        char c = buf[i]; buf[i] = buf[j]; buf[j] = c;
+    }
+    buf[len] = '\0';
+    return makeString(buf);
+}
+
+static Value vmBuiltinStdIntToHex(struct VM_s *vm, int arg_count, Value *args) {
+    return stdIntToRadix(vm, arg_count, args, 4, "int_to_hex");
+}
+
+static Value vmBuiltinStdIntToBin(struct VM_s *vm, int arg_count, Value *args) {
+    return stdIntToRadix(vm, arg_count, args, 1, "int_to_bin");
+}
+
+/* aether_bit_count(n): the set bits of n's 64-bit two's complement. */
+static Value vmBuiltinStdBitCount(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) {
+        runtimeError(vm, "bit_count expects (n: Int).");
+        return makeInt64(0);
+    }
+    return makeInt64(__builtin_popcountll((unsigned long long)AS_INTEGER(args[0])));
+}
+
 /* D118, the owner's choices of 2026-12-05.
  *
  * aether_cpu_count(): the cores online, for `par i in a..b`, which Aether lowers
@@ -2597,6 +2657,9 @@ void registerStdlibBuiltins(void) {
     registerVmBuiltin("aetherparserealvalue", vmBuiltinStdParseRealValue, BUILTIN_TYPE_FUNCTION, "aetherparserealvalue", FX_PURE);
     /* Numbers */
     registerVmBuiltin("aether_round_to", vmBuiltinStdRoundTo, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_int_to_hex", vmBuiltinStdIntToHex, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_int_to_bin", vmBuiltinStdIntToBin, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
+    registerVmBuiltin("aether_bit_count", vmBuiltinStdBitCount, BUILTIN_TYPE_FUNCTION, NULL, FX_PURE);
     /* Files */
     registerVmBuiltin("aether_read_file", vmBuiltinStdReadFile, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_read_lines", vmBuiltinStdReadLines, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
@@ -2607,6 +2670,7 @@ void registerStdlibBuiltins(void) {
     /* Arguments and the clock */
     registerVmBuiltin("aether_args", vmBuiltinStdArgs, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
     registerVmBuiltin("aether_clock_ms", vmBuiltinStdClockMs, BUILTIN_TYPE_FUNCTION, NULL, FX_CLOCK);
+    registerVmBuiltin("aether_monotonic_ms", vmBuiltinStdMonotonicMs, BUILTIN_TYPE_FUNCTION, NULL, FX_CLOCK);
     registerVmBuiltin("aether_now_text", vmBuiltinStdNowText, BUILTIN_TYPE_FUNCTION, NULL, FX_CLOCK);
     /* D118: `par i in a..b` (one worker per core) and --check-cost; the front end
      * calls these from code it writes, never from a program's own text */

@@ -2872,7 +2872,11 @@ bool extBuiltinCategoryHiddenFromFrontend(const char *category) {
 
 /* Builtins that belong to some languages only: Pascal's standard Delete,
  * Insert, Assigned, GetTickCount and Move (and the compiler's
- * __pascal_to_ordinal), and CLike's and Rea's strinsert and strdelete. Another language (and the shell) keeps those names for its
+ * __pascal_to_ordinal), Free Pascal's System, SysUtils and Strings routines
+ * (some of which CLike and Rea share: Pred, Frac, HexStr, BinStr, the bit
+ * routines, Assert, the Interlocked atomics, GetCurrentThreadId, ThreadSwitch,
+ * CompareStr and CompareText; CLike also SysErrorMessage, as strerror), and
+ * CLike's and Rea's strinsert and strdelete. Another language (and the shell) keeps those names for its
  * own functions. A thread with no front end of its own (a program's worker)
  * sees them all. */
 #define LANG_BIT(kind) (1u << (unsigned)(kind))
@@ -2885,19 +2889,19 @@ static const struct {
     {"assigned", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"gettickcount", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"gettickcount64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"frac", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"frac", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"seek", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"filepos", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"concat", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"lo", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"hi", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"hexstr", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"binstr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"hexstr", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"binstr", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"runerror", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"assert", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"assert", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"move", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"pred", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"pred", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -2912,47 +2916,47 @@ static const struct {
     {"settextbuf", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"fileread", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"fillchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsfbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsfword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsfdword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsfqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsrbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsrword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsrdword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"bsrqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rolbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rolword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"roldword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rolqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rorbyte", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rorword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rordword", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"rorqword", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"bsfbyte", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsfword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsfdword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsfqword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsrbyte", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsrword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsrdword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"bsrqword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rolbyte", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rolword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"roldword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rolqword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rorbyte", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rorword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rordword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"rorqword", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"sarshortint", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"sarsmallint", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"sarlongint", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"sarint64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"popcnt", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"swapendian", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"popcnt", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"swapendian", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_element_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_value_array", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pointer_value", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_interior_refs", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"getcurrentthreadid", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"getcurrentthreadid", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"waitforthreadterminate", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"closethread", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"threadswitch", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedincrement", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockeddecrement", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedexchange", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedexchangeadd", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedcompareexchange", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedincrement64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockeddecrement64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedexchange64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedexchangeadd64", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"interlockedcompareexchange64", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"threadswitch", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedincrement", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockeddecrement", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedexchange", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedexchangeadd", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedcompareexchange", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedincrement64", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockeddecrement64", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedexchange64", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedexchangeadd64", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"interlockedcompareexchange64", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"beginthread", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"initcriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"entercriticalsection", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -2961,11 +2965,11 @@ static const struct {
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_overflow_checks", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_addr_one_past", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"comparetext", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"comparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"comparetext", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"comparestr", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"ansicomparetext", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"ansicomparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -3044,6 +3048,36 @@ bool vmBuiltinHiddenFromFrontend(int id) {
         }
     }
     return false;
+}
+
+/* A language-only name with no dispatch-table entry (Pascal's BeginThread and
+ * critical-section routines, which its compiler lowers to opcodes) has no id
+ * to hide, so it is hidden by name. */
+static bool languageOnlyNameHiddenImpl(const char *name, bool without_id_only) {
+    if (!name) return false;
+    FrontendKind kind = frontendGetKind();
+    switch (kind) {
+        case FRONTEND_KIND_PASCAL:
+        case FRONTEND_KIND_REA:
+        case FRONTEND_KIND_AETHER:
+        case FRONTEND_KIND_CLIKE:
+        case FRONTEND_KIND_SHELL:
+            break;
+        default:
+            return false;
+    }
+    pthread_once(&g_language_only_once, initLanguageOnlyIds);
+    for (size_t k = 0; k < LANGUAGE_ONLY_BUILTIN_COUNT; ++k) {
+        if ((!without_id_only || g_language_only_ids[k] < 0) &&
+            strcasecmp(languageOnlyBuiltins[k].name, name) == 0) {
+            return (languageOnlyBuiltins[k].kinds & LANG_BIT(kind)) == 0;
+        }
+    }
+    return false;
+}
+
+static bool languageOnlyNameHiddenFromFrontend(const char *name) {
+    return languageOnlyNameHiddenImpl(name, true);
 }
 
 static unsigned char shellViewOfId(int id) {
@@ -3300,6 +3334,11 @@ typedef struct {
     EffectMask mask;
 } EffectClassification;
 
+/* Deliberately absent (FX_PURE), from the Free Pascal parity work: GetMem,
+ * AllocMem, FreeMem, StrNew, StrAlloc, StrDispose and FillChar work on the
+ * VM's own heap as New and Dispose do; the bit routines, HexStr, BinStr, Lo,
+ * Hi, Frac, Concat, Pred, the PChar Str* routines, CompareStr/CompareText and
+ * SysErrorMessage (a fixed table from number to text) are computations. */
 static const EffectClassification kEffectClassifiedNames[] = {
     /* output / stdio */
     {"print", FX_IO}, {"printf", FX_IO}, {"println", FX_IO}, {"fprintf", FX_IO},
@@ -3308,8 +3347,12 @@ static const EffectClassification kEffectClassifiedNames[] = {
     /* process control */
     {"exit", FX_PROC}, {"halt", FX_PROC}, {"store", FX_PROC}, {"swap", FX_PROC},
     {"fetch", FX_PROC},
+    /* Pascal's RunError ends the program as Halt does; Assert ends it when its
+     * condition is false. */
+    {"runerror", FX_PROC}, {"assert", FX_PROC},
     /* timing (raw + Aether alias) */
     {"delay", FX_CLOCK}, {"sleep", FX_CLOCK}, {"gettickcount", FX_CLOCK}, {"gettickcount64", FX_CLOCK},
+    {"monotonic_ms", FX_CLOCK},
     /* AI (raw + Aether alias) -- goes over the network */
     {"openaichatcompletions", FX_NET}, {"ai_chat", FX_NET},
     /* tasks / threads (Aether aliases + raw) */
@@ -3324,6 +3367,15 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"thread_lookup", FX_PROC}, {"thread_stats", FX_PROC},
     {"threadspawnbuiltin", FX_PROC}, {"waitforthread", FX_PROC},
     {"waitforthreadterminate", FX_PROC},
+    /* Free Pascal's thread routines and atomics: they act on or observe other
+     * threads (an Interlocked step reads a value another thread may change). */
+    {"getcurrentthreadid", FX_PROC}, {"closethread", FX_PROC}, {"threadswitch", FX_PROC},
+    {"interlockedincrement", FX_PROC}, {"interlockeddecrement", FX_PROC},
+    {"interlockedexchange", FX_PROC}, {"interlockedexchangeadd", FX_PROC},
+    {"interlockedcompareexchange", FX_PROC},
+    {"interlockedincrement64", FX_PROC}, {"interlockeddecrement64", FX_PROC},
+    {"interlockedexchange64", FX_PROC}, {"interlockedexchangeadd64", FX_PROC},
+    {"interlockedcompareexchange64", FX_PROC},
     /* the raw spellings of the thread_* rows above; only the aliases were
      * classified, so threadpoolsubmit passed --deny proc as FX_PURE */
     {"threadpoolsubmit", FX_PROC}, {"threadgetresult", FX_PROC},
@@ -3343,6 +3395,7 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"fflush", FX_IO}, {"filesize", FX_IO}, {"blockread", FX_IO},
     {"blockwrite", FX_IO}, {"ioresult", FX_IO}, {"eof", FX_IO}, {"eoln", FX_IO},
     {"seekeof", FX_IO}, {"seekeoln", FX_IO}, {"fileread", FX_IO}, {"__pas_md5_into", FX_IO},
+    {"seek", FX_IO}, {"filepos", FX_IO}, {"settextbuf", FX_IO},
     {"assignfile", FX_IO}, {"closefile", FX_IO}, {"mstreamloadfromfile", FX_IO},
     {"mstreamsavetofile", FX_IO}, {"toon_parse_file", FX_IO},
     {"yyjsonreadfile", FX_IO}, /* canonical lowering of toon_parse_file */
@@ -3408,6 +3461,11 @@ bool pscalBuiltinNameIsEffectful(const char *name) {
 }
 
 EffectMask pscalBuiltinNameEffectMaskLive(const char *name) {
+    /* A language-only routine this front end cannot see (Pascal's Assert in
+     * Aether) is no builtin here, so it has no effect to report. */
+    if (languageOnlyNameHiddenImpl(name, false)) {
+        return FX_PURE;
+    }
     int id = getVmBuiltinID(name);
     if (id >= 0) {
         return getVmBuiltinEffectMaskById(id);
@@ -5575,11 +5633,13 @@ Value vmBuiltinPascalRunError(VM* vm, int arg_count, Value* args) {
  * the message (or "Assertion failed") and its line on standard error, and
  * exit status 227, Free Pascal's runtime error for a failed assertion. */
 Value vmBuiltinPascalAssert(VM* vm, int arg_count, Value* args) {
-    if (arg_count < 1 || arg_count > 2 || VALUE_TYPE(args[0]) != TYPE_BOOLEAN) {
+    /* CLike's comparisons are integers, as in C: nonzero holds. */
+    if (arg_count < 1 || arg_count > 2 ||
+        (VALUE_TYPE(args[0]) != TYPE_BOOLEAN && !IS_INTLIKE(args[0]))) {
         runtimeError(vm, "Assert expects (Boolean condition [, string message]).");
         return makeVoid();
     }
-    if (AS_BOOLEAN(args[0])) return makeVoid();
+    if (VALUE_TYPE(args[0]) == TYPE_BOOLEAN ? AS_BOOLEAN(args[0]) : AS_INTEGER(args[0]) != 0) return makeVoid();
     const char* msg = "Assertion failed";
     if (arg_count == 2 && isPascalStringType(VALUE_TYPE(args[1])) && AS_STRING(args[1]) &&
         AS_STRING(args[1])[0]) {
@@ -16533,7 +16593,8 @@ int isBuiltin(const char *name) {
         int id = builtinIdAsRegistered(name);
         /* A shell command (cat, sum, [) is no builtin of a language's, and
          * Pascal's Delete or Move is no builtin of the others'. */
-        if (shellViewOfId(id) == SHELL_VIEW_ONLY || vmBuiltinHiddenFromFrontend(id)) {
+        if (shellViewOfId(id) == SHELL_VIEW_ONLY || vmBuiltinHiddenFromFrontend(id) ||
+            (id < 0 && languageOnlyNameHiddenFromFrontend(name))) {
             result = 0;
         }
     }
