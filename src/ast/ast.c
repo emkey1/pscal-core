@@ -1976,6 +1976,7 @@ VarType getBuiltinReturnType(const char* name) {
         {"comparetext", TYPE_INTEGER},      {"comparestr", TYPE_INTEGER},
         {"ansicomparetext", TYPE_INTEGER},  {"ansicomparestr", TYPE_INTEGER},
         {"syserrormessage", TYPE_STRING},
+        {"__pas_view_pointer", TYPE_POINTER},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
         {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},

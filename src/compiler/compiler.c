@@ -7535,6 +7535,37 @@ static bool pascalIsCharPointerType(AST* t) {
     return false;
 }
 
+/* The VarType a pointer type's target has when it is a fixed-size number,
+ * Boolean or Char (what a cast pointer over bytes reads); TYPE_UNKNOWN for
+ * any other target (a record, a string, an array...). */
+static VarType pascalPointerViewType(AST* t) {
+    t = resolveTypeAlias(t);
+    if (!t || t->type != AST_POINTER_TYPE || !t->right) return TYPE_UNKNOWN;
+    AST* base = t->right;
+    VarType vt = base->var_type;
+    if (base->token && base->token->value) {
+        AST* looked = resolveTypeAlias(lookupType(base->token->value));
+        if (looked && looked->type != AST_RECORD_TYPE && looked->type != AST_ARRAY_TYPE &&
+            looked->type != AST_POINTER_TYPE) {
+            vt = looked->var_type;
+        } else if (looked) {
+            return TYPE_UNKNOWN;
+        } else {
+            VarType named = lookupBuiltinPascalTypeName(base->token->value);
+            if (named != TYPE_VOID) vt = named;
+        }
+    }
+    switch (vt) {
+        case TYPE_BYTE: case TYPE_UINT8: case TYPE_INT8: case TYPE_BOOLEAN: case TYPE_CHAR:
+        case TYPE_WORD: case TYPE_UINT16: case TYPE_INT16:
+        case TYPE_INT32: case TYPE_UINT32: case TYPE_FLOAT:
+        case TYPE_INT64: case TYPE_UINT64: case TYPE_DOUBLE:
+            return vt;
+        default:
+            return TYPE_UNKNOWN;
+    }
+}
+
 /* An expression whose type is a pointer to Char (a PChar). */
 static bool pascalIsPCharExpr(AST* n) {
     if (!n || !frontendIsPascal()) return false;
@@ -7747,6 +7778,13 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
         }
         if (pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) && pascalIsPCharExpr(node)) {
             emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, pline);   /* g(p) for g(s: string) */
+            return;
+        }
+        if (node->type == AST_ADDR_OF && pascalPointerViewType(param_type_hint) != TYPE_UNKNOWN) {
+            /* f(@b[k]) for f(w: PWord): Free Pascal's @ is an untyped
+             * pointer, and w reads Words over the bytes there. */
+            emitConstant(chunk, addIntConstant(chunk, (long long)pascalPointerViewType(param_type_hint)), pline);
+            emitPascalCastBuiltin(chunk, "__pas_view_pointer", 2, pline);
             return;
         }
     }
@@ -12331,6 +12369,13 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                                 continue;
                             }
                         }
+                        /* f(@b[k]) for a value parameter w: PWord: @ is an
+                         * untyped pointer in Free Pascal (compiled as a view,
+                         * compileCallArgumentRValueForParam). */
+                        if (frontendIsPascal() && !param_node->by_ref && arg_node && arg_node->type == AST_ADDR_OF &&
+                            pascalPointerViewType(param_type) != TYPE_UNKNOWN) {
+                            continue;
+                        }
                         if (getInterfaceASTForParam(param_node, param_type)) {
                             continue;
                         }
@@ -14606,6 +14651,14 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                isIntegerFamilyType(node->children[receiver_offset]->var_type)) {
                         /* PNode(i): a pointer that carries the integer. */
                         emitPascalCastBuiltin(chunk, "__pas_to_pointer", 1, line);
+                    } else if (frontendIsPascal() && resolvedCast && resolvedCast->type == AST_POINTER_TYPE &&
+                               node->children[receiver_offset] &&
+                               node->children[receiver_offset]->var_type == TYPE_POINTER &&
+                               pascalPointerViewType(resolvedCast) != TYPE_UNKNOWN) {
+                        /* PW(@s[i]) for a type PW = ^Word: the pointer reads and
+                         * writes Words over the bytes it points at. */
+                        emitConstant(chunk, addIntConstant(chunk, (long long)pascalPointerViewType(resolvedCast)), line);
+                        emitPascalCastBuiltin(chunk, "__pas_view_pointer", 2, line);
                     } else if (frontendIsPascal() && resolvedCast && pascalIsCharPointerType(resolvedCast) &&
                                node->children[receiver_offset] &&
                                pascalIsPCharSource(node->children[receiver_offset])) {

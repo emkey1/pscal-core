@@ -1223,15 +1223,22 @@ static char* vmStringCharTargetFor(VM* vm, const Value* pointer, const char* nul
     return buf + pos;
 }
 
+static int vmViewWidth(VarType t);
+static int vmPointerStepWidth(const Value* p);
+static AST* vmResolveTypeAlias(AST* type_node);
 /* A PChar into a string's bytes, moved `delta` characters along (Inc(p),
  * p[i]): the same string, still pinned, at a checked position. Positions run
- * from the first character to the terminating #0. */
+ * from the first character to the terminating #0. A pointer cast to a wider
+ * type over the bytes (PWord(@s[i])) moves that many bytes a step, and stays
+ * such a pointer. */
 static bool vmStringCharPointerStep(VM* vm, const Value* pointer, long long delta, Value* out) {
     PointerObj* po = PSCAL_VALUE_PTR(*pointer, PointerObj);
     if (!po || !po->retained_string || po->string_index_is_codepoint) {
         runtimeError(vm, "Runtime Error: this character pointer cannot be moved: it does not point into a string's bytes.");
         return false;
     }
+    uint8_t view = po->view_type;
+    delta *= vmPointerStepWidth(pointer);
     const char* buf = po->retained_string->buffer;
     long long len = buf ? (long long)strlen(buf) : 0;
     long long pos = vmPCharPosition(po) + delta;
@@ -1243,6 +1250,8 @@ static bool vmStringCharPointerStep(VM* vm, const Value* pointer, long long delt
         return false;
     }
     *out = makeStringObjCharPointer(po->retained_string, (size_t)(ptrdiff_t)pos);
+    PointerObj* opo = PSCAL_VALUE_PTR(*out, PointerObj);
+    if (opo) opo->view_type = view;
     return true;
 }
 
@@ -1264,6 +1273,168 @@ static bool vmIsStringBytePointer(const Value* v) {
     return po && po->retained_string && !po->string_index_is_codepoint;
 }
 
+
+/* ---- typed pointers over bytes ----
+ * Free Pascal reads and writes a PWord(@s[i])^ or PUInt64(@buf[k])^ as that
+ * many bytes, little-endian. PSCAL keeps bytes only in a string's characters
+ * and in packed byte arrays, so a view works over those; a view of anything
+ * else is an error when it is read or written, never a wrong value. */
+static int vmViewWidth(VarType t) {
+    switch (t) {
+        case TYPE_BYTE: case TYPE_UINT8: case TYPE_INT8: case TYPE_BOOLEAN: case TYPE_CHAR:
+            return 1;
+        case TYPE_WORD: case TYPE_UINT16: case TYPE_INT16:
+            return 2;
+        case TYPE_INT32: case TYPE_UINT32: case TYPE_FLOAT:
+            return 4;
+        case TYPE_INT64: case TYPE_UINT64: case TYPE_DOUBLE:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+/* The fixed-size type a pointer variable's declared target names (^Word,
+ * PLongWord's longword), or TYPE_UNKNOWN for a record, string, array... */
+static VarType vmDeclaredViewType(AST* base) {
+    AST* t = vmResolveTypeAlias(base);
+    if (t && (t->type == AST_RECORD_TYPE || t->type == AST_ARRAY_TYPE || t->type == AST_POINTER_TYPE)) return TYPE_UNKNOWN;
+    if (t && vmViewWidth(t->var_type) > 0) return t->var_type;
+    AST* named = t ? t : base;
+    if (named && named->token && named->token->value) {
+        VarType vt = lookupBuiltinPascalTypeName(named->token->value);
+        if (vmViewWidth(vt) > 0) return vt;
+    }
+    return TYPE_UNKNOWN;
+}
+
+static inline VarType vmPointerViewType(const Value* p) {
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    return po ? (VarType)po->view_type : TYPE_UNKNOWN;
+}
+
+/* The bytes a view of `width` reads or writes, checked to be inside the
+ * string or byte array; NULL (reported) otherwise. */
+static uint8_t* vmViewBytes(VM* vm, const Value* p, int width, bool for_write) {
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    if (vmIsStringBytePointer(p)) {
+        char* buf = po->retained_string->buffer;
+        long long pos = vmPCharPosition(po);
+        long long len = buf ? (long long)strlen(buf) : 0;
+        if (!buf || pos < 0 || pos + width > len) {
+            runtimeError(vm, "Runtime Error: %s %d bytes at character %lld of a string of %lld characters goes past its end.",
+                         for_write ? "writing" : "reading", width, pos + 1, len);
+            return NULL;
+        }
+        return (uint8_t*)buf + pos;
+    }
+    if (vmPointerToRawByte(p)) {
+        uint8_t* at = (uint8_t*)po->address;
+        long long left = -1;
+        ArrayObj* a = po->retained_array;
+        if (a && a->is_packed && a->raw) {
+            left = (long long)((a->raw + vmArrayElementTotal(a)) - at);
+        } else if (po->extent) {
+            left = (long long)po->extent;
+        }
+        if (!at || (left >= 0 && left < width)) {
+            runtimeError(vm, "Runtime Error: %s %d bytes through this pointer goes past the end of its byte array.",
+                         for_write ? "writing" : "reading", width);
+            return NULL;
+        }
+        return at;
+    }
+    runtimeError(vm, "Runtime Error: a pointer cast to %d-byte values can be read or written only over a string's characters "
+                     "or a byte array; PSCAL keeps other values as values, not raw bytes.", width);
+    return NULL;
+}
+
+/* Whether a viewed pointer's own target already has the view's type (PInteger(@i)
+ * for an Integer i), so the ordinary read or write is the right one. */
+static bool vmViewIsNatural(const Value* p, VarType t) {
+    if (vmIsStringBytePointer(p)) return t == TYPE_CHAR;
+    if (vmPointerToRawByte(p)) return t == TYPE_BYTE || t == TYPE_UINT8;
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    if (!po || isPointerSentinel(po->base_type_node) || !po->address) return true;
+    VarType have = VALUE_TYPE(*po->address);
+    return have == t || (vmViewWidth(have) == vmViewWidth(t) && isIntegerFamilyType(have) && isIntegerFamilyType(t));
+}
+
+/* Bytes one step of a pointer moves over a string's characters or a byte
+ * array: the view's size for a cast pointer (PWord over bytes moves 2), 1
+ * otherwise. */
+static int vmPointerStepWidth(const Value* p) {
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    int w = po ? vmViewWidth((VarType)po->view_type) : 0;
+    return w > 0 ? w : 1;
+}
+
+static bool vmLoadPointerView(VM* vm, const Value* p, VarType t, Value* out) {
+    int width = vmViewWidth(t);
+    const uint8_t* b = vmViewBytes(vm, p, width, false);
+    if (!b) return false;
+    uint64_t u = 0;
+    for (int i = width - 1; i >= 0; i--) u = (u << 8) | b[i];
+    switch (t) {
+        case TYPE_CHAR: *out = makeChar((char)u); return true;
+        case TYPE_BOOLEAN: *out = makeBoolean(u != 0); return true;
+        case TYPE_FLOAT: { uint32_t w = (uint32_t)u; float f; memcpy(&f, &w, 4); *out = makeFloat(f); return true; }
+        case TYPE_DOUBLE: { double d; memcpy(&d, &u, 8); *out = makeDouble(d); return true; }
+        default: break;
+    }
+    long long v;
+    switch (t) {
+        case TYPE_INT8: v = (int8_t)u; break;
+        case TYPE_INT16: v = (int16_t)u; break;
+        case TYPE_INT32: v = (int32_t)u; break;
+        default: v = (long long)u; break;
+    }
+    Value r;
+    memset(&r, 0, sizeof(r));
+    SET_VALUE_TYPE(&r, t);
+    SET_INT_VALUE(&r, v);
+    *out = r;
+    return true;
+}
+
+static bool vmStorePointerView(VM* vm, const Value* p, VarType t, const Value* v) {
+    int width = vmViewWidth(t);
+    uint64_t u;
+    if (t == TYPE_FLOAT || t == TYPE_DOUBLE) {
+        if (!IS_NUMERIC(*v)) {
+            runtimeError(vm, "Runtime Error: a real is written through this pointer, not a(n) %s.", varTypeToString(VALUE_TYPE(*v)));
+            return false;
+        }
+        long double x = isRealType(VALUE_TYPE(*v)) ? AS_REAL(*v) : (long double)AS_INTEGER(*v);
+        if (t == TYPE_FLOAT) { float f = (float)x; uint32_t w; memcpy(&w, &f, 4); u = w; }
+        else { double d = (double)x; memcpy(&u, &d, 8); }
+    } else if (VALUE_TYPE(*v) == TYPE_CHAR) {
+        u = (uint8_t)AS_CHAR(*v);
+    } else if (VALUE_TYPE(*v) == TYPE_BOOLEAN) {
+        u = AS_BOOLEAN(*v) ? 1 : 0;
+    } else if (IS_INTLIKE(*v)) {
+        u = (uint64_t)AS_INTEGER(*v);
+    } else {
+        runtimeError(vm, "Runtime Error: a(n) %s cannot be written through a pointer to %s.",
+                     varTypeToString(VALUE_TYPE(*v)), varTypeToString(t));
+        return false;
+    }
+    uint8_t* b = vmViewBytes(vm, p, width, true);
+    if (!b) return false;
+    if (vmIsStringBytePointer(p)) {
+        for (int i = 0; i < width; i++) {
+            if (((u >> (8 * i)) & 0xFF) == 0) {
+                runtimeError(vm, "Runtime Error: this write would put a #0 byte inside a string, which PSCAL strings cannot hold.");
+                return false;
+            }
+        }
+    }
+    for (int i = 0; i < width; i++) b[i] = (uint8_t)(u >> (8 * i));
+    return true;
+}
+
+static bool vmViewPointerIndex(VM* vm, const Value* p, long long index, Value* out);
+
 /* Where a pointer into an array's elements is: its element number in the
  * array it keeps alive, or -1. */
 static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
@@ -1284,6 +1455,40 @@ static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
     if (!first || at < first || at > first + (size_t)total * step) return -1;
     *owner_out = a;
     return (long long)((size_t)(at - first) / step);
+}
+
+/* p moved `index` steps (each the view's size in bytes) over a string's
+ * characters or a byte array: Inc(p, index), @p[index]. */
+static bool vmViewPointerIndex(VM* vm, const Value* p, long long index, Value* out) {
+    if (vmIsStringBytePointer(p)) {
+        return vmStringCharPointerStep(vm, p, index, out);
+    }
+    long long delta = index * vmPointerStepWidth(p);
+    PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
+    ArrayObj* owner = NULL;
+    long long pos = vmArrayPointerPosition(p, &owner);
+    if (pos >= 0 && owner && owner->is_packed && owner->raw) {
+        long long total = vmArrayElementTotal(owner);
+        if (pos + delta < 0 || pos + delta > total) {
+            runtimeError(vm, "Runtime Error: pointer index %lld leaves the byte array it points into (byte %lld of %lld).",
+                         index, pos + delta, total);
+            return false;
+        }
+        *out = makeCopyOfValue(p);
+        PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
+        npo->address = (Value*)(owner->raw + pos + delta);
+        if (npo->extent) npo->extent = (size_t)(total - (pos + delta));
+        return true;
+    }
+    if (po && po->address && po->extent && delta >= 0 && (size_t)delta <= po->extent) {
+        *out = makeCopyOfValue(p);
+        PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
+        npo->address = (Value*)((uint8_t*)po->address + delta);
+        npo->extent = po->extent - (size_t)delta;
+        return true;
+    }
+    runtimeError(vm, "Runtime Error: this pointer cannot be moved %lld bytes: it would leave the bytes it points into.", delta);
+    return false;
 }
 
 /* A pointer into an array's elements that is at or past the end (made by
@@ -1343,6 +1548,7 @@ static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, 
     ArrayObj* owner = NULL;
     long long pos = vmArrayPointerPosition(ptr, &owner);
     if (pos < 0) return 0;
+    if (owner->is_packed) delta *= vmPointerStepWidth(ptr);
     long long total = vmArrayElementTotal(owner);
     if (pos + delta < 0 || pos + delta > total) {
         runtimeError(vm, "Runtime Error: pointer arithmetic leaves the array it points into (element %lld of %lld).",
@@ -11453,7 +11659,32 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
                 pscalObjRelease(&old_str->header);
             }
         } else {
+            /* The variable's own pointer type, before the address replaces it:
+             * a byte address stored in a ^Word (Free Pascal's untyped @, or a
+             * PWord(...) cast) reads and writes Words over those bytes. */
+            AST* declared_before = PTR_BASE_TYPE_NODE(*target_lvalue_ptr);
+            uint8_t view_before = 0;
+            {
+                PointerObj* dpo = PSCAL_VALUE_PTR(*target_lvalue_ptr, PointerObj);
+                view_before = dpo ? dpo->view_type : 0;
+            }
             AS_POINTER(*target_lvalue_ptr) = AS_POINTER(*value_to_set);
+            {
+                PointerObj* dpo = PSCAL_VALUE_PTR(*target_lvalue_ptr, PointerObj);
+                PointerObj* spo = PSCAL_VALUE_PTR(*value_to_set, PointerObj);
+                if (dpo && spo && dpo != spo) {
+                    uint8_t view = spo->view_type;
+                    if (!view && (vmIsStringBytePointer(value_to_set) || vmPointerToRawByte(value_to_set))) {
+                        if (declared_before && !isPointerSentinel(declared_before)) {
+                            VarType vt = vmDeclaredViewType(declared_before);
+                            if (vt != TYPE_UNKNOWN) view = (uint8_t)vt;
+                        } else if (isPointerSentinel(declared_before)) {
+                            view = view_before;
+                        }
+                    }
+                    dpo->view_type = view;
+                }
+            }
             /* p := @Bytes[k] where p is a pointer to an array type of bytes
              * (^packed array of Byte): p keeps its array type, so p^[i] views
              * the bytes from element k on (vmPointerArrayViewFits checks the
@@ -14699,6 +14930,19 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
+                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
+                               vmPointerViewType(candidate) != TYPE_UNKNOWN &&
+                               (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
+                               !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
+                        /* @p[i] / p[i] := v for a pointer cast to a wider type
+                         * over bytes: the i-th such place, still that pointer. */
+                        Value element;
+                        bool ok = vmViewPointerIndex(vm, candidate, indices[0], &element);
+                        if (indices != indices_inline) free(indices);
+                        freeValue(&operand);
+                        if (!ok) return INTERPRET_RUNTIME_ERROR;
+                        push(vm, element);
+                        break;
                     } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
                         /* p[i] := c for a PChar into a string. */
                         Value element;
@@ -15389,6 +15633,23 @@ comparison_error_label:
                         }
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
+                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
+                               vmPointerViewType(candidate) != TYPE_UNKNOWN &&
+                               (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
+                               !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
+                        /* p[i] for a pointer cast to a wider type over bytes:
+                         * the i-th such value from p. */
+                        Value stepped;
+                        bool ok = vmViewPointerIndex(vm, candidate, indices[0], &stepped);
+                        if (indices != indices_inline) free(indices);
+                        freeValue(&operand);
+                        if (!ok) return INTERPRET_RUNTIME_ERROR;
+                        Value viewed;
+                        ok = vmLoadPointerView(vm, &stepped, vmPointerViewType(&stepped), &viewed);
+                        freeValue(&stepped);
+                        if (!ok) return INTERPRET_RUNTIME_ERROR;
+                        push(vm, viewed);
+                        break;
                     } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
                         /* p[i] for a PChar into a string: its character, or
                          * the #0 after the last one. */
@@ -15744,6 +16005,15 @@ comparison_error_label:
                     VM_NEXT_OPT();
                     break;
                 }
+                VarType store_bytes_type = vmPointerViewType(&pointer_to_lvalue);
+                if (store_bytes_type != TYPE_UNKNOWN && !vmViewIsNatural(&pointer_to_lvalue, store_bytes_type)) {
+                    bool stored = vmStorePointerView(vm, &pointer_to_lvalue, store_bytes_type, &value_to_set);
+                    freeValue(&value_to_set);
+                    freeValue(&pointer_to_lvalue);
+                    if (!stored) return INTERPRET_RUNTIME_ERROR;
+                    VM_NEXT_OPT();
+                    break;
+                }
                 if (vmPointerPastArrayEnd(&pointer_to_lvalue)) {
                     runtimeError(vm, "Runtime Error: writing through a pointer past the end of its array.");
                     freeValue(&value_to_set);
@@ -15941,6 +16211,15 @@ comparison_error_label:
                     freeValue(&pointer_val);
                     if (!loaded) return INTERPRET_RUNTIME_ERROR;
                     push(vm, view);
+                    break;
+                }
+                VarType load_bytes_type = vmPointerViewType(&pointer_val);
+                if (load_bytes_type != TYPE_UNKNOWN && !vmViewIsNatural(&pointer_val, load_bytes_type)) {
+                    Value viewed;
+                    bool loaded = vmLoadPointerView(vm, &pointer_val, load_bytes_type, &viewed);
+                    freeValue(&pointer_val);
+                    if (!loaded) return INTERPRET_RUNTIME_ERROR;
+                    push(vm, viewed);
                     break;
                 }
 

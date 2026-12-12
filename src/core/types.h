@@ -458,6 +458,12 @@ typedef struct PointerObj {
     // end of that array, so BlockRead/BlockWrite through the pointer cannot
     // run past it. 0 = not recorded.
     size_t extent;
+    // A typed pointer over bytes (Free Pascal's PWord(@s[i]), PUInt64(@buf[k]),
+    // or pw := @b[k] for a pw: ^Word): the VarType it reads and writes, that
+    // many bytes, little-endian, at a string-byte or raw-byte address.
+    // 0 = the pointer's own element. Set by __pas_view_pointer and by an
+    // assignment of a byte address to a typed pointer variable.
+    uint8_t view_type;
 } PointerObj;
 
 // VM 2.0 Phase 4i checkpoint 3a (Docs/pscal_vm2_plan.md sec 5.10.3/

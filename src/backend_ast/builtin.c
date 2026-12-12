@@ -2780,6 +2780,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"ansicomparetext", vmBuiltinPascalAnsiCompareText},
     {"ansicomparestr", vmBuiltinPascalAnsiCompareStr},
     {"syserrormessage", vmBuiltinPascalSysErrorMessage},
+    {"__pas_view_pointer", vmBuiltinPascalViewPointer},
     {"__pas_to_pchar", vmBuiltinPascalToPChar},
     {"__pas_pchar_to_string", vmBuiltinPascalPCharToString},
     {"strpas", vmBuiltinPascalPCharToString},
@@ -2970,6 +2971,7 @@ static const struct {
     {"ansicomparetext", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"ansicomparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
+    {"__pas_view_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4669,6 +4671,26 @@ Value vmBuiltinPascalAnsiCompareStr(VM *vm, int arg_count, Value *args) {
     return pascalCompareStrings(vm, arg_count, args, "AnsiCompareStr", 3);
 }
 
+/* __pas_view_pointer(p, t): p cast to a pointer to the VarType t
+ * (PWord(@s[i]), PUInt64(@buf[k])). Reading or writing through it takes t's
+ * size in bytes of a string's characters or a byte array (the VM checks the
+ * rest). */
+Value vmBuiltinPascalViewPointer(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 2 || !IS_INTLIKE(args[1])) {
+        runtimeError(vm, "__pas_view_pointer expects a pointer and a type.");
+        return makeNil();
+    }
+    if (VALUE_TYPE(args[0]) == TYPE_NIL) return makeNil();
+    if (VALUE_TYPE(args[0]) != TYPE_POINTER) {
+        runtimeError(vm, "A pointer typecast needs a pointer, not a(n) %s.", varTypeToString(VALUE_TYPE(args[0])));
+        return makeNil();
+    }
+    Value out = makeCopyOfValue(&args[0]);
+    PointerObj *po = PSCAL_VALUE_PTR(out, PointerObj);
+    if (po) po->view_type = (uint8_t)AS_INTEGER(args[1]);
+    return out;
+}
+
 /* SysErrorMessage(code): the system's text for an error number. */
 Value vmBuiltinPascalSysErrorMessage(VM *vm, int arg_count, Value *args) {
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
@@ -5870,6 +5892,11 @@ static bool pascalMoveBytes(VM *vm, PascalMoveSide *src, PascalMoveSide *dst, lo
         }
     }
     if (dst->is_string) {
+        if (memchr(bytes, 0, (size_t)count)) {
+            free(bytes);
+            runtimeError(vm, "Move: a #0 byte cannot go into a string; PSCAL strings cannot hold #0.");
+            return false;
+        }
         const char *old = AS_STRING(*dst->cell);
         size_t len = old ? strlen(old) : 0;
         char *text = (char *)malloc(len + 1);
@@ -6055,7 +6082,28 @@ Value vmBuiltinPascalFillChar(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
     if (dst.is_string) {
-        runtimeError(vm, "FillChar: filling a string's characters is not supported; use StringOfChar.");
+        /* FillChar(s[i], n, c): n characters from s[i] become c. */
+        if (b == 0) {
+            runtimeError(vm, "FillChar: a string's characters cannot be set to #0; PSCAL strings cannot hold #0.");
+            return makeVoid();
+        }
+        if (count > dst.avail) {
+            runtimeError(vm, "FillChar: %lld characters run past the end of the string (%lld from that position).",
+                         count, dst.avail);
+            return makeVoid();
+        }
+        const char *old = AS_STRING(*dst.cell);
+        size_t len = old ? strlen(old) : 0;
+        char *text = (char *)malloc(len + 1);
+        if (!text) {
+            runtimeError(vm, "FillChar: out of memory.");
+            return makeVoid();
+        }
+        if (len) memcpy(text, old, len);
+        memset(text + dst.start, b, (size_t)count);
+        text[len] = '\0';
+        if (!builtinRebindStringValue(dst.cell, text, len)) runtimeError(vm, "FillChar: out of memory.");
+        free(text);
         return makeVoid();
     }
     if (count % dst.elem_size != 0) {
@@ -10735,11 +10783,27 @@ Value vmBuiltinPascalFormatField(VM* vm, int arg_count, Value* args) {
  * (or bytes, for a packed byte array), so one element is one cell (or byte).
  * A pointer to a string's character or to a New'd variable has no run of
  * elements to step through and is refused. */
+/* Bytes one Inc/Dec step moves a pointer over a string's characters or a
+ * byte array: its cast type's size (PWord(@s[i]) moves 2), else 1. */
+static long long pascalPointerStepBytes(const PointerObj* po) {
+    switch ((VarType)po->view_type) {
+        case TYPE_WORD: case TYPE_UINT16: case TYPE_INT16: return 2;
+        case TYPE_INT32: case TYPE_UINT32: case TYPE_FLOAT: return 4;
+        case TYPE_INT64: case TYPE_UINT64: case TYPE_DOUBLE: return 8;
+        default: return 1;
+    }
+}
+
 static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char* op) {
     PointerObj* po = PSCAL_VALUE_PTR(*target, PointerObj);
     if (!po || !po->address) {
         runtimeError(vm, "Cannot %s a nil pointer.", op);
         return false;
+    }
+    uint8_t view = po->view_type;
+    if (po->base_type_node == BYTE_ARRAY_PTR_SENTINEL ||
+        (po->base_type_node == STRING_CHAR_PTR_SENTINEL && po->retained_string && !po->string_index_is_codepoint)) {
+        delta *= pascalPointerStepBytes(po);
     }
     if (po->base_type_node == STRING_CHAR_PTR_SENTINEL && po->retained_string &&
         !po->string_index_is_codepoint) {
@@ -10757,6 +10821,7 @@ static bool pascalStepPointer(VM* vm, Value* target, long long delta, const char
             return false;
         }
         Value stepped = makeStringObjCharPointer(po->retained_string, (size_t)(ptrdiff_t)pos);
+        PSCAL_VALUE_PTR(stepped, PointerObj)->view_type = view;
         freeValue(target);
         *target = stepped;
         return true;
@@ -16714,6 +16779,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("AnsiCompareText", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("AnsiCompareStr", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("SysErrorMessage", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_view_pointer", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

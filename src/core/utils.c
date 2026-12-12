@@ -3831,6 +3831,7 @@ void pscalPointerDropOwners(PointerObj *po) {
     po->string_index = 0;
     po->string_index_is_codepoint = false;
     po->extent = 0;
+    po->view_type = 0;
 }
 
 // VM 2.0 Phase 4b (Docs/pscal_vm2_plan.md §5.10.4/§5.10.3): ClosureEnvPayload
@@ -5839,6 +5840,7 @@ Value makeCopyOfValue(const Value *src) {
             // field was -- must propagate explicitly.
             po->base_type_node = src_base_type_node;
             po->extent = src_po ? src_po->extent : 0;
+            po->view_type = src_po ? src_po->view_type : 0;
             if (src_address && src_base_type_node == SERIALIZED_CHAR_PTR_SENTINEL) {
                 const char *text = (const char *)src_address;
                 size_t len = strlen(text);
