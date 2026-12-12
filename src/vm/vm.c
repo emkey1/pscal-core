@@ -12497,6 +12497,9 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, bool
         if (nidx != 1 || frontendIsAether() || vmIsStringBytePointer(cell)) return VM_FUSED_UNFUSED;
         PointerObj* po = PSCAL_VALUE_PTR(*cell, PointerObj);
         if (!po || !po->address || !po->retained_array) return VM_FUSED_UNFUSED;
+        // A typed view over bytes (PWord(@b[k])[i]) reads and writes whole
+        // views: vmViewPointerIndex's case, unfused.
+        if (po->view_type) return VM_FUSED_UNFUSED;
         ArrayObj* owner = po->retained_array;
         const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
         if (!first || owner->dimensions < 1 || !owner->lower_bounds || !owner->upper_bounds) return VM_FUSED_UNFUSED;
