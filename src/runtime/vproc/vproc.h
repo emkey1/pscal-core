@@ -72,6 +72,7 @@ typedef struct {
     int job_id;
     char comm[16];
     char command[64];
+    uint64_t start_mono_ns;   /* CLOCK_MONOTONIC when the task began, 0 if not known */
 } VProcSnapshot;
 
 /* One open descriptor of a vproc, as /proc/<pid>/fd shows it. */

@@ -1513,6 +1513,7 @@ typedef struct {
     int parent_pid;
     int pgid;
     int sid;
+    int tty_pty_num;
     bool exited;
     bool stopped;
     bool continued;
@@ -1527,6 +1528,7 @@ typedef struct {
     int job_id;
     char comm[16];
     char command[64];
+    uint64_t start_mono_ns;
 } PathTruncateVProcSnapshot;
 
 typedef struct {
@@ -1554,6 +1556,8 @@ static size_t pathTruncateSnapshotVProcState(PathTruncateVProcSnapshot *out, siz
         out[i].parent_pid = snapshots[i].parent_pid;
         out[i].pgid = snapshots[i].pgid;
         out[i].sid = snapshots[i].sid;
+        out[i].tty_pty_num = snapshots[i].tty_pty_num;
+        out[i].start_mono_ns = snapshots[i].start_mono_ns;
         out[i].exited = snapshots[i].exited;
         out[i].stopped = snapshots[i].stopped;
         out[i].continued = snapshots[i].continued;
@@ -1720,9 +1724,13 @@ static void pathTruncateWriteProcDevicePidEntry(const char *device_dir,
             if (hz <= 0) {
                 hz = 100;
             }
-            unsigned long long start_ticks = (unsigned long long)(uptime_secs * (double)hz * 0.1);
-            unsigned long long utime = (unsigned long long)(uptime_secs * (double)hz * 0.01);
-            unsigned long long stime = (unsigned long long)(uptime_secs * (double)hz * 0.005);
+            /* Nothing about another program on the device is measured. These were shares of
+             * the time since boot, so each showed CPU time that grew with the clock. */
+            (void)uptime_secs;
+            (void)hz;
+            unsigned long long start_ticks = 0;
+            unsigned long long utime = 0;
+            unsigned long long stime = 0;
             unsigned long long vsize = (unsigned long long)(mem_total_kb * 1024ull / 8ull);
             long rss = (long)(mem_total_kb / 16ull);
             fprintf(f,
@@ -2165,11 +2173,77 @@ static void pathTruncateWriteProcPidFds(const char *prefix, const char *pid_dir,
     }
 }
 
+/* The numbers of /proc/<pid>/stat that come from the task: what Linux puts there. */
+typedef struct {
+    char state;
+    int pgrp;
+    int session;
+    unsigned long tty_nr;
+    int tpgid;
+    unsigned long long utime;
+    unsigned long long stime;
+    unsigned long long start_ticks;
+} PathTruncateProcStatFields;
+
+/* task is the process's row, or NULL for one the table doesn't hold, which has used no CPU
+ * time that was measured and is taken to have started now. The times were shares of the time
+ * since boot, 2% and 1%: a shell a second old showed minutes of CPU time, and w's JCPU and
+ * PCPU were those. tty_nr was 0 and the group and session the pid, so w found no process on
+ * any terminal. */
+static PathTruncateProcStatFields pathTruncateProcStatFields(pid_t pid,
+                                                             const PathTruncateVProcSnapshot *task,
+                                                             double uptime_secs,
+                                                             long hz) {
+    PathTruncateProcStatFields fields;
+    fields.state = 'R';
+    fields.pgrp = (int)pid;
+    fields.session = (int)pid;
+    fields.tty_nr = 0;
+    fields.tpgid = -1;
+    fields.utime = 0;
+    fields.stime = 0;
+    fields.start_ticks = (unsigned long long)(uptime_secs * (double)hz);
+    if (!task) {
+        return fields;
+    }
+    if (task->zombie || task->exited) {
+        fields.state = 'Z';
+    } else if (task->stopped) {
+        fields.state = 'T';
+    }
+    if (task->pgid > 0) {
+        fields.pgrp = task->pgid;
+    }
+    if (task->sid > 0) {
+        fields.session = task->sid;
+    }
+    if (task->tty_pty_num >= 0) {
+        /* Linux's new_encode_dev of pts/N, which is device 136:N. */
+        unsigned minor = (unsigned)task->tty_pty_num;
+        fields.tty_nr = (minor & 0xffu) | (136u << 8) | ((unsigned long)(minor & ~0xffu) << 12);
+        if (task->fg_pgid > 0) {
+            fields.tpgid = task->fg_pgid;
+        }
+    }
+    /* The task's times are hundredths of a second. */
+    if (task->rusage_utime > 0) {
+        fields.utime = (unsigned long long)task->rusage_utime * (unsigned long long)hz / 100ull;
+    }
+    if (task->rusage_stime > 0) {
+        fields.stime = (unsigned long long)task->rusage_stime * (unsigned long long)hz / 100ull;
+    }
+    if (task->start_mono_ns > 0) {
+        fields.start_ticks = (unsigned long long)(((double)task->start_mono_ns / 1e9) * (double)hz);
+    }
+    return fields;
+}
+
 static void pathTruncateWriteProcPidEntries(const char *procdir,
                                             const char *prefix,
                                             pid_t pid,
                                             pid_t ppid,
                                             const char *proc_name,
+                                            const PathTruncateVProcSnapshot *task,
                                             uint64_t mem_total_kb,
                                             double uptime_secs) {
     if (!procdir || !proc_name) {
@@ -2250,21 +2324,22 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
             if (hz <= 0) {
                 hz = 100;
             }
-            unsigned long long start_ticks = (unsigned long long)(uptime_secs * (double)hz * 0.1);
-            unsigned long long utime = (unsigned long long)(uptime_secs * (double)hz * 0.02);
-            unsigned long long stime = (unsigned long long)(uptime_secs * (double)hz * 0.01);
+            PathTruncateProcStatFields fields = pathTruncateProcStatFields(pid, task, uptime_secs, hz);
             unsigned long long vsize = (unsigned long long)(mem_total_kb * 1024ull / 8ull);
             long rss = (long)(mem_total_kb / 16ull);
             fprintf(f,
-                    "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu %llu %ld 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                    "%d (%s) %c %d %d %d %lu %d 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu %llu %ld 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                     (int)pid,
                     proc_name,
+                    fields.state,
                     (int)ppid,
-                    (int)pid,
-                    (int)pid,
-                    utime,
-                    stime,
-                    start_ticks,
+                    fields.pgrp,
+                    fields.session,
+                    fields.tty_nr,
+                    fields.tpgid,
+                    fields.utime,
+                    fields.stime,
+                    fields.start_ticks,
                     vsize,
                     rss);
             fclose(f);
@@ -2426,19 +2501,21 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                     if (hz <= 0) {
                         hz = 100;
                     }
-                    unsigned long long start_ticks = (unsigned long long)(uptime_secs * (double)hz * 0.1);
-                    unsigned long long utime = (unsigned long long)(uptime_secs * (double)hz * 0.02);
-                    unsigned long long stime = (unsigned long long)(uptime_secs * (double)hz * 0.01);
+                    PathTruncateProcStatFields fields =
+                        pathTruncateProcStatFields(pid, task, uptime_secs, hz);
                     fprintf(f,
-                            "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                            "%d (%s) %c %d %d %d %lu %d 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                             (int)pid,
                             proc_name,
+                            fields.state,
                             (int)ppid,
-                            (int)pid,
-                            (int)pid,
-                            utime,
-                            stime,
-                            start_ticks);
+                            fields.pgrp,
+                            fields.session,
+                            fields.tty_nr,
+                            fields.tpgid,
+                            fields.utime,
+                            fields.stime,
+                            fields.start_ticks);
                     fclose(f);
                 }
             }
@@ -2598,13 +2675,29 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                 snprintf(pid_link, sizeof(pid_link), "%d", pid_to_ensure);
                 pathTruncateEnsureSymlink(self_path, pid_link);
             }
+            /* The entry is written again here, so it needs the task's row again: without it
+             * a look at /proc/self put the process on no terminal with no CPU time. */
+            PathTruncateVProcSnapshot *rows =
+                (PathTruncateVProcSnapshot *)calloc(512, sizeof(PathTruncateVProcSnapshot));
+            const PathTruncateVProcSnapshot *self_task = NULL;
+            size_t row_count = rows ? pathTruncateSnapshotVProcState(rows, 512) : 0;
+            for (size_t i = 0; i < row_count; ++i) {
+                if (rows[i].pid == pid_to_ensure) {
+                    self_task = &rows[i];
+                    break;
+                }
+            }
             pathTruncateWriteProcPidEntries(procdir,
                                             prefix,
                                             (pid_t)pid_to_ensure,
-                                            host_ppid,
-                                            "proc",
+                                            self_task && self_task->parent_pid > 0
+                                                ? (pid_t)self_task->parent_pid
+                                                : host_ppid,
+                                            self_task && self_task->command[0] ? self_task->command : "proc",
+                                            self_task,
                                             mem_total_kb,
                                             uptime_secs);
+            free(rows);
         }
     }
 
@@ -3481,6 +3574,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                                             (pid_t)snapshot->pid,
                                             (pid_t)parent_pid,
                                             name,
+                                            snapshot,
                                             mem_total_kb,
                                             uptime_secs);
             wrote_vproc = true;
@@ -3492,6 +3586,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                                             (pid_t)current_vproc_pid,
                                             0,
                                             "vproc",
+                                            NULL,
                                             mem_total_kb,
                                             uptime_secs);
             wrote_vproc = true;
@@ -3506,6 +3601,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                                             (pid_t)current_vproc_pid,
                                             0,
                                             "vproc",
+                                            NULL,
                                             mem_total_kb,
                                             uptime_secs);
             wrote_vproc = true;
@@ -3519,6 +3615,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                                             host_pid,
                                             host_ppid,
                                             "proc",
+                                            NULL,
                                             mem_total_kb,
                                             uptime_secs);
             wrote_vproc = true;

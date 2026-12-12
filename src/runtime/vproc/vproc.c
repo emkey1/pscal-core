@@ -10277,6 +10277,7 @@ size_t vprocSnapshot(VProcSnapshot *out, size_t capacity) {
             out[count].sigchld_pending = entry->sigchld_events > 0;
             out[count].rusage_utime = utime;
             out[count].rusage_stime = stime;
+            out[count].start_mono_ns = entry->start_mono_ns;
             out[count].fg_pgid = (fg_for_session > 0) ? fg_for_session : entry->fg_pgid;
             out[count].job_id = entry->job_id;
             strncpy(out[count].comm, entry->comm, sizeof(out[count].comm) - 1);
