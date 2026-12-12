@@ -101,20 +101,21 @@ enum {
 };
 _Static_assert(PSCAL_OPCODE_DEF_ENTRY_COUNT == OPCODE_COUNT,
                "opcodes.def must define every ordinal exactly once (no holes, no duplicates)");
-_Static_assert(OPCODE_COUNT == 0x8D,
+_Static_assert(OPCODE_COUNT == 0x8E,
                "published opcode page is 0x00-0x69 (0x64-0x67: VM 2.0 Phase 2b slot-"
                "addressed globals; 0x68: PUSH_TYPE_DEFAULT; 0x69: FORMAT_VALUE16), then "
-               "the load-time fused opcodes 0x6A-0x8C (never on disk); "
-               "append new opcodes after LOCAL_ADDR_LOAD and update this assert deliberately");
+               "the load-time fused opcodes 0x6A-0x8D (never on disk); "
+               "append new opcodes after RESET_LOCAL_CONST and update this assert deliberately");
 // The load-time fused opcodes (see opcodes.def): rejected in loaded bytecode.
 #define PSCAL_FIRST_FUSED_OPCODE LOCAL_LOCAL_OP
-#define PSCAL_LAST_FUSED_OPCODE LOCAL_ADDR_LOAD
+#define PSCAL_LAST_FUSED_OPCODE RESET_LOCAL_CONST
 // The instruction a fused opcode was written over (its run's first).
 static inline uint8_t pscalFusedFirstOpcode(uint8_t op) {
     if (op < PSCAL_FIRST_FUSED_OPCODE || op > PSCAL_LAST_FUSED_OPCODE) return op;
     if (op == STORE_LOCAL || op == LOCAL_ADDR_LOAD) return GET_LOCAL_ADDRESS;
     if (op == DUP_STORE_LOCAL_POP) return DUP;
     if (op == TOP_CONST_OP) return CONSTANT;
+    if (op == RESET_LOCAL_CONST) return RESET_LOCAL;
     return GET_LOCAL;
 }
 

@@ -6756,6 +6756,76 @@ static bool pascalFoldConstantCall(const char* name, AST* node, Value* out) {
     return ok;
 }
 
+// One member of a set literal written as a literal: an integer number or a
+// one-character string (a Char). Names are left alone: a local can shadow a
+// constant of the same name.
+static bool setLiteralMemberOrdinal(AST* m, long long* out) {
+    if (!m || !m->token || !m->token->value) return false;
+    if (m->type == AST_NUMBER) {
+        if (m->var_type == TYPE_REAL || m->var_type == TYPE_FLOAT || m->token->type == TOKEN_REAL_CONST) return false;
+        Value v = evaluateCompileTimeValue(m);
+        bool ok = isIntlikeType(VALUE_TYPE(v)) && VALUE_TYPE(v) != TYPE_UINT64;
+        if (ok) *out = VAL_INT(v);
+        freeValue(&v);
+        return ok;
+    }
+    if (m->type == AST_STRING && m->token->value[0] && !m->token->value[1] &&
+        (unsigned char)m->token->value[0] < 0x80) {
+        *out = (unsigned char)m->token->value[0];
+        return true;
+    }
+    return false;
+}
+
+// `[0, 1]`, `['a'..'f', 'x']`: a set literal whose members are all literals
+// becomes one set constant, built as MAKE_SET_SINGLETON / MAKE_SET_RANGE and
+// ADD would build it at run time (members in order, each once), instead of
+// being built on the heap every time the expression runs. A wide range is
+// left to run time, which reports one too large.
+static bool foldConstantSetLiteral(AST* node, Value* out) {
+    long long ords[256];
+    int count = 0;
+    for (int i = 0; i < node->child_count; i++) {
+        AST* member = node->children[i];
+        long long lo, hi;
+        if (!member) return false;
+        if (member->type == AST_SUBRANGE) {
+            if (!setLiteralMemberOrdinal(member->left, &lo) || !setLiteralMemberOrdinal(member->right, &hi)) return false;
+        } else {
+            if (!setLiteralMemberOrdinal(member, &lo)) return false;
+            hi = lo;
+        }
+        if (hi >= lo && hi - lo >= 256) return false;
+        for (long long v = lo; v <= hi; v++) {
+            bool seen = false;
+            for (int k = 0; k < count; k++) {
+                if (ords[k] == v) { seen = true; break; }
+            }
+            if (seen) continue;
+            if (count >= 256) return false;
+            ords[count++] = v;
+        }
+    }
+    Value set = makeValueForType(TYPE_SET, NULL, NULL);
+    SetObj* so = PSCAL_VALUE_PTR(set, SetObj);
+    if (!so) {
+        freeValue(&set);
+        return false;
+    }
+    if (count > 0) {
+        so->set_values = (long long*)malloc(sizeof(long long) * (size_t)count);
+        if (!so->set_values) {
+            freeValue(&set);
+            return false;
+        }
+        memcpy(so->set_values, ords, sizeof(long long) * (size_t)count);
+        so->set_size = count;
+        so->capacity = count;
+    }
+    *out = set;
+    return true;
+}
+
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
     if (!node) return makeVoid(); // Or some error indicator
@@ -13127,6 +13197,15 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 break;
             }
 
+            {
+                Value folded_set;
+                if (foldConstantSetLiteral(node, &folded_set)) {
+                    int constIndex = addConstantToChunk(chunk, &folded_set);
+                    freeValue(&folded_set);
+                    emitConstant(chunk, constIndex, line);
+                    break;
+                }
+            }
             for (int i = 0; i < node->child_count; i++) {
                 AST* member = node->children[i];
                 if (member->type == AST_SUBRANGE) {

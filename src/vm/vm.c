@@ -12321,6 +12321,14 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
         } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 3 <= n && code[pc + 2] == GET_INDIRECT) {
             fused = LOCAL_ADDR_LOAD;
             run = 3;
+        } else if (run == 0 && op == RESET_LOCAL && pc + 3 <= n) {
+            uint8_t c = code[pc + 2];
+            int clen = (c == CONST_0 || c == CONST_1) ? 1 : c == CONSTANT ? 2 : c == CONSTANT16 ? 3 : 0;
+            int st = pc + 2 + clen;
+            if (clen > 0 && st + 2 <= n && code[st] == SET_LOCAL && code[st + 1] == code[pc + 1]) {
+                fused = RESET_LOCAL_CONST;
+                run = st + 2 - pc;
+            }
         } else if (op == DUP && pc + 6 <= n && code[pc + 1] == GET_LOCAL_ADDRESS &&
                    code[pc + 3] == SWAP && code[pc + 4] == SET_INDIRECT && code[pc + 5] == POP) {
             fused = DUP_STORE_LOCAL_POP;
@@ -12876,6 +12884,38 @@ VM_FE_RUNNER(vmFusedElemFieldAddrLocal, VM_FE_LOCAL, VM_FE_FIELD_ADDR)
 VM_FE_RUNNER(vmFusedElemFieldAddrGlobal, VM_FE_GLOBAL, VM_FE_FIELD_ADDR)
 VM_FE_RUNNER(vmFusedElemFieldAddrPtr, VM_FE_PTR, VM_FE_FIELD_ADDR)
 #undef VM_FE_RUNNER
+
+// RESET_LOCAL_CONST: a routine's start giving a local its first value.
+// RESET_LOCAL leaves the slot nil, and SET_LOCAL then copies the value in;
+// for an inline scalar that is the value's bits. A pending exception (which
+// SET_LOCAL would honour by storing nothing) runs unfused.
+static __attribute__((noinline)) int vmFusedResetLocalConst(VM* vm) {
+    const uint8_t* at = vm->ip - 1;
+    uint8_t slot = at[1];
+    const uint8_t* c = at + 2;
+    Value k;
+    int clen;
+    if (*c == CONST_0) {
+        k = makeInt(0);
+        clen = 1;
+    } else if (*c == CONST_1) {
+        k = makeInt(1);
+        clen = 1;
+    } else {
+        uint16_t idx = *c == CONSTANT16 ? (uint16_t)((c[1] << 8) | c[2]) : c[1];
+        clen = *c == CONSTANT16 ? 3 : 2;
+        if (idx >= (uint16_t)vm->chunk->constants_count) return VM_FUSED_UNFUSED;
+        k = vm->chunk->constants[idx];
+    }
+    VarType t = VALUE_TYPE(k);
+    if (t == TYPE_VOID || !vmTypeIsInlineScalar(t)) return VM_FUSED_UNFUSED;
+    if (!vmLocalSlotInFrameQuiet(vm, slot, 0) || vmPasExceptionPending(vm)) return VM_FUSED_UNFUSED;
+    Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
+    freeValue(target);
+    *target = k;
+    vm->ip = (uint8_t*)c + clen + 2;
+    return VM_FUSED_NEXT;
+}
 
 // LOCAL_ADDR_LOAD: GET_LOCAL_ADDRESS s; GET_INDIRECT reads the slot through
 // its address; for an inline scalar that is the slot's value.
@@ -13791,6 +13831,7 @@ dispatch_switch:
             case ELEMFIELD_ADDR_GLOBAL:  VM_FUSED_DISPATCH(vmFusedElemFieldAddrGlobal(vm));
             case ELEMFIELD_ADDR_PTR:     VM_FUSED_DISPATCH(vmFusedElemFieldAddrPtr(vm));
             case LOCAL_ADDR_LOAD:        VM_FUSED_DISPATCH(vmFusedLocalAddrLoad(vm));
+            case RESET_LOCAL_CONST:      VM_FUSED_DISPATCH(vmFusedResetLocalConst(vm));
             case TOP_LOCAL_OP:           VM_FUSED_DISPATCH(vmFusedTopLocal(vm));
             case TOP_CONST_OP:           VM_FUSED_DISPATCH(vmFusedTopConst(vm));
 #undef VM_FUSED_DISPATCH

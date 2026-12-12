@@ -308,7 +308,7 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 
 // --- Load-time fused instructions (superinstructions) ---
 // NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
-// verifier rejects every opcode from LOCAL_LOCAL_OP to LOCAL_ADDR_LOAD.
+// verifier rejects every opcode from LOCAL_LOCAL_OP to RESET_LOCAL_CONST.
 // interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
 // writes them over the FIRST opcode byte of a matching run of ordinary
 // instructions, after the .bc cache has been written and before the code is
@@ -354,6 +354,8 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 //   ELEMFIELD_ADDR_{LOCAL,GLOBAL,PTR}   ... GET_ELEMENT_ADDRESS n;
 //                                 GET_FIELD_ADDRESS[16] f   push @a[i].f
 //   LOCAL_ADDR_LOAD      GET_LOCAL_ADDRESS s; GET_INDIRECT       push s
+//   RESET_LOCAL_CONST    RESET_LOCAL s; CONSTANT[16] k | CONST_0 | CONST_1;
+//                        SET_LOCAL s                         s := k (a local's start)
 //   TOP_LOCAL_OP         GET_LOCAL b; OP           top := top OP b
 //   TOP_CONST_OP         CONSTANT k; OP            top := top OP k
 //   (Either may also take a following SET_LOCAL c, as the *_OP_STORE forms
@@ -394,3 +396,4 @@ OP(ELEMFIELD_ADDR_LOCAL,       0x89, "b",    0,  1)
 OP(ELEMFIELD_ADDR_GLOBAL,      0x8A, "b",    0,  1)
 OP(ELEMFIELD_ADDR_PTR,         0x8B, "b",    0,  1)
 OP(LOCAL_ADDR_LOAD,            0x8C, "b",    0,  1)
+OP(RESET_LOCAL_CONST,          0x8D, "b",    0,  0)
