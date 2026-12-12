@@ -1973,6 +1973,9 @@ VarType getBuiltinReturnType(const char* name) {
         /* Free Pascal's PChar routines (Strings, SysUtils) */
         {"__pas_to_pchar", TYPE_POINTER},   {"__pas_pchar_to_string", TYPE_STRING},
         {"strpas", TYPE_STRING},            {"strlen", TYPE_INT64},
+        {"comparetext", TYPE_INTEGER},      {"comparestr", TYPE_INTEGER},
+        {"ansicomparetext", TYPE_INTEGER},  {"ansicomparestr", TYPE_INTEGER},
+        {"syserrormessage", TYPE_STRING},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
         {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},

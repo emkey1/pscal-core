@@ -2775,6 +2775,11 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"interlockedcompareexchange64", vmBuiltinPascalInterlockedCompareExchange},
     {"__pas_overflow_checks", vmBuiltinPascalOverflowChecks},
     {"__pas_addr_one_past", vmBuiltinPascalAddrOnePast},
+    {"comparetext", vmBuiltinPascalCompareText},
+    {"comparestr", vmBuiltinPascalCompareStr},
+    {"ansicomparetext", vmBuiltinPascalAnsiCompareText},
+    {"ansicomparestr", vmBuiltinPascalAnsiCompareStr},
+    {"syserrormessage", vmBuiltinPascalSysErrorMessage},
     {"__pas_to_pchar", vmBuiltinPascalToPChar},
     {"__pas_pchar_to_string", vmBuiltinPascalPCharToString},
     {"strpas", vmBuiltinPascalPCharToString},
@@ -2956,6 +2961,11 @@ static const struct {
     {"__pas_md5_into", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_overflow_checks", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_addr_one_past", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"comparetext", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"comparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"ansicomparetext", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"ansicomparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4549,6 +4559,65 @@ static const char *pascalStringArgText(const Value *v, char buf[5]) {
     }
     if (isPascalStringType(VALUE_TYPE(*v))) return AS_STRING(*v) ? AS_STRING(*v) : "";
     return NULL;
+}
+
+/* Free Pascal's four string comparisons, as they behave there:
+ *   CompareText      ASCII letters folded to upper case; the difference of
+ *                    the first differing bytes, else of the lengths
+ *   CompareStr       bytes; the sign of the first difference, else the
+ *                    difference of the lengths
+ *   AnsiCompareText  ASCII letters folded to lower case; -1, 0 or 1
+ *   AnsiCompareStr   bytes; -1, 0 or 1
+ * (TStringList sorts and searches with the Ansi pair.) */
+static Value pascalCompareStrings(VM *vm, int arg_count, Value *args, const char *who, int mode) {
+    char b1[5], b2[5];
+    const char *s1 = (arg_count == 2) ? pascalStringArgText(&args[0], b1) : NULL;
+    const char *s2 = (arg_count == 2) ? pascalStringArgText(&args[1], b2) : NULL;
+    if (!s1 || !s2) {
+        runtimeError(vm, "%s expects two strings.", who);
+        return makeInt(0);
+    }
+    size_t n1 = strlen(s1), n2 = strlen(s2);
+    size_t n = n1 < n2 ? n1 : n2;
+    for (size_t i = 0; i < n; i++) {
+        int c1 = (unsigned char)s1[i], c2 = (unsigned char)s2[i];
+        if (mode == 0) {
+            if (c1 >= 'a' && c1 <= 'z') c1 -= 32;
+            if (c2 >= 'a' && c2 <= 'z') c2 -= 32;
+        } else if (mode == 2) {
+            if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+            if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+        }
+        if (c1 != c2) {
+            if (mode == 0) return makeInt(c1 - c2);
+            return makeInt(c1 < c2 ? -1 : 1);
+        }
+    }
+    long long d = (long long)n1 - (long long)n2;
+    if (mode >= 2) d = (d > 0) - (d < 0);
+    return makeInt(d);
+}
+
+Value vmBuiltinPascalCompareText(VM *vm, int arg_count, Value *args) {
+    return pascalCompareStrings(vm, arg_count, args, "CompareText", 0);
+}
+Value vmBuiltinPascalCompareStr(VM *vm, int arg_count, Value *args) {
+    return pascalCompareStrings(vm, arg_count, args, "CompareStr", 1);
+}
+Value vmBuiltinPascalAnsiCompareText(VM *vm, int arg_count, Value *args) {
+    return pascalCompareStrings(vm, arg_count, args, "AnsiCompareText", 2);
+}
+Value vmBuiltinPascalAnsiCompareStr(VM *vm, int arg_count, Value *args) {
+    return pascalCompareStrings(vm, arg_count, args, "AnsiCompareStr", 3);
+}
+
+/* SysErrorMessage(code): the system's text for an error number. */
+Value vmBuiltinPascalSysErrorMessage(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) {
+        runtimeError(vm, "SysErrorMessage expects an error number.");
+        return makeString("");
+    }
+    return makeString(strerror((int)AS_INTEGER(args[0])));
 }
 
 /* A string variable a var parameter points at, unshared so it can be edited. */
@@ -16579,6 +16648,11 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_interior_refs", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_overflow_checks", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_addr_one_past", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("CompareText", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("CompareStr", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("AnsiCompareText", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("AnsiCompareStr", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("SysErrorMessage", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);
