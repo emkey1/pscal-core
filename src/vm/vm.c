@@ -12176,7 +12176,7 @@ static inline bool vmFusedIsCompare(uint8_t op) {
 }
 
 static inline bool vmFusedIsArith(uint8_t op) {
-    return op == ADD || op == SUBTRACT || op == MULTIPLY || op == INT_DIV || op == MOD;
+    return op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE || op == INT_DIV || op == MOD;
 }
 
 // Called once per chunk, before its code is protected and before any of it
@@ -12231,13 +12231,24 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
                     fused = vmFusedBase(code[x], LOCAL_LOCAL_OP_STORE, LOCAL_CONST_OP_STORE,
                                         LOCAL_CONST16_OP_STORE, LOCAL_ONE_OP_STORE, LOCAL_IMM8_OP_STORE);
                     run = o + 5 - pc;
+                } else if ((vmFusedIsArith(bop) || vmFusedIsCompare(bop)) && o + 3 <= n &&
+                           code[o + 1] == SET_LOCAL) {
+                    fused = vmFusedBase(code[x], LOCAL_LOCAL_OP_STORE, LOCAL_CONST_OP_STORE,
+                                        LOCAL_CONST16_OP_STORE, LOCAL_ONE_OP_STORE, LOCAL_IMM8_OP_STORE);
+                    run = o + 3 - pc;
                 } else if (vmFusedIsArith(bop) || vmFusedIsCompare(bop)) {
                     fused = vmFusedBase(code[x], LOCAL_LOCAL_OP, LOCAL_CONST_OP,
                                         LOCAL_CONST16_OP, LOCAL_ONE_OP, LOCAL_IMM8_OP);
                     run = o + 1 - pc;
                 }
             }
-        } else if (op == GET_LOCAL_ADDRESS && pc + 4 <= n && code[pc + 2] == SWAP &&
+        }
+        if (run == 0 && (op == GET_LOCAL || op == CONSTANT) && pc + 3 <= n &&
+            (vmFusedIsArith(code[pc + 2]) || vmFusedIsCompare(code[pc + 2]))) {
+            // x OP with the left operand already on the stack.
+            fused = op == GET_LOCAL ? TOP_LOCAL_OP : TOP_CONST_OP;
+            run = (pc + 5 <= n && code[pc + 3] == SET_LOCAL) ? 5 : 3;
+        } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 4 <= n && code[pc + 2] == SWAP &&
                    code[pc + 3] == SET_INDIRECT) {
             fused = STORE_LOCAL;
             run = 4;
@@ -12288,6 +12299,80 @@ static inline __attribute__((always_inline)) bool vmFusedOperands(VM* vm, const 
     }
 }
 
+// vmFusedIntOp's real cases and `/`. makeReal(x) is vmMakeDoubleValue((double)x)
+// (SET_REAL_VALUE of a Double), written out so no call is made.
+static inline __attribute__((always_inline)) bool vmFusedRealOp(uint8_t op, const Value* a, const Value* b, Value* out) {
+    VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
+    if (op == DIVIDE && isIntegerFamilyType(ta) && isIntegerFamilyType(tb)) {
+        // `/` on two integers is a real (BINARY_OP's integer case).
+        if (asI64(*b) == 0) return false;
+        *out = vmMakeDoubleValue((double)(asLd(*a) / asLd(*b)));
+        return true;
+    }
+    // Reals: a Double with a Double (BINARY_OP's and the comparisons' double
+    // case) or with an integer (their long double case). Single, Extended
+    // and Currency are left to the unfused code, which has rules for each.
+    if ((ta == TYPE_DOUBLE && (tb == TYPE_DOUBLE || isIntegerFamilyType(tb))) ||
+        (tb == TYPE_DOUBLE && isIntegerFamilyType(ta))) {
+        if (ta == TYPE_DOUBLE && tb == TYPE_DOUBLE) {
+            double x = VAL_REAL64(*a), y = VAL_REAL64(*b);
+            switch (op) {
+                case ADD:           *out = vmMakeDoubleValue(x + y); return true;
+                case SUBTRACT:      *out = vmMakeDoubleValue(x - y); return true;
+                case MULTIPLY:      *out = vmMakeDoubleValue(x * y); return true;
+                case DIVIDE:
+                    if (y == 0.0) return false;
+                    *out = vmMakeDoubleValue(x / y);
+                    return true;
+                case EQUAL:         *out = makeBoolean(x == y); return true;
+                case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
+                case GREATER:       *out = makeBoolean(x >  y); return true;
+                case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
+                case LESS:          *out = makeBoolean(x <  y); return true;
+                case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
+                default:            return false;
+            }
+        }
+        long double x = asLd(*a), y = asLd(*b);
+        switch (op) {
+            case ADD:           *out = vmMakeDoubleValue((double)(x + y)); return true;
+            case SUBTRACT:      *out = vmMakeDoubleValue((double)(x - y)); return true;
+            case MULTIPLY:      *out = vmMakeDoubleValue((double)(x * y)); return true;
+            case DIVIDE:
+                if (y == 0.0L) return false;
+                *out = vmMakeDoubleValue((double)(x / y));
+                return true;
+            case EQUAL:         *out = makeBoolean(x == y); return true;
+            case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
+            case GREATER:       *out = makeBoolean(x >  y); return true;
+            case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
+            case LESS:          *out = makeBoolean(x <  y); return true;
+            case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
+            default:            return false;
+        }
+    }
+    return false;
+}
+
+static inline __attribute__((always_inline)) bool vmFusedIntlikeCompare(uint8_t op, const Value* a, const Value* b, Value* out) {
+    VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
+    // Chars and Booleans (with each other or an integer) compare in the
+    // comparisons' numeric case: integer-like, so vmCompareIntlike.
+    if (vmFusedIsCompare(op) && isIntlikeType(ta) && isIntlikeType(tb) &&
+        ta != TYPE_THREAD && tb != TYPE_THREAD) {
+        int cmp = vmCompareIntlike(*a, *b);
+        switch (op) {
+            case EQUAL:         *out = makeBoolean(cmp == 0); return true;
+            case NOT_EQUAL:     *out = makeBoolean(cmp != 0); return true;
+            case GREATER:       *out = makeBoolean(cmp >  0); return true;
+            case GREATER_EQUAL: *out = makeBoolean(cmp >= 0); return true;
+            case LESS:          *out = makeBoolean(cmp <  0); return true;
+            default:            *out = makeBoolean(cmp <= 0); return true;
+        }
+    }
+    return false;
+}
+
 // `op` on two integers, as BINARY_OP, INT_DIV, MOD and the comparisons
 // compute it, for the cases with no error, wrap or unsigned 64-bit rule to
 // apply; false for every other case (the unfused instructions handle it).
@@ -12313,9 +12398,11 @@ static inline __attribute__((always_inline)) bool vmFusedIntOp(uint8_t op, const
             case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
             case LESS:          *out = makeBoolean(x <  y); return true;
             case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
+            case DIVIDE:        return vmFusedRealOp(op, a, b, out);
             default:            return false;
         }
     }
+    if (ta == TYPE_DOUBLE || tb == TYPE_DOUBLE) return vmFusedRealOp(op, a, b, out);
     if (!isIntegerFamilyType(ta) || !isIntegerFamilyType(tb)) {
         // `p = nil` / `p <> nil`: the comparisons' pointer case (nothing
         // before it takes a pointer and nil). No copy of the pointer is made.
@@ -12326,6 +12413,7 @@ static inline __attribute__((always_inline)) bool vmFusedIntOp(uint8_t op, const
             *out = makeBoolean(op == EQUAL ? is_nil : !is_nil);
             return true;
         }
+        if (vmFusedIsCompare(op)) return vmFusedIntlikeCompare(op, a, b, out);
         return false;
     }
     if (vmFusedIsCompare(op)) {
@@ -12339,6 +12427,7 @@ static inline __attribute__((always_inline)) bool vmFusedIntOp(uint8_t op, const
             default:            *out = makeBoolean(cmp <= 0); return true;
         }
     }
+    if (op == DIVIDE) return vmFusedRealOp(op, a, b, out);
     if (ta == TYPE_UINT64 || tb == TYPE_UINT64) {
         // QWord/NativeUInt: the unsigned helpers BINARY_OP, INT_DIV and MOD
         // use; their failure (an overflow) and a zero divisor go unfused.
@@ -12422,12 +12511,32 @@ static inline __attribute__((always_inline)) int vmFusedCmpJumpImpl(VM* vm, int 
     return VM_FUSED_NEXT;
 }
 
+// SET_LOCAL c of a result (vm->ip at the SET_LOCAL): its store for a slot of
+// the result's own type, an integer, Boolean or Double, which SET_LOCAL's
+// SET_INT_VALUE/SET_REAL_VALUE store unchanged; anything else unfused.
+static inline __attribute__((always_inline)) bool vmFusedSetLocalOk(VM* vm, uint8_t slot, Value fr, Value** out) {
+    if (!vmLocalSlotInFrameQuiet(vm, slot, 1) || vmPasExceptionPending(vm)) return false;
+    Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
+    if (VALUE_TYPE(*target) != VALUE_TYPE(fr)) return false;
+    *out = target;
+    return true;
+}
+
 static inline __attribute__((always_inline)) int vmFusedOpStoreImpl(VM* vm, int kind, int xlen) {
     const uint8_t* at = vm->ip - 1;
     Value fa, fb, fr;
     uint8_t slot = at[4 + xlen];
-    if (!vmFusedOperands(vm, at, kind, &fa, &fb) || !vmFusedIntOp(at[2 + xlen], &fa, &fb, &fr) ||
-        !vmLocalSlotInFrameQuiet(vm, slot, 1) || vmPasExceptionPending(vm)) {
+    if (!vmFusedOperands(vm, at, kind, &fa, &fb) || !vmFusedIntOp(at[2 + xlen], &fa, &fb, &fr)) {
+        return VM_FUSED_UNFUSED;
+    }
+    if (at[3 + xlen] == SET_LOCAL) {
+        Value* t;
+        if (!vmFusedSetLocalOk(vm, slot, fr, &t)) return VM_FUSED_UNFUSED;
+        __atomic_store_n(&t->bits, fr.bits, __ATOMIC_RELAXED);
+        vm->ip = (uint8_t*)at + 5 + xlen;
+        return VM_FUSED_NEXT;
+    }
+    if (!vmLocalSlotInFrameQuiet(vm, slot, 1) || vmPasExceptionPending(vm)) {
         return VM_FUSED_UNFUSED;
     }
     Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
@@ -12441,6 +12550,37 @@ static inline __attribute__((always_inline)) int vmFusedOpStoreImpl(VM* vm, int 
     vm->lastInstruction = (uint8_t*)at + 6 + xlen; // SET_INDIRECT, as unfused
     return vmStoreThroughAddress(vm, target, NULL, &fr) ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
+
+// TOP_LOCAL_OP / TOP_CONST_OP: the left operand is the value on the stack.
+// Only a scalar there is replaced, so nothing it owned needs freeing.
+static inline __attribute__((always_inline)) int vmFusedTopImpl(VM* vm, bool constant) {
+    const uint8_t* at = vm->ip - 1;
+    Value fb, fr;
+    if (vm->stackTop <= vm->stack) return VM_FUSED_UNFUSED;
+    Value* top = vm->stackTop - 1;
+    if (!vmTypeIsInlineScalar(VALUE_TYPE(*top))) return VM_FUSED_UNFUSED;
+    if (constant) {
+        if (at[1] >= (unsigned)vm->chunk->constants_count) return VM_FUSED_UNFUSED;
+        fb = vm->chunk->constants[at[1]];
+    } else {
+        if (!vmLocalSlotInFrameQuiet(vm, at[1], 0)) return VM_FUSED_UNFUSED;
+        fb = vm->frames[vm->frameCount - 1].slots[at[1]];
+    }
+    if (!vmFusedIntOp(at[2], top, &fb, &fr)) return VM_FUSED_UNFUSED;
+    if (at[3] == SET_LOCAL) {
+        Value* t;
+        if (!vmFusedSetLocalOk(vm, at[4], fr, &t)) return VM_FUSED_UNFUSED;
+        __atomic_store_n(&t->bits, fr.bits, __ATOMIC_RELAXED);
+        vm->stackTop--;
+        vm->ip = (uint8_t*)at + 5;
+        return VM_FUSED_NEXT;
+    }
+    *top = fr;
+    vm->ip = (uint8_t*)at + 3;
+    return VM_FUSED_NEXT;
+}
+static __attribute__((noinline)) int vmFusedTopLocal(VM* vm) { return vmFusedTopImpl(vm, false); }
+static __attribute__((noinline)) int vmFusedTopConst(VM* vm) { return vmFusedTopImpl(vm, true); }
 
 #define VM_FUSED_RUNNERS(SUFFIX, KIND, XLEN) \
     static __attribute__((noinline)) int vmFusedPush##SUFFIX(VM* vm) { return vmFusedPushImpl(vm, KIND, XLEN); } \
@@ -13464,6 +13604,8 @@ dispatch_switch:
             case ELEMENT_LOAD_GLOBAL:    VM_FUSED_DISPATCH(vmFusedElementLoadGlobal(vm));
             case ELEMENT_STORE_LOCAL:    VM_FUSED_DISPATCH(vmFusedElementStoreLocal(vm));
             case ELEMENT_STORE_GLOBAL:   VM_FUSED_DISPATCH(vmFusedElementStoreGlobal(vm));
+            case TOP_LOCAL_OP:           VM_FUSED_DISPATCH(vmFusedTopLocal(vm));
+            case TOP_CONST_OP:           VM_FUSED_DISPATCH(vmFusedTopConst(vm));
 #undef VM_FUSED_DISPATCH
             case RETURN: {
                 bool halted = false;

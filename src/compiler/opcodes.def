@@ -308,7 +308,7 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 
 // --- Load-time fused instructions (superinstructions) ---
 // NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
-// verifier rejects every opcode from LOCAL_LOCAL_OP to ELEMENT_STORE_GLOBAL.
+// verifier rejects every opcode from LOCAL_LOCAL_OP to TOP_CONST_OP.
 // interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
 // writes them over the FIRST opcode byte of a matching run of ordinary
 // instructions, after the .bc cache has been written and before the code is
@@ -343,6 +343,11 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 //                                 SWAP; SET_INDIRECT        a[i] (a[i, j]) := pop
 //   (n is the number of index GET_LOCALs, 1 or 2; the handler tells them
 //   apart by the run's third byte.)
+//   TOP_LOCAL_OP         GET_LOCAL b; OP           top := top OP b
+//   TOP_CONST_OP         CONSTANT k; OP            top := top OP k
+//   (Either may also take a following SET_LOCAL c, as the *_OP_STORE forms
+//   take GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT or SET_LOCAL c; the handler
+//   reads which from the code. OP may also be DIVIDE, with real operands.)
 OP(LOCAL_LOCAL_OP,             0x6A, "b",    0,  1)
 OP(LOCAL_CONST_OP,             0x6B, "b",    0,  1)
 OP(LOCAL_CONST16_OP,           0x6C, "b",    0,  1)
@@ -364,3 +369,5 @@ OP(ELEMENT_LOAD_LOCAL,         0x7B, "b",    0,  1)
 OP(ELEMENT_LOAD_GLOBAL,        0x7C, "b",    0,  1)
 OP(ELEMENT_STORE_LOCAL,        0x7D, "b",    0,  1)
 OP(ELEMENT_STORE_GLOBAL,       0x7E, "b",    0,  1)
+OP(TOP_LOCAL_OP,               0x7F, "b",    0,  1)
+OP(TOP_CONST_OP,               0x80, "k",    0,  1)
