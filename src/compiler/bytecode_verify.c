@@ -106,6 +106,10 @@ static bool verifyInstructionStream(VCtx* ctx) {
         if (!info) {
             return vfail(ctx, "pc %d: undefined opcode 0x%02X", pc, opcode);
         }
+        if (opcode >= PSCAL_FIRST_FUSED_OPCODE && opcode <= PSCAL_LAST_FUSED_OPCODE) {
+            return vfail(ctx, "pc %d: %s is made by the VM at load time and is not valid in bytecode",
+                         pc, info->name);
+        }
         int len = 0;
         bool decoded_ok = pscalDecodeInstructionLength(chunk, pc, &len);
         if (!decoded_ok) {

@@ -1024,7 +1024,9 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
         fprintf(stderr, "%4d ", chunk->lines[offset]);
     }
 
-    uint8_t instruction = chunk->code[offset];
+    // A prepared chunk's fused opcode prints as the instruction it replaced
+    // (opcodes.def, "Load-time fused").
+    uint8_t instruction = pscalFusedFirstOpcode(chunk->code[offset]);
     const OpcodeInfo* info = pscalOpcodeInfo(instruction);
 
     // Every opcode without operands prints as its bare mnemonic.

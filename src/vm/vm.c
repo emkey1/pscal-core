@@ -1289,7 +1289,7 @@ static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
 /* A pointer into an array's elements that is at or past the end (made by
  * @a[High(a)+1] or by stepping): it may be indexed back into the array but
  * not read or written through as it is. */
-static bool vmPointerPastArrayEnd(const Value* v) {
+static inline __attribute__((always_inline)) bool vmPointerPastArrayEnd(const Value* v) {
     if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return false;
     PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
     ArrayObj* a = po ? po->retained_array : NULL;
@@ -2434,7 +2434,7 @@ static inline bool vmTypeIsInlineScalar(VarType type) {
 
 // copyValueForStack, without the call for a scalar: the same single read of
 // the cell and the same answer.
-static inline Value vmCopyCellForStack(const Value* cell) {
+static inline __attribute__((always_inline)) Value vmCopyCellForStack(const Value* cell) {
     Value snapshot = *cell;
     if (vmTypeIsInlineScalar(VALUE_TYPE(snapshot))) return snapshot;
     return copyValueForStack(cell);
@@ -8035,7 +8035,9 @@ static void vmUserProcSiteStore(VM* vm, size_t site, Symbol* symbol) {
 // hand back nil (pop/peek) or drop the value (push). The handler finishes on
 // that and the dispatch loop stops before the next instruction (see
 // runtime_error_raised).
-static Value pop(VM* vm) {
+// Always inlined: interpretBytecode calls it on most opcodes, and past a
+// certain size of that function the compiler stopped inlining it there.
+static inline __attribute__((always_inline)) Value pop(VM* vm) {
     if (vm->stackTop == vm->stack) {
         runtimeError(vm, "VM Error: Stack underflow (pop from empty stack).");
         return makeNil();
@@ -10493,7 +10495,7 @@ static bool vmStackHasOperands(VM* vm, uint8_t opcode, int depth) {
 // (compiler.c) pushes an inlined routine's locals onto it as it goes, so its
 // slots are whatever is on the stack. Neither reaches past stackTop, where a
 // slot already popped can still hold a stale copy of a value since freed.
-static inline bool vmLocalSlotInFrame(VM* vm, uint8_t slot) {
+static inline __attribute__((always_inline)) bool vmLocalSlotInFrame(VM* vm, uint8_t slot) {
     CallFrame* frame = &vm->frames[vm->frameCount - 1];
     size_t declared_window = frame->slotCount;
     ptrdiff_t live = vm->stackTop - frame->slots;
@@ -11891,6 +11893,330 @@ static bool vmFuseLocalPointerField(VM* vm, Value* local) {
     return true;
 }
 
+// ---- Load-time fused instructions (opcodes.def, "Load-time fused") ----
+//
+// vmFuseChunk rewrites the first opcode byte of each matching run once per
+// chunk; the handlers in interpretBytecode take the common integer case in
+// one dispatch with no operand stack traffic, and otherwise resume the run
+// as its first instruction (fused_fallback), so its result is the unfused
+// one in every case.
+
+enum { VM_FX_LOCAL, VM_FX_CONST, VM_FX_CONST16, VM_FX_ONE, VM_FX_IMM8 };
+
+// Bytes taken by the run's second instruction, or 0 when it is not one a
+// fused form takes.
+static int vmFusedXLength(uint8_t op) {
+    switch (op) {
+        case GET_LOCAL:           return 2;
+        case CONSTANT:            return 2;
+        case CONSTANT16:          return 3;
+        case CONST_1:             return 1;
+        case PUSH_IMMEDIATE_INT8: return 2;
+        default:                  return 0;
+    }
+}
+
+static uint8_t vmFusedBase(uint8_t op, uint8_t local, uint8_t konst, uint8_t konst16,
+                           uint8_t one, uint8_t imm8) {
+    switch (op) {
+        case GET_LOCAL:  return local;
+        case CONSTANT:   return konst;
+        case CONSTANT16: return konst16;
+        case CONST_1:    return one;
+        default:         return imm8;
+    }
+}
+
+static inline bool vmFusedIsCompare(uint8_t op) {
+    return op == EQUAL || op == NOT_EQUAL || op == GREATER || op == GREATER_EQUAL ||
+           op == LESS || op == LESS_EQUAL;
+}
+
+static inline bool vmFusedIsArith(uint8_t op) {
+    return op == ADD || op == SUBTRACT || op == MULTIPLY || op == INT_DIV || op == MOD;
+}
+
+// Called once per chunk, before its code is protected and before any of it
+// runs. Runs never overlap: after one is fused the walk continues past its
+// end, so every byte after a run's first is still the original code.
+static void vmFuseChunk(BytecodeChunk* chunk) {
+    if (!chunk || !chunk->code || chunk->count <= 0 || chunk->code_is_mapped) return;
+    uint8_t* code = chunk->code;
+    const int n = chunk->count;
+    int pc = 0;
+    while (pc < n) {
+        int len = getInstructionLength(chunk, pc);
+        if (len <= 0) return;
+        uint8_t op = code[pc];
+        int run = 0;
+        uint8_t fused = 0;
+        if (op == GET_LOCAL && pc + 2 < n) {
+            int x = pc + 2;
+            int xlen = vmFusedXLength(code[x]);
+            int o = x + xlen;
+            if (xlen > 0 && o < n) {
+                uint8_t bop = code[o];
+                if (vmFusedIsCompare(bop) && o + 6 <= n && code[o + 1] == JUMP_IF_FALSE) {
+                    fused = vmFusedBase(code[x], LOCAL_LOCAL_CMP_JUMP, LOCAL_CONST_CMP_JUMP,
+                                        LOCAL_CONST16_CMP_JUMP, LOCAL_ONE_CMP_JUMP, LOCAL_IMM8_CMP_JUMP);
+                    run = o + 6 - pc;
+                } else if ((vmFusedIsArith(bop) || vmFusedIsCompare(bop)) && o + 5 <= n &&
+                           code[o + 1] == GET_LOCAL_ADDRESS && code[o + 3] == SWAP &&
+                           code[o + 4] == SET_INDIRECT) {
+                    fused = vmFusedBase(code[x], LOCAL_LOCAL_OP_STORE, LOCAL_CONST_OP_STORE,
+                                        LOCAL_CONST16_OP_STORE, LOCAL_ONE_OP_STORE, LOCAL_IMM8_OP_STORE);
+                    run = o + 5 - pc;
+                } else if (vmFusedIsArith(bop) || vmFusedIsCompare(bop)) {
+                    fused = vmFusedBase(code[x], LOCAL_LOCAL_OP, LOCAL_CONST_OP,
+                                        LOCAL_CONST16_OP, LOCAL_ONE_OP, LOCAL_IMM8_OP);
+                    run = o + 1 - pc;
+                }
+            }
+        } else if (op == GET_LOCAL_ADDRESS && pc + 4 <= n && code[pc + 2] == SWAP &&
+                   code[pc + 3] == SET_INDIRECT) {
+            fused = STORE_LOCAL;
+            run = 4;
+        } else if (op == DUP && pc + 6 <= n && code[pc + 1] == GET_LOCAL_ADDRESS &&
+                   code[pc + 3] == SWAP && code[pc + 4] == SET_INDIRECT && code[pc + 5] == POP) {
+            fused = DUP_STORE_LOCAL_POP;
+            run = 6;
+        }
+        if (run > 0) {
+            code[pc] = fused;
+            pc += run;
+        } else {
+            pc += len;
+        }
+    }
+}
+
+// The run's two operands, read as GET_LOCAL a and X would push them: false
+// (nothing changed) when a slot or constant index is out of range, which the
+// fallback then reports.
+static inline __attribute__((always_inline)) bool vmFusedOperands(VM* vm, const uint8_t* at, int kind, Value* a, Value* b) {
+    if (!vmLocalSlotInFrameQuiet(vm, at[1], 0)) return false;
+    CallFrame* frame = &vm->frames[vm->frameCount - 1];
+    *a = frame->slots[at[1]];
+    switch (kind) {
+        case VM_FX_LOCAL:
+            if (!vmLocalSlotInFrameQuiet(vm, at[3], 1)) return false;
+            *b = frame->slots[at[3]];
+            return true;
+        case VM_FX_CONST:
+            if (at[3] >= vm->chunk->constants_count) return false;
+            *b = vm->chunk->constants[at[3]];
+            return true;
+        case VM_FX_CONST16: {
+            unsigned idx = ((unsigned)at[3] << 8) | at[4];
+            if (idx >= (unsigned)vm->chunk->constants_count) return false;
+            *b = vm->chunk->constants[idx];
+            return true;
+        }
+        case VM_FX_ONE:
+            *b = makeInt(1);
+            return true;
+        default: {
+            uint8_t raw = at[3];
+            *b = makeInt((raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL));
+            return true;
+        }
+    }
+}
+
+// `op` on two integers, as BINARY_OP, INT_DIV, MOD and the comparisons
+// compute it, for the cases with no error, wrap or unsigned 64-bit rule to
+// apply; false for every other case (the unfused instructions handle it).
+static inline __attribute__((always_inline)) bool vmFusedIntOp(uint8_t op, const Value* a, const Value* b, Value* out) {
+    VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
+    if (ta == TYPE_INT32 && tb == TYPE_INT32) {
+        long long x = VAL_INT(*a), y = VAL_INT(*b);
+        switch (op) {
+            case ADD:           *out = pscalIntResultNarrow(x + y); return true;
+            case SUBTRACT:      *out = pscalIntResultLike2(*a, *b, x - y); return true;
+            case MULTIPLY:      *out = pscalIntResultLike2(*a, *b, x * y); return true;
+            case INT_DIV:
+                if (y == 0 || (x == INT32_MIN && y == -1)) return false;
+                *out = makeInt(x / y);
+                return true;
+            case MOD:
+                if (y == 0) return false;
+                *out = makeInt((x == INT32_MIN && y == -1) ? 0 : x % y);
+                return true;
+            case EQUAL:         *out = makeBoolean(x == y); return true;
+            case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
+            case GREATER:       *out = makeBoolean(x >  y); return true;
+            case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
+            case LESS:          *out = makeBoolean(x <  y); return true;
+            case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
+            default:            return false;
+        }
+    }
+    if (!isIntegerFamilyType(ta) || !isIntegerFamilyType(tb)) {
+        // `p = nil` / `p <> nil`: the comparisons' pointer case (nothing
+        // before it takes a pointer and nil). No copy of the pointer is made.
+        if ((op == EQUAL || op == NOT_EQUAL) &&
+            ((ta == TYPE_POINTER && tb == TYPE_NIL) || (ta == TYPE_NIL && tb == TYPE_POINTER))) {
+            Value pv = (ta == TYPE_POINTER) ? *a : *b;
+            bool is_nil = AS_POINTER(pv) == NULL;
+            *out = makeBoolean(op == EQUAL ? is_nil : !is_nil);
+            return true;
+        }
+        return false;
+    }
+    if (vmFusedIsCompare(op)) {
+        int cmp = vmCompareIntlike(*a, *b);
+        switch (op) {
+            case EQUAL:         *out = makeBoolean(cmp == 0); return true;
+            case NOT_EQUAL:     *out = makeBoolean(cmp != 0); return true;
+            case GREATER:       *out = makeBoolean(cmp >  0); return true;
+            case GREATER_EQUAL: *out = makeBoolean(cmp >= 0); return true;
+            case LESS:          *out = makeBoolean(cmp <  0); return true;
+            default:            *out = makeBoolean(cmp <= 0); return true;
+        }
+    }
+    if (ta == TYPE_UINT64 || tb == TYPE_UINT64) {
+        // QWord/NativeUInt: the unsigned helpers BINARY_OP, INT_DIV and MOD
+        // use; their failure (an overflow) and a zero divisor go unfused.
+        unsigned long long u = 0;
+        switch (op) {
+            case ADD:
+            case SUBTRACT:
+            case MULTIPLY:
+                if (!vmUInt64Arith(op, *a, *b, &u)) return false;
+                break;
+            case INT_DIV:
+                if (asI64(*b) == 0 || !vmUInt64DivMod(*a, *b, false, &u)) return false;
+                break;
+            case MOD:
+                if (asI64(*b) == 0) return false;
+                vmUInt64DivMod(*a, *b, true, &u);
+                break;
+            default:
+                return false;
+        }
+        *out = makeUInt64(u);
+        return true;
+    }
+    long long x = asI64(*a), y = asI64(*b), r;
+    switch (op) {
+        case ADD:      if (__builtin_add_overflow(x, y, &r)) return false; break;
+        case SUBTRACT: if (__builtin_sub_overflow(x, y, &r)) return false; break;
+        case MULTIPLY: if (__builtin_mul_overflow(x, y, &r)) return false; break;
+        case INT_DIV:
+            if (y == 0 || (x == LLONG_MIN && y == -1)) return false;
+            r = x / y;
+            break;
+        case MOD:
+            if (y == 0) return false;
+            r = (y == -1) ? 0 : x % y;
+            break;
+        default:
+            return false;
+    }
+    *out = pscalIntResultLike2(*a, *b, r);
+    return true;
+}
+
+static inline int32_t vmFusedReadI32(const uint8_t* p) {
+    return (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+}
+
+// What a fused handler tells the dispatch loop.
+enum {
+    VM_FUSED_UNFUSED = 0,   // take fused_fallback: run the instructions unfused
+    VM_FUSED_NEXT = 1,      // done: straight to the next fetch
+    VM_FUSED_LOOP_TOP = 2,  // done: through the loop-top checks (a backward jump, a skipped store)
+    VM_FUSED_ERROR = 3      // a runtime error was reported
+};
+
+// The handlers run out of line: their code inside interpretBytecode's
+// switch slowed unrelated opcodes (register allocation of the whole loop).
+static inline __attribute__((always_inline)) int vmFusedPushImpl(VM* vm, int kind, int xlen) {
+    const uint8_t* at = vm->ip - 1;
+    Value fa, fb, fr;
+    if (!vmFusedOperands(vm, at, kind, &fa, &fb) || !vmFusedIntOp(at[2 + xlen], &fa, &fb, &fr)) {
+        return VM_FUSED_UNFUSED;
+    }
+    vm->ip = (uint8_t*)at + 3 + xlen;
+    push(vm, fr);
+    return VM_FUSED_NEXT;
+}
+
+static inline __attribute__((always_inline)) int vmFusedCmpJumpImpl(VM* vm, int kind, int xlen) {
+    const uint8_t* at = vm->ip - 1;
+    Value fa, fb, fr;
+    if (!vmFusedOperands(vm, at, kind, &fa, &fb) || !vmFusedIntOp(at[2 + xlen], &fa, &fb, &fr)) {
+        return VM_FUSED_UNFUSED;
+    }
+    vm->ip = (uint8_t*)at + 8 + xlen;
+    if (!AS_BOOLEAN(fr)) {
+        int32_t off = vmFusedReadI32(at + 4 + xlen);
+        vm->ip += off;
+        if (off < 0) return VM_FUSED_LOOP_TOP;
+    }
+    return VM_FUSED_NEXT;
+}
+
+static inline __attribute__((always_inline)) int vmFusedOpStoreImpl(VM* vm, int kind, int xlen) {
+    const uint8_t* at = vm->ip - 1;
+    Value fa, fb, fr;
+    uint8_t slot = at[4 + xlen];
+    if (!vmFusedOperands(vm, at, kind, &fa, &fb) || !vmFusedIntOp(at[2 + xlen], &fa, &fb, &fr) ||
+        !vmLocalSlotInFrameQuiet(vm, slot, 1) || vmPasExceptionPending(vm)) {
+        return VM_FUSED_UNFUSED;
+    }
+    Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
+    vm->ip = (uint8_t*)at + 7 + xlen;
+    // Same type in and out, an integer or Boolean: vmStoreThroughAddress's
+    // own first case (such a cell is never a disposed one, which is VOID).
+    if (VALUE_TYPE(*target) == VALUE_TYPE(fr)) {
+        __atomic_store_n(&target->bits, fr.bits, __ATOMIC_RELAXED);
+        return VM_FUSED_NEXT;
+    }
+    vm->lastInstruction = (uint8_t*)at + 6 + xlen; // SET_INDIRECT, as unfused
+    return vmStoreThroughAddress(vm, target, NULL, &fr) ? VM_FUSED_NEXT : VM_FUSED_ERROR;
+}
+
+#define VM_FUSED_RUNNERS(SUFFIX, KIND, XLEN) \
+    static __attribute__((noinline)) int vmFusedPush##SUFFIX(VM* vm) { return vmFusedPushImpl(vm, KIND, XLEN); } \
+    static __attribute__((noinline)) int vmFusedCmpJump##SUFFIX(VM* vm) { return vmFusedCmpJumpImpl(vm, KIND, XLEN); } \
+    static __attribute__((noinline)) int vmFusedOpStore##SUFFIX(VM* vm) { return vmFusedOpStoreImpl(vm, KIND, XLEN); }
+VM_FUSED_RUNNERS(Local, VM_FX_LOCAL, 2)
+VM_FUSED_RUNNERS(Const, VM_FX_CONST, 2)
+VM_FUSED_RUNNERS(Const16, VM_FX_CONST16, 3)
+VM_FUSED_RUNNERS(One, VM_FX_ONE, 1)
+VM_FUSED_RUNNERS(Imm8, VM_FX_IMM8, 2)
+#undef VM_FUSED_RUNNERS
+
+// STORE_LOCAL and DUP_STORE_LOCAL_POP: GET_LOCAL_ADDRESS's one-store path
+// (see there); in the DUP ... POP form the copy DUP made is the one POP frees.
+static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
+    const uint8_t* at = vm->ip - 1;
+    uint8_t slot = at[dup_form ? 2 : 1];
+    if (vm->stackTop <= vm->stack || !vmLocalSlotInFrameQuiet(vm, slot, dup_form ? 1 : 0)) {
+        return VM_FUSED_UNFUSED;
+    }
+    vm->lastInstruction = (uint8_t*)at + (dup_form ? 4 : 3); // SET_INDIRECT, as unfused
+    vm->ip = (uint8_t*)at + (dup_form ? 6 : 4);
+    Value value_to_set = pop(vm);
+    if (vmPasExceptionPending(vm)) {
+        freeValue(&value_to_set);
+        return VM_FUSED_LOOP_TOP;
+    }
+    Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
+    // vmStoreThroughAddress's first case for an address with no declared
+    // type: the same inline scalar type in and out (VOID excluded, so the
+    // cell cannot be a disposed one).
+    VarType vt = VALUE_TYPE(value_to_set);
+    if (VALUE_TYPE(*target) == vt && vt != TYPE_VOID && vmTypeIsInlineScalar(vt)) {
+        __atomic_store_n(&target->bits, value_to_set.bits, __ATOMIC_RELAXED);
+        return VM_FUSED_NEXT;
+    }
+    bool stored = vmStoreThroughAddress(vm, target, NULL, &value_to_set);
+    VM_FREE_TEMP(&value_to_set);
+    return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
+}
+
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
     if (!vm || !chunk) return INTERPRET_RUNTIME_ERROR;
 
@@ -11943,6 +12269,12 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
                 chunk->field_hint_count = chunk->field_hints ? chunk->constants_count : 0;
             }
             bool caches_ok = (chunk->cache_count == 0) || (chunk->caches != NULL);
+            // Superinstructions: not under -O0, nor while opcodes are counted
+            // or traced one by one.
+            if (caches_ok && !vm->opt_disabled && !vmOpcodeProfileIsEnabled() &&
+                vm->trace_head_instructions <= 0) {
+                vmFuseChunk(chunk);
+            }
             bool protect_ok = caches_ok && pscalProtectChunkCode(chunk);
             if (caches_ok && protect_ok) {
                 atomic_store_explicit(&chunk->prepared_for_execution, true, memory_order_release);
@@ -12704,12 +13036,44 @@ LABEL_##name: \
 LABEL_INVALID:
         instruction_val = OPCODE_COUNT;
         goto dispatch_switch;
+#else
+        goto dispatch_switch;
 #endif
 
-#if VM_USE_COMPUTED_GOTO
+// A fused run that its fast path does not take: execute it unfused, from
+// its first instruction, whose operand bytes follow the rewritten opcode.
+fused_fallback:
+        vm->ip = (uint8_t*)vm->lastInstruction + 1;
+        instruction_val = pscalFusedFirstOpcode(*vm->lastInstruction);
+
 dispatch_switch:
-#endif
         switch (instruction_val) {
+#define VM_FUSED_DISPATCH(CALL) \
+                switch (CALL) { \
+                    case VM_FUSED_NEXT: VM_NEXT_SIMPLE(); break; \
+                    case VM_FUSED_LOOP_TOP: break; \
+                    case VM_FUSED_ERROR: return INTERPRET_RUNTIME_ERROR; \
+                    default: goto fused_fallback; \
+                } \
+                break
+            case LOCAL_LOCAL_OP:         VM_FUSED_DISPATCH(vmFusedPushLocal(vm));
+            case LOCAL_CONST_OP:         VM_FUSED_DISPATCH(vmFusedPushConst(vm));
+            case LOCAL_CONST16_OP:       VM_FUSED_DISPATCH(vmFusedPushConst16(vm));
+            case LOCAL_ONE_OP:           VM_FUSED_DISPATCH(vmFusedPushOne(vm));
+            case LOCAL_IMM8_OP:          VM_FUSED_DISPATCH(vmFusedPushImm8(vm));
+            case LOCAL_LOCAL_CMP_JUMP:   VM_FUSED_DISPATCH(vmFusedCmpJumpLocal(vm));
+            case LOCAL_CONST_CMP_JUMP:   VM_FUSED_DISPATCH(vmFusedCmpJumpConst(vm));
+            case LOCAL_CONST16_CMP_JUMP: VM_FUSED_DISPATCH(vmFusedCmpJumpConst16(vm));
+            case LOCAL_ONE_CMP_JUMP:     VM_FUSED_DISPATCH(vmFusedCmpJumpOne(vm));
+            case LOCAL_IMM8_CMP_JUMP:    VM_FUSED_DISPATCH(vmFusedCmpJumpImm8(vm));
+            case LOCAL_LOCAL_OP_STORE:   VM_FUSED_DISPATCH(vmFusedOpStoreLocal(vm));
+            case LOCAL_CONST_OP_STORE:   VM_FUSED_DISPATCH(vmFusedOpStoreConst(vm));
+            case LOCAL_CONST16_OP_STORE: VM_FUSED_DISPATCH(vmFusedOpStoreConst16(vm));
+            case LOCAL_ONE_OP_STORE:     VM_FUSED_DISPATCH(vmFusedOpStoreOne(vm));
+            case LOCAL_IMM8_OP_STORE:    VM_FUSED_DISPATCH(vmFusedOpStoreImm8(vm));
+            case STORE_LOCAL:            VM_FUSED_DISPATCH(vmFusedStoreLocal(vm, false));
+            case DUP_STORE_LOCAL_POP:    VM_FUSED_DISPATCH(vmFusedStoreLocal(vm, true));
+#undef VM_FUSED_DISPATCH
             case RETURN: {
                 bool halted = false;
                 InterpretResult res = returnFromCall(vm, &halted);

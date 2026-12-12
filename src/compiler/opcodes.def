@@ -305,3 +305,50 @@ OP(PUSH_TYPE_DEFAULT,          0x68, "bK",   0,  1)
 // prec 0xFFFF means "no precision". The compiler emits FORMAT_VALUE whenever
 // both fit, so existing bytecode is unchanged.
 OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
+
+// --- Load-time fused instructions (superinstructions) ---
+// NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
+// verifier rejects every opcode from LOCAL_LOCAL_OP to DUP_STORE_LOCAL_POP.
+// interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
+// writes them over the FIRST opcode byte of a matching run of ordinary
+// instructions, after the .bc cache has been written and before the code is
+// protected; -O0 skips the pass. Every other byte of the run is left as it
+// was, so a jump into the middle of a run still finds the original
+// instructions, and a handler that meets anything unusual (a type its fast
+// path does not take, an overflow, a zero divisor, a bad slot) carries on as
+// the run's first instruction would, and the run executes unfused. Each
+// decodes, disassembles and counts stack effects as the instruction it
+// replaced (GET_LOCAL, GET_LOCAL_ADDRESS or DUP: pscalFusedFirstOpcode),
+// since the bytes after it are that instruction's operand and then the rest
+// of the original run: a walk of a prepared chunk sees exactly the unfused
+// instruction stream, and diagnostics list the instructions the program was
+// compiled to.
+//
+// X is the run's second instruction: GET_LOCAL b (LOCAL), CONSTANT k
+// (CONST), CONSTANT16 K (CONST16), CONST_1 (ONE) or PUSH_IMMEDIATE_INT8 i
+// (IMM8). OP is read from the run itself: ADD, SUBTRACT, MULTIPLY, INT_DIV,
+// MOD or a comparison (EQUAL .. LESS_EQUAL); the CMP_JUMP forms take only
+// comparisons.
+//   *_OP        GET_LOCAL a; X; OP                       push a OP x
+//   *_CMP_JUMP  GET_LOCAL a; X; CMP; JUMP_IF_FALSE j     branch on a CMP x
+//   *_OP_STORE  GET_LOCAL a; X; OP; GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT
+//                                                        c := a OP x
+//   STORE_LOCAL          GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT
+//   DUP_STORE_LOCAL_POP  DUP; GET_LOCAL_ADDRESS c; SWAP; SET_INDIRECT; POP
+OP(LOCAL_LOCAL_OP,             0x6A, "b",    0,  1)
+OP(LOCAL_CONST_OP,             0x6B, "b",    0,  1)
+OP(LOCAL_CONST16_OP,           0x6C, "b",    0,  1)
+OP(LOCAL_ONE_OP,               0x6D, "b",    0,  1)
+OP(LOCAL_IMM8_OP,              0x6E, "b",    0,  1)
+OP(LOCAL_LOCAL_CMP_JUMP,       0x6F, "b",    0,  1)
+OP(LOCAL_CONST_CMP_JUMP,       0x70, "b",    0,  1)
+OP(LOCAL_CONST16_CMP_JUMP,     0x71, "b",    0,  1)
+OP(LOCAL_ONE_CMP_JUMP,         0x72, "b",    0,  1)
+OP(LOCAL_IMM8_CMP_JUMP,        0x73, "b",    0,  1)
+OP(LOCAL_LOCAL_OP_STORE,       0x74, "b",    0,  1)
+OP(LOCAL_CONST_OP_STORE,       0x75, "b",    0,  1)
+OP(LOCAL_CONST16_OP_STORE,     0x76, "b",    0,  1)
+OP(LOCAL_ONE_OP_STORE,         0x77, "b",    0,  1)
+OP(LOCAL_IMM8_OP_STORE,        0x78, "b",    0,  1)
+OP(STORE_LOCAL,                0x79, "b",    0,  1)
+OP(DUP_STORE_LOCAL_POP,        0x7A, "",     1,  2)

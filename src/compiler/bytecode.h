@@ -101,10 +101,21 @@ enum {
 };
 _Static_assert(PSCAL_OPCODE_DEF_ENTRY_COUNT == OPCODE_COUNT,
                "opcodes.def must define every ordinal exactly once (no holes, no duplicates)");
-_Static_assert(OPCODE_COUNT == 0x6A,
+_Static_assert(OPCODE_COUNT == 0x7B,
                "published opcode page is 0x00-0x69 (0x64-0x67: VM 2.0 Phase 2b slot-"
-               "addressed globals; 0x68: PUSH_TYPE_DEFAULT; 0x69: FORMAT_VALUE16); "
-               "append new opcodes after FORMAT_VALUE16 and update this assert deliberately");
+               "addressed globals; 0x68: PUSH_TYPE_DEFAULT; 0x69: FORMAT_VALUE16), then "
+               "the load-time fused opcodes 0x6A-0x7A (never on disk); "
+               "append new opcodes after DUP_STORE_LOCAL_POP and update this assert deliberately");
+// The load-time fused opcodes (see opcodes.def): rejected in loaded bytecode.
+#define PSCAL_FIRST_FUSED_OPCODE LOCAL_LOCAL_OP
+#define PSCAL_LAST_FUSED_OPCODE DUP_STORE_LOCAL_POP
+// The instruction a fused opcode was written over (its run's first).
+static inline uint8_t pscalFusedFirstOpcode(uint8_t op) {
+    if (op < PSCAL_FIRST_FUSED_OPCODE || op > PSCAL_LAST_FUSED_OPCODE) return op;
+    if (op == STORE_LOCAL) return GET_LOCAL_ADDRESS;
+    if (op == DUP_STORE_LOCAL_POP) return DUP;
+    return GET_LOCAL;
+}
 
 // Per-opcode metadata generated from compiler/opcodes.def.  `operands` is the
 // encoding-spec string documented at the top of opcodes.def ("?" = variable
