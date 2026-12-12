@@ -12058,6 +12058,32 @@ static bool vmFuseLocalIncDec(VM* vm, CallFrame* frame, Value* target) {
 // straight to vmStoreThroughAddress (an inline scalar, not an array view or a
 // sentinel-typed address).
 // *resolved_out gets the resolved type, for vmFusedElementStore.
+// vmResolveTypeAlias for the fused stores, remembered per type node while
+// the type tables stay the same (lookupTypeCached's rule): a field store
+// otherwise looks its declared type up by name every time.
+typedef struct {
+    AST* node;
+    AST* resolved;
+    uint64_t generation;
+    TypeEntry* head;
+} VmAliasMemo;
+static _Thread_local VmAliasMemo vm_alias_memo[16];
+
+static AST* vmResolveTypeAliasMemo(AST* node) {
+    if (gPscalOptDisabled) return vmResolveTypeAlias(node);
+    uintptr_t h = (uintptr_t)node >> 4;
+    h ^= h >> 5;
+    VmAliasMemo* m = &vm_alias_memo[h & 15];
+    uint64_t generation = pscalTypeTablesGeneration();
+    if (m->node == node && m->generation == generation && m->head == type_table) return m->resolved;
+    AST* resolved = vmResolveTypeAlias(node);
+    m->node = node;
+    m->resolved = resolved;
+    m->generation = generation;
+    m->head = type_table;
+    return resolved;
+}
+
 static bool vmFusedStoreScalarElement(const Value* element, AST* element_base_type, AST** resolved_out) {
     VarType t = VALUE_TYPE(*element);
     *resolved_out = NULL;
@@ -12065,7 +12091,7 @@ static bool vmFusedStoreScalarElement(const Value* element, AST* element_base_ty
     if (!element_base_type) return true;
     if (isPointerSentinel(element_base_type)) return false;
     // An array type would make the address a view (vmPointerArrayViewType).
-    AST* resolved = vmResolveTypeAlias(element_base_type);
+    AST* resolved = vmResolveTypeAliasMemo(element_base_type);
     *resolved_out = resolved;
     return !resolved || resolved->type != AST_ARRAY_TYPE;
 }
@@ -12186,7 +12212,7 @@ static inline bool vmFusedIsArith(uint8_t op) {
 
 // The element forms' array base and what they do (vmFuseChunk, vmFusedElementImpl).
 enum { VM_FE_LOCAL, VM_FE_GLOBAL, VM_FE_PTR };       // the array's base
-enum { VM_FE_LOAD, VM_FE_STORE, VM_FE_FIELD_LOAD, VM_FE_FIELD_STORE };
+enum { VM_FE_LOAD, VM_FE_STORE, VM_FE_FIELD_LOAD, VM_FE_FIELD_STORE, VM_FE_FIELD_ADDR };
 
 // Called once per chunk, before its code is protected and before any of it
 // runs. Runs never overlap: after one is fused the walk continues past its
@@ -12223,10 +12249,13 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
                 }
                 int e = k + (base == VM_FE_GLOBAL ? 3 : 2);
                 if (e + 2 > n || code[e + 1] != nidx) continue;
-                static const uint8_t forms[3][4] = {
-                    {ELEMENT_LOAD_LOCAL, ELEMENT_STORE_LOCAL, ELEMFIELD_LOAD_LOCAL, ELEMFIELD_STORE_LOCAL},
-                    {ELEMENT_LOAD_GLOBAL, ELEMENT_STORE_GLOBAL, ELEMFIELD_LOAD_GLOBAL, ELEMFIELD_STORE_GLOBAL},
-                    {ELEMENT_LOAD_PTR, ELEMENT_STORE_PTR, ELEMFIELD_LOAD_PTR, ELEMFIELD_STORE_PTR}};
+                static const uint8_t forms[3][5] = {
+                    {ELEMENT_LOAD_LOCAL, ELEMENT_STORE_LOCAL, ELEMFIELD_LOAD_LOCAL, ELEMFIELD_STORE_LOCAL,
+                     ELEMFIELD_ADDR_LOCAL},
+                    {ELEMENT_LOAD_GLOBAL, ELEMENT_STORE_GLOBAL, ELEMFIELD_LOAD_GLOBAL, ELEMFIELD_STORE_GLOBAL,
+                     ELEMFIELD_ADDR_GLOBAL},
+                    {ELEMENT_LOAD_PTR, ELEMENT_STORE_PTR, ELEMFIELD_LOAD_PTR, ELEMFIELD_STORE_PTR,
+                     ELEMFIELD_ADDR_PTR}};
                 int f = e + 2;                      // after the element opcode
                 if (code[e] == LOAD_ELEMENT_VALUE) {
                     fused = forms[base][VM_FE_LOAD];
@@ -12245,6 +12274,9 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
                                code[f + flen] == SWAP && code[f + flen + 1] == SET_INDIRECT) {
                         fused = forms[base][VM_FE_FIELD_STORE];
                         run = f + flen + 2 - pc;
+                    } else if ((fo == GET_FIELD_ADDRESS || fo == GET_FIELD_ADDRESS16) && f + flen <= n) {
+                        fused = forms[base][VM_FE_FIELD_ADDR];
+                        run = f + flen - pc;
                     }
                 }
             }
@@ -12286,6 +12318,9 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
                    code[pc + 3] == SET_INDIRECT) {
             fused = STORE_LOCAL;
             run = 4;
+        } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 3 <= n && code[pc + 2] == GET_INDIRECT) {
+            fused = LOCAL_ADDR_LOAD;
+            run = 3;
         } else if (op == DUP && pc + 6 <= n && code[pc + 1] == GET_LOCAL_ADDRESS &&
                    code[pc + 3] == SWAP && code[pc + 4] == SET_INDIRECT && code[pc + 5] == POP) {
             fused = DUP_STORE_LOCAL_POP;
@@ -12640,7 +12675,8 @@ VM_FUSED_RUNNERS(Imm8, VM_FX_IMM8, 2)
 // their cell's own, as GET_ELEMENT_ADDRESS and GET_FIELD_ADDRESS do, and
 // takes a scalar field only (an array field's address may be a view).
 static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value* element, const uint8_t* fop,
-                                                                   bool store, Value* array_cell) {
+                                                                   int mode, Value* array_cell, const Value* base_ptr) {
+    bool store = mode == VM_FE_FIELD_STORE;
     if (VALUE_TYPE(*element) != TYPE_RECORD) return VM_FUSED_UNFUSED;
     bool wide = (*fop == LOAD_FIELD_VALUE_BY_NAME16 || *fop == GET_FIELD_ADDRESS16);
     uint16_t name_idx = wide ? (uint16_t)((fop[1] << 8) | fop[2]) : fop[1];
@@ -12651,7 +12687,7 @@ static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value*
     const char* field_name = AS_STRING(vm->chunk->constants[name_idx]);
     if (!field_name) return VM_FUSED_UNFUSED;
     const uint8_t* after = fop + (wide ? 3 : 2);
-    if (!store) {
+    if (mode == VM_FE_FIELD_LOAD) {
         FieldValue* f = vmFindRecordField(vm, element, field_name, name_idx);
         if (!f) return VM_FUSED_UNFUSED;
         vm->ip = (uint8_t*)after;
@@ -12663,6 +12699,14 @@ static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value*
     FieldValue* f = vmFindRecordField(vm, element, field_name, name_idx);
     if (!f) return VM_FUSED_UNFUSED;
     Value* storage = fieldValueStorage(f);
+    if (mode == VM_FE_FIELD_ADDR) {
+        // GET_FIELD_ADDRESS's address, owned as the element pointer would
+        // have owned it: the pointer base's retained array (none for an
+        // array reached by its address).
+        vm->ip = (uint8_t*)after;
+        push(vm, makeRetainedArrayElementPointer(storage, f->type_def, vmRetainPointerOwner(base_ptr)));
+        return VM_FUSED_NEXT;
+    }
     AST* fused_type = NULL;
     if (!storage || !vmFusedStoreScalarElement(storage, f->type_def, &fused_type)) return VM_FUSED_UNFUSED;
     vm->ip = (uint8_t*)after; // at the SWAP, as vmFusedElementStore expects
@@ -12673,14 +12717,17 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
     const uint8_t* at = vm->ip - 1;
     bool global = base == VM_FE_GLOBAL;
     bool store = mode == VM_FE_STORE || mode == VM_FE_FIELD_STORE;
-    bool field = mode == VM_FE_FIELD_LOAD || mode == VM_FE_FIELD_STORE;
+    bool field = mode == VM_FE_FIELD_LOAD || mode == VM_FE_FIELD_STORE || mode == VM_FE_FIELD_ADDR;
     // The base comes after the index GET_LOCALs; with a GET_LOCAL base the
     // element opcode's position tells one index from two.
     int nidx = base == VM_FE_PTR ? (at[4] == GET_LOCAL ? 2 : 1) : (at[2] == GET_LOCAL ? 2 : 1);
     const uint8_t* b = at + 2 * nidx;
     const uint8_t* e = b + (global ? 3 : 2);
     if (pscalCellLocksNeeded()) return VM_FUSED_UNFUSED;
-    if (store && (vm->pascal_addr_one_past || vm->stackTop <= vm->stack)) return VM_FUSED_UNFUSED;
+    // Every form but the plain load contains GET_ELEMENT_ADDRESS, which
+    // takes the one-past permission `@a[i]` left (__pas_addr_one_past).
+    if (mode != VM_FE_LOAD && vm->pascal_addr_one_past) return VM_FUSED_UNFUSED;
+    if (store && vm->stackTop <= vm->stack) return VM_FUSED_UNFUSED;
     CallFrame* frame = &vm->frames[vm->frameCount - 1];
     int idx[2];
     for (int k = 0; k < nidx; k++) {
@@ -12693,6 +12740,7 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
         idx[k] = (int)ord;
     }
     Value* cell;
+    const Value* base_ptr = NULL;
     if (global) {
         uint16_t gslot = (uint16_t)((b[1] << 8) | b[2]);
         if (gslot >= (uint16_t)vm->chunk->global_slot_count ||
@@ -12707,6 +12755,7 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
         // array it points to (a Value: not a byte, char or opaque address).
         if (!vmLocalSlotInFrameQuiet(vm, b[1], nidx)) return VM_FUSED_UNFUSED;
         Value* pv = &frame->slots[b[1]];
+        base_ptr = pv;
         if (VALUE_TYPE(*pv) != TYPE_POINTER || vmPointerTargetIsNotValue(pv) || vmPointerToRawByte(pv)) {
             return VM_FUSED_UNFUSED;
         }
@@ -12772,7 +12821,10 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
     }
     if (field) {
         if (ARRAY_IS_PACKED(*cell) || !AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
-        return vmFusedFieldImpl(vm, &AS_ARRAY(*cell)[off], e + 2, store, cell);
+        // A dynamic array's element address also keeps the array (a
+        // snapshot's reference); left to the unfused path.
+        if (mode == VM_FE_FIELD_ADDR && arr->is_dynamic) return VM_FUSED_UNFUSED;
+        return vmFusedFieldImpl(vm, &AS_ARRAY(*cell)[off], e + 2, mode, cell, base_ptr);
     }
     if (!store) {
         if (ARRAY_IS_PACKED(*cell)) {
@@ -12820,7 +12872,23 @@ VM_FE_RUNNER(vmFusedElemFieldLoadPtr, VM_FE_PTR, VM_FE_FIELD_LOAD)
 VM_FE_RUNNER(vmFusedElemFieldStoreLocal, VM_FE_LOCAL, VM_FE_FIELD_STORE)
 VM_FE_RUNNER(vmFusedElemFieldStoreGlobal, VM_FE_GLOBAL, VM_FE_FIELD_STORE)
 VM_FE_RUNNER(vmFusedElemFieldStorePtr, VM_FE_PTR, VM_FE_FIELD_STORE)
+VM_FE_RUNNER(vmFusedElemFieldAddrLocal, VM_FE_LOCAL, VM_FE_FIELD_ADDR)
+VM_FE_RUNNER(vmFusedElemFieldAddrGlobal, VM_FE_GLOBAL, VM_FE_FIELD_ADDR)
+VM_FE_RUNNER(vmFusedElemFieldAddrPtr, VM_FE_PTR, VM_FE_FIELD_ADDR)
 #undef VM_FE_RUNNER
+
+// LOCAL_ADDR_LOAD: GET_LOCAL_ADDRESS s; GET_INDIRECT reads the slot through
+// its address; for an inline scalar that is the slot's value.
+static __attribute__((noinline)) int vmFusedLocalAddrLoad(VM* vm) {
+    const uint8_t* at = vm->ip - 1;
+    if (!vmLocalSlotInFrameQuiet(vm, at[1], 0)) return VM_FUSED_UNFUSED;
+    Value* slot = &vm->frames[vm->frameCount - 1].slots[at[1]];
+    VarType t = VALUE_TYPE(*slot);
+    if (t == TYPE_VOID || !vmTypeIsInlineScalar(t)) return VM_FUSED_UNFUSED;
+    vm->ip = (uint8_t*)at + 3;
+    push(vm, *slot);
+    return VM_FUSED_NEXT;
+}
 
 // STORE_LOCAL and DUP_STORE_LOCAL_POP: GET_LOCAL_ADDRESS's one-store path
 // (see there); in the DUP ... POP form the copy DUP made is the one POP frees.
@@ -13719,6 +13787,10 @@ dispatch_switch:
             case ELEMFIELD_STORE_LOCAL:  VM_FUSED_DISPATCH(vmFusedElemFieldStoreLocal(vm));
             case ELEMFIELD_STORE_GLOBAL: VM_FUSED_DISPATCH(vmFusedElemFieldStoreGlobal(vm));
             case ELEMFIELD_STORE_PTR:    VM_FUSED_DISPATCH(vmFusedElemFieldStorePtr(vm));
+            case ELEMFIELD_ADDR_LOCAL:   VM_FUSED_DISPATCH(vmFusedElemFieldAddrLocal(vm));
+            case ELEMFIELD_ADDR_GLOBAL:  VM_FUSED_DISPATCH(vmFusedElemFieldAddrGlobal(vm));
+            case ELEMFIELD_ADDR_PTR:     VM_FUSED_DISPATCH(vmFusedElemFieldAddrPtr(vm));
+            case LOCAL_ADDR_LOAD:        VM_FUSED_DISPATCH(vmFusedLocalAddrLoad(vm));
             case TOP_LOCAL_OP:           VM_FUSED_DISPATCH(vmFusedTopLocal(vm));
             case TOP_CONST_OP:           VM_FUSED_DISPATCH(vmFusedTopConst(vm));
 #undef VM_FUSED_DISPATCH
