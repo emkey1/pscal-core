@@ -210,7 +210,27 @@ bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta) {
 }
 
 bool pscalNativeIntOp(uint8_t op, const Value* a, const Value* b, Value* out) {
-    return vmFusedIntOp(op, a, b, out);
+    if (vmFusedIntOp(op, a, b, out)) return true;
+    // BINARY_OP's Single case (Pascal): a Single with a Single or an integer
+    // is a Single, the integer converted first. A zero divisor is left to
+    // the VM, which reports it.
+    VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
+    if ((ta == TYPE_FLOAT || tb == TYPE_FLOAT) &&
+        (ta == TYPE_FLOAT || isIntegerFamilyType(ta)) && (tb == TYPE_FLOAT || isIntegerFamilyType(tb)) &&
+        (op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE) && frontendIsPascal()) {
+        float fa = ta == TYPE_FLOAT ? (float)VAL_REAL64(*a) : (float)asI64(*a);
+        float fb = tb == TYPE_FLOAT ? (float)VAL_REAL64(*b) : (float)asI64(*b);
+        switch (op) {
+            case ADD:      *out = makeFloat(fa + fb); return true;
+            case SUBTRACT: *out = makeFloat(fa - fb); return true;
+            case MULTIPLY: *out = makeFloat(fa * fb); return true;
+            default:
+                if (fb == 0.0f) return false;
+                *out = makeFloat(fa / fb);
+                return true;
+        }
+    }
+    return false;
 }
 
 bool pscalNativeInlineScalar(VarType t) {
@@ -408,7 +428,11 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
                 fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
                 fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; }\n"
                            "      else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d] = SP[-1]; SP--; }\n"
-                           "      else STEP(%d); }\n", s, s, s, s, pc);
+                           // A Double local taking a Single or an Integer: SET_LOCAL's real
+                           // case, which re-boxes the value as a double.
+                           "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_FLOAT) { slots[%d].bits = pscalBoxDouble(VAL_REAL64(SP[-1])); SP--; }\n"
+                           "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_INT32) { slots[%d].bits = pscalBoxDouble((double)VAL_INT(SP[-1])); SP--; }\n"
+                           "      else STEP(%d); }\n", s, s, s, s, s, s, s, s, pc);
                 continue;
             }
             case CALL_USER_PROC:
