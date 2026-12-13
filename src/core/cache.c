@@ -113,7 +113,10 @@
  * (utils.c recordTypeNeedsVTableSlot), and without that an Aether class's
  * fields were read one slot off.
  * Also in 7: an optional GVAR section (below). */
-#define PSB3_FORMAT_VERSION 7u
+/* format_ver 8: each serialized token carries a second string, an
+ * identifier's source spelling (Token.display), so an enumeration value
+ * prints as declared. A format-7 reader would take it for the next field. */
+#define PSB3_FORMAT_VERSION 8u
 
 /* Header `flags` layout. Bits 11..31 are still reserved and written 0.
  *
@@ -1054,6 +1057,7 @@ static void writeToken(ByteBuf* out, const Token* tok) {
     bufU32LE(out, (uint32_t)tok->type);
     size_t len = tok->value ? tok->length : 0;
     bufLenPrefixedBytes(out, tok->value, len);
+    bufLenPrefixedBytes(out, tok->display, tok->display ? strlen(tok->display) : 0);
 }
 
 static Token* readToken(Cursor* in) {
@@ -1063,8 +1067,13 @@ static Token* readToken(Cursor* in) {
     size_t len = 0;
     char* buf = curLenPrefixedString(in, &len);
     if (in->error || !buf) { free(buf); return NULL; }
-    Token* tok = (Token*)malloc(sizeof(Token));
-    if (!tok) { free(buf); return NULL; }
+    size_t dlen = 0;
+    char* dbuf = curLenPrefixedString(in, &dlen);
+    if (in->error || !dbuf) { free(buf); free(dbuf); return NULL; }
+    Token* tok = (Token*)calloc(1, sizeof(Token));
+    if (!tok) { free(buf); free(dbuf); return NULL; }
+    tok->display = dlen ? pscalInternName(dbuf) : NULL;
+    free(dbuf);
     tok->type = type;
     tok->value = buf;
     tok->length = len;

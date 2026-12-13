@@ -16060,6 +16060,16 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
             case TYPE_BOOLEAN:
                 snprintf(buffer, sizeof(buffer), "%s", VAL_INT(val) ? "TRUE" : "FALSE");
                 break;
+            case TYPE_ENUM: {
+                /* Str of an enumeration value is its name, as Write gives it. */
+                const char *name = pscalEnumValueName(&val);
+                if (!name) {
+                    runtimeError(vm, "Str: enumeration value has no name.");
+                    return makeVoid();
+                }
+                new_buf = strdup(name); /* a name can pass 63 bytes */
+                break;
+            }
             default:
                 if (IS_INTLIKE(val)) {
                     snprintf(buffer, sizeof(buffer), "%lld", AS_INTEGER(val));
@@ -16069,7 +16079,7 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
                 }
                 break;
         }
-        new_buf = strdup(buffer);
+        if (!new_buf) new_buf = strdup(buffer);
     }
     if (!new_buf) {
         runtimeError(vm, "Str: memory allocation failed.");

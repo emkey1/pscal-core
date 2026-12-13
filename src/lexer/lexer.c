@@ -525,13 +525,18 @@ Token *identifier(Lexer *lexer) {
     //     DEBUG_PRINT("identifier: raw_char[%zu] = '%c' (ASCII: %d)\n", k_debug, id_str[k_debug], id_str[k_debug]);
     // }
 
+    const char *display = NULL;
+    for (size_t i = 0; i < len; i++) {
+        if (isupper((unsigned char)id_str[i])) { display = pscalInternName(id_str); break; }
+    }
     for (size_t i = 0; i < len; i++) // Convert to lowercase
         id_str[i] = tolower((unsigned char)id_str[i]);
 
     // ADD DEBUG PRINT 2: See the lowercase lexeme
     DEBUG_PRINT("identifier: Lowercase lexeme: \"_%s_\"\n", id_str);
 
-    Token *token = malloc(sizeof(Token));
+    Token *token = calloc(1, sizeof(Token));
+    token->display = display;
     token->type = TOKEN_IDENTIFIER; // Default to IDENTIFIER
     token->line = token_line;
     token->column = token_column;

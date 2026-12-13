@@ -9625,6 +9625,11 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
             ? (VAL_INT(raw_val) ? "TRUE" : "FALSE")
             : (VAL_INT(raw_val) ? "true" : "false");
         buf = vmFormatAlloc("%*s", width, bool_str);
+    } else if (VALUE_TYPE(raw_val) == TYPE_ENUM && pscalEnumValueName(&raw_val)) {
+        /* An enumeration value's name, right-justified like any other
+         * field (fpc left-justifies this one type; strings and booleans it
+         * right-justifies). It printed `?`. */
+        buf = vmFormatAlloc("%*s", width, pscalEnumValueName(&raw_val));
     } else if (isIntlikeType(VALUE_TYPE(raw_val))) {
         if (VALUE_TYPE(raw_val) == TYPE_UINT64 || VALUE_TYPE(raw_val) == TYPE_UINT32 ||
             VALUE_TYPE(raw_val) == TYPE_UINT16 || VALUE_TYPE(raw_val) == TYPE_UINT8 ||

@@ -1151,6 +1151,11 @@ typedef struct {
     int column;
     bool is_char_code;
     uint32_t char_code_value;
+    /* An identifier's spelling in the source when it differs from `value`
+     * (which a case-insensitive lexer lowercases): interned, never owned or
+     * freed, NULL otherwise. Only output uses it, for an enumeration value's
+     * name; lookups go by `value`. */
+    const char *display;
 } Token;
 
 /* =======================

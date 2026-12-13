@@ -4701,7 +4701,7 @@ Value makeInterface(AST* interfaceType, ClosureEnvPayload* payload) {
 // Token
 /* Create a new token */
 Token *newToken(TokenType type, const char *value, int line, int column) { // Added line, column
-    Token *token = malloc(sizeof(Token));
+    Token *token = calloc(1, sizeof(Token));
     if (!token) {
         fprintf(stderr, "Memory allocation error in newToken\n");
         EXIT_FAILURE_HANDLER();
@@ -4729,7 +4729,7 @@ Token *newToken(TokenType type, const char *value, int line, int column) { // Ad
 /* Copy a token */
 Token *copyToken(const Token *orig_token) { // Renamed parameter to avoid conflict if any
     if (!orig_token) return NULL;
-    Token *new_token = malloc(sizeof(Token));
+    Token *new_token = calloc(1, sizeof(Token));
     if (!new_token) { fprintf(stderr, "Memory allocation error in copyToken (Token struct)\n"); EXIT_FAILURE_HANDLER(); }
 
     new_token->type = orig_token->type;
@@ -4750,6 +4750,7 @@ Token *copyToken(const Token *orig_token) { // Renamed parameter to avoid confli
     }
     new_token->line = orig_token->line;
     new_token->column = orig_token->column;
+    new_token->display = orig_token->display;
     return new_token;
 }
 
@@ -5980,6 +5981,25 @@ void toLowerString(char *str) {
 #define PRINT_POINTER_MAX_DEPTH 4
 static PSCAL_THREAD_LOCAL int s_printPointerDepth = 0;
 
+/* The name an enumeration value's ordinal has in its declaration, spelled as
+ * the source spells it (Token.display), or NULL when the value has no
+ * declaration to look in or the ordinal is outside it. */
+const char *pscalEnumValueName(const Value *v) {
+    if (!v || VALUE_TYPE(*v) != TYPE_ENUM) return NULL;
+    EnumObj *eo = PSCAL_VALUE_PTR(*v, EnumObj);
+    if (!eo) return NULL;
+    const char *type_name = eo->enum_name ? eo->enum_name
+                                          : (eo->enum_meta ? eo->enum_meta->name : NULL);
+    AST *enum_ast = eo->enum_type_def;
+    if (!enum_ast && type_name) enum_ast = lookupType(type_name);
+    int ordinal = eo->ordinal;
+    if (!enum_ast || enum_ast->type != AST_ENUM_TYPE || ordinal < 0 || ordinal >= enum_ast->child_count)
+        return NULL;
+    AST *val_node = enum_ast->children[ordinal];
+    if (!val_node || !val_node->token || !val_node->token->value) return NULL;
+    return val_node->token->display ? val_node->token->display : val_node->token->value;
+}
+
 void printValueToStream(Value v, FILE *stream) {
     if (!stream) {
         stream = stdout;
@@ -6140,20 +6160,8 @@ void printValueToStream(Value v, FILE *stream) {
             const char *type_name = (eo && eo->enum_name) ?
                 eo->enum_name :
                 ((eo && eo->enum_meta) ? eo->enum_meta->name : NULL);
-            const char *member_name = NULL;
-            AST *enum_ast = eo ? eo->enum_type_def : NULL;
-            if (!enum_ast && type_name) {
-                enum_ast = lookupType(type_name);
-            }
+            const char *member_name = pscalEnumValueName(&v);
             int ordinal = eo ? eo->ordinal : 0;
-            if (enum_ast && enum_ast->type == AST_ENUM_TYPE &&
-                ordinal >= 0 &&
-                ordinal < enum_ast->child_count) {
-                AST *val_node = enum_ast->children[ordinal];
-                if (val_node && val_node->token && val_node->token->value) {
-                    member_name = val_node->token->value;
-                }
-            }
             if (member_name) {
                 fprintf(stream, "%s", member_name);
             } else {

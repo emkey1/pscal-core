@@ -264,6 +264,7 @@ void pscalStringEnsureObj(Value *v);
 // record or an enum shares the pointer. Safe from any thread; lookups of an
 // already-interned name take no lock.
 const char *pscalInternName(const char *name);
+const char *pscalEnumValueName(const Value *v);
 
 // Bumped whenever a symbol table or the type table gains an entry, and at
 // each compile's start and end. A record type's cached layout (see
