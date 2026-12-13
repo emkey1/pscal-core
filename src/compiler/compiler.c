@@ -6324,6 +6324,112 @@ static void compileLoopControlStore(AST* target, BytecodeChunk* chunk, int line)
     }
 }
 
+// Where a Pascal `for` keeps its bound, evaluated once as Free Pascal does:
+// a literal is read again, anything else is stored before the loop in a
+// scratch local (in a routine) or a hidden global (at program level).
+typedef struct {
+    int mode;      // 0 the literal itself, 1 a local slot, 2 a global
+    int slot;      // mode 1
+    int name_idx;  // mode 2
+    AST* end_node;
+} ForBound;
+
+static bool forBoundIsLiteral(AST* e) {
+    if (!e || !e->token || !e->token->value) return false;
+    if (e->type == AST_NUMBER) return true;
+    return e->type == AST_STRING && e->token->value[0] && !e->token->value[1];
+}
+
+// The hidden global's declared type: one that holds every value the bound
+// can have (a Pascal bound is assignment-compatible with the variable).
+static bool forBoundGlobalType(AST* var_node, VarType* type, const char** name) {
+    VarType vt = var_node ? var_node->var_type : TYPE_UNKNOWN;
+    switch (vt) {
+        case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: case TYPE_INT16: case TYPE_UINT16:
+        case TYPE_WORD: case TYPE_INT32: case TYPE_UINT32: case TYPE_INT64:
+            *type = TYPE_INT64; *name = "int64"; return true;
+        case TYPE_UINT64: *type = TYPE_UINT64; *name = "uint64"; return true;
+        case TYPE_CHAR: *type = TYPE_CHAR; *name = "char"; return true;
+        case TYPE_BOOLEAN: *type = TYPE_BOOLEAN; *name = "boolean"; return true;
+        case TYPE_ENUM: {
+            // The enum type's registered name: the node itself, the type it
+            // names, or the declaration it resolves to.
+            AST* td = var_node->type_def;
+            const char* n = td ? getTypeNameFromAST(td) : NULL;
+            if ((!n || !*n) && td && td->token && td->token->value &&
+                (td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE || td->type == AST_TYPE_DECL)) {
+                n = td->token->value;
+            }
+            if ((!n || !*n) && td) n = getTypeNameFromAST(resolveTypeAlias(td));
+            if (!n || !*n) return false;
+            *type = TYPE_ENUM; *name = n; return true;
+        }
+        default: return false;
+    }
+}
+
+// Evaluates the bound once into its place (nothing for a literal); returns
+// false when there is no place for it, and the loop then reads it each time.
+static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, BytecodeChunk* chunk, int line) {
+    b->mode = 0;
+    b->end_node = end_node;
+    if (forBoundIsLiteral(end_node)) return true;
+    if (current_function_compiler) {
+        int slot = current_function_compiler->local_count;
+        addLocal(current_function_compiler, "__for_bound", line, false);
+        if (current_function_compiler->local_count <= slot) return false;
+        // A recycled slot keeps its old type tag; RESET_LOCAL clears it so
+        // SET_LOCAL takes the bound's own type (see __array_literal_tmp).
+        noteLocalSlotUse(current_function_compiler, slot);
+        writeBytecodeChunk(chunk, RESET_LOCAL, line);
+        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        compileRValue(end_node, chunk, getLine(end_node));
+        noteLocalSlotUse(current_function_compiler, slot);
+        writeBytecodeChunk(chunk, SET_LOCAL, line);
+        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        b->mode = 1;
+        b->slot = slot;
+        return true;
+    }
+    VarType gt;
+    const char* gname;
+    if (!forBoundGlobalType(var_node, &gt, &gname)) return false;
+    char name[64];
+    snprintf(name, sizeof(name), "__for_bound_%d", chunk->count);
+    int name_idx = addStringConstant(chunk, name);
+    emitDefineGlobal(chunk, name_idx, line);
+    writeBytecodeChunk(chunk, (uint8_t)gt, line);
+    emitConstantIndex16(chunk, addStringConstant(chunk, gname), line);
+    compileRValue(end_node, chunk, getLine(end_node));
+    emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, name_idx, line);
+    b->mode = 2;
+    b->name_idx = name_idx;
+    return true;
+}
+
+static void forBoundLoad(const ForBound* b, BytecodeChunk* chunk, int line) {
+    if (b->mode == 1) {
+        noteLocalSlotUse(current_function_compiler, b->slot);
+        writeBytecodeChunk(chunk, GET_LOCAL, line);
+        writeBytecodeChunk(chunk, (uint8_t)b->slot, line);
+    } else if (b->mode == 2) {
+        emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, b->name_idx, line);
+    } else {
+        compileRValue(b->end_node, chunk, getLine(b->end_node));
+    }
+}
+
+static void forBoundRelease(const ForBound* b) {
+    if (b->mode != 1 || !current_function_compiler) return;
+    // The scratch local is the last one added; give its slot back.
+    FunctionCompilerState* fc = current_function_compiler;
+    if (fc->local_count == b->slot + 1) {
+        free(fc->locals[b->slot].name);
+        fc->locals[b->slot].name = NULL;
+        fc->local_count = b->slot;
+    }
+}
+
 static bool astMatchesLoopControlTarget(AST* candidate, AST* target) {
     LoopControlTarget parsed_target;
     if (!candidate || !target || !initLoopControlTargetFromAST(target, &parsed_target)) {
@@ -11714,6 +11820,72 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             }
 
             if (!validateLoopBodyReadOnlyWrites(body_node, var_node)) {
+                if (enters_scope) {
+                    for (int i = current_function_compiler->local_count - 1; i >= starting_local; i--) {
+                        if (current_function_compiler->locals[i].name) {
+                            free(current_function_compiler->locals[i].name);
+                            current_function_compiler->locals[i].name = NULL;
+                        }
+                    }
+                    current_function_compiler->local_count = starting_local;
+                    compilerEndScope(current_function_compiler);
+                    restoreLocalEnv(&scope_snapshot);
+                }
+                break;
+            }
+
+            if (frontendIsPascal()) {
+                // Free Pascal's loop: the bounds are evaluated once, a loop
+                // that runs no times leaves the variable as it was, and one
+                // that runs to its bound leaves it at the bound (break and
+                // exit leave it where they were).
+                compileRValue(start_node, chunk, getLine(start_node));
+                ForBound bound;
+                if (!forBoundSetup(&bound, var_node, end_node, chunk, line)) {
+                    bound.mode = 0;
+                    bound.end_node = end_node;
+                }
+                writeBytecodeChunk(chunk, DUP, line);
+                forBoundLoad(&bound, chunk, line);
+                writeBytecodeChunk(chunk, is_downto ? GREATER_EQUAL : LESS_EQUAL, line);
+                writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
+                int noPassJump = chunk->count;
+                emitInt32(chunk, 0xFFFFFFFF, line);
+                compileLoopControlStore(var_node, chunk, line);
+
+                startLoop(-1);
+                bool pushed_target = pushLoopControlTarget(var_node);
+                int body_start = chunk->count;
+                compileStatement(body_node, chunk, getLine(body_node));
+
+                // The step: leave at the bound, before stepping past it
+                // (which also never wraps a variable at its type's end).
+                loop_stack[loop_depth].continue_target = chunk->count;
+                patchContinuesTo(chunk, chunk->count);
+                compileRValue(var_node, chunk, getLine(var_node));
+                forBoundLoad(&bound, chunk, line);
+                writeBytecodeChunk(chunk, is_downto ? GREATER : LESS, line);
+                writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
+                int doneJump = chunk->count;
+                emitInt32(chunk, 0xFFFFFFFF, line);
+                compileRValue(var_node, chunk, getLine(var_node));
+                emitConstant(chunk, addIntConstant(chunk, 1), line);
+                writeBytecodeChunk(chunk, is_downto ? SUBTRACT : ADD, line);
+                compileLoopControlStore(var_node, chunk, line);
+                writeBytecodeChunk(chunk, JUMP, line);
+                emitInt32(chunk, (uint32_t)(body_start - (chunk->count + 4)), line);
+
+                // No pass: drop the start value the test kept.
+                patchInt32(chunk, noPassJump, (uint32_t)(chunk->count - (noPassJump + 4)));
+                writeBytecodeChunk(chunk, POP, line);
+
+                patchInt32(chunk, doneJump, (uint32_t)(chunk->count - (doneJump + 4)));
+                patchBreaks(chunk);
+                if (pushed_target) {
+                    popLoopControlTarget();
+                }
+                endLoop();
+                forBoundRelease(&bound);
                 if (enters_scope) {
                     for (int i = current_function_compiler->local_count - 1; i >= starting_local; i--) {
                         if (current_function_compiler->locals[i].name) {
