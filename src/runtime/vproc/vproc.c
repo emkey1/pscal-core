@@ -3456,6 +3456,19 @@ typedef struct {
     bool sigchld_blocked;
     int rusage_utime;
     int rusage_stime;
+    /* Per entry of threads: the thread's CPU time when it joined this task, and the order it
+     * joined in. A builtin or applet run on its shell's thread gets a task of its own on that
+     * thread; counted from the thread's start, the task showed the shell's whole history, and
+     * the shell went on counting the task's time too, so w's JCPU added the same thread twice. */
+    struct VProcThreadCpuBase {
+        int64_t user_us;
+        int64_t system_us;
+        uint64_t seq;
+    } *thread_cpu;
+    int64_t kept_user_us;   /* from threads that have left it */
+    int64_t kept_system_us;
+    int64_t lent_user_us;   /* what its threads did for tasks that joined them later and have left */
+    int64_t lent_system_us;
     bool group_exit;
     int group_exit_code;
     uint32_t blocked_signals;
@@ -3999,6 +4012,97 @@ static bool vprocThreadUsageMicros(pthread_t tid, int64_t *user_us, int64_t *sys
 #endif
 }
 
+/* The live task that joined this thread next after the given join, or NULL. */
+static VProcTaskEntry *vprocNextTaskOnThreadLocked(const VProcTaskEntry *self, pthread_t tid, uint64_t after,
+                                                   size_t *slot_out) {
+    VProcTaskEntry *best = NULL;
+    uint64_t best_seq = 0;
+    for (size_t k = 0; k < gVProcTasks.count; ++k) {
+        VProcTaskEntry *other = &gVProcTasks.items[k];
+        if (other == self || other->pid <= 0 || !other->thread_cpu) {
+            continue;
+        }
+        for (size_t t = 0; t < other->thread_count; ++t) {
+            if (other->threads[t] && pthread_equal(other->threads[t], tid) && other->thread_cpu[t].seq > after &&
+                (!best || other->thread_cpu[t].seq < best_seq)) {
+                best = other;
+                best_seq = other->thread_cpu[t].seq;
+                *slot_out = t;
+            }
+        }
+    }
+    return best;
+}
+
+/* The live task that had this thread before the given join and still has it, or NULL. */
+static VProcTaskEntry *vprocPreviousTaskOnThreadLocked(const VProcTaskEntry *self, pthread_t tid, uint64_t before) {
+    VProcTaskEntry *best = NULL;
+    uint64_t best_seq = 0;
+    for (size_t k = 0; k < gVProcTasks.count; ++k) {
+        VProcTaskEntry *other = &gVProcTasks.items[k];
+        if (other == self || other->pid <= 0 || !other->thread_cpu) {
+            continue;
+        }
+        for (size_t t = 0; t < other->thread_count; ++t) {
+            if (other->threads[t] && pthread_equal(other->threads[t], tid) && other->thread_cpu[t].seq < before &&
+                other->thread_cpu[t].seq > best_seq) {
+                best = other;
+                best_seq = other->thread_cpu[t].seq;
+            }
+        }
+    }
+    return best;
+}
+
+/* What thread slot i did for this task since it joined: its time since then, less what a task
+ * that joined the same thread later, and still has it, did there. */
+static bool vprocTaskThreadUsageLocked(const VProcTaskEntry *entry, size_t i, int64_t *user_us, int64_t *system_us) {
+    pthread_t tid = entry->threads[i];
+    int64_t now_user = 0, now_system = 0;
+    if (!vprocThreadUsageMicros(tid, &now_user, &now_system)) {
+        return false;
+    }
+    const struct VProcThreadCpuBase *base = &entry->thread_cpu[i];
+    int64_t user = now_user - base->user_us;
+    int64_t system = now_system - base->system_us;
+    size_t slot = 0;
+    VProcTaskEntry *next = vprocNextTaskOnThreadLocked(entry, tid, base->seq, &slot);
+    if (next) {
+        user -= now_user - next->thread_cpu[slot].user_us;
+        system -= now_system - next->thread_cpu[slot].system_us;
+    }
+    *user_us = user > 0 ? user : 0;
+    *system_us = system > 0 ? system : 0;
+    return true;
+}
+
+/* Thread slot i leaves the task: the task keeps what the thread did for it, and the task that had
+ * the thread before it stops counting that time as its own. */
+static void vprocTaskThreadLeavesLocked(VProcTaskEntry *entry, size_t i) {
+    if (!entry->thread_cpu) {
+        return;
+    }
+    pthread_t tid = entry->threads[i];
+    int64_t now_user = 0, now_system = 0;
+    if (!vprocThreadUsageMicros(tid, &now_user, &now_system)) {
+        return;
+    }
+    int64_t gross_user = now_user - entry->thread_cpu[i].user_us;
+    int64_t gross_system = now_system - entry->thread_cpu[i].system_us;
+    int64_t own_user = 0, own_system = 0;
+    if (vprocTaskThreadUsageLocked(entry, i, &own_user, &own_system)) {
+        entry->kept_user_us += own_user;
+        entry->kept_system_us += own_system;
+    }
+    VProcTaskEntry *prev = vprocPreviousTaskOnThreadLocked(entry, tid, entry->thread_cpu[i].seq);
+    if (prev && gross_user > 0) {
+        prev->lent_user_us += gross_user;
+    }
+    if (prev && gross_system > 0) {
+        prev->lent_system_us += gross_system;
+    }
+}
+
 static bool vprocComputeCpuTimesLocked(const VProcTaskEntry *entry, int *utime_cs, int *stime_cs) {
     if (!entry) {
         return false;
@@ -4009,17 +4113,18 @@ static bool vprocComputeCpuTimesLocked(const VProcTaskEntry *entry, int *utime_c
     if (entry->thread_count == 0) {
         int64_t user_us = 0;
         int64_t system_us = 0;
-        if (vprocThreadUsageMicros(entry->tid, &user_us, &system_us)) {
+        if (entry->tid && vprocThreadUsageMicros(entry->tid, &user_us, &system_us)) {
             user_total += user_us;
             system_total += system_us;
+            saw = true;
+        } else if (entry->kept_user_us > 0 || entry->kept_system_us > 0) {
             saw = true;
         }
     } else {
         for (size_t i = 0; i < entry->thread_count; ++i) {
-            pthread_t tid = entry->threads[i];
             int64_t user_us = 0;
             int64_t system_us = 0;
-            if (vprocThreadUsageMicros(tid, &user_us, &system_us)) {
+            if (entry->thread_cpu && vprocTaskThreadUsageLocked(entry, i, &user_us, &system_us)) {
                 user_total += user_us;
                 system_total += system_us;
                 saw = true;
@@ -4028,6 +4133,14 @@ static bool vprocComputeCpuTimesLocked(const VProcTaskEntry *entry, int *utime_c
     }
     if (!saw) {
         return false;
+    }
+    user_total += entry->kept_user_us - entry->lent_user_us;
+    system_total += entry->kept_system_us - entry->lent_system_us;
+    if (user_total < 0) {
+        user_total = 0;
+    }
+    if (system_total < 0) {
+        system_total = 0;
     }
     if (utime_cs) {
         *utime_cs = vprocCentiFromMicros(user_total);
@@ -9373,6 +9486,17 @@ static bool vprocTaskEntryHasThreadLocked(const VProcTaskEntry *entry, pthread_t
     return false;
 }
 
+/* Call with room for one more thread. */
+static void vprocTaskAddThreadLocked(VProcTaskEntry *entry, pthread_t tid) {
+    static uint64_t joinSeq;
+    struct VProcThreadCpuBase *base = &entry->thread_cpu[entry->thread_count];
+    base->user_us = 0;
+    base->system_us = 0;
+    base->seq = ++joinSeq;
+    (void)vprocThreadUsageMicros(tid, &base->user_us, &base->system_us);
+    entry->threads[entry->thread_count++] = tid;
+}
+
 static bool vprocEnsureThreadCapacityLocked(VProcTaskEntry *entry, size_t needed) {
     if (!entry) {
         return false;
@@ -9390,11 +9514,19 @@ static bool vprocEnsureThreadCapacityLocked(VProcTaskEntry *entry, size_t needed
     if (new_cap > SIZE_MAX / sizeof(pthread_t)) {
         return false;
     }
+    if (new_cap > SIZE_MAX / sizeof(struct VProcThreadCpuBase)) {
+        return false;
+    }
     pthread_t *resized = realloc(entry->threads, new_cap * sizeof(pthread_t));
     if (!resized) {
         return false;
     }
     entry->threads = resized;
+    struct VProcThreadCpuBase *bases = realloc(entry->thread_cpu, new_cap * sizeof(*bases));
+    if (!bases) {
+        return false;
+    }
+    entry->thread_cpu = bases;
     entry->thread_capacity = new_cap;
     return true;
 }
@@ -9425,7 +9557,7 @@ int vprocRegisterTidHint(int pid, pthread_t tid) {
             errno = ENOMEM;
             return -1;
         }
-        entry->threads[entry->thread_count++] = tid;
+        vprocTaskAddThreadLocked(entry, tid);
     }
     entry->tid = tid;
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
@@ -9466,7 +9598,7 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
             errno = ENOMEM;
             return -1;
         }
-        entry->threads[entry->thread_count++] = tid;
+        vprocTaskAddThreadLocked(entry, tid);
     }
     entry->tid = tid;
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
@@ -9495,7 +9627,7 @@ static void vprocRegisterStartedThread(int pid, pthread_t tid) {
         bool duplicate = vprocTaskEntryHasThreadLocked(entry, tid);
         if (duplicate || vprocEnsureThreadCapacityLocked(entry, entry->thread_count + 1)) {
             if (!duplicate) {
-                entry->threads[entry->thread_count++] = tid;
+                vprocTaskAddThreadLocked(entry, tid);
             }
             /* A thread it starts doesn't take over. On the shell's task that hid the shell's own thread,
              * which a kill then cancelled by way of a stage running on it. */
@@ -9529,7 +9661,9 @@ static void vprocUnregisterThreadByPid(int pid, pthread_t tid) {
         }
         for (size_t i = 0; i < entry->thread_count; ++i) {
             if (entry->threads[i] && pthread_equal(entry->threads[i], tid)) {
+                vprocTaskThreadLeavesLocked(entry, i);
                 entry->threads[i] = entry->threads[entry->thread_count - 1];
+                entry->thread_cpu[i] = entry->thread_cpu[entry->thread_count - 1];
                 entry->thread_count--;
                 break;
             }
@@ -10186,6 +10320,12 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
         free(entry->threads);
     }
     entry->threads = NULL;
+    free(entry->thread_cpu);
+    entry->thread_cpu = NULL;
+    entry->kept_user_us = 0;
+    entry->kept_system_us = 0;
+    entry->lent_user_us = 0;
+    entry->lent_system_us = 0;
     entry->thread_capacity = 0;
     entry->thread_count = 0;
     entry->session_leader = false;
