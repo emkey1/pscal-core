@@ -22,7 +22,9 @@ const char* vmNativeBuildId(void);
 
 // Writes the C for `chunk` (as it is before load-time fusion). False on a
 // write error.
-bool vmNativeEmitC(BytecodeChunk* chunk, FILE* out);
+// `procedures` (may be NULL) resolves calls, so that only code the program
+// can reach is translated; the rest runs in the VM.
+bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* out);
 
 // Loads a library made by vmNativeEmitC for `chunk`; interpretBytecode then
 // runs `chunk` from entry 0 through it. False (with the reason in err) if
@@ -31,7 +33,7 @@ bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, si
 
 // --native: emit, compile (cached by program and build), load. False, with a
 // notice on stderr, if any step fails: the program then runs in the VM.
-bool vmNativePrepare(BytecodeChunk* chunk, bool verbose);
+bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose);
 
 // --- Called by generated code ---------------------------------------------
 int pscalNativeStep(VM* vm, uint32_t pc);
@@ -45,5 +47,6 @@ long pscalNativeCallUserProc(VM* vm, uint32_t pc);
 int pscalNativeReturn(VM* vm);
 int pscalNativeAttend(VM* vm);
 int pscalNativeCallBuiltin(VM* vm, uint32_t pc);
+int pscalNativeRunVm(VM* vm, const unsigned char* live);
 
 #endif // PSCAL_VM_NATIVE_H

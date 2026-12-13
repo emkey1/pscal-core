@@ -18,15 +18,15 @@
 
 #if defined(PSCAL_TARGET_IOS)
 const char* vmNativeBuildId(void) { return "ios"; }
-bool vmNativeEmitC(BytecodeChunk* chunk, FILE* out) { (void)chunk; (void)out; return false; }
+bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* out) { (void)chunk; (void)procedures; (void)out; return false; }
 bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, size_t errlen) {
     (void)chunk; (void)path;
     if (err && errlen) snprintf(err, errlen, "translated programs are not available on iOS");
     return false;
 }
-bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) { (void)chunk; (void)verbose; return false; }
+bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) { (void)chunk; (void)procedures; (void)verbose; return false; }
 static void vmNativeLoad(BytecodeChunk* chunk) { (void)chunk; }
-static void vmNativeEmit(BytecodeChunk* chunk, const char* path) { (void)chunk; (void)path; }
+static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char* path) { (void)chunk; (void)procedures; (void)path; }
 #else
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -197,6 +197,19 @@ int pscalNativeCallBuiltin(VM* vm, uint32_t pc) {
     return halted ? 2 : 0;
 }
 
+// Code the translated program does not have: run the VM (the step compile,
+// unfused) until control reaches an instruction it has. 0 to go on at
+// vm->ip, 1 after an error, 2 when the program ended.
+int pscalNativeRunVm(VM* vm, const unsigned char* live) {
+    gNativeLiveMap = live;
+    vm->native_step = 3;
+    vm->native_step_done = 0;
+    InterpretResult r = vmInterpretStep(vm, vm->chunk, NULL, NULL, NULL, 0);
+    vm->native_step = 0;
+    if (r != INTERPRET_OK) return 1;
+    return vm->native_step_done ? 0 : 2;
+}
+
 // RETURN / EXIT: 0 to go on at vm->ip, 1 after an error, 2 when the program ended.
 int pscalNativeReturn(VM* vm) {
     bool halted = false;
@@ -332,11 +345,68 @@ static const char* vmNativeCmpOp(uint8_t op) {
     }
 }
 
-bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
+// The code offset a CALL_USER_PROC at pc calls, or -1 (looked up as the
+// disassembler does; the VM's own lookup may find more).
+static int vmNativeCallTarget(BytecodeChunk* chunk, HashTable* procedures, int pc) {
+    if (!procedures) return -1;
+    uint16_t k = (uint16_t)((chunk->code[pc + 1] << 8) | chunk->code[pc + 2]);
+    if (k >= chunk->constants_count || VALUE_TYPE(chunk->constants[k]) != TYPE_STRING) return -1;
+    const char* name = AS_STRING(chunk->constants[k]);
+    if (!name || !*name) return -1;
+    char lower[MAX_SYMBOL_LENGTH + 1];
+    strncpy(lower, name, MAX_SYMBOL_LENGTH);
+    lower[MAX_SYMBOL_LENGTH] = '\0';
+    toLowerString(lower);
+    Symbol* sym = resolveSymbolAlias(hashTableLookup(procedures, lower));
+    return (sym && sym->is_defined) ? sym->bytecode_address : -1;
+}
+
+static const char* const kNativeOperandSpec[256] = {
+#define OP(name, value, operands, stack_in, stack_out) [value] = operands,
+#include "compiler/opcodes.def"
+#undef OP
+};
+
+// Instructions reachable from offset 0: fall-through, jumps, calls and the
+// code addresses ('W') in operands. Whatever this misses runs in the VM.
+static void vmNativeReachable(BytecodeChunk* chunk, HashTable* procedures, const bool* start, bool* live) {
+    int n = chunk->count;
+    int* work = malloc(sizeof(int) * ((size_t)n + 1));
+    int top = 0;
+    if (!work) {
+        for (int i = 0; i < n; i++) live[i] = start[i];
+        return;
+    }
+    work[top++] = 0;
+#define NATIVE_PUSH(t) do { int t_ = (t); if (t_ >= 0 && t_ < n && start[t_] && !live[t_]) { live[t_] = true; work[top++] = t_; } } while (0)
+    live[0] = start[0];
+    while (top > 0) {
+        int pc = work[--top];
+        uint8_t op = chunk->code[pc];
+        int len = getInstructionLength(chunk, pc);
+        const char* spec = kNativeOperandSpec[op];
+        int at = pc + 1;
+        for (const char* c = spec ? spec : ""; *c; c++) {
+            int size = (*c == 'K' || *c == 'w' || *c == 'c') ? 2 : (*c == 'W' || *c == 'j' || *c == 'f') ? 4 : 1;
+            if (at + size > pc + len) break;
+            if (*c == 'j') NATIVE_PUSH(pc + len + vmNativeRel32(chunk->code + at));
+            if (*c == 'W') NATIVE_PUSH((int)(((uint32_t)chunk->code[at] << 24) | ((uint32_t)chunk->code[at + 1] << 16) |
+                                             ((uint32_t)chunk->code[at + 2] << 8) | chunk->code[at + 3]));
+            at += size;
+        }
+        if (op == CALL_USER_PROC) NATIVE_PUSH(vmNativeCallTarget(chunk, procedures, pc));
+        if (op != JUMP && op != RETURN && op != EXIT && op != HALT) NATIVE_PUSH(pc + len);
+    }
+#undef NATIVE_PUSH
+    free(work);
+}
+
+bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     int n = chunk->count;
     uint8_t* code = chunk->code;
     bool exc = chunk->global_pas_exc_pending_slot >= 0;
     bool* start = calloc((size_t)n + 1, 1);
+    bool* live = calloc((size_t)n + 1, 1);
     // Where the VM would fuse: fuse a copy and read its first bytes.
     BytecodeChunk fc = *chunk;
     fc.code = malloc((size_t)n);
@@ -344,12 +414,23 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     fc.code_is_mapped = false;
     vmFuseChunk(&fc);
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) start[pc] = true;
+    vmNativeReachable(chunk, procedures, start, live);
+    int live_count = 0, all_count = 0;
+    for (int pc = 0; pc < n; pc++) { live_count += live[pc]; all_count += start[pc]; }
 
     fprintf(f, "// Generated by PSCAL_EMIT_C (prototype). %d bytes of bytecode.\n", n);
     fprintf(f, "#include \"core/utils.h\"\n#include \"vm/vm_native.h\"\n#include \"compiler/bytecode.h\"\n#include \"backend_ast/runtime_signal_flags.h\"\n\n");
     fprintf(f, "const char* const pscal_native_build_id = \"%s\";\n", vmNativeBuildId());
     fprintf(f, "const uint64_t pscal_native_program_hash = %lluULL;\n\n", (unsigned long long)vmNativeProgramHash(chunk));
-    fprintf(f, "#define FUSED(PC, FOP) do { vm->ip = vm->chunk->code + (PC) + 1; int f_ = pscalNativeFused(vm, (FOP)); if (f_ == 1) goto *T[vm->ip - vm->chunk->code]; if (f_ == 2) goto dispatch; if (f_ == 3) return INTERPRET_RUNTIME_ERROR; } while (0)\n");
+    fprintf(f, "// %d of %d instructions reachable and translated; the rest run in the VM.\n", live_count, all_count);
+    fprintf(f, "static const unsigned char LIVE[%d] = {", n / 8 + 1);
+    for (int i = 0; i <= n / 8; i++) {
+        unsigned byte = 0;
+        for (int b = 0; b < 8; b++) if (i * 8 + b < n && live[i * 8 + b]) byte |= 1u << b;
+        fprintf(f, "%s%u", i % 32 ? "," : "\n    ", byte);
+    }
+    fprintf(f, "};\n");
+    fprintf(f, "#define FUSED(PC, FOP) do { vm->ip = vm->chunk->code + (PC) + 1; int f_ = pscalNativeFused(vm, (FOP)); if (f_ == 1) goto dispatch_go; if (f_ == 2) goto dispatch; if (f_ == 3) return INTERPRET_RUNTIME_ERROR; } while (0)\n");
     // STEP: one instruction in the VM, which takes its loop-top checks after
     // it. ATTEND: those checks alone, when ATTN() says one may act.
     fprintf(f, "#define STEP(PC) do { int r_ = pscalNativeStep(vm, (PC)); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; } while (0)\n");
@@ -369,12 +450,12 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     fprintf(f, "#define ATTN() __builtin_expect(pscalRuntimeSignalAttention() || vm->abort_requested || vm->exit_requested || vm->runtime_error_raised || (vm->threadOwner && (vm->threadOwner->abort_requested || vm->threadOwner->exit_requested)) || (vm->owningThread && atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)), 0)\n\n");
     fprintf(f, "InterpretResult pscal_native_main(VM* vm) {\n");
     fprintf(f, "    static void* const T[%d] = {\n", n);
-    for (int pc = 0; pc < n; pc++) if (start[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc, pc);
+    for (int pc = 0; pc < n; pc++) if (live[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc, pc);
     fprintf(f, "    };\n");
     fprintf(f, "    if (vm->chunk->count != %d) { fprintf(stderr, \"native: bytecode does not match\\n\"); return INTERPRET_RUNTIME_ERROR; }\n", n);
     fprintf(f, "    Value* K = vm->chunk->constants;\n    (void)K;\n");
     fprintf(f, "    Value* slots = vm->frames[vm->frameCount - 1].slots;\n    (void)slots;\n");
-    fprintf(f, "    goto *T[vm->ip - vm->chunk->code];\n");
+    fprintf(f, "    goto dispatch_go;\n");
     fprintf(f, "dispatch:\n");
     fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
     fprintf(f, "    if (ATTN()) ATTEND();\n");
@@ -382,13 +463,23 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
     fprintf(f, "    slots = vm->frames[vm->frameCount - 1].slots;\n");
     fprintf(f, "    { ptrdiff_t pc_ = vm->ip - vm->chunk->code;\n");
-    fprintf(f, "      if (pc_ < 0 || pc_ >= %d || !T[pc_]) { fprintf(stderr, \"native: no instruction at %%ld\\n\", (long)pc_); return INTERPRET_RUNTIME_ERROR; }\n", n);
+    fprintf(f, "      if (pc_ < 0 || pc_ >= %d) { fprintf(stderr, \"native: no instruction at %%ld\\n\", (long)pc_); return INTERPRET_RUNTIME_ERROR; }\n"
+               "      if (!T[pc_]) { int r_ = pscalNativeRunVm(vm, LIVE); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; }\n", n);
     fprintf(f, "      goto *T[pc_]; }\n");
 
+    bool prev_live = false;
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
         int len = getInstructionLength(chunk, pc);
         uint8_t op = code[pc];
         int next = pc + len;
+        if (!live[pc]) {
+            // Never reached by falling through (reachability follows it),
+            // but keep the C honest if it were.
+            if (prev_live) fprintf(f, "    vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", pc);
+            prev_live = false;
+            continue;
+        }
+        prev_live = true;
         fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
         if (fc.code[pc] != op && fc.code[pc] >= PSCAL_FIRST_FUSED_OPCODE && fc.code[pc] <= PSCAL_LAST_FUSED_OPCODE) {
             fprintf(f, "    FUSED(%d, %d); /* %s */\n", pc, fc.code[pc], kOpcodeNames[fc.code[pc]]);
@@ -436,7 +527,7 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
                 continue;
             }
             case CALL_USER_PROC:
-                fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN()) ATTEND(); goto *T[t_]; }\n", pc);
+                fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN() || !T[t_]) goto dispatch; goto *T[t_]; }\n", pc);
                 continue;
             case GET_GSLOT: {
                 // An inline scalar global, copied as GET_GSLOT copies it.
@@ -547,6 +638,7 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     }
     fprintf(f, "    return INTERPRET_OK;\n}\n");
     free(start);
+    free(live);
     free(fc.code);
     return !ferror(f);
 }
@@ -591,7 +683,7 @@ static bool vmNativeCacheDir(char* out, size_t outlen) {
     return true;
 }
 
-bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) {
+bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) {
     char dir[PATH_MAX];
     if (!vmNativeCacheDir(dir, sizeof(dir))) {
         fprintf(stderr, "--native: no cache directory; running in the VM.\n");
@@ -617,7 +709,7 @@ bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) {
     snprintf(src, sizeof(src), "%s/p%016llx.%d.c", dir, hash, (int)getpid());
     snprintf(tmp, sizeof(tmp), "%s/p%016llx.%d.so", dir, hash, (int)getpid());
     FILE* f = fopen(src, "w");
-    bool ok = f && vmNativeEmitC(chunk, f);
+    bool ok = f && vmNativeEmitC(chunk, procedures, f);
     if (f && fclose(f) != 0) ok = false;
     if (!ok) {
         fprintf(stderr, "--native: cannot write %s; running in the VM.\n", src);
@@ -665,13 +757,13 @@ bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) {
     return true;
 }
 
-static void vmNativeEmit(BytecodeChunk* chunk, const char* path) {
+static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) {
         perror(path);
         exit(1);
     }
-    bool ok = vmNativeEmitC(chunk, f);
+    bool ok = vmNativeEmitC(chunk, procedures, f);
     if (fclose(f) != 0 || !ok) {
         perror(path);
         exit(1);

@@ -13579,10 +13579,13 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
 }
 
 static void vmNativeLoad(BytecodeChunk* chunk);
-static void vmNativeEmit(BytecodeChunk* chunk, const char* path);
+static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char* path);
 typedef InterpretResult (*PscalNativeMainFn)(VM* vm);
 static PSCAL_THREAD_LOCAL PscalNativeMainFn gPscalNativeMain;
 static PSCAL_THREAD_LOCAL BytecodeChunk* gPscalNativeChunk;
+// Bit per code offset: instructions the running translated program has
+// (pscalNativeRunVm runs the VM until it reaches one).
+static PSCAL_THREAD_LOCAL const unsigned char* gNativeLiveMap;
 static InterpretResult vmInterpretStep(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
                                        HashTable* procedures, uint32_t entry);
 
@@ -13599,7 +13602,7 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
     {
         const char* emit_c = getenv("PSCAL_EMIT_C");
         if (emit_c && *emit_c) {
-            vmNativeEmit(chunk, emit_c);
+            vmNativeEmit(chunk, procedures, emit_c);
             exit(0);
         }
         vmNativeLoad(chunk);
@@ -14430,7 +14433,16 @@ native_attend_top:;
         }
 fetch_instruction:
 #if VM_STEP_MODE
-        if (vm->native_step++ > 1) {
+        if (vm->native_step == 3) {
+            // pscalNativeRunVm: run until the translated program has the
+            // next instruction.
+            ptrdiff_t at_ = vm->ip - vm->chunk->code;
+            if (vm->chunk == gPscalNativeChunk && at_ >= 0 && at_ < vm->chunk->count &&
+                (gNativeLiveMap[at_ >> 3] >> (at_ & 7) & 1)) {
+                vm->native_step_done = 1;
+                return INTERPRET_OK;
+            }
+        } else if (vm->native_step++ > 1) {
             vm->native_step_done = 1;
             return INTERPRET_OK;
         }
