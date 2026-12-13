@@ -13281,8 +13281,142 @@ static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
     return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
 
+// CALL_USER_PROC's call, shared with the prototype C translation
+// (vm_native_spike.inc): the frame for the routine the call site names, its
+// arguments converted to the parameter types, its locals nil. False after a
+// runtime error.
+static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_t call_site, uint16_t name_index,
+                                                                   uint8_t declared_arity, uint8_t* return_ip,
+                                                                   size_t* target_out) {
+
+    if (vm->stackTop - vm->stack < declared_arity) {
+        runtimeError(vm, "VM Error: Stack underflow for call arguments. Expected %u, have %ld.",
+                     declared_arity, (long)(vm->stackTop - vm->stack));
+        return false;
+    }
+
+    Symbol* proc_symbol = vmUserProcSiteLookup(vm, call_site);
+    const char* proc_name = proc_symbol ? proc_symbol->name : NULL;
+    if (!proc_symbol) {
+        if (!vm->chunk || name_index >= vm->chunk->constants_count) {
+            runtimeError(vm, "VM Error: Invalid procedure name index %u for CALL_USER_PROC.", name_index);
+            return false;
+        }
+
+        Value* name_val = &vm->chunk->constants[name_index];
+        if (VALUE_TYPE(*name_val) != TYPE_STRING || !AS_STRING(*name_val)) {
+            runtimeError(vm, "VM Error: CALL_USER_PROC requires string constant for callee name (index %u).", name_index);
+            return false;
+        }
+
+        proc_name = AS_STRING(*name_val);
+        char lookup_name[MAX_SYMBOL_LENGTH + 1];
+        strncpy(lookup_name, proc_name, MAX_SYMBOL_LENGTH);
+        lookup_name[MAX_SYMBOL_LENGTH] = '\0';
+        toLowerString(lookup_name);
+
+        if (!vm->procedureTable) {
+            runtimeError(vm, "VM Error: Procedure table not initialized when calling '%s'.", proc_name);
+            return false;
+        }
+
+        proc_symbol = vmResolveUserProc(vm, lookup_name);
+        if (!proc_symbol) {
+            runtimeError(vm, "VM Error: Procedure '%s' not found for CALL_USER_PROC.", proc_name);
+            return false;
+        }
+        if (!proc_symbol->is_defined || proc_symbol->bytecode_address < 0) {
+            runtimeError(vm, "VM Error: Procedure '%s' has no compiled body.",
+                         proc_symbol->name ? proc_symbol->name : proc_name);
+            return false;
+        }
+        vmUserProcSiteStore(vm, call_site, proc_symbol);
+    }
+    if (!vmCheckCallArity(vm, proc_symbol, declared_arity)) {
+        return false;
+    }
+
+    size_t target_address = (size_t)proc_symbol->bytecode_address;
+    if (!vm->chunk || target_address >= (size_t)vm->chunk->count) {
+        runtimeError(vm, "VM Error: Procedure '%s' bytecode address %d out of range.",
+                     proc_symbol->name ? proc_symbol->name : proc_name,
+                     proc_symbol->bytecode_address);
+        return false;
+    }
+
+    CallFrame* frame = &vm->frames[vm->frameCount++];
+    frame->return_address = return_ip;
+    frame->slots = vm->stackTop - declared_arity;
+    frame->slotCount = 0;
+
+    if (proc_symbol->type_def && proc_symbol->type_def->child_count >= declared_arity) {
+        for (int i = 0; i < declared_arity; i++) {
+            AST* param_ast = proc_symbol->type_def->children[i];
+            Value* arg_val = frame->slots + i;
+            if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
+                long double tmp = asLd(*arg_val);
+                setTypeValue(arg_val, param_ast->var_type);
+                SET_REAL_VALUE(arg_val, tmp);
+            } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
+                       VALUE_TYPE(*arg_val) != param_ast->var_type &&
+                       (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
+                /* A Single argument for a Double parameter is a Double
+                 * there (and the other way round), or it would carry
+                 * Single arithmetic into the routine. */
+                long double tmp = asLd(*arg_val);
+                setTypeValue(arg_val, param_ast->var_type);
+                SET_REAL_VALUE(arg_val, tmp);
+            } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
+                long double tmp = asLd(*arg_val);
+                setTypeValue(arg_val, param_ast->var_type);
+                assignRealToIntChecked(vm, arg_val, tmp);
+            }
+        }
+    }
+
+    frame->function_symbol = proc_symbol;
+    frame->locals_count = proc_symbol->locals_count;
+    frame->upvalue_count = proc_symbol->upvalue_count;
+    frame->upvalues = NULL;
+    frame->owns_upvalues = false;
+    frame->closureEnv = NULL;
+    frame->discard_result_on_return = false;
+    frame->vtable = NULL;
+
+    if (proc_symbol->upvalue_count > 0) {
+        if (!vmBindNestedCallUpvalues(vm, frame, proc_symbol)) {
+            vm->frameCount--;
+            return false;
+        }
+    }
+
+    for (int i = 0; i < proc_symbol->locals_count; i++) {
+        push(vm, makeNil());
+    }
+
+    frame->slotCount = (uint16_t)(declared_arity + proc_symbol->locals_count);
+
+    *target_out = target_address;
+    return true;
+}
+
+static void vmNativeLoad(BytecodeChunk* chunk);
+static void vmNativeEmit(BytecodeChunk* chunk, const char* path);
+typedef InterpretResult (*PscalNativeMainFn)(VM* vm);
+static PscalNativeMainFn gPscalNativeMain;
+static BytecodeChunk* gPscalNativeChunk;
+
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
     if (!vm || !chunk) return INTERPRET_RUNTIME_ERROR;
+    if (vm->native_step) goto native_step_resume;
+    {
+        const char* emit_c = getenv("PSCAL_EMIT_C");
+        if (emit_c && *emit_c) {
+            vmNativeEmit(chunk, emit_c);
+            exit(0);
+        }
+        vmNativeLoad(chunk);
+    }
 
     /* Defensive: ensure symbol tables exist so DEFINE_GLOBAL and similar ops
      * never dereference an uninitialized pointer (can happen after frontend
@@ -13349,7 +13483,7 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             // Superinstructions: not under -O0, nor while opcodes are counted
             // or traced one by one.
             if (caches_ok && !vm->opt_disabled && !vmOpcodeProfileIsEnabled() &&
-                vm->trace_head_instructions <= 0) {
+                vm->trace_head_instructions <= 0 && !gPscalNativeMain) {
                 vmFuseChunk(chunk);
             }
             bool protect_ok = caches_ok && pscalProtectChunkCode(chunk);
@@ -13409,8 +13543,10 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     }
 #endif
 
+native_step_resume:;
     bool opcode_profile_enabled = vmOpcodeProfileIsEnabled();
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
+    if (vm->native_step) goto fetch_instruction;
 
     // Initialize stream globals lazily. These are shared symbols, so avoid
     // per-run/per-thread rebinding that can race across concurrent VMs.
@@ -13985,6 +14121,9 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
 #define VM_NEXT_OPT() \
     if (!vm->opt_disabled && !__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
 
+    if (gPscalNativeMain && chunk == gPscalNativeChunk && entry == 0) {
+        return gPscalNativeMain(vm);
+    }
     uint8_t instruction_val;
     for (;;) {
 #if defined(PSCAL_TARGET_IOS)
@@ -14094,6 +14233,10 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
             continue;
         }
 fetch_instruction:
+        if (__builtin_expect(vm->native_step, 0) && vm->native_step++ > 1) {
+            vm->native_step_done = 1;
+            return INTERPRET_OK;
+        }
         vm->lastInstruction = vm->ip;
 /* #ifdef DEBUG
         if (dumpExec) {
@@ -18358,114 +18501,10 @@ comparison_error_label:
                 size_t call_site = (size_t)(vm->lastInstruction - vm->chunk->code);
                 uint16_t name_index = READ_SHORT(vm);
                 uint8_t declared_arity = READ_BYTE();
-
-                if (vm->stackTop - vm->stack < declared_arity) {
-                    runtimeError(vm, "VM Error: Stack underflow for call arguments. Expected %u, have %ld.",
-                                 declared_arity, (long)(vm->stackTop - vm->stack));
+                size_t target_address = 0;
+                if (!vmCallUserProcAt(vm, call_site, name_index, declared_arity, vm->ip, &target_address)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
-
-                Symbol* proc_symbol = vmUserProcSiteLookup(vm, call_site);
-                const char* proc_name = proc_symbol ? proc_symbol->name : NULL;
-                if (!proc_symbol) {
-                    if (!vm->chunk || name_index >= vm->chunk->constants_count) {
-                        runtimeError(vm, "VM Error: Invalid procedure name index %u for CALL_USER_PROC.", name_index);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-
-                    Value* name_val = &vm->chunk->constants[name_index];
-                    if (VALUE_TYPE(*name_val) != TYPE_STRING || !AS_STRING(*name_val)) {
-                        runtimeError(vm, "VM Error: CALL_USER_PROC requires string constant for callee name (index %u).", name_index);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-
-                    proc_name = AS_STRING(*name_val);
-                    char lookup_name[MAX_SYMBOL_LENGTH + 1];
-                    strncpy(lookup_name, proc_name, MAX_SYMBOL_LENGTH);
-                    lookup_name[MAX_SYMBOL_LENGTH] = '\0';
-                    toLowerString(lookup_name);
-
-                    if (!vm->procedureTable) {
-                        runtimeError(vm, "VM Error: Procedure table not initialized when calling '%s'.", proc_name);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-
-                    proc_symbol = vmResolveUserProc(vm, lookup_name);
-                    if (!proc_symbol) {
-                        runtimeError(vm, "VM Error: Procedure '%s' not found for CALL_USER_PROC.", proc_name);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    if (!proc_symbol->is_defined || proc_symbol->bytecode_address < 0) {
-                        runtimeError(vm, "VM Error: Procedure '%s' has no compiled body.",
-                                     proc_symbol->name ? proc_symbol->name : proc_name);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    vmUserProcSiteStore(vm, call_site, proc_symbol);
-                }
-                if (!vmCheckCallArity(vm, proc_symbol, declared_arity)) {
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                size_t target_address = (size_t)proc_symbol->bytecode_address;
-                if (!vm->chunk || target_address >= (size_t)vm->chunk->count) {
-                    runtimeError(vm, "VM Error: Procedure '%s' bytecode address %d out of range.",
-                                 proc_symbol->name ? proc_symbol->name : proc_name,
-                                 proc_symbol->bytecode_address);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                CallFrame* frame = &vm->frames[vm->frameCount++];
-                frame->return_address = vm->ip;
-                frame->slots = vm->stackTop - declared_arity;
-                frame->slotCount = 0;
-
-                if (proc_symbol->type_def && proc_symbol->type_def->child_count >= declared_arity) {
-                    for (int i = 0; i < declared_arity; i++) {
-                        AST* param_ast = proc_symbol->type_def->children[i];
-                        Value* arg_val = frame->slots + i;
-                        if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                            /* A Single argument for a Double parameter is a Double
-                             * there (and the other way round), or it would carry
-                             * Single arithmetic into the routine. */
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            assignRealToIntChecked(vm, arg_val, tmp);
-                        }
-                    }
-                }
-
-                frame->function_symbol = proc_symbol;
-                frame->locals_count = proc_symbol->locals_count;
-                frame->upvalue_count = proc_symbol->upvalue_count;
-                frame->upvalues = NULL;
-                frame->owns_upvalues = false;
-                frame->closureEnv = NULL;
-                frame->discard_result_on_return = false;
-                frame->vtable = NULL;
-
-                if (proc_symbol->upvalue_count > 0) {
-                    if (!vmBindNestedCallUpvalues(vm, frame, proc_symbol)) {
-                        vm->frameCount--;
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                }
-
-                for (int i = 0; i < proc_symbol->locals_count; i++) {
-                    push(vm, makeNil());
-                }
-
-                frame->slotCount = (uint16_t)(declared_arity + proc_symbol->locals_count);
-
                 vm->ip = vm->chunk->code + target_address;
                 break;
             }
@@ -19219,3 +19258,5 @@ void vmProfileShellBuiltin(const char *name) {
     }
     vmShellBuiltinProfileIncrement(name);
 }
+
+#include "vm_native_spike.inc"
