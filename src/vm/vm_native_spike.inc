@@ -38,7 +38,7 @@ int pscalNativeStep(VM* vm, uint32_t pc) {
     vm->ip = vm->chunk->code + pc;
     vm->native_step = 1;
     vm->native_step_done = 0;
-    InterpretResult r = interpretBytecode(vm, vm->chunk, NULL, NULL, NULL, 0);
+    InterpretResult r = vmInterpretStep(vm, vm->chunk, NULL, NULL, NULL, 0);
     vm->native_step = 0;
     if (r != INTERPRET_OK) return 1;
     return vm->native_step_done ? 0 : 2;

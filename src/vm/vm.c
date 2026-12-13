@@ -1,3 +1,8 @@
+// vm.c is compiled twice over: the second pass (VM_INTERPRET_SECOND_PASS,
+// from the include at the end of this file) compiles only the dispatch
+// function again, as vmInterpretStep, which runs a single instruction for
+// translated code (vm_native_spike.inc). The normal VM carries no test for it.
+#ifndef VM_INTERPRET_SECOND_PASS
 // src/vm/vm.c
 #include <stdio.h>
 #include <stdlib.h>
@@ -13405,10 +13410,19 @@ static void vmNativeEmit(BytecodeChunk* chunk, const char* path);
 typedef InterpretResult (*PscalNativeMainFn)(VM* vm);
 static PscalNativeMainFn gPscalNativeMain;
 static BytecodeChunk* gPscalNativeChunk;
+static InterpretResult vmInterpretStep(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
+                                       HashTable* procedures, uint32_t entry);
 
-InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
+#define VM_STEP_MODE 0
+#define VM_INTERPRET_NAME interpretBytecode
+#define VM_INTERPRET_STORAGE
+#endif /* !VM_INTERPRET_SECOND_PASS */
+
+VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
     if (!vm || !chunk) return INTERPRET_RUNTIME_ERROR;
-    if (vm->native_step) goto native_step_resume;
+#if VM_STEP_MODE
+    goto native_step_resume;
+#endif
     {
         const char* emit_c = getenv("PSCAL_EMIT_C");
         if (emit_c && *emit_c) {
@@ -13524,6 +13538,7 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     vm->procedureTable = procedures; // <--- STORED procedureTable
     vmPopulateProcedureAddressCache(vm);
 
+native_step_resume:;
 #if VM_USE_COMPUTED_GOTO
     // VM 2.0 Phase 1a: full 256-entry dispatch table (reserved-range dispatch,
     // plan Docs/pscal_vm2_plan.md §5.1). Unused opcode values (holes in the
@@ -13543,10 +13558,11 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     }
 #endif
 
-native_step_resume:;
     bool opcode_profile_enabled = vmOpcodeProfileIsEnabled();
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
-    if (vm->native_step) goto fetch_instruction;
+#if VM_STEP_MODE
+    goto fetch_instruction;
+#endif
 
     // Initialize stream globals lazily. These are shared symbols, so avoid
     // per-run/per-thread rebinding that can race across concurrent VMs.
@@ -14121,9 +14137,11 @@ native_step_resume:;
 #define VM_NEXT_OPT() \
     if (!vm->opt_disabled && !__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
 
+#if !VM_STEP_MODE
     if (gPscalNativeMain && chunk == gPscalNativeChunk && entry == 0) {
         return gPscalNativeMain(vm);
     }
+#endif
     uint8_t instruction_val;
     for (;;) {
 #if defined(PSCAL_TARGET_IOS)
@@ -14233,10 +14251,12 @@ native_step_resume:;
             continue;
         }
 fetch_instruction:
-        if (__builtin_expect(vm->native_step, 0) && vm->native_step++ > 1) {
+#if VM_STEP_MODE
+        if (vm->native_step++ > 1) {
             vm->native_step_done = 1;
             return INTERPRET_OK;
         }
+#endif
         vm->lastInstruction = vm->ip;
 /* #ifdef DEBUG
         if (dumpExec) {
@@ -19205,6 +19225,8 @@ comparison_error_label:
     }
     return INTERPRET_OK;
 }
+
+#ifndef VM_INTERPRET_SECOND_PASS
 __attribute__((weak)) const volatile bool *shellRuntimePendingExitFlag(void) {
     return NULL;
 }
@@ -19260,3 +19282,13 @@ void vmProfileShellBuiltin(const char *name) {
 }
 
 #include "vm_native_spike.inc"
+
+#undef VM_STEP_MODE
+#undef VM_INTERPRET_NAME
+#undef VM_INTERPRET_STORAGE
+#define VM_INTERPRET_SECOND_PASS 1
+#define VM_STEP_MODE 1
+#define VM_INTERPRET_NAME vmInterpretStep
+#define VM_INTERPRET_STORAGE static
+#include "vm.c"
+#endif /* !VM_INTERPRET_SECOND_PASS */
