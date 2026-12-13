@@ -6765,11 +6765,29 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
 
 /* One value of a FillChar: each of its bytes set to `b`, read back as the
  * value's own type (an Integer filled with $FF is -1, a Boolean with 1 is
- * True). Arrays and records are filled member by member. False, with the
- * error raised, for a value that has no byte layout here (a string, a
- * pointer, an enumeration). */
+ * True). Arrays and records are filled member by member. Zero bytes make a
+ * string '', a pointer nil and an enumeration its ordinal 0, as Free
+ * Pascal's zeroed memory reads back. False, with the error raised, for a
+ * value that has no byte layout here (any other byte in a string, a pointer
+ * or an enumeration). */
 static bool pascalFillValue(VM *vm, Value *v, unsigned char b) {
     VarType t = VALUE_TYPE(*v);
+    if (b == 0 && isPascalStringType(t)) {
+        if (!builtinRebindStringValue(v, "", 0)) {
+            runtimeError(vm, "FillChar: out of memory.");
+            return false;
+        }
+        return true;
+    }
+    if (b == 0 && t == TYPE_POINTER) {
+        AS_POINTER(*v) = NULL;
+        return true;
+    }
+    if (b == 0 && t == TYPE_ENUM) {
+        valueEnsureUnique(v);
+        AS_ENUM(*v).ordinal = 0;
+        return true;
+    }
     if (t == TYPE_SET) {
         /* All-zero bytes are the empty set; other bytes would need the set's
          * element range, which a set value does not carry. */

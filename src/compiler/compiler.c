@@ -5246,6 +5246,16 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
     AST* arg_actual = resolveTypeAlias(arg->type_def);
     VarType avt = arg_actual ? arg_actual->var_type : arg->var_type;
     int pr = pscalIntWidthRank(pvt), ar = pscalIntWidthRank(avt);
+    /* A constant out of the parameter's range wraps to it, after Free
+     * Pascal's warning, whatever type the constant was given:
+     * f(999999999999) for f(v: Integer) passes -727379969. */
+    if (pr != 0 && pr != 64) {
+        Value c = evaluateCompileTimeValue(arg);
+        bool wraps = isIntlikeType(VALUE_TYPE(c)) && VALUE_TYPE(c) != TYPE_BOOLEAN &&
+                     VALUE_TYPE(c) != TYPE_CHAR && !constantFitsInIntType(arg, pvt);
+        freeValue(&c);
+        if (wraps) return pvt;
+    }
     if (pr == 0 || ar == 0 || pr == 64 || pvt == avt) return TYPE_VOID;
     bool narrowing = ar > pr || (ar == pr && isUnsignedIntVarType(pvt) != isUnsignedIntVarType(avt));
     if (!narrowing || constantFitsInIntType(arg, pvt)) return TYPE_VOID;
