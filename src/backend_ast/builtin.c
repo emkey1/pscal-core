@@ -1050,7 +1050,19 @@ static VarType typedFieldType(const FieldValue* f, const Value* v) {
     return t;
 }
 
+/* A record of fixed bytes (no AnsiString or dynamic array field, the only
+ * kind Free Pascal allows in a typed file) takes Free Pascal's layout,
+ * padding included, as SizeOf measures it; the walks below lay out any
+ * other field for field. */
+static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long long *size, long long *align);
+
+static bool typedRecordFpcBytes(const Value* rec, long long* out) {
+    long long align = 1;
+    return pscalOverlayEncodable(rec, NULL, 0) && pascalValueLayout(rec, NULL, 0, out, &align) && *out > 0;
+}
+
 static bool typedRecordSize(const Value* rec, long long* out) {
+    if (typedRecordFpcBytes(rec, out)) return true;
     long long total = 0;
     for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
         const Value* v = fieldValueStorageConst(f);
@@ -1072,6 +1084,16 @@ static bool typedRecordSize(const Value* rec, long long* out) {
 }
 
 static bool typedWriteRecord(FILE* stream, const Value* rec, int* outErrno) {
+    long long fpcBytes = 0;
+    if (typedRecordFpcBytes(rec, &fpcBytes)) {
+        uint8_t* buf = (uint8_t*)calloc((size_t)fpcBytes, 1);
+        if (!buf) { if (outErrno) *outErrno = 1; return false; }
+        pscalOverlayEncode(rec, NULL, buf, fpcBytes);
+        bool ok = fwrite(buf, 1, (size_t)fpcBytes, stream) == (size_t)fpcBytes;
+        if (!ok && outErrno) *outErrno = errno ? errno : 1;
+        free(buf);
+        return ok;
+    }
     /* Every variant field reads the part's bytes, so the arms written agree
      * and read back to the same bytes. */
     pscalRecordOverlaySync(PSCAL_VALUE_PTR(*rec, RecordObj));
@@ -1104,6 +1126,19 @@ static bool typedWriteRecord(FILE* stream, const Value* rec, int* outErrno) {
 }
 
 static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
+    long long fpcBytes = 0;
+    if (typedRecordFpcBytes(rec, &fpcBytes)) {
+        uint8_t* buf = (uint8_t*)calloc((size_t)fpcBytes, 1);
+        if (!buf) { if (outErrno) *outErrno = 1; return false; }
+        bool ok = fread(buf, 1, (size_t)fpcBytes, stream) == (size_t)fpcBytes;
+        if (ok) {
+            pscalOverlayDecode(rec, NULL, buf, fpcBytes);
+        } else if (outErrno) {
+            *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
+        }
+        free(buf);
+        return ok;
+    }
     for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
         Value* v = fieldValueStorage(f);
         VarType t = typedFieldType(f, v);
@@ -13085,6 +13120,91 @@ Value vmBuiltinPascalSeekEoln(VM* vm, int arg_count, Value* args) {
  * BlockWrite read past it into the file. A string's extent is its current
  * length, as in Turbo Pascal (SetLength first to make room); an array
  * element pointer records its extent when the VM creates it. */
+/* BlockRead/BlockWrite's buffer as untyped memory, as Free Pascal treats it:
+ * the cells of an array whose elements are not bytes (the array itself, or
+ * an element's address `buf[0]` with the elements left after it, see
+ * PointerObj.extent), or one variable of a scalar, record or other type
+ * with fixed bytes. Each cell takes Free Pascal's bytes for its type
+ * (pscalOverlayEncode, records padded as SizeOf has them). False for a
+ * buffer the byte paths take, or a type with no fixed bytes. */
+static bool blockIoTypedCells(const Value* ptrArg, Value* target, Value** cells, size_t* count,
+                              AST** cellType, long long* cellBytes) {
+    if (!target) return false;
+    Value* first;
+    AST* type_def;
+    size_t n;
+    if (VALUE_TYPE(*target) == TYPE_ARRAY) {
+        const ArrayObj* a = PSCAL_VALUE_PTR(*target, ArrayObj);
+        if (!a || ARRAY_IS_PACKED(*target) || !AS_ARRAY(*target)) return false;
+        int total = calculateArrayTotalSize(target);
+        if (total <= 0) return false;
+        first = AS_ARRAY(*target);
+        if (valueIsByteCompatible(&first[0])) return false; // the byte array path
+        type_def = a->element_type_def;
+        n = (size_t)total;
+    } else if (VALUE_TYPE(*target) == TYPE_FILE || VALUE_TYPE(*target) == TYPE_POINTER) {
+        return false;
+    } else {
+        const PointerObj* po = PSCAL_VALUE_PTR(*ptrArg, PointerObj);
+        first = target;
+        type_def = po ? po->base_type_node : NULL;
+        if (isPointerSentinel(type_def)) type_def = NULL;
+        n = (po && po->extent > 0) ? po->extent : 1;
+    }
+    long long size = 0, align = 1;
+    if (!pscalOverlayEncodable(first, type_def, 0) ||
+        !pascalValueLayout(first, type_def, 0, &size, &align) || size <= 0) {
+        return false;
+    }
+    *cells = first;
+    *count = n;
+    *cellType = type_def;
+    *cellBytes = size;
+    return true;
+}
+
+/* Writes (or reads) the cells blockIoTypedCells found for `records` records
+ * of `recordSize` bytes; the records processed, or -1 after a runtime error.
+ * A count that ends inside a cell is refused; one past the buffer stops at
+ * its end (Free Pascal would run on into other memory). A short read at the
+ * end of the file is a smaller count, as for a byte buffer. */
+static long long blockIoTypedTransfer(VM* vm, const char* who, FILE* stream, Value* cells, size_t count,
+                                      AST* cellType, long long cellBytes, long long records, int recordSize,
+                                      bool writing, int* ioError) {
+    unsigned long long bytes = (unsigned long long)records * (unsigned long long)recordSize;
+    *ioError = 0;
+    if (bytes % (unsigned long long)cellBytes != 0) {
+        runtimeError(vm, "%s: the count is not a whole number of the buffer's %lld-byte elements.", who, cellBytes);
+        return -1;
+    }
+    unsigned long long want = bytes / (unsigned long long)cellBytes;
+    if (want > count) want = count;
+    if (want == 0) return 0;
+    size_t total = (size_t)(want * (unsigned long long)cellBytes);
+    uint8_t* buf = (uint8_t*)calloc(total, 1);
+    if (!buf) {
+        runtimeError(vm, "%s: memory allocation failed.", who);
+        return -1;
+    }
+    size_t moved;
+    if (writing) {
+        for (unsigned long long k = 0; k < want; k++) {
+            pscalOverlayEncode(&cells[k], cellType, buf + k * (size_t)cellBytes, cellBytes);
+        }
+        moved = fwrite(buf, 1, total, stream);
+        if (moved < total) *ioError = errno ? errno : 1;
+    } else {
+        moved = fread(buf, 1, total, stream);
+        if (moved < total && ferror(stream)) *ioError = errno ? errno : 1;
+        size_t whole = moved / (size_t)cellBytes;
+        for (size_t k = 0; k < whole; k++) {
+            pscalOverlayDecode(&cells[k], cellType, buf + k * (size_t)cellBytes, cellBytes);
+        }
+    }
+    free(buf);
+    return (long long)(moved / (size_t)recordSize);
+}
+
 static size_t blockIoRawPointerLimit(const Value* pointerValue, const unsigned char* rawPointer,
                                      size_t requestedBytes, int recordSize) {
     if (!pointerValue || !rawPointer) {
@@ -13419,6 +13539,31 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
     }
 
     if (!bufferIsRawPointer) {
+        Value* cells = NULL;
+        size_t cellCount = 0;
+        AST* cellType = NULL;
+        long long cellBytes = 0;
+        if (blockIoTypedCells(&args[1], bufferValue, &cells, &cellCount, &cellType, &cellBytes)) {
+            int typedRecordSize = FILE_RECORD_SIZE(*fileValue) > 0 ? FILE_RECORD_SIZE(*fileValue)
+                                                                   : PSCAL_DEFAULT_FILE_RECORD_SIZE;
+            if (typedRecordSize <= 0) typedRecordSize = 1;
+            int ioError = 0;
+            errno = 0;
+            long long n = blockIoTypedTransfer(vm, "BlockRead", stream, cells, cellCount, cellType, cellBytes,
+                                               requestedRecords,
+                                               typedRecordSize, false, &ioError);
+            if (n < 0) {
+                last_io_error = 1;
+                parameterError = true;
+                goto cleanup;
+            }
+            performedIO = true;
+            recordsProcessed = n;
+            if (ioError) last_io_error = ioError;
+            goto cleanup;
+        }
+    }
+    if (!bufferIsRawPointer) {
         if (!bufferValue || VALUE_TYPE(*bufferValue) != TYPE_ARRAY) {
             runtimeError(vm, "BlockRead: buffer must be an array of byte-sized elements or a character pointer.");
             last_io_error = 1;
@@ -13646,6 +13791,31 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
         }
     }
 
+    if (!bufferIsRawPointer) {
+        Value* cells = NULL;
+        size_t cellCount = 0;
+        AST* cellType = NULL;
+        long long cellBytes = 0;
+        if (blockIoTypedCells(&args[1], bufferValue, &cells, &cellCount, &cellType, &cellBytes)) {
+            int typedRecordSize = FILE_RECORD_SIZE(*fileValue) > 0 ? FILE_RECORD_SIZE(*fileValue)
+                                                                   : PSCAL_DEFAULT_FILE_RECORD_SIZE;
+            if (typedRecordSize <= 0) typedRecordSize = 1;
+            int ioError = 0;
+            errno = 0;
+            long long n = blockIoTypedTransfer(vm, "BlockWrite", stream, cells, cellCount, cellType, cellBytes,
+                                               requestedRecords,
+                                               typedRecordSize, true, &ioError);
+            if (n < 0) {
+                last_io_error = 1;
+                parameterError = true;
+                goto cleanup;
+            }
+            performedIO = true;
+            recordsProcessed = n;
+            if (ioError) last_io_error = ioError;
+            goto cleanup;
+        }
+    }
     if (!bufferIsRawPointer) {
         if (!bufferValue || VALUE_TYPE(*bufferValue) != TYPE_ARRAY) {
             runtimeError(vm, "BlockWrite: buffer must be an array of byte-sized elements or a character pointer.");

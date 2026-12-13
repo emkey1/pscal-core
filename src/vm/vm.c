@@ -15852,15 +15852,17 @@ comparison_error_label:
                         VM_NEXT_OPT();
                         break;
                     }
-                    if (using_snapshot) {
-                        push(vm, makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset],
-                                                                  element_base_type,
-                                                                  PSCAL_VALUE_PTR(shared_snapshot, ArrayObj)));
-                    } else {
-                        push(vm, makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset],
-                                                                  element_base_type,
-                                                                  vmRetainPointerOwner(&operand)));
+                    Value elem_ptr = using_snapshot
+                        ? makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset], element_base_type,
+                                                          PSCAL_VALUE_PTR(shared_snapshot, ArrayObj))
+                        : makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset], element_base_type,
+                                                          vmRetainPointerOwner(&operand));
+                    // The elements it may reach (BlockRead and BlockWrite;
+                    // see PointerObj.extent).
+                    if (offset < total_size) {
+                        PSCAL_VALUE_PTR(elem_ptr, PointerObj)->extent = (size_t)(total_size - offset);
                     }
+                    push(vm, elem_ptr);
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
@@ -16094,15 +16096,15 @@ comparison_error_label:
                     PSCAL_VALUE_PTR(byte_ptr, PointerObj)->extent = (size_t)(total_size - (int)flat_offset);
                     push(vm, byte_ptr);
                 } else {
-                    if (using_snapshot) {
-                        push(vm, makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset],
-                                                                  element_base_type,
-                                                                  PSCAL_VALUE_PTR(shared_snapshot, ArrayObj)));
-                    } else {
-                        push(vm, makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset],
-                                                                  element_base_type,
-                                                                  vmRetainPointerOwner(&operand)));
+                    Value elem_ptr = using_snapshot
+                        ? makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset], element_base_type,
+                                                          PSCAL_VALUE_PTR(shared_snapshot, ArrayObj))
+                        : makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset], element_base_type,
+                                                          vmRetainPointerOwner(&operand));
+                    if (flat_offset < (uint32_t)total_size) {
+                        PSCAL_VALUE_PTR(elem_ptr, PointerObj)->extent = (size_t)(total_size - (int)flat_offset);
                     }
+                    push(vm, elem_ptr);
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {

@@ -409,7 +409,16 @@ static inline const Value *fieldValueStorageConst(const FieldValue *field) {
 }
 
 // Value constructors
-Value makeInt(long long val);
+// makeInt and makeBoolean are inline: every integer and comparison result
+// the VM makes goes through them (out of line they were a tenth of a
+// numeric program's time).
+static inline Value makeInt(long long val) {
+    Value v;
+    memset(&v, 0, sizeof(Value));
+    v.type = TYPE_INT32;
+    SET_INT_VALUE(&v, val);
+    return v;
+}
 Value makeReal(long double val);
 Value makeFloat(float val);
 Value makeDouble(double val);
@@ -455,9 +464,22 @@ static inline Value pscalIntResultLike2(Value a, Value b, long long result) {
 void pscalAetherSetLastIoOk(bool ok);
 bool pscalAetherLastIoOk(void);
 
-Value makeByte(unsigned char val);
+static inline Value makeByte(unsigned char val) {
+    Value v;
+    memset(&v, 0, sizeof(Value));
+    v.type = TYPE_BYTE;
+    SET_INT_VALUE(&v, val);
+    return v;
+}
 Value makeWord(unsigned int val);
-Value makeNil(void);
+// Inline, as makeInt: every call, return and empty slot makes one.
+static inline Value makeNil(void) {
+    Value v;
+    memset(&v, 0, sizeof(Value));
+    v.type = TYPE_NIL;
+    v.bits = pscalTagNil();
+    return v;
+}
 // VM 2.0 Phase 4j (Stage B): call before taking any address INTO a
 // CoW-eligible boxed Value's payload that could be used to mutate it in
 // place -- GET_ELEMENT_ADDRESS/GET_ELEMENT_ADDRESS_CONST,
@@ -536,7 +558,13 @@ Value makeChar(int c);
 Value makeUnicodeString(const char *val);
 Value makeUnicodeStringLen(const char *val, size_t len);
 Value makeWideChar(int c);
-Value makeBoolean(int b);
+static inline Value makeBoolean(int b) {
+    Value v;
+    memset(&v, 0, sizeof(Value));
+    v.type = TYPE_BOOLEAN;
+    SET_INT_VALUE(&v, b ? 1 : 0); // Store as 0 or 1
+    return v;
+}
 Value makeFile(FILE *f);
 Value makeRecord(FieldValue *rec);
 Value makeMStream(MStream *ms);
@@ -588,7 +616,13 @@ static inline Value makeCurrencyRaw(int64_t raw) {
     return v;
 }
 char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int decimals);
-Value makeVoid(void);
+static inline Value makeVoid(void) {
+    Value v;
+    memset(&v, 0, sizeof(Value));
+    v.type = TYPE_VOID;
+    v.bits = pscalTagVoid();
+    return v;
+}
 Value makeValueForType(VarType type, AST *type_def, Symbol* context_symbol);
 // owner_type must be TYPE_CLOSURE or TYPE_INTERFACE -- both share this
 // same payload shape; owner_type becomes the ObjHeader's type tag so it's

@@ -3616,14 +3616,6 @@ bool pscalAetherLastIoOk(void) {
     return s_aetherLastIoOk;
 }
 
-Value makeInt(long long val) {
-    Value v;
-    memset(&v, 0, sizeof(Value)); // Initialize all fields to 0/NULL
-    v.type = TYPE_INT32;
-    SET_INT_VALUE(&v, val);
-    return v;
-}
-
 Value makeReal(long double val) {
     Value v;
     memset(&v, 0, sizeof(Value));
@@ -3709,14 +3701,6 @@ Value makeUInt64(unsigned long long val) {
     memset(&v, 0, sizeof(Value));
     v.type = TYPE_UINT64;
     SET_INT_VALUE(&v, val);
-    return v;
-}
-
-Value makeByte(unsigned char val) {
-    Value v;
-    memset(&v, 0, sizeof(Value));
-    v.type = TYPE_BYTE;
-    SET_INT_VALUE(&v, val);  // Store the byte in the integer field.
     return v;
 }
 
@@ -3806,14 +3790,6 @@ Value makeWideChar(int c) {
     // type has changed, or pscalValueBitsConsistent would flag a stale
     // CHAR-kind tag on a WIDECHAR value.
     v.bits = pscalTagWideChar((uint32_t)c);
-    return v;
-}
-
-Value makeBoolean(int b) {
-    Value v;
-    memset(&v, 0, sizeof(Value));
-    v.type = TYPE_BOOLEAN;
-    SET_INT_VALUE(&v, b ? 1 : 0); // Store as 0 or 1
     return v;
 }
 
@@ -3983,22 +3959,6 @@ Value makeEmptyArray(VarType element_type, AST *type_def) {
 
 // Value constructor for the 'nil' literal.
 // Creates a Value of type TYPE_NIL with a NULL pointer value.
-Value makeNil(void) {
-    Value v;
-    memset(&v, 0, sizeof(Value));
-    v.type = TYPE_NIL; // <<< Set type to TYPE_NIL
-    v.bits = pscalTagNil();
-    return v;
-}
-
-Value makeVoid(void) {
-    Value v;
-    memset(&v, 0, sizeof(Value));
-    v.type = TYPE_VOID;
-    v.bits = pscalTagVoid();
-    return v;
-}
-
 Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol) {
     Value v;
     memset(&v, 0, sizeof(Value));

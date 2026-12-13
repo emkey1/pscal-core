@@ -460,7 +460,11 @@ typedef struct PointerObj {
     // For a BYTE_ARRAY_PTR_SENTINEL pointer (the address of an element of a
     // packed byte array, `buf[0]`): the number of bytes from `address` to the
     // end of that array, so BlockRead/BlockWrite through the pointer cannot
-    // run past it. 0 = not recorded.
+    // run past it. For the address of an element of an array of any other
+    // type (`buf[0]` of an array of DWord): the number of elements from
+    // `address` to the end of the array, which BlockRead and BlockWrite
+    // read and write as untyped memory, as Free Pascal does. 0 = not
+    // recorded.
     size_t extent;
     // A typed pointer over bytes (Free Pascal's PWord(@s[i]), PUInt64(@buf[k]),
     // or pw := @b[k] for a pw: ^Word): the VarType it reads and writes, that
