@@ -1,21 +1,40 @@
-// Prototype: translate a chunk's bytecode to C (Docs/c_backend_scope.md,
-// phase 0). Included at the end of vm.c. Not built into any release path:
-// PSCAL_EMIT_C=<file.c> writes the C for the program about to run and exits;
-// PSCAL_NATIVE_LIB=<lib.so> runs the program through that library's
-// pscal_native_main instead of the dispatch loop.
+// Translated programs: bytecode written as C (Docs/c_backend_scope.md).
+// Included at the end of vm.c's first pass; vm_native.h is the interface.
 //
 // The C is one function with a label per instruction. Hot instructions get
-// a fast path with their operands as constants; anything else (and any case
-// a fast path does not take) runs as one VM instruction (pscalNativeStep),
-// after which control goes to whatever instruction the VM left vm->ip at.
-// So calls, returns, builtins and exceptions behave exactly as in the VM.
+// a fast path with their operands as constants, and the VM's fused forms
+// run where the VM would fuse. Anything else (and any case a fast path does
+// not take) runs as one VM instruction (pscalNativeStep, the second compile
+// of the dispatch function), after which control goes to whatever
+// instruction the VM left vm->ip at. So calls, returns, builtins and
+// exceptions behave exactly as in the VM.
+//
+// Developer hooks: PSCAL_EMIT_C=<file.c> writes the C for the program about
+// to run and exits; PSCAL_NATIVE_LIB=<lib> runs through that library;
+// PSCAL_NATIVE_PROFILE=1 counts the instructions that took the one-
+// instruction path.
 
+#include "vm/vm_native.h"
+
+#if defined(PSCAL_TARGET_IOS)
+const char* vmNativeBuildId(void) { return "ios"; }
+bool vmNativeEmitC(BytecodeChunk* chunk, FILE* out) { (void)chunk; (void)out; return false; }
+bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, size_t errlen) {
+    (void)chunk; (void)path;
+    if (err && errlen) snprintf(err, errlen, "translated programs are not available on iOS");
+    return false;
+}
+bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) { (void)chunk; (void)verbose; return false; }
+static void vmNativeLoad(BytecodeChunk* chunk) { (void)chunk; }
+static void vmNativeEmit(BytecodeChunk* chunk, const char* path) { (void)chunk; (void)path; }
+#else
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 
-static unsigned long* gNativeStepCounts;
-static uint8_t* gNativeStepOps;
-static int gNativeStepCountsLen;
+static PSCAL_THREAD_LOCAL unsigned long* gNativeStepCounts;
+static PSCAL_THREAD_LOCAL uint8_t* gNativeStepOps;
+static PSCAL_THREAD_LOCAL int gNativeStepCountsLen;
 static void vmNativeStepReport(void) {
     if (!gNativeStepCounts) return;
     unsigned long total = 0;
@@ -174,29 +193,74 @@ bool pscalNativeInlineScalar(VarType t) {
     return vmTypeIsInlineScalar(t);
 }
 
-static void vmNativeLoad(BytecodeChunk* chunk) {
-    static bool tried = false;
-    if (tried) return;
-    tried = true;
-    const char* lib = getenv("PSCAL_NATIVE_LIB");
-    if (!lib || !*lib) return;
-    void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+const char* vmNativeBuildId(void) {
+    // Rebuilt with vm.c, which every header that shapes the VM's structures
+    // reaches; the sizes catch a library from a differently configured build.
+    static char id[160];
+    if (!id[0]) {
+        snprintf(id, sizeof(id), "pscal-native-1 %s %s VM%zu F%zu C%zu V%zu", __DATE__, __TIME__,
+                 sizeof(VM), sizeof(CallFrame), sizeof(BytecodeChunk), sizeof(Value));
+    }
+    return id;
+}
+
+static uint64_t vmNativeProgramHash(const BytecodeChunk* chunk) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < chunk->count; i++) { h ^= chunk->code[i]; h *= 1099511628211ULL; }
+    for (int i = 0; i < chunk->constants_count; i++) { h ^= (uint64_t)VALUE_TYPE(chunk->constants[i]) + 0x100; h *= 1099511628211ULL; }
+    h ^= (uint64_t)chunk->global_pas_exc_pending_slot + 7; h *= 1099511628211ULL;
+    const char* id = vmNativeBuildId();
+    for (const char* p = id; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ULL; }
+    return h;
+}
+
+bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, size_t errlen) {
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
-        fprintf(stderr, "PSCAL_NATIVE_LIB: %s\n", dlerror());
-        return;
+        snprintf(err, errlen, "%s", dlerror());
+        return false;
     }
-    gPscalNativeMain = (PscalNativeMainFn)dlsym(h, "pscal_native_main");
-    if (!gPscalNativeMain) {
-        fprintf(stderr, "PSCAL_NATIVE_LIB: no pscal_native_main in %s\n", lib);
-        return;
+    const char* const* build_id = (const char* const*)dlsym(h, "pscal_native_build_id");
+    const uint64_t* prog_hash = (const uint64_t*)dlsym(h, "pscal_native_program_hash");
+    PscalNativeMainFn fn = (PscalNativeMainFn)dlsym(h, "pscal_native_main");
+    if (!build_id || !prog_hash || !fn) {
+        snprintf(err, errlen, "%s is not a translated PSCAL program", path);
+        dlclose(h);
+        return false;
     }
+    if (strcmp(*build_id, vmNativeBuildId()) != 0) {
+        snprintf(err, errlen, "%s was built for another PSCAL binary", path);
+        dlclose(h);
+        return false;
+    }
+    if (*prog_hash != vmNativeProgramHash(chunk)) {
+        snprintf(err, errlen, "%s was built for another program", path);
+        dlclose(h);
+        return false;
+    }
+    gPscalNativeMain = fn;
     gPscalNativeChunk = chunk;
     if (getenv("PSCAL_NATIVE_PROFILE")) {
         gNativeStepCountsLen = chunk->count;
         gNativeStepCounts = calloc((size_t)chunk->count, sizeof(unsigned long));
         gNativeStepOps = malloc((size_t)chunk->count);
-        memcpy(gNativeStepOps, chunk->code, (size_t)chunk->count);
-        atexit(vmNativeStepReport);
+        if (gNativeStepCounts && gNativeStepOps) {
+            memcpy(gNativeStepOps, chunk->code, (size_t)chunk->count);
+            atexit(vmNativeStepReport);
+        }
+    }
+    return true;
+}
+
+static void vmNativeLoad(BytecodeChunk* chunk) {
+    static PSCAL_THREAD_LOCAL bool tried = false;
+    if (tried || gPscalNativeMain) return;
+    tried = true;
+    const char* lib = getenv("PSCAL_NATIVE_LIB");
+    if (!lib || !*lib) return;
+    char err[512];
+    if (!vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) {
+        fprintf(stderr, "PSCAL_NATIVE_LIB: %s\n", err);
     }
 }
 
@@ -224,12 +288,7 @@ static const char* vmNativeCmpOp(uint8_t op) {
     }
 }
 
-static void vmNativeEmit(BytecodeChunk* chunk, const char* path) {
-    FILE* f = fopen(path, "w");
-    if (!f) {
-        perror(path);
-        exit(1);
-    }
+bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     int n = chunk->count;
     uint8_t* code = chunk->code;
     bool exc = chunk->global_pas_exc_pending_slot >= 0;
@@ -243,16 +302,9 @@ static void vmNativeEmit(BytecodeChunk* chunk, const char* path) {
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) start[pc] = true;
 
     fprintf(f, "// Generated by PSCAL_EMIT_C (prototype). %d bytes of bytecode.\n", n);
-    fprintf(f, "#include \"core/utils.h\"\n#include \"vm/vm.h\"\n#include \"compiler/bytecode.h\"\n\n");
-    fprintf(f, "extern int pscalNativeStep(VM* vm, uint32_t pc);\n");
-    fprintf(f, "extern bool pscalNativeIntOp(uint8_t op, const Value* a, const Value* b, Value* out);\n");
-    fprintf(f, "extern bool pscalNativeInlineScalar(VarType t);\n");
-    fprintf(f, "extern int pscalNativeFused(VM* vm, uint8_t fop);\n");
-    fprintf(f, "extern bool pscalNativeElemLoadLocal(VM* vm, uint8_t slot);\n");
-    fprintf(f, "extern bool pscalNativeElemLoadLocalConst(VM* vm, uint8_t slot, uint32_t flat);\n");
-    fprintf(f, "extern bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta);\n");
-    fprintf(f, "extern long pscalNativeCallUserProc(VM* vm, uint32_t pc);\n");
-    fprintf(f, "extern int pscalNativeReturn(VM* vm);\n\n");
+    fprintf(f, "#include \"core/utils.h\"\n#include \"vm/vm_native.h\"\n#include \"compiler/bytecode.h\"\n\n");
+    fprintf(f, "const char* const pscal_native_build_id = \"%s\";\n", vmNativeBuildId());
+    fprintf(f, "const uint64_t pscal_native_program_hash = %lluULL;\n\n", (unsigned long long)vmNativeProgramHash(chunk));
     fprintf(f, "#define FUSED(PC, FOP) do { vm->ip = vm->chunk->code + (PC) + 1; int f_ = pscalNativeFused(vm, (FOP)); if (f_ == 1) goto *T[vm->ip - vm->chunk->code]; if (f_ == 2) goto dispatch; if (f_ == 3) return INTERPRET_RUNTIME_ERROR; } while (0)\n");
     fprintf(f, "#define STEP(PC) do { int r_ = pscalNativeStep(vm, (PC)); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; } while (0)\n");
     fprintf(f, "#define SP (vm->stackTop)\n");
@@ -409,8 +461,136 @@ static void vmNativeEmit(BytecodeChunk* chunk, const char* path) {
         fprintf(f, "    STEP(%d);\n", pc);
     }
     fprintf(f, "    return INTERPRET_OK;\n}\n");
-    fclose(f);
     free(start);
     free(fc.code);
+    return !ferror(f);
+}
+
+// The flags the generated C is compiled with: the include directories and
+// definitions vm.c was built with, written by the build next to the binary's
+// generated headers (PSCAL_NATIVE_CFLAGS_FILE), or $PSCAL_NATIVE_CFLAGS.
+static char* vmNativeCompileFlags(void) {
+    const char* env = getenv("PSCAL_NATIVE_CFLAGS");
+    if (env && *env) return strdup(env);
+#ifdef PSCAL_NATIVE_CFLAGS_FILE
+    FILE* f = fopen(PSCAL_NATIVE_CFLAGS_FILE, "r");
+    if (!f) return NULL;
+    char* buf = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&buf, &cap, f);
+    fclose(f);
+    if (n <= 0) {
+        free(buf);
+        return NULL;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return buf;
+#else
+    return NULL;
+#endif
+}
+
+static bool vmNativeCacheDir(char* out, size_t outlen) {
+    const char* env = getenv("PSCAL_NATIVE_CACHE");
+    if (env && *env) {
+        snprintf(out, outlen, "%s", env);
+    } else {
+        const char* home = getenv("HOME");
+        if (!home || !*home) return false;
+        char root[PATH_MAX];
+        snprintf(root, sizeof(root), "%s/.pscal", home);
+        if (mkdir(root, 0700) != 0 && errno != EEXIST) return false;
+        snprintf(out, outlen, "%s/native_cache", root);
+    }
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) return false;
+    return true;
+}
+
+bool vmNativePrepare(BytecodeChunk* chunk, bool verbose) {
+    char dir[PATH_MAX];
+    if (!vmNativeCacheDir(dir, sizeof(dir))) {
+        fprintf(stderr, "--native: no cache directory; running in the VM.\n");
+        return false;
+    }
+    char lib[PATH_MAX + 64];
+    unsigned long long hash = (unsigned long long)vmNativeProgramHash(chunk);
+    snprintf(lib, sizeof(lib), "%s/p%016llx.so", dir, hash);
+    char err[1024];
+    if (access(lib, R_OK) == 0) {
+        if (vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) {
+            if (verbose) fprintf(stderr, "--native: using %s\n", lib);
+            return true;
+        }
+        unlink(lib);
+    }
+    char* flags = vmNativeCompileFlags();
+    if (!flags) {
+        fprintf(stderr, "--native: this build has no compile flags for translated programs; running in the VM.\n");
+        return false;
+    }
+    char src[PATH_MAX + 64], tmp[PATH_MAX + 64];
+    snprintf(src, sizeof(src), "%s/p%016llx.%d.c", dir, hash, (int)getpid());
+    snprintf(tmp, sizeof(tmp), "%s/p%016llx.%d.so", dir, hash, (int)getpid());
+    FILE* f = fopen(src, "w");
+    bool ok = f && vmNativeEmitC(chunk, f);
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok) {
+        fprintf(stderr, "--native: cannot write %s; running in the VM.\n", src);
+        free(flags);
+        unlink(src);
+        return false;
+    }
+    const char* cc = getenv("PSCAL_CC");
+    if (!cc || !*cc) cc = getenv("CC");
+    if (!cc || !*cc) cc = "cc";
+    size_t cmdlen = strlen(cc) + strlen(flags) + strlen(src) + strlen(tmp) + 256;
+    char* cmd = malloc(cmdlen);
+    if (!cmd) {
+        free(flags);
+        unlink(src);
+        return false;
+    }
+#if defined(__APPLE__)
+    const char* shared = "-dynamiclib -undefined dynamic_lookup";
+#else
+    const char* shared = "-shared";
+#endif
+    snprintf(cmd, cmdlen, "%s -O2 -std=gnu11 -fPIC %s -w %s -o '%s' '%s'%s", cc, shared, flags, tmp, src,
+             verbose ? "" : " 2>/dev/null");
+    free(flags);
+    if (verbose) fprintf(stderr, "--native: %s\n", cmd);
+    int rc = system(cmd);
+    free(cmd);
+    if (!verbose) unlink(src);
+    if (rc != 0) {
+        fprintf(stderr, "--native: the C compiler failed (%s); running in the VM.\n", cc);
+        unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, lib) != 0) {
+        unlink(tmp);
+        fprintf(stderr, "--native: cannot store %s; running in the VM.\n", lib);
+        return false;
+    }
+    if (!vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) {
+        fprintf(stderr, "--native: %s; running in the VM.\n", err);
+        return false;
+    }
+    if (verbose) fprintf(stderr, "--native: built %s\n", lib);
+    return true;
+}
+
+static void vmNativeEmit(BytecodeChunk* chunk, const char* path) {
+    FILE* f = fopen(path, "w");
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    bool ok = vmNativeEmitC(chunk, f);
+    if (fclose(f) != 0 || !ok) {
+        perror(path);
+        exit(1);
+    }
     fprintf(stderr, "PSCAL_EMIT_C: wrote %s\n", path);
 }
+#endif // !PSCAL_TARGET_IOS

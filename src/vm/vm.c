@@ -13408,8 +13408,8 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
 static void vmNativeLoad(BytecodeChunk* chunk);
 static void vmNativeEmit(BytecodeChunk* chunk, const char* path);
 typedef InterpretResult (*PscalNativeMainFn)(VM* vm);
-static PscalNativeMainFn gPscalNativeMain;
-static BytecodeChunk* gPscalNativeChunk;
+static PSCAL_THREAD_LOCAL PscalNativeMainFn gPscalNativeMain;
+static PSCAL_THREAD_LOCAL BytecodeChunk* gPscalNativeChunk;
 static InterpretResult vmInterpretStep(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
                                        HashTable* procedures, uint32_t entry);
 
@@ -19281,7 +19281,7 @@ void vmProfileShellBuiltin(const char *name) {
     vmShellBuiltinProfileIncrement(name);
 }
 
-#include "vm_native_spike.inc"
+#include "vm_native.inc"
 
 #undef VM_STEP_MODE
 #undef VM_INTERPRET_NAME

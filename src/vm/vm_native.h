@@ -1,0 +1,47 @@
+// Translated programs (Docs/c_backend_scope.md): a chunk's bytecode written
+// as C, compiled into a shared library and run in place of the dispatch
+// loop. Desktop only: an iOS app may not load code it made.
+//
+// The generated C includes this header. Everything it calls back into the
+// VM is declared here; a library built against one PSCAL binary carries that
+// binary's build id and is refused by any other.
+#ifndef PSCAL_VM_NATIVE_H
+#define PSCAL_VM_NATIVE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "vm/vm.h"
+
+typedef InterpretResult (*PscalNativeMainFn)(VM* vm);
+
+// The id a generated library must carry to be loaded by this binary.
+const char* vmNativeBuildId(void);
+
+// Writes the C for `chunk` (as it is before load-time fusion). False on a
+// write error.
+bool vmNativeEmitC(BytecodeChunk* chunk, FILE* out);
+
+// Loads a library made by vmNativeEmitC for `chunk`; interpretBytecode then
+// runs `chunk` from entry 0 through it. False (with the reason in err) if
+// the library cannot be loaded or was built for another binary or program.
+bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, size_t errlen);
+
+// --native: emit, compile (cached by program and build), load. False, with a
+// notice on stderr, if any step fails: the program then runs in the VM.
+bool vmNativePrepare(BytecodeChunk* chunk, bool verbose);
+
+// --- Called by generated code ---------------------------------------------
+int pscalNativeStep(VM* vm, uint32_t pc);
+int pscalNativeFused(VM* vm, uint8_t fop);
+bool pscalNativeIntOp(uint8_t op, const Value* a, const Value* b, Value* out);
+bool pscalNativeInlineScalar(VarType t);
+bool pscalNativeElemLoadLocal(VM* vm, uint8_t slot);
+bool pscalNativeElemLoadLocalConst(VM* vm, uint8_t slot, uint32_t flat);
+bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta);
+long pscalNativeCallUserProc(VM* vm, uint32_t pc);
+int pscalNativeReturn(VM* vm);
+
+#endif // PSCAL_VM_NATIVE_H
