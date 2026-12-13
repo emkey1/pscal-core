@@ -2341,6 +2341,26 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
         } else {
             freeValue(&AS_ARRAY(*arr_val)[j]);
             AS_ARRAY(*arr_val)[j] = makeCopyOfValue(&ev);
+            /* Pascal: an element takes its array's element type, as fpc
+             * stores it: 0.5 in an array of Double is a Double (not the
+             * Single the literal alone would be), 1 is 1.0. */
+            VarType elem_vt = ARRAY_ELEMENT_TYPE(*arr_val);
+            if (frontendIsPascal() && elem_vt != VALUE_TYPE(ev)) {
+                Value* cell = &AS_ARRAY(*arr_val)[j];
+                if (isRealType(elem_vt) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev))) {
+                    long double r = isRealType(VALUE_TYPE(ev)) ? AS_REAL(ev) : (long double)AS_INTEGER(ev);
+                    freeValue(cell);
+                    memset(cell, 0, sizeof(*cell));
+                    SET_VALUE_TYPE(cell, elem_vt);
+                    SET_REAL_VALUE(cell, r);
+                } else if (isIntegerFamilyType(elem_vt) && isIntegerFamilyType(VALUE_TYPE(ev))) {
+                    long long iv = AS_INTEGER(ev);
+                    freeValue(cell);
+                    memset(cell, 0, sizeof(*cell));
+                    SET_VALUE_TYPE(cell, elem_vt);
+                    SET_INT_VALUE(cell, iv);
+                }
+            }
             /* Aether has no character type: "é" in a list of Texts is a Text. */
             if (frontendIsAether() && isPascalCharType(VALUE_TYPE(ev)) &&
                 isPascalStringType(ARRAY_ELEMENT_TYPE(*arr_val))) {
@@ -14994,6 +15014,31 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 !lookupType(functionName)) {
                 AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
                 emitPascalToPChar(chunk, argNode, line);
+                break;
+            }
+
+            /* string(x), AnsiString(x)...: Free Pascal's conversion of a Char,
+             * a string or a PChar to a string. Other values are refused, as
+             * fpc refuses them. */
+            if (!func_symbol && frontendIsPascal() && functionName && pascalIsStringCastName(functionName)) {
+                AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
+                VarType from = argNode ? argNode->var_type : TYPE_VOID;
+                if (call_arg_count != 1) {
+                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
+                            line, functionName, call_arg_count);
+                    compiler_had_error = true;
+                    break;
+                }
+                if (from == TYPE_CHAR || from == TYPE_WIDECHAR) {
+                    emitConstant(chunk, addStringConstant(chunk, ""), line);
+                    writeBytecodeChunk(chunk, ADD, line);
+                } else if (from == TYPE_POINTER) {
+                    emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
+                } else if (!isPascalStringType(from) && from != TYPE_VOID && from != TYPE_UNKNOWN) {
+                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs a Char, a string or a PChar, got %s.\n",
+                            line, functionName, varTypeToString(from));
+                    compiler_had_error = true;
+                }
                 break;
             }
 

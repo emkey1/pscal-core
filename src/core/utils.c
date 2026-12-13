@@ -1175,49 +1175,6 @@ MapObj *pscalMapClone(const MapObj *src) {
     return m;
 }
 
-/* Free Pascal's text for a real written without decimals: Write(x),
- * Write(x:w), Str(x, s). A sign column (' ' or '-'), one digit, the point,
- * then 16 digits for a double (9 for a single), 'E', the exponent's sign
- * and 3 exponent digits (2 for a single): ' 1.2100000000000000E+003'.
- * A width keeps as many digits as fit in it, 1 at least and the full
- * count at most, right-justified. Extended is a double here, as in Free
- * Pascal on arm64. Width < 0 means none. Returns malloc'd text. */
-char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
-    int exp_digits = is_single ? 2 : 3;
-    int max_digits = is_single ? 9 : 16;
-    int digits = max_digits;
-    if (width >= 0) {
-        digits = width - (5 + exp_digits);
-        if (digits < 1) digits = 1;
-        if (digits > max_digits) digits = max_digits;
-    }
-    char body[96];
-    double dv = is_single ? (double)(float)x : (double)x;
-    if (isnan(dv)) {
-        snprintf(body, sizeof(body), "Nan");
-    } else if (isinf(dv)) {
-        snprintf(body, sizeof(body), dv < 0 ? "-Inf" : "+Inf");
-    } else {
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "%.*E", digits, fabs(dv));
-        char *e = strchr(tmp, 'E');
-        int ex = e ? atoi(e + 1) : 0;
-        if (e) *e = '\0';
-        snprintf(body, sizeof(body), "%c%sE%c%0*d", signbit(dv) && dv != 0 ? '-' : ' ',
-                 tmp, ex < 0 ? '-' : '+', exp_digits, ex < 0 ? -ex : ex);
-    }
-    size_t len = strlen(body);
-    size_t total = (width > 0 && (size_t)width > len) ? (size_t)width : len;
-    char *out = (char *)malloc(total + 1);
-    if (!out) return NULL;
-    memset(out, ' ', total - len);
-    memcpy(out + (total - len), body, len + 1);
-    return out;
-}
-
-/* Free Pascal's Write(x:w:d): fixed notation with d decimals, right-justified
- * in w. An exact half rounds away from zero, as Free Pascal rounds it
- * (2.5:0:0 is 3, where printf's round-half-even gives 2). */
 /* Rounds the significant digits `dig` (count *nd, value 0.dig x 10^*point)
  * half up to `keep` digits; a carry out of the first digit moves the point. */
 static void fpcRoundDigits(char *dig, int *nd, int *point, int keep) {
@@ -1245,10 +1202,85 @@ static void fpcRoundDigits(char *dig, int *nd, int *point, int keep) {
     }
 }
 
+/* A double's significant digits as Free Pascal writes them: 17 (a single's
+ * 10), value 0.dig x 10^point. */
+static void fpcRealDigits(double d, bool is_single, char *dig, int *nd, int *point) {
+    *nd = 0;
+    *point = 1;
+    if (d == 0.0 || !isfinite(d)) return;
+    int full = is_single ? 10 : 17;
+    char sci[64];
+    snprintf(sci, sizeof(sci), "%.*e", full - 1, fabs(d));
+    const char *p = sci;
+    for (; *p && *p != 'e'; p++) {
+        if (*p >= '0' && *p <= '9' && *nd < 46) dig[(*nd)++] = *p;
+    }
+    *point = ((*p == 'e') ? atoi(p + 1) : 0) + 1;
+}
+
+/* Rounds them half up to `keep` significant digits, as Free Pascal does:
+ * when it keeps at most 15 (a single, 9), the digits are first rounded to
+ * 15 (9), so 2.675, the double 2.67499999999999982..., keeps 3 as 2.68. */
+static void fpcRoundSignificant(char *dig, int *nd, int *point, bool is_single, int keep) {
+    int stage = is_single ? 9 : 15;
+    if (keep <= stage) fpcRoundDigits(dig, nd, point, stage);
+    fpcRoundDigits(dig, nd, point, keep);
+}
+
+/* Free Pascal's text for a real written without decimals: Write(x),
+ * Write(x:w), Str(x, s). A sign column (' ' or '-'), one digit, the point,
+ * then 16 digits for a double (9 for a single), 'E', the exponent's sign
+ * and 3 exponent digits (2 for a single): ' 1.2100000000000000E+003'.
+ * A width keeps as many digits as fit in it, 1 at least and the full
+ * count at most, right-justified. Extended is a double here, as in Free
+ * Pascal on arm64. Width < 0 means none. Returns malloc'd text. */
+char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
+    int exp_digits = is_single ? 2 : 3;
+    int max_digits = is_single ? 9 : 16;
+    int digits = max_digits;
+    if (width >= 0) {
+        digits = width - (5 + exp_digits);
+        if (digits < 1) digits = 1;
+        if (digits > max_digits) digits = max_digits;
+    }
+    char body[96];
+    double dv = is_single ? (double)(float)x : (double)x;
+    if (isnan(dv)) {
+        snprintf(body, sizeof(body), "Nan");
+    } else if (isinf(dv)) {
+        snprintf(body, sizeof(body), dv < 0 ? "-Inf" : "+Inf");
+    } else {
+        /* digits+1 significant digits, rounded as fpc rounds them. */
+        char dig[48];
+        int nd = 0, point = 1;
+        fpcRealDigits(dv, is_single, dig, &nd, &point);
+        fpcRoundSignificant(dig, &nd, &point, is_single, digits + 1);
+        char tmp[64];
+        int t = 0;
+        tmp[t++] = nd > 0 ? dig[0] : '0';
+        tmp[t++] = '.';
+        for (int k = 1; k <= digits; k++) tmp[t++] = k < nd ? dig[k] : '0';
+        tmp[t] = '\0';
+        int ex = (dv == 0.0) ? 0 : point - 1;
+        snprintf(body, sizeof(body), "%c%sE%c%0*d", signbit(dv) && dv != 0 ? '-' : ' ',
+                 tmp, ex < 0 ? '-' : '+', exp_digits, ex < 0 ? -ex : ex);
+    }
+    size_t len = strlen(body);
+    size_t total = (width > 0 && (size_t)width > len) ? (size_t)width : len;
+    char *out = (char *)malloc(total + 1);
+    if (!out) return NULL;
+    memset(out, ' ', total - len);
+    memcpy(out + (total - len), body, len + 1);
+    return out;
+}
+
+/* Free Pascal's Write(x:w:d): fixed notation with d decimals, right-justified
+ * in w. An exact half rounds away from zero, as Free Pascal rounds it
+ * (2.5:0:0 is 3, where printf's round-half-even gives 2). */
 /* Free Pascal's x:width:decimals. FPC writes a Double as 17 significant
  * digits (a Single as 10) and rounds those half up to the digits the field
- * asks for; when it asks for at most 15 (a Single, 8), the digits are first
- * rounded to 15 (8). So 9.995, the double 9.99499999999999992..., prints
+ * asks for; when it asks for at most 15 (a Single, 9), the digits are first
+ * rounded to 15 (9). So 9.995, the double 9.99499999999999992..., prints
  * :0:2 as 10.00 and :0:15 as 9.994999999999999, and every other digit past
  * the significant ones is a zero. */
 char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int decimals) {
@@ -1265,19 +1297,12 @@ char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int
         return out;
     }
     bool neg = signbit(d) != 0;
-    int full = is_single ? 10 : 17;
-    int stage = full - 2;
+    int stage = is_single ? 9 : 15;
     char dig[48];
     int nd = 0;
     int point = 1;
     if (d != 0.0) {
-        char sci[64];
-        snprintf(sci, sizeof(sci), "%.*e", full - 1, fabs(d));
-        const char *p = sci;
-        for (; *p && *p != 'e'; p++) {
-            if (*p >= '0' && *p <= '9' && nd < (int)sizeof(dig) - 2) dig[nd++] = *p;
-        }
-        point = ((*p == 'e') ? atoi(p + 1) : 0) + 1;
+        fpcRealDigits(d, is_single, dig, &nd, &point);
         int wanted = point + decimals;
         if (wanted <= stage) {
             fpcRoundDigits(dig, &nd, &point, stage);
@@ -1317,6 +1342,426 @@ char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int
 
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals) {
     return pscalFormatFpcRealFixedTyped(x, false, width, decimals);
+}
+
+/* True when text from `from` on holds only zeros and the characters a
+ * formatted zero can have, so a leading '-' is dropped (-0.00 is 0.00). */
+static bool fpcAllZero(const char *text) {
+    for (; *text; text++) {
+        if (!strchr("0.E+,", *text)) return false;
+    }
+    return true;
+}
+
+/* Inserts ',' every three digits before the decimal point. */
+static char *fpcGroupThousands(const char *text) {
+    size_t len = strlen(text);
+    const char *dot = strchr(text, '.');
+    size_t int_end = dot ? (size_t)(dot - text) : len;
+    size_t start = (text[0] == '-') ? 1 : 0;
+    size_t digits = int_end - start;
+    char *out = (char *)malloc(len + digits / 3 + 2);
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < start; i++) out[w++] = text[i];
+    for (size_t i = start; i < int_end; i++) {
+        if (i > start && (int_end - i) % 3 == 0) out[w++] = ',';
+        out[w++] = text[i];
+    }
+    memcpy(out + w, text + int_end, len - int_end + 1);
+    return out;
+}
+
+/* Free Pascal's FormatFloat(pattern, x), written from its documented and
+ * observed behaviour (fpc 3.2.2, Extended = Double):
+ *  - up to three ';'-separated sections, for positive, negative and zero
+ *    values; a missing or empty one means the first (an empty section that
+ *    is chosen gives FloatToStrF(x, ffGeneral, 15, 0));
+ *  - '0' a digit or 0, '#' a digit or nothing, the first '.' the decimal
+ *    point, any ',' thousands separators, E+ / E- / e+ / e- followed by
+ *    zeros an exponent of at least that many digits, '...' and "..." text;
+ *    other characters stand for themselves;
+ *  - the value's 18 significant digits are rounded on the single digit
+ *    after the last kept one, as fpc's FloatToDecimal does. */
+typedef struct {
+    char digits[20];   /* '\0' terminated */
+    int exponent;      /* digits before the decimal point */
+    bool negative;
+} FpcFloatRec;
+
+static void fpcFloatToDecimal(FpcFloatRec *rec, double x, int precision, int decimals) {
+    enum { L = 19 };
+    char dig[48];
+    int nd = 0, point = 1;
+    fpcRealDigits(x, false, dig, &nd, &point);
+    memset(rec->digits, '0', sizeof(rec->digits));
+    for (int i = 0; i < nd && i < L; i++) rec->digits[i] = dig[i];
+    rec->digits[L] = '\0';
+    rec->negative = signbit(x) != 0;
+    bool nonzero = x != 0.0;
+    rec->exponent = nonzero ? point : 1;
+    int n = (decimals + rec->exponent < precision) ? decimals + rec->exponent : precision;
+    if (n >= L) n = L - 1;
+    if (n == 0) {
+        if (rec->digits[0] >= '5') {
+            rec->digits[0] = '1';
+            rec->digits[1] = '\0';
+            rec->exponent++;
+        } else {
+            rec->digits[0] = '\0';
+        }
+    } else if (n > 0) {
+        if (rec->digits[n] >= '5') {
+            do {
+                rec->digits[n] = '\0';
+                n--;
+                rec->digits[n]++;
+            } while (n > 0 && rec->digits[n] > '9');
+            if (rec->digits[0] > '9') {
+                rec->digits[0] = '1';
+                rec->exponent++;
+            }
+        } else {
+            rec->digits[n] = '0';
+            while (n > -1 && rec->digits[n] == '0') {
+                rec->digits[n] = '\0';
+                n--;
+            }
+        }
+    } else {
+        rec->digits[0] = '\0';
+    }
+    if (rec->digits[0] == '\0' && !nonzero) {
+        rec->exponent = 0;
+        rec->negative = false;
+    }
+}
+
+typedef struct {
+    char *buf;
+    size_t len, cap;
+    bool ok;
+} FpcOut;
+
+static void fpcOutChar(FpcOut *o, char c) {
+    if (!o->ok) return;
+    if (o->len + 2 > o->cap) {
+        size_t cap = o->cap ? o->cap * 2 : 64;
+        char *nb = (char *)realloc(o->buf, cap);
+        if (!nb) { o->ok = false; return; }
+        o->buf = nb;
+        o->cap = cap;
+    }
+    o->buf[o->len++] = c;
+    o->buf[o->len] = '\0';
+}
+
+typedef struct {
+    FpcFloatRec fv;
+    bool thousands;
+    int first_digit, last_digit;
+    int available, current, pad_zeroes, dist;
+    FpcOut *out;
+} FpcPicture;
+
+static void fpcPicWriteDigit(FpcPicture *p, char d) {
+    if (d == '\0') return;
+    p->dist--;
+    if (p->dist == -1) {
+        fpcOutChar(p->out, '.');
+        fpcOutChar(p->out, d);
+    } else {
+        fpcOutChar(p->out, d);
+        if (p->thousands && p->dist % 3 == 0 && p->dist > 1) fpcOutChar(p->out, ',');
+    }
+}
+
+static char fpcPicNextDigit(FpcPicture *p) {
+    if (p->current <= p->available) return p->fv.digits[p->current++];
+    if (p->dist <= p->last_digit) {
+        p->dist--;
+        return '\0';
+    }
+    return '0';
+}
+
+static void fpcPicPlaceholder(FpcPicture *p) {
+    if (p->pad_zeroes == 0) {
+        fpcPicWriteDigit(p, fpcPicNextDigit(p));
+    } else if (p->pad_zeroes < 0) {
+        p->pad_zeroes++;
+        if (p->dist <= p->first_digit) fpcPicWriteDigit(p, '0');
+        else p->dist--;
+    } else {
+        while (p->pad_zeroes > 0) {
+            fpcPicWriteDigit(p, fpcPicNextDigit(p));
+            p->pad_zeroes--;
+        }
+        fpcPicWriteDigit(p, fpcPicNextDigit(p));
+    }
+}
+
+char *pscalFpcFormatFloat(const char *format, double x, char **error) {
+    if (error) *error = NULL;
+    if (!format) format = "";
+    size_t flen = strlen(format);
+    /* Section boundaries: starts[k] is where section k+1 begins. */
+    size_t starts[4] = { 0, 0, 0, 0 };
+    size_t ends[4] = { flen, flen, flen, flen };
+    int sections = 1;
+    bool in_quote = false;
+    char q = 0;
+    for (size_t i = 0; i < flen; i++) {
+        char c = format[i];
+        if (c == ';' && !in_quote) {
+            /* fpc refuses a fourth ';'; text after a third one is unused. */
+            if (sections >= 4) {
+                if (error) *error = strdup("Invalid float format");
+                return NULL;
+            }
+            ends[sections - 1] = i;
+            starts[sections] = i + 1;
+            sections++;
+        } else if (c == '"' || c == '\'') {
+            if (in_quote) in_quote = (c != q);
+            else { in_quote = true; q = c; }
+        }
+    }
+    int s = (x > 0) ? 1 : (x < 0) ? 2 : 3;
+    if (sections < s) s = 1;
+    const char *section = format + starts[s - 1];
+    int slen = (int)(ends[s - 1] - starts[s - 1]);
+
+    /* Analyse the section. */
+    bool thousands = false, scientific = false;
+    int decimal_pos = 0, first_digit = INT_MAX, last_digit = 0, requested = 0, exp_size = 0;
+    in_quote = false;
+    q = 0;
+    for (int i = 0; i < slen; i++) {
+        char c = section[i];
+        if (c == '"' || c == '\'') {
+            if (in_quote) in_quote = (c != q);
+            else { in_quote = true; q = c; }
+            continue;
+        }
+        if (in_quote) continue;
+        switch (c) {
+            case '.':
+                if (decimal_pos == 0) decimal_pos = requested + 1;
+                break;
+            case ',':
+                thousands = true;
+                break;
+            case 'e': case 'E':
+                i++;
+                if (i < slen - 1) {
+                    scientific = section[i] == '-' || section[i] == '+';
+                    if (scientific) {
+                        while (i < slen - 1 && section[i + 1] == '0') {
+                            exp_size++;
+                            i++;
+                        }
+                    }
+                    if (exp_size > 4) exp_size = 4;
+                }
+                break;
+            case '#':
+                requested++;
+                break;
+            case '0':
+                if (requested < first_digit) first_digit = requested + 1;
+                requested++;
+                last_digit = requested + 1;
+                break;
+            default:
+                break;
+        }
+    }
+    if (decimal_pos == 0) decimal_pos = requested + 1;
+    last_digit = decimal_pos - last_digit;
+    if (last_digit > 0) last_digit = 0;
+    first_digit = (first_digit == INT_MAX) ? 0 : decimal_pos - first_digit;
+    if (first_digit < 0) first_digit = 0;
+
+    FpcPicture p;
+    memset(&p, 0, sizeof(p));
+    if (scientific) fpcFloatToDecimal(&p.fv, x, requested, 9999);
+    else fpcFloatToDecimal(&p.fv, x, 18, requested - decimal_pos + 1);
+    p.dist = decimal_pos - 1;
+    if (scientific) {
+        p.pad_zeroes = 0;
+    } else {
+        p.pad_zeroes = p.fv.exponent - (decimal_pos - 1);
+        if (p.pad_zeroes >= 0) p.dist = p.fv.exponent;
+    }
+    p.available = (int)strlen(p.fv.digits) - 1;
+    p.thousands = thousands;
+    p.first_digit = first_digit;
+    p.last_digit = last_digit;
+
+    if (slen == 0 || isnan(x) || isinf(x) || (p.fv.exponent >= 18 && !scientific)) {
+        return pscalFpcFloatToStrF(x, 0, 15, 0);
+    }
+
+    FpcOut out = { NULL, 0, 0, true };
+    p.out = &out;
+    fpcOutChar(&out, '\0');
+    out.len = 0;
+    if (p.fv.negative && s == 1) fpcOutChar(&out, '-');
+    bool literal = false;
+    q = ' ';
+    for (int i = 0; i < slen; i++) {
+        char c = section[i];
+        if (c == '"' || c == '\'') {
+            if (literal) literal = (c != q);
+            else { literal = true; q = c; }
+        } else if (literal) {
+            fpcOutChar(&out, c);
+        } else if (c == '0' || c == '#') {
+            fpcPicPlaceholder(&p);
+        } else if (c == '.' || c == ',') {
+            /* placed by the digits */
+        } else if (c == 'e' || c == 'E') {
+            fpcOutChar(&out, c);
+            if (scientific) {
+                i++;
+                if (i < slen) {
+                    char sign = section[i];
+                    if (sign == '+' || sign == '-') {
+                        int e = (x == 0.0) ? 0 : p.fv.exponent - decimal_pos + 1;
+                        char num[16];
+                        snprintf(num, sizeof(num), "%d", e < 0 ? -e : e);
+                        if (e < 0) fpcOutChar(&out, '-');
+                        else if (sign == '+') fpcOutChar(&out, '+');
+                        for (int k = (int)strlen(num); k < exp_size; k++) fpcOutChar(&out, '0');
+                        for (char *d = num; *d; d++) fpcOutChar(&out, *d);
+                        while (i < slen - 1 && section[i + 1] == '0') i++;
+                    }
+                }
+            } else if (i < slen - 1) {
+                i++;
+                fpcOutChar(&out, section[i]);
+            }
+        } else {
+            fpcOutChar(&out, c);
+        }
+    }
+    if (!out.ok) {
+        free(out.buf);
+        return NULL;
+    }
+    return out.buf;
+}
+
+/* Free Pascal's FloatToStrF(x, format, precision, digits) for a Double
+ * (Extended is a Double here, as fpc on arm64), with fpc's default format
+ * settings ('.', ',', '$' after the amount). format is TFloatFormat's
+ * ordinal: 0 ffGeneral, 1 ffExponent, 2 ffFixed, 3 ffNumber, 4 ffCurrency.
+ * Digits are rounded as Write rounds them. Returns malloc'd text. */
+char *pscalFpcFloatToStrF(double x, int format, int precision, int digits) {
+    if (isnan(x)) return strdup("Nan");
+    if (isinf(x)) return strdup(x < 0 ? "-Inf" : "+Inf");
+    char *out = NULL;
+    if (format == 0 || format == 1) {
+        int p = (precision < 0 || precision > 15) ? 15 : precision;
+        int decimals = p - 1 < 1 ? 1 : p - 1;   /* mantissa decimals, as Str(x:p+7) */
+        char dig[48];
+        int nd = 0, point = 1;
+        fpcRealDigits(x, false, dig, &nd, &point);
+        fpcRoundSignificant(dig, &nd, &point, false, decimals + 1);
+        int e = (x == 0.0 || nd == 0) ? 0 : point - 1;
+        bool neg = signbit(x) != 0;
+        char buf[128];
+        int w = 0;
+        if (neg) buf[w++] = '-';
+        if (format == 0 && e <= decimals && e > -6) {
+            /* Fixed: the significant digits around the point, no trailing zeros. */
+            int int_digits = e >= 0 ? e + 1 : 1;
+            for (int i = 0; i < int_digits; i++) {
+                int k = (e >= 0) ? i : -1;
+                buf[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
+            }
+            int frac_start = w;
+            buf[w++] = '.';
+            int frac_len = decimals - e + 6;
+            for (int i = 0; i < frac_len && w < (int)sizeof(buf) - 2; i++) {
+                int k = (e >= 0) ? e + 1 + i : i - (-e - 1);
+                buf[w++] = (k >= 0 && k < nd) ? dig[k] : '0';
+            }
+            while (w > frac_start + 1 && buf[w - 1] == '0') w--;
+            if (w == frac_start + 1) w = frac_start;
+            buf[w] = '\0';
+            const char *body = buf + (neg ? 1 : 0);
+            if (strcmp(body, "0") == 0 || fpcAllZero(body)) {
+                out = strdup("0");
+            } else {
+                out = strdup(buf);
+            }
+            return out;
+        }
+        buf[w++] = nd > 0 ? dig[0] : '0';
+        int frac_start = w;
+        buf[w++] = '.';
+        for (int k = 1; k <= decimals; k++) buf[w++] = k < nd ? dig[k] : '0';
+        if (format == 0) {
+            while (w > frac_start + 1 && buf[w - 1] == '0') w--;
+            if (w == frac_start + 1) w = frac_start;
+            w += snprintf(buf + w, sizeof(buf) - (size_t)w, "E%s%d", e < 0 ? "-" : "", e < 0 ? -e : e);
+        } else {
+            /* ffExponent: E, the sign, and at least `digits` exponent digits (at most 4). */
+            int d = digits > 4 ? 4 : digits;
+            int mag = e < 0 ? -e : e;
+            char ex[8];
+            snprintf(ex, sizeof(ex), "%03d", mag);
+            int len = (int)strlen(ex);
+            int drop = len - d;
+            int at = 0;
+            while (drop > 0 && ex[at] == '0') { at++; drop--; }
+            if (at == len) {
+                /* Every exponent digit dropped (0 with digits 0): no exponent. */
+            } else {
+                char padded[8];
+                int pad = d - (len - at);
+                int q = 0;
+                for (int i = 0; i < pad; i++) padded[q++] = '0';
+                for (int i = at; i < len; i++) padded[q++] = ex[i];
+                padded[q] = '\0';
+                w += snprintf(buf + w, sizeof(buf) - (size_t)w, "E%c%s", e < 0 ? '-' : '+', padded);
+            }
+        }
+        buf[w] = '\0';
+        out = strdup(buf);
+    } else {
+        int d = digits;
+        if (d == -1) d = 2;
+        else if (format == 3 && d > 15) d = 15;
+        else if (d > 18) d = 18;
+        if (d < 0) d = 0;
+        char *fixed = pscalFormatFpcRealFixedTyped((long double)x, false, 0, d);
+        if (!fixed) return NULL;
+        char *body = fixed;
+        while (*body == ' ') body++;
+        if (format == 2) {
+            out = strdup(body);
+        } else if (format == 3) {
+            out = fpcGroupThousands(body);
+        } else {
+            bool neg = body[0] == '-';
+            char *grouped = fpcGroupThousands(neg ? body + 1 : body);
+            if (grouped && neg && fpcAllZero(grouped)) neg = false;
+            if (grouped) {
+                size_t n = strlen(grouped) + 3;
+                out = (char *)malloc(n);
+                if (out) snprintf(out, n, "%s%s$", neg ? "-" : "", grouped);
+                free(grouped);
+            }
+        }
+        free(fixed);
+    }
+    if (out && format != 4 && out[0] == '-' && out[1] && fpcAllZero(out + 1)) {
+        memmove(out, out + 1, strlen(out));
+    }
+    return out;
 }
 
 /* Free Pascal's text for a Currency, written from its exact count of
@@ -2376,6 +2821,20 @@ VarType lookupBuiltinPascalTypeName(const char *name) {
     if (strcasecmp(name, "mstream") == 0) return TYPE_MEMORYSTREAM;
 
     return TYPE_VOID;
+}
+
+/* True when Name(x) is Free Pascal's cast to a string: `string` always (a
+ * reserved word), the other string type names unless the program declares
+ * a type of that name. */
+bool pascalIsStringCastName(const char *name) {
+    if (!name) return false;
+    if (strcasecmp(name, "string") == 0) return true;
+    static const char *const names[] = { "ansistring", "shortstring", "rawbytestring",
+                                         "utf8string", "unicodestring", "widestring" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcasecmp(name, names[i]) == 0) return !lookupType(name);
+    }
+    return false;
 }
 
 /* The type a Pascal value typecast `Name(x)` converts to, when Name is a

@@ -1475,6 +1475,10 @@ resolved_field: ;
                         node->var_type = TYPE_POINTER;
                         node->type_def = castType;
                     } else if (node->token && node->child_count == 1 && frontendIsPascal() &&
+                               pascalIsStringCastName(node->token->value)) {
+                        // string(c) is a string.
+                        node->var_type = TYPE_STRING;
+                    } else if (node->token && node->child_count == 1 && frontendIsPascal() &&
                                !isBuiltin(node->token->value) &&
                                pascalCastTargetType(node->token->value) != TYPE_VOID) {
                         // A value typecast to a standard type, `Integer(c)`, is of that type.
@@ -1984,6 +1988,7 @@ VarType getBuiltinReturnType(const char* name) {
         {"ansicomparetext", TYPE_INTEGER},  {"ansicomparestr", TYPE_INTEGER},
         {"syserrormessage", TYPE_STRING},
         {"__pas_view_pointer", TYPE_POINTER},
+        {"__pas_float_to_str_f", TYPE_STRING},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
         {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},

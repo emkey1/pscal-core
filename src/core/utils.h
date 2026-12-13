@@ -191,6 +191,7 @@ static inline long long coerceToI64(const Value* v, VM* vm, const char* who) {
 VarType lookupBuiltinPascalTypeName(const char *name);
 int pascalRecordTypePack(struct AST *recordType);
 VarType pascalCastTargetType(const char *name);
+bool pascalIsStringCastName(const char *name);
 const char *builtinPascalTypeName(VarType type);
 
 // Accessors (use your existing Value layout: i_val for INTEGER/BYTE/WORD/BOOLEAN)
@@ -568,6 +569,8 @@ void pscalFormatRealRepr(double x, char *out, size_t n);
 // Write(x:w:d). Both return malloc'd text.
 char *pscalFormatFpcRealScientific(long double x, bool is_single, int width);
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals);
+char *pscalFpcFloatToStrF(double x, int format, int precision, int digits);
+char *pscalFpcFormatFloat(const char *format, double x, char **error);
 // A Currency's text from its count of ten-thousandths: decimals < 0 for
 // Write(c) / Write(c:w), otherwise Write(c:w:d).
 char *pscalFormatFpcCurrency(int64_t raw, int width, int decimals);

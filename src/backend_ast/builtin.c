@@ -3531,6 +3531,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"strnew", vmBuiltinPascalStrNew},
     {"stralloc", vmBuiltinPascalStrAlloc},
     {"strdispose", vmBuiltinPascalStrDispose},
+    {"__pas_float_to_str_f", vmBuiltinPascalFloatToStrF},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3701,6 +3702,7 @@ static const struct {
     {"ansicomparestr", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"__pas_view_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_float_to_str_f", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -5407,6 +5409,21 @@ Value vmBuiltinPascalAnsiCompareText(VM *vm, int arg_count, Value *args) {
 }
 Value vmBuiltinPascalAnsiCompareStr(VM *vm, int arg_count, Value *args) {
     return pascalCompareStrings(vm, arg_count, args, "AnsiCompareStr", 3);
+}
+
+/* __pas_float_to_str_f(x, format, precision, digits): SysUtils.FloatToStrF,
+ * format being TFloatFormat's ordinal (pscalFpcFloatToStrF). */
+Value vmBuiltinPascalFloatToStrF(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 4 || !IS_INTLIKE(args[2]) || !IS_INTLIKE(args[3])) {
+        runtimeError(vm, "FloatToStrF expects a value, a TFloatFormat, a precision and a digit count.");
+        return makeString("");
+    }
+    double x = isRealType(VALUE_TYPE(args[0])) ? (double)AS_REAL(args[0]) : (double)AS_INTEGER(args[0]);
+    long long fmt = (VALUE_TYPE(args[1]) == TYPE_ENUM) ? AS_ENUM(args[1]).ordinal : AS_INTEGER(args[1]);
+    char *text = pscalFpcFloatToStrF(x, (int)fmt, (int)AS_INTEGER(args[2]), (int)AS_INTEGER(args[3]));
+    Value out = makeString(text ? text : "");
+    free(text);
+    return out;
 }
 
 /* __pas_view_pointer(p, t): p cast to a pointer to the VarType t
@@ -8184,13 +8201,27 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
             continue;
         }
 
+        size_t j = i + 1;
+        /* Free Pascal's "%n:" picks argument n (from 0); later conversions
+         * go on from the one after it. */
+        if (frontendIsPascal()) {
+            size_t k = j;
+            int index = 0;
+            while (k < flen && isdigit((unsigned char)fmt[k])) {
+                index = builtinPrintfAccumDigit(index, fmt[k]);
+                ++k;
+            }
+            if (k > j && k < flen && fmt[k] == ':') {
+                arg_index = index + 1;
+                j = k + 1;
+            }
+        }
         if (arg_index >= arg_count) {
             free(result);
             runtimeError(vm, "Format: not enough arguments for format string.");
             return makeString("");
         }
 
-        size_t j = i + 1;
         char flags[16];
         size_t flag_len = 0;
         while (j < flen && strchr("-+ #0", fmt[j]) != NULL && flag_len + 1 < sizeof(flags)) {
@@ -8198,8 +8229,27 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
         }
         flags[flag_len] = '\0';
 
+        /* A '*' width or precision takes the next argument, an integer. */
         bool width_specified = false;
         int width = 0;
+        if (j < flen && fmt[j] == '*') {
+            if (arg_index + 1 >= arg_count || !IS_INTLIKE(args[arg_index])) {
+                free(result);
+                runtimeError(vm, "Format: '*' needs an integer argument followed by a value.");
+                return makeString("");
+            }
+            width_specified = true;
+            width = (int)AS_INTEGER(args[arg_index++]);
+            if (width < 0) {
+                /* A negative width left-aligns, as in C. */
+                width = -width;
+                if (flag_len + 1 < sizeof(flags) && !strchr(flags, '-')) {
+                    flags[flag_len++] = '-';
+                    flags[flag_len] = '\0';
+                }
+            }
+            ++j;
+        }
         while (j < flen && isdigit((unsigned char)fmt[j])) {
             width_specified = true;
             width = builtinPrintfAccumDigit(width, fmt[j]);
@@ -8210,6 +8260,16 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
         if (j < flen && fmt[j] == '.') {
             ++j;
             precision = 0;
+            if (j < flen && fmt[j] == '*') {
+                if (arg_index + 1 >= arg_count || !IS_INTLIKE(args[arg_index])) {
+                    free(result);
+                    runtimeError(vm, "Format: '*' needs an integer argument followed by a value.");
+                    return makeString("");
+                }
+                precision = (int)AS_INTEGER(args[arg_index++]);
+                if (precision < 0) precision = -1;
+                ++j;
+            }
             while (j < flen && isdigit((unsigned char)fmt[j])) {
                 precision = builtinPrintfAccumDigit(precision, fmt[j]);
                 ++j;
@@ -8247,6 +8307,47 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
         // Format('%s', [s]) to 255 characters and truncated any wide field.
         char* piece = NULL;
         Value v = args[arg_index++];
+
+        /* Free Pascal's Format: %e, %f, %g, %n and %m are FloatToStrF
+         * (exponent with `precision` digits, fixed and number with
+         * `precision` decimals, general, currency), padded to the width;
+         * %x is upper case, as fpc writes hex. */
+        if (frontendIsPascal() && spec && strchr("eEfFgGnNmM", spec)) {
+            double rv = isRealType(VALUE_TYPE(v)) ? (double)AS_REAL(v) : (double)AS_INTEGER(v);
+            char lower = (char)tolower((unsigned char)spec);
+            char *text = NULL;
+            switch (lower) {
+                case 'e': text = pscalFpcFloatToStrF(rv, 1, precision, 3); break;
+                case 'f': text = pscalFpcFloatToStrF(rv, 2, 9999, precision); break;
+                case 'g': text = pscalFpcFloatToStrF(rv, 0, precision, 3); break;
+                case 'n': text = pscalFpcFloatToStrF(rv, 3, 9999, precision); break;
+                default:  text = pscalFpcFloatToStrF(rv, 4, 9999, precision); break;
+            }
+            if (text) {
+                bool left = strchr(flags, '-') != NULL;
+                piece = builtinAsprintf(left ? "%-*s" : "%*s", width_specified ? width : 0, text);
+                free(text);
+            }
+            if (!piece) {
+                free(result);
+                runtimeError(vm, "Format: could not format argument %d.", arg_index - 1);
+                return makeString("");
+            }
+            bool appended_f = appendFormatResultChunk(&result, &result_len, &result_cap, piece);
+            free(piece);
+            if (!appended_f) {
+                free(result);
+                runtimeError(vm, "Format: memory allocation failed.");
+                return makeString("");
+            }
+            i = j;
+            continue;
+        }
+        if (frontendIsPascal() && spec == 'x') {
+            char *xp = strrchr(fmtbuf, 'x');
+            if (xp) *xp = 'X';
+            spec = 'X';
+        }
 
         switch (spec) {
             case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
@@ -8341,6 +8442,25 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinFormatfloat(VM* vm, int arg_count, Value* args) {
+    /* Free Pascal's FormatFloat(pattern, value). */
+    if (arg_count == 2 && (isPascalStringType(VALUE_TYPE(args[0])) || VALUE_TYPE(args[0]) == TYPE_CHAR) &&
+        IS_NUMERIC(args[1])) {
+        double x = isRealType(VALUE_TYPE(args[1])) ? (double)AS_REAL(args[1]) : (double)AS_INTEGER(args[1]);
+        char one[2] = { 0, 0 };
+        const char *pattern = one;
+        if (VALUE_TYPE(args[0]) == TYPE_CHAR) one[0] = (char)AS_CHAR(args[0]);
+        else pattern = AS_STRING(args[0]);
+        char *err = NULL;
+        char *text = pscalFpcFormatFloat(pattern, x, &err);
+        if (!text) {
+            runtimeError(vm, "FormatFloat: %s.", err ? err : "out of memory");
+            free(err);
+            return makeString("");
+        }
+        Value out = makeString(text);
+        free(text);
+        return out;
+    }
     if (arg_count < 1 || arg_count > 2 || !IS_NUMERIC(args[0])) {
         runtimeError(vm, "FormatFloat expects (numeric [, integer precision]).");
         return makeString("");
@@ -17568,6 +17688,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("AnsiCompareStr", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("SysErrorMessage", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_view_pointer", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_float_to_str_f", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);
