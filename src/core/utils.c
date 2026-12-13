@@ -2278,6 +2278,10 @@ static RecordObj *recordObjAllocate(uint32_t count) {
     return recordObjAllocateExtra(count, 0);
 }
 
+RecordObj *pscalRecordObjAllocateRaw(uint32_t count, size_t extra) {
+    return recordObjAllocateExtra(count, extra);
+}
+
 RecordObj *pscalRecordObjCreate(FieldValue *fields) {
     uint32_t count = 0;
     for (FieldValue *f = fields; f; f = f->next) count++;

@@ -691,6 +691,8 @@ static bool writeValue(ByteBuf* out, const Value* v);
 static bool readValue(Cursor* in, Value* out);
 static bool writePointerValue(ByteBuf* out, const Value* v);
 static bool readPointerValue(Cursor* in, Value* out);
+static bool writeRecordValue(ByteBuf* out, const Value* v);
+static bool readRecordValue(Cursor* in, Value* out);
 static void countProceduresRecursive(HashTable* table, int* count);
 static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table);
 static void writeShallowTypeAst(ByteBuf* out, const AST* node, int depth);
@@ -1397,6 +1399,8 @@ static bool writeValue(ByteBuf* out, const Value* v) {
         }
         case TYPE_POINTER:
             return writePointerValue(out, v);
+        case TYPE_RECORD:
+            return writeRecordValue(out, v);
         default:
             g_saveUnstorableType = (int)v->type;
             return false;
@@ -1865,6 +1869,147 @@ static bool readChunkCoreInline(Cursor* in, BytecodeChunk* chunk, uint32_t versi
 // function literal embedded in a cached bytecode constant pool); found
 // and fixed as part of 4i's base_type_node relocation audit, which
 // required actually reading this function's body.
+/* A record value: the compiler pools records in constants, e.g. the TVarRec
+ * elements of a Pascal `array of const` argument and typed record constants.
+ *
+ *   u8  present (0: no RecordObj)
+ *   u32 field_count, u8 pack_align, u8 has_overlay
+ *   [overlay] i32 active, u32 nbytes, u32 nfields,
+ *             nfields x i32 offset, nfields x i32 size, nbytes bytes
+ *   per field: u8 has_name [+ name], u32 declared_type, i32 slot_index,
+ *             u8 variant_shared, u16 variant_section, u16 variant_arm,
+ *             u16 overlay_index, AST type_def (a copy, as pointer base types
+ *             are stored), i32 owner (index of the earlier field whose
+ *             storage it shares, or -1) and, when -1, the field's Value.
+ */
+static int recordFieldStorageOwner(const RecordObj* r, uint32_t i) {
+    const FieldValue* f = &r->field_block[i];
+    if (f->owns_storage) return -1;
+    const Value* storage = fieldValueStorageConst(f);
+    uintptr_t base = (uintptr_t)r->field_block;
+    uintptr_t at = (uintptr_t)storage;
+    if (at >= base && at < (uintptr_t)f &&
+        (at - base) % sizeof(FieldValue) == offsetof(FieldValue, value)) {
+        size_t j = (at - base) / sizeof(FieldValue);
+        if (r->field_block[j].owns_storage) return (int)j;
+    }
+    return -1;
+}
+
+static bool writeRecordValue(ByteBuf* out, const Value* v) {
+    RecordObj* r = PSCAL_VALUE_PTR(*v, RecordObj);
+    bufU8(out, r ? 1 : 0);
+    if (!r) return true;
+    RecordOverlay* ov = recordOverlayOf(r);
+    bufU32LE(out, r->field_count);
+    bufU8(out, r->pack_align);
+    bufU8(out, ov ? 1 : 0);
+    if (ov) {
+        bufI32LE(out, ov->active);
+        bufU32LE(out, ov->nbytes);
+        bufU32LE(out, ov->nfields);
+        int32_t* offs = recordOverlayOffsets(ov);
+        int32_t* sizes = recordOverlaySizes(ov);
+        for (uint32_t k = 0; k < ov->nfields; k++) bufI32LE(out, offs[k]);
+        for (uint32_t k = 0; k < ov->nfields; k++) bufI32LE(out, sizes[k]);
+        bufBytes(out, recordOverlayBytes(ov), ov->nbytes);
+    }
+    for (uint32_t i = 0; i < r->field_count; i++) {
+        const FieldValue* f = &r->field_block[i];
+        bufU8(out, f->name ? 1 : 0);
+        if (f->name) bufLenPrefixedBytes(out, f->name, strlen(f->name));
+        bufU32LE(out, (uint32_t)f->declared_type);
+        bufI32LE(out, (int32_t)f->slot_index);
+        bufU8(out, f->variant_shared ? 1 : 0);
+        bufU16LE(out, f->variant_section);
+        bufU16LE(out, f->variant_arm);
+        bufU16LE(out, ov ? f->overlay_index : 0);
+        writeAst(out, f->type_def);
+        int owner = recordFieldStorageOwner(r, i);
+        bufI32LE(out, owner);
+        if (owner < 0) {
+            const Value* storage = fieldValueStorageConst(f);
+            if (!storage || !writeValue(out, storage)) return false;
+        }
+    }
+    return true;
+}
+
+static bool readRecordValue(Cursor* in, Value* out) {
+    uint8_t present = curU8(in);
+    if (in->error) return false;
+    if (!present) {
+        pscalValueSetHeapPtrBits(out, NULL);
+        return true;
+    }
+    uint32_t count = curU32LE(in);
+    uint8_t pack_align = curU8(in);
+    uint8_t has_overlay = curU8(in);
+    if (in->error || count > in->size - in->pos) return false;
+
+    int32_t active = -1;
+    uint32_t nbytes = 0, nfields = 0;
+    if (has_overlay) {
+        active = curI32LE(in);
+        nbytes = curU32LE(in);
+        nfields = curU32LE(in);
+        if (in->error || nfields > count || nbytes > in->size - in->pos) return false;
+    }
+    size_t extra = has_overlay ? recordOverlayAllocSize(nfields, nbytes) : 0;
+    RecordObj* r = pscalRecordObjAllocateRaw(count, extra);
+    r->pack_align = pack_align;
+    /* From here the caller frees *out on failure; unread fields own nothing. */
+    pscalValueSetHeapPtrBits(out, r);
+    if (has_overlay) {
+        r->has_overlay = 1;
+        RecordOverlay* ov = recordOverlayOf(r);
+        ov->active = active;
+        ov->nbytes = nbytes;
+        ov->nfields = nfields;
+        int32_t* offs = recordOverlayOffsets(ov);
+        int32_t* sizes = recordOverlaySizes(ov);
+        for (uint32_t k = 0; k < nfields; k++) offs[k] = curI32LE(in);
+        for (uint32_t k = 0; k < nfields; k++) sizes[k] = curI32LE(in);
+        if (in->error || !curBytes(in, recordOverlayBytes(ov), nbytes)) return false;
+        if (active >= (int32_t)count) return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        FieldValue* d = &r->field_block[i];
+        d->storage = &d->value;
+        d->value.type = TYPE_VOID;
+        uint8_t has_name = curU8(in);
+        if (in->error) return false;
+        if (has_name) {
+            size_t nlen = 0;
+            char* name = curLenPrefixedString(in, &nlen);
+            if (in->error || !name) { free(name); return false; }
+            d->name = pscalInternName(name);
+            free(name);
+        }
+        d->declared_type = (VarType)curU32LE(in);
+        d->slot_index = curI32LE(in);
+        d->variant_shared = curU8(in) != 0;
+        d->variant_section = curU16LE(in);
+        d->variant_arm = curU16LE(in);
+        d->overlay_index = curU16LE(in);
+        if (in->error) return false;
+        if (d->overlay_index > nfields) return false;
+        /* Like a pointer's base type, the copy lives for the process. */
+        d->type_def = readAst(in);
+        int32_t owner = curI32LE(in);
+        if (in->error) return false;
+        if (owner >= 0) {
+            if ((uint32_t)owner >= i || !r->field_block[owner].owns_storage) return false;
+            d->storage = &r->field_block[owner].value;
+            d->owns_storage = false;
+        } else {
+            if (!readValue(in, &d->value)) { freeValue(&d->value); return false; }
+            d->owns_storage = true;
+        }
+    }
+    return true;
+}
+
 static bool writePointerValue(ByteBuf* out, const Value* v) {
     if (!v || !PSCAL_VALUE_PTR(*v, PointerObj)) {
         bufU8(out, 0);
@@ -2400,6 +2545,8 @@ static bool readValueNested(Cursor* in, Value* out) {
         }
         case TYPE_POINTER:
             return readPointerValue(in, out);
+        case TYPE_RECORD:
+            return readRecordValue(in, out);
         default:
             return false;
     }

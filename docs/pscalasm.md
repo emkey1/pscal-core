@@ -66,6 +66,8 @@ compiled round-trips through `pscalasm`:
 - Unsigned integers (`UINT8` 19, `UINT16` 21, `UINT32` 22, `UINT64` 24): the
   same, over the full unsigned 64-bit range.
 - Reals (`REAL` 3, `FLOAT` 25, `LONG_DOUBLE` 26): `const <idx> <type> <x>`
+- `CURRENCY` 34: `const <idx> 34 <n>`, its raw value, a signed count of
+  ten-thousandths (`12.5` is `125000`).
 - Strings (`STRING` 4, `UNICODESTRING` 30): `const <idx> <type> "<text>"`, or
   `null` for a string with no buffer at all, which is not the same as `""`.
 - `CHAR` 5: `const <idx> 5 <code>` (-128..255). `WIDECHAR` 29: the code point.
@@ -92,6 +94,18 @@ compiled round-trips through `pscalasm`:
     untyped spelling.
   - `dims 0 elem <var_type> bounds values 0` is an empty dynamic array
     (Aether's `[]`).
+- `RECORD` 6 (the TVarRec of each argument in a Pascal `array of const` call,
+  pooled with the array), `null` or
+  `fields <n> pack <align> overlay <0|1> [<overlay>] <field> ...`:
+  - `<overlay>` (a Pascal variant record's byte overlay) is
+    `<active> <nbytes> <nfields>`, then `nfields` offsets, `nfields` sizes and
+    `nbytes` bytes, all decimal.
+  - each `<field>` is `field "<name>"` (or `field none`), then
+    `<declared_type> <slot_index> <variant_shared> <variant_section>
+    <variant_arm> <overlay_index>`, the field's type as `"<json_ast>"` or
+    `none`, and `<owner>`: the index of an earlier field whose storage it
+    shares (a variant arm), or `-1` followed by its value as
+    `<var_type> <payload>`.
 - Serialized constant globals are preserved with:
   - `const_symbols <count>`
   - `const_symbol "<name>" <var_type> ...payload...`
@@ -101,10 +115,23 @@ compiled round-trips through `pscalasm`:
 - Procedures are `proc <idx> "<name>" <address> <locals> <upvalues> <var_type>
   <arity> <enclosing_idx>`, followed by `captures` and/or `escapes` for a
   routine the compiler marked as capturing or escaping closure state.
+- A routine's parameters (PSB3 format 7) follow its `upvalue` lines:
+  `params <idx> <virtual> <count>`, then one
+  `param <idx> <i> <node_type> <var_type> <names> <by_ref> <chain>` each. The
+  chain is the parameter's type: a node count, then per node
+  `<node_type> <var_type> <token_type> "<text>"` (token type `-1` for no
+  token), optionally followed by `display "<Name>"`, the name as declared; a
+  pointer's or array's target is the next node.
+- `global_var "<name>" <var_type> "<json_ast>"` (before the procedures): a
+  variable the compiler enters in the global table itself (a Pascal unit's
+  interface variable), the cache's GVAR section.
+- `layout <packed_sets> <pack_enum>`: the `{$packset}` and `{$packenum}`
+  state SizeOf reads at run time, written only when not the default (0 4).
 
 The `<json_ast>` pscald writes is compact JSON that carries every field the
 bytecode cache stores for an AST node (`var_type_id`, `i_val`, `by_ref`,
-`is_inline`, `is_virtual`, `is_global_scope`, token, children), and pscalasm
+`is_inline`, `is_virtual`, `is_global_scope`, token with its `display`
+spelling, children), and pscalasm
 reads it exactly as written. The indented `--dump-ast-json` form also loads,
 but it omits some of those fields.
 

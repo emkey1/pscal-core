@@ -286,6 +286,11 @@ RecordObj *pscalRecordObjCreateAnonymous(uint32_t field_count);
 // A field-by-field copy (makeCopyOfValue of each owned value; fields that
 // share another field's storage keep sharing it in the copy).
 RecordObj *pscalRecordObjCopy(const RecordObj *src);
+// A record of `count` zeroed fields (no name, nil value, not owning storage),
+// next-linked, with `extra` zeroed bytes after the field block for a
+// RecordOverlay. For a reader that fills every field itself (cache.c's
+// PSB3 decoder); it must set storage/owns_storage on each field.
+RecordObj *pscalRecordObjAllocateRaw(uint32_t count, size_t extra);
 // A fresh record of `recordType` with every field at its type's default, or
 // NULL (after a diagnostic) when recordType is not a record type.
 RecordObj *pscalRecordObjCreateForType(AST *recordType);
