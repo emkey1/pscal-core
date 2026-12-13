@@ -213,6 +213,7 @@ int pscalNativeRunVm(VM* vm, const unsigned char* live) {
 // Run the VM from pc until control leaves [pc, end): 0 to go on at vm->ip,
 // 1 after an error, 2 when the program ended.
 int pscalNativeRunRange(VM* vm, uint32_t pc, uint32_t end) {
+    if (__builtin_expect(gNativeStepCounts != NULL, 0) && (int)pc < gNativeStepCountsLen) gNativeStepCounts[pc]++;
     vm->ip = vm->chunk->code + pc;
     gNativeRunLo = pc;
     gNativeRunHi = end;
@@ -570,6 +571,15 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                 fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultLike2(*a_, *b_, (long long)VAL_INT(*a_) %c VAL_INT(*b_)); *a_ = o_; SP--; }\n", op == SUBTRACT ? '-' : '*');
             } else {
                 fprintf(f, "      if (0) {}\n");
+            }
+            // Two Doubles: vmFusedRealOp's Double case, inline.
+            if (cmp) {
+                fprintf(f, "      else if (VALUE_TYPE(*a_) == TYPE_DOUBLE && VALUE_TYPE(*b_) == TYPE_DOUBLE) { o_ = makeBoolean(VAL_REAL64(*a_) %s VAL_REAL64(*b_)); *a_ = o_; SP--; }\n", cmp);
+            } else if (op == ADD || op == SUBTRACT || op == MULTIPLY) {
+                fprintf(f, "      else if (VALUE_TYPE(*a_) == TYPE_DOUBLE && VALUE_TYPE(*b_) == TYPE_DOUBLE) { a_->bits = pscalBoxDouble(VAL_REAL64(*a_) %c VAL_REAL64(*b_)); SP--; }\n",
+                        op == ADD ? '+' : op == SUBTRACT ? '-' : '*');
+            } else if (op == DIVIDE) {
+                fprintf(f, "      else if (VALUE_TYPE(*a_) == TYPE_DOUBLE && VALUE_TYPE(*b_) == TYPE_DOUBLE && VAL_REAL64(*b_) != 0.0) { a_->bits = pscalBoxDouble(VAL_REAL64(*a_) / VAL_REAL64(*b_)); SP--; }\n");
             }
             fprintf(f, "      else if (INLINE_T(VALUE_TYPE(*a_)) && INLINE_T(VALUE_TYPE(*b_)) && pscalNativeIntOp(%d, a_, b_, &o_)) { *a_ = o_; SP--; }\n", op);
             fprintf(f, "      else STEP(%d); }\n", pc);

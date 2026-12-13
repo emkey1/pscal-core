@@ -13738,8 +13738,23 @@ native_step_resume:;
     }
 #endif
 
+#if VM_STEP_MODE
+    // Entered once per stretch a translated program hands back: look these
+    // up once per thread, not each time.
+    static _Thread_local signed char step_profile_cached = -1;
+    static _Thread_local bool step_exit_flag_ready = false;
+    static _Thread_local const volatile bool *step_exit_flag_cached = NULL;
+    if (step_profile_cached < 0) step_profile_cached = vmOpcodeProfileIsEnabled() ? 1 : 0;
+    if (!step_exit_flag_ready) {
+        step_exit_flag_cached = shellRuntimePendingExitFlag();
+        step_exit_flag_ready = true;
+    }
+    bool opcode_profile_enabled = step_profile_cached != 0;
+    const volatile bool *pending_exit_flag = step_exit_flag_cached;
+#else
     bool opcode_profile_enabled = vmOpcodeProfileIsEnabled();
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
+#endif
 #if VM_STEP_MODE
     // native_step 2 (pscalNativeAttend): only the loop-top checks.
     if (vm->native_step == 2) goto native_attend_top;
