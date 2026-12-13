@@ -1293,6 +1293,17 @@ static bool phArgIsStringArray(AST* a) {
     return e && phIsStringType(e->var_type);
 }
 
+/* TStringSplitOptions.None / .ExcludeEmpty, before or after this pass
+ * rewrote it into _HSplitOpt(n). */
+static bool phIsSplitOption(AST* a) {
+    if (!a) return false;
+    if (a->type == AST_PROCEDURE_CALL && a->token && a->token->value &&
+        strcasecmp(a->token->value, "_hsplitopt") == 0) return true;
+    return a->type == AST_FIELD_ACCESS && a->left && a->left->type == AST_VARIABLE &&
+           a->left->token && a->left->token->value &&
+           strcasecmp(a->left->token->value, "tstringsplitoptions") == 0;
+}
+
 /* The standard type a name stands for, or TYPE_VOID. */
 static VarType phBuiltinTypeName(const char* n) {
     static const struct { const char* name; VarType vt; } k[] = {
@@ -1373,8 +1384,149 @@ static bool phRewriteStatic(AST* node, AST* recv, const char* method, int nargs,
             phBecomeCall(node, vt == TYPE_INT64 || vt == TYPE_UINT64 ? "TryStrToInt64" : "TryStrToInt", NULL, 0, 0);
             return true;
         }
+        if (!isint && strcasecmp(method, "parse") == 0 && nargs == 1) {
+            phBecomeCall(node, "StrToFloat", NULL, 0, 0);
+            phApplyDefaults(node);
+            return true;
+        }
+        if (!isint && strcasecmp(method, "tryparse") == 0 && nargs == 2) {
+            phBecomeCall(node, "TryStrToFloat", NULL, 0, 0);
+            phApplyDefaults(node);
+            return true;
+        }
     }
     return false;
+}
+
+/* Math's InRange and EnsureRange with a real argument: Free Pascal's
+ * Double forms (the unit's own take Int64). */
+static void pascalRewriteRealOverload(AST* node) {
+    if (!node->token || !node->token->value || node->left || node->child_count != 3) return;
+    const char* n = node->token->value;
+    const char* to = strcasecmp(n, "ensurerange") == 0 ? "_EnsureRangeF"
+                   : strcasecmp(n, "inrange") == 0 ? "_InRangeF" : NULL;
+    if (!to) return;
+    Symbol* sym = resolveProcedureSymbolInScope(n, node, NULL);
+    Symbol* mathSym = lookupProcedure(strcasecmp(n, "inrange") == 0 ? "math.inrange" : "math.ensurerange");
+    if (mathSym) mathSym = resolveSymbolAlias(mathSym);
+    if (!sym || !mathSym || resolveSymbolAlias(sym) != mathSym) return;
+    bool real = false;
+    for (int i = 0; i < 3; i++) {
+        AST* a = node->children[i];
+        if (a && isRealType(a->var_type)) real = true;
+    }
+    if (!real) return;
+    phBecomeCall(node, to, NULL, 0, 0);
+}
+
+/* An `array of const` parameter: the parser makes it an open array of
+ * SysUtils' TVarRec. */
+static bool phIsArrayOfConstParam(AST* param) {
+    if (!param || param->type != AST_VAR_DECL) return false;
+    AST* pt = param->right;
+    if (!pt || pt->type != AST_ARRAY_TYPE || pt->child_count != 0 || !pt->right) return false;
+    AST* et = pt->right;
+    return et->token && et->token->value && strcasecmp(et->token->value, "tvarrec") == 0;
+}
+
+/* A string value's TVarRec kind: a ShortString (string[N], or `string`
+ * under {$H-}) is vtString, any other vtAnsiString. */
+static bool phIsShortStringExpr(AST* e) {
+    if (!e || e->type == AST_STRING) return false;
+    AST* t = e->type_def;
+    for (int i = 0; t && i < 16; i++) {
+        if (t->type == AST_TYPE_DECL && t->left) { t = t->left; continue; }
+        if (t->type == AST_TYPE_REFERENCE && t->right) { t = t->right; continue; }
+        break;
+    }
+    return t && t->type == AST_VARIABLE && t->var_type == TYPE_STRING && t->right != NULL;
+}
+
+/* The SysUtils constructor of the TVarRec for an argument, or NULL. */
+static const char* phVarRecMaker(AST* e) {
+    if (!e) return NULL;
+    VarType vt = e->var_type;
+    switch (vt) {
+        case TYPE_BOOLEAN: return "_VRBool";
+        case TYPE_CHAR: return "_VRChar";
+        case TYPE_INT64: return "_VRInt64";
+        case TYPE_UINT64: return "_VRQWord";
+        case TYPE_CURRENCY: return "_VRCurr";
+        case TYPE_STRING:
+            if (e->type == AST_STRING && e->token && e->token->value && strlen(e->token->value) == 1) return "_VRChar";
+            return phIsShortStringExpr(e) ? "_VRShort" : "_VRAnsi";
+        case TYPE_POINTER: {
+            AST* t = e->type_def ? resolveTypeAlias(e->type_def) : NULL;
+            if (t && t->type == AST_POINTER_TYPE && t->right) {
+                AST* base = resolveTypeAlias(t->right);
+                if (base && (base->var_type == TYPE_CHAR ||
+                             (base->token && base->token->value && strcasecmp(base->token->value, "char") == 0)))
+                    return "_VRPChar";
+            }
+            return "_VRPtr";
+        }
+        case TYPE_NIL: return "_VRPtr";
+        default: break;
+    }
+    if (isRealType(vt)) return "_VRExt";
+    if (isIntegerFamilyType(vt)) {
+        if (e->type == AST_NUMBER && e->token && e->token->value) {
+            long long v = strtoll(e->token->value, NULL, e->token->type == TOKEN_HEX_CONST ? 16 : 10);
+            if (v > 2147483647LL || v < -2147483647LL - 1) return "_VRInt64";
+        }
+        return "_VRInt";
+    }
+    return NULL;
+}
+
+/* f([a, b, c]) for an `array of const` parameter: each element becomes the
+ * TVarRec Free Pascal passes for it. */
+static void pascalWrapArrayOfConst(AST* node, AST* scope, AST* global) {
+    if (!node->token || !node->token->value || node->left || node->child_count == 0) return;
+    Symbol* sym = resolveProcedureSymbolInScope(node->token->value, node, NULL);
+    if (sym) sym = resolveSymbolAlias(sym);
+    AST* decl = sym ? sym->type_def : NULL;
+    if (!decl || (decl->type != AST_PROCEDURE_DECL && decl->type != AST_FUNCTION_DECL)) return;
+    for (int i = 0; i < node->child_count && i < decl->child_count; i++) {
+        AST* arg = node->children[i];
+        if (!arg || (arg->type != AST_SET && arg->type != AST_ARRAY_LITERAL)) continue;
+        if (!phIsArrayOfConstParam(decl->children[i])) continue;
+        for (int j = 0; j < arg->child_count; j++) {
+            AST* e = arg->children[j];
+            if (!e) continue;
+            if (e->type == AST_PROCEDURE_CALL && e->token && e->token->value &&
+                strncasecmp(e->token->value, "_vr", 3) == 0) continue;
+            if (e->var_type == TYPE_VOID || e->var_type == TYPE_UNKNOWN) annotateTypes(e, scope, global);
+            if ((e->var_type == TYPE_VOID || e->var_type == TYPE_UNKNOWN) && e->type == AST_PROCEDURE_CALL &&
+                e->token && e->token->value && e->child_count == 1 && e->children[0] &&
+                (strcasecmp(e->token->value, "high") == 0 || strcasecmp(e->token->value, "low") == 0)) {
+                /* High(Int64), Low(T): of the type T, or of an ordinal's own type */
+                AST* a = e->children[0];
+                VarType tv = (a->type == AST_VARIABLE && a->token && a->token->value)
+                    ? phBuiltinTypeName(a->token->value) : TYPE_VOID;
+                if (tv == TYPE_VOID && a->type == AST_VARIABLE && a->token && a->token->value) {
+                    AST* td = resolveTypeAlias(lookupType(a->token->value));
+                    if (td) tv = td->var_type;
+                }
+                if (tv == TYPE_VOID && a->var_type != TYPE_ARRAY && a->var_type != TYPE_STRING) tv = a->var_type;
+                if (tv == TYPE_VOID || tv == TYPE_ARRAY || tv == TYPE_STRING) tv = TYPE_INT32;
+                e->var_type = tv;
+            }
+            const char* mk = phVarRecMaker(e);
+            if (!mk) {
+                fprintf(stderr, "L%d: Compiler error: this value can't be an element of an 'array of const' argument.\n", phLine(e));
+                pascal_semantic_error_count++;
+                continue;
+            }
+            AST* call = phNewNode(AST_PROCEDURE_CALL, TOKEN_IDENTIFIER, mk, phLine(e));
+            addChild(call, e);
+            arg->children[j] = call;
+            call->parent = arg;
+            annotateTypes(call, scope, global);
+        }
+        arg->type = AST_ARRAY_LITERAL;
+        arg->var_type = TYPE_ARRAY;
+    }
 }
 
 /* Rewrites a helper call; true when node changed. */
@@ -1386,7 +1538,22 @@ static bool pascalRewriteTypeHelper(AST* node, AST* scope, AST* global) {
     const char* method = node->token->value;
     int nargs = node->type == AST_PROCEDURE_CALL ? node->child_count : 0;
     int line = phLine(node);
+    if (node->type == AST_FIELD_ACCESS && phIsSplitOption(node) &&
+        !findStaticDeclarationInAST(recv->token->value, recv, global)) {
+        int opt = strcasecmp(method, "none") == 0 ? 0 : strcasecmp(method, "excludeempty") == 0 ? 1 : -1;
+        if (opt < 0) return false;
+        AST* num = phNewNode(AST_NUMBER, TOKEN_INTEGER_CONST, opt ? "1" : "0", line);
+        num->var_type = TYPE_INT32;
+        node->left = NULL;
+        freeAST(recv);
+        AST* pre[1] = { num };
+        phBecomeCall(node, "_HSplitOpt", pre, 1, 0);
+        return true;
+    }
     if (recv->type == AST_VARIABLE && recv->token && recv->token->value &&
+        /* a variable named like a type (a parameter `Word`) is the variable */
+        !(recv->var_type != TYPE_VOID && recv->var_type != TYPE_UNKNOWN &&
+          findStaticDeclarationInAST(recv->token->value, recv, global)) &&
         (phBuiltinTypeName(recv->token->value) != TYPE_VOID ||
          (lookupType(recv->token->value) &&
           (recv->var_type == TYPE_VOID || recv->var_type == TYPE_UNKNOWN || recv->type_def == lookupType(recv->token->value))))) {
@@ -1430,6 +1597,26 @@ static bool pascalRewriteTypeHelper(AST* node, AST* scope, AST* global) {
         if (strcasecmp(method, "insert") == 0 && nargs == 2) {
             AST* pre[1] = { recv };
             phBecomeCall(node, phIsLvalue(recv) ? "_HStrInsert" : "_HStrInsertValue", pre, 1, 0);
+            return true;
+        }
+        if (strcasecmp(method, "split") == 0 && nargs == 2 && phIsSplitOption(node->children[1])) {
+            /* s.Split(seps, TStringSplitOptions.X) */
+            AST* a = node->children[0];
+            AST* opt = node->children[1];
+            const char* fn = (a && (a->type == AST_SET || a->type == AST_ARRAY_LITERAL))
+                ? (phArgIsStringArray(a) ? "_HStrSplitStrings" : "_HStrSplitChars") : "_HStrSplitOne";
+            node->children[1] = NULL;
+            node->child_count = 1;
+            AST* pre[1] = { recv };
+            phBecomeCall(node, fn, pre, 1, 0);
+            phApplyDefaults(node);
+            AST* inner = phNewNode(AST_PROCEDURE_CALL, TOKEN_IDENTIFIER, node->token->value, line);
+            for (int i = 0; i < node->child_count; i++) addChild(inner, node->children[i]);
+            free(node->children);
+            node->children = NULL;
+            node->child_count = 0;
+            AST* pre2[2] = { inner, opt };
+            phBecomeCall(node, "_HStrSplitDropEmpty", pre2, 2, 0);
             return true;
         }
         if (strcasecmp(method, "split") == 0 && nargs == 1) {
@@ -1626,6 +1813,8 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
             }
         }
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
+        if (node->type == AST_PROCEDURE_CALL) pascalRewriteRealOverload(node);
+        if (node->type == AST_PROCEDURE_CALL) pascalWrapArrayOfConst(node, currentScopeNode, globalProgramNode);
     }
 
     if (node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN) {
@@ -2067,7 +2256,8 @@ resolved_field: ;
                 if (procSymbol) {
                     node->var_type = procSymbol->type;
                     /* A pointer result keeps its type, so F(x)^.Field resolves. */
-                    if (frontendIsPascal() && !node->type_def && procSymbol->type == TYPE_POINTER &&
+                    if (frontendIsPascal() && !node->type_def &&
+                        (procSymbol->type == TYPE_POINTER || procSymbol->type == TYPE_RECORD) &&
                         procSymbol->type_def && procSymbol->type_def->type == AST_FUNCTION_DECL &&
                         procSymbol->type_def->right) {
                         node->type_def = procSymbol->type_def->right;
@@ -2258,6 +2448,13 @@ resolved_field: ;
                 break;
             case AST_FIELD_ACCESS: {
                 node->var_type = TYPE_VOID;
+                /* F.Field: a call the parser typed as a record still needs its record type. */
+                if (frontendIsPascal() && node->left && node->left->type == AST_PROCEDURE_CALL &&
+                    node->left->var_type == TYPE_RECORD && !node->left->type_def && node->left->token) {
+                    Symbol* fs = resolveProcedureSymbolInScope(node->left->token->value, node->left, globalProgramNode);
+                    if (fs && fs->type_def && fs->type_def->type == AST_FUNCTION_DECL && fs->type_def->right)
+                        node->left->type_def = fs->type_def->right;
+                }
                 if (node->left && node->left->var_type == TYPE_RECORD && node->left->type_def) {
                     AST* record_definition_node = node->left->type_def;
                     if (record_definition_node->type == AST_TYPE_REFERENCE && record_definition_node->right) {
@@ -2265,6 +2462,10 @@ resolved_field: ;
                     }
                     while (record_definition_node && record_definition_node->type == AST_TYPE_REFERENCE && record_definition_node->right) {
                         record_definition_node = record_definition_node->right;
+                    }
+                    if (record_definition_node && record_definition_node->type != AST_RECORD_TYPE) {
+                        AST* resolved = resolveTypeAlias(record_definition_node);
+                        if (resolved && resolved->type == AST_RECORD_TYPE) record_definition_node = resolved;
                     }
                     while (record_definition_node && record_definition_node->type == AST_RECORD_TYPE) {
                         const char* field_to_find = node->token ? node->token->value : NULL;

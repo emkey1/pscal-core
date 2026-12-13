@@ -6705,7 +6705,12 @@ static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bo
 static int resolveUpvalue(FunctionCompilerState* fc, const char* name) {
     if (!fc->enclosing) return -1;
 
-    int localIndex = resolveLocal(fc->enclosing, name);
+    /* An enclosing function's `Result` lives in its name's slot; the
+     * `result` local is only an alias that is never written. */
+    int localIndex = (strcasecmp(name, "result") == 0 &&
+                      isCurrentFunctionResultIdentifier(fc->enclosing, name) && fc->enclosing->name)
+        ? resolveLocal(fc->enclosing, fc->enclosing->name)
+        : resolveLocal(fc->enclosing, name);
     if (localIndex != -1) {
         fc->enclosing->locals[localIndex].is_captured = true;
         bool source_is_ref = fc->enclosing->locals[localIndex].is_ref;
@@ -8162,7 +8167,7 @@ static bool isFormatOpenArrayCall(const char* calleeName, AST* node, int receive
     return set_arg && set_arg->type == AST_SET;
 }
 
-static int getFormatOpenArrayExpandedArgCount(AST* node, int receiver_offset) {
+static int getFormatOpenArrayExpandedArgCount(const char* calleeName, AST* node, int receiver_offset) {
     if (!node) {
         return 0;
     }
@@ -8170,7 +8175,7 @@ static int getFormatOpenArrayExpandedArgCount(AST* node, int receiver_offset) {
     if (arg_count < 0) {
         arg_count = 0;
     }
-    if (!isFormatOpenArrayCall("format", node, receiver_offset)) {
+    if (!isFormatOpenArrayCall(calleeName, node, receiver_offset)) {
         return arg_count;
     }
     AST* set_arg = node->children[receiver_offset + 1];
@@ -12868,7 +12873,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 break;
             }
 
-            int call_arg_count = getFormatOpenArrayExpandedArgCount(node, receiver_offset);
+            int call_arg_count = getFormatOpenArrayExpandedArgCount(calleeName, node, receiver_offset);
             if (call_arg_count < 0) call_arg_count = 0;
 
             // Inline routine bodies directly when possible.
@@ -15160,7 +15165,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
             }
 
-            int call_arg_count = getFormatOpenArrayExpandedArgCount(node, receiver_offset);
+            int call_arg_count = getFormatOpenArrayExpandedArgCount(functionName, node, receiver_offset);
             if (call_arg_count < 0) call_arg_count = 0;
 
             if (usesReceiverGlobal && callReceiver) {

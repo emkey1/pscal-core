@@ -1759,6 +1759,28 @@ static bool pascalSetTypeShape(AST *set_type, long long *out_bytes, long long *o
     return true;
 }
 
+/* Bytes Free Pascal gives a subrange type: the fewest of 1, 2, 4 and 8 that
+ * hold its range (signed when it goes below zero); 0 when t is not one. */
+static long long pascalSubrangeSize(AST *t) {
+    AST *r = t;
+    for (int i = 0; r && i < 16; i++) {
+        if (r->type == AST_TYPE_DECL && r->left) { r = r->left; continue; }
+        if ((r->type == AST_TYPE_REFERENCE || r->type == AST_VARIABLE) && r->token && r->token->value) {
+            AST *looked = lookupType(r->token->value);
+            if (!looked || looked == r) break;
+            r = looked;
+            continue;
+        }
+        break;
+    }
+    if (!r || r->type != AST_SUBRANGE) return 0;
+    long long lo = 0, hi = 0;
+    if (!pascalOrdinalTypeRange(r, &lo, &hi, 0)) return 0;
+    if (lo >= 0) return hi <= 0xFF ? 1 : hi <= 0xFFFF ? 2 : hi <= 0xFFFFFFFFLL ? 4 : 8;
+    return (lo >= -128 && hi <= 127) ? 1 : (lo >= -32768 && hi <= 32767) ? 2
+         : (lo >= INT32_MIN && hi <= INT32_MAX) ? 4 : 8;
+}
+
 static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes) {
     if (!type_name || !*type_name || !out_bytes) {
         return false;
@@ -1792,6 +1814,10 @@ static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes)
     AST *type_def = lookupType(type_name);
     if (type_def && pascalSetTypeSize(type_def, out_bytes)) {
         return true;
+    }
+    if (type_def && frontendIsPascal()) {
+        long long sub = pascalSubrangeSize(type_def);
+        if (sub > 0) { *out_bytes = sub; return true; }
     }
     if (!type_def) {
         long long fixed = pascalStandardTypeSize(type_name);
@@ -2041,6 +2067,11 @@ static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long lon
         }
         default: {
             long long bytes = 0;
+            long long sub = (frontendIsPascal() && type_def && IS_INTLIKE(*v)) ? pascalSubrangeSize(type_def) : 0;
+            if (sub > 0) {
+                *size = *align = sub;
+                return true;
+            }
             if (!computeValueSizeBytesInternal(v, &bytes, depth + 1)) return false;
             *size = bytes;
             *align = bytes >= 8 ? 8 : (bytes == 4 || bytes == 2 || bytes == 1) ? bytes : 1;
@@ -8351,10 +8382,71 @@ static char* pascalFixedDecimal(long double x, int prec) {
     return strdup(buf);
 }
 
+/* A field of a record value, by name; NULL when it has none. */
+static const Value *fmtRecordField(const Value *v, const char *name) {
+    if (!v || VALUE_TYPE(*v) != TYPE_RECORD || !AS_RECORD(*v)) return NULL;
+    const RecordObj *r = PSCAL_VALUE_PTR(*v, RecordObj);
+    for (uint32_t i = 0; i < r->field_count; i++) {
+        if (r->fields[i].name && strcasecmp(r->fields[i].name, name) == 0)
+            return fieldValueStorageConst(&r->fields[i]);
+    }
+    return NULL;
+}
+
+/* The argument a TVarRec (an `array of const` element) holds, or v itself. */
+static Value fmtVarRecValue(const Value *v) {
+    const Value *vt = fmtRecordField(v, "vtype");
+    if (!vt || !IS_INTLIKE(*vt)) return *v;
+    static const struct { int vtype; const char *field; bool deref; } kinds[] = {
+        {0, "vinteger", false}, {1, "vboolean", false}, {2, "vchar", false}, {3, "vextended", true},
+        {4, "vstring", true}, {5, "vpointer", false}, {6, "vpchar", false}, {9, "vwidechar", false},
+        {11, "vansistring", false}, {12, "vcurrency", true}, {15, "vwidestring", false},
+        {16, "vint64", true}, {17, "vqword", true}, {18, "vunicodestring", false},
+    };
+    long long k = AS_INTEGER(*vt);
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (kinds[i].vtype != k) continue;
+        const Value *f = fmtRecordField(v, kinds[i].field);
+        if (!f) return *v;
+        if (kinds[i].deref) {
+            const Value *target = VALUE_TYPE(*f) == TYPE_POINTER ? (const Value *)AS_POINTER(*f) : NULL;
+            return target ? *target : *f;
+        }
+        return *f;
+    }
+    return *v;
+}
+
 Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "Format expects a format string followed by values.");
         return makeString("");
+    }
+    /* Format(Fmt, Args) with an `array of const` parameter: its elements are
+     * the values (read only, so shallow copies do). */
+    if (frontendIsPascal() && arg_count == 2 && VALUE_TYPE(args[1]) == TYPE_ARRAY) {
+        ArrayObj *a = PSCAL_VALUE_PTR(args[1], ArrayObj);
+        long long n = a && !a->is_packed && a->elements ? calculateArrayTotalSize(&args[1]) : -1;
+        if (n >= 0) {
+            Value *flat = (Value *)calloc((size_t)n + 1, sizeof(Value));
+            if (!flat) {
+                runtimeError(vm, "Format: memory allocation failed.");
+                return makeString("");
+            }
+            flat[0] = args[0];
+            bool nested = false;
+            for (long long i = 0; i < n; i++) {
+                flat[i + 1] = fmtVarRecValue(&a->elements[i]);
+                if (VALUE_TYPE(flat[i + 1]) == TYPE_ARRAY) nested = true;
+            }
+            Value out = nested ? makeVoid() : vmBuiltinFormat(vm, (int)n + 1, flat);
+            free(flat);
+            if (nested) {
+                runtimeError(vm, "Format: an argument is an array.");
+                return makeString("");
+            }
+            return out;
+        }
     }
 
     const char* fmt = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
@@ -12538,6 +12630,12 @@ Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
         else if (strcasecmp(typeName, "str")==0 ||
                  strcasecmp(typeName, "string")==0) { baseVarType=TYPE_STRING; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "unicodestring")==0) { baseVarType=TYPE_UNICODE_STRING; actualBaseTypeDef = NULL; }
+        else if (strcasecmp(typeName, "ansistring")==0) { baseVarType=TYPE_STRING; actualBaseTypeDef = NULL; }
+        else if (strcasecmp(typeName, "shortstring")==0) {
+            /* keeps a ShortString's 255-character limit when the type says it */
+            baseVarType = TYPE_STRING;
+            if (!actualBaseTypeDef->right) actualBaseTypeDef = NULL;
+        }
         else if (strcasecmp(typeName, "boolean")==0 || strcasecmp(typeName, "bool")==0) { baseVarType=TYPE_BOOLEAN; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "int")==0) { baseVarType=TYPE_INT32; actualBaseTypeDef = NULL; }
         else {
@@ -16108,7 +16206,9 @@ Value vmBuiltinRound(VM* vm, int arg_count, Value* args) {
         else if (r < -5000) q--;
         return makeInt64(q);
     }
-    if (isRealType(VALUE_TYPE(args[0]))) return vmRealToIntResult(vm, "round", roundl(AS_REAL(args[0])));
+    /* Free Pascal rounds a real's half to even: Round(2.5) is 2, Round(-0.5) is 0. */
+    if (isRealType(VALUE_TYPE(args[0])))
+        return vmRealToIntResult(vm, "round", frontendIsPascal() ? nearbyintl(AS_REAL(args[0])) : roundl(AS_REAL(args[0])));
     if (IS_INTLIKE(args[0])) return pscalIntResultLike1(args[0], AS_INTEGER(args[0]));
     runtimeError(vm, "Round expects a numeric argument.");
     return makeInt(0);
