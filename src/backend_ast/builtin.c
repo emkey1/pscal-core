@@ -3534,6 +3534,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_float_to_str_f", vmBuiltinPascalFloatToStrF},
     {"__pas_shift", vmBuiltinPascalShift},
     {"ifthen", vmBuiltinPascalIfThen},
+    {"__pas_fmt_settings", vmBuiltinPascalFmtSettings},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3707,6 +3708,7 @@ static const struct {
     {"__pas_float_to_str_f", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_shift", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"ifthen", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_fmt_settings", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -5480,6 +5482,32 @@ Value vmBuiltinPascalShift(VM *vm, int arg_count, Value *args) {
     uint32_t r32 = shr ? (a32 >> count) : (a32 << count);
     if (lt == TYPE_UINT32) return makeUInt32(r32);
     return makeInt((long long)(int32_t)r32);
+}
+
+/* __pas_fmt_settings(DecimalSeparator, ThousandSeparator, CurrencyString,
+ * CurrencyFormat, NegCurrFormat, CurrencyDecimals): what the compiler puts in
+ * front of a Pascal Format, FormatFloat or FloatToStrF call when SysUtils'
+ * DefaultFormatSettings (or a TFormatSettings argument) is in play. The
+ * values hold for this thread until the next call; the result is ''. */
+Value vmBuiltinPascalFmtSettings(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 6) {
+        runtimeError(vm, "__pas_fmt_settings expects 6 arguments.");
+        return makeString("");
+    }
+    char dec = '.', thou = ',';
+    if (VALUE_TYPE(args[0]) == TYPE_CHAR) dec = (char)AS_CHAR(args[0]);
+    else if (isPascalStringType(VALUE_TYPE(args[0])) && AS_STRING(args[0]) && AS_STRING(args[0])[0]) dec = AS_STRING(args[0])[0];
+    if (VALUE_TYPE(args[1]) == TYPE_CHAR) thou = (char)AS_CHAR(args[1]);
+    else if (isPascalStringType(VALUE_TYPE(args[1]))) thou = AS_STRING(args[1]) ? AS_STRING(args[1])[0] : 0;
+    char one[2] = { 0, 0 };
+    const char *cur = "";
+    if (isPascalStringType(VALUE_TYPE(args[2])) && AS_STRING(args[2])) cur = AS_STRING(args[2]);
+    else if (VALUE_TYPE(args[2]) == TYPE_CHAR) { one[0] = (char)AS_CHAR(args[2]); cur = one; }
+    pscalFpcSetFormatSettings(dec, thou, cur,
+                              IS_INTLIKE(args[3]) ? (int)AS_INTEGER(args[3]) : 1,
+                              IS_INTLIKE(args[4]) ? (int)AS_INTEGER(args[4]) : 5,
+                              IS_INTLIKE(args[5]) ? (int)AS_INTEGER(args[5]) : 2);
+    return makeString("");
 }
 
 /* __pas_float_to_str_f(x, format, precision, digits): SysUtils.FloatToStrF,
@@ -8447,7 +8475,7 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
                 case 'f': text = pscalFpcFloatToStrF(rv, 2, 9999, precision); break;
                 case 'g': text = pscalFpcFloatToStrF(rv, 0, precision, 3); break;
                 case 'n': text = pscalFpcFloatToStrF(rv, 3, 9999, precision); break;
-                default:  text = pscalFpcFloatToStrF(rv, 4, 9999, precision); break;
+                default:  text = pscalFpcFloatToStrF(rv, 4, 9999, precision >= 0 ? precision : pscalFpcCurrencyDecimals()); break;
             }
             if (text) {
                 bool left = strchr(flags, '-') != NULL;
@@ -15707,7 +15735,12 @@ Value vmBuiltinInttostr(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "IntToStr requires an integer-compatible argument."); return makeString("");
     }
     char buffer[64];
-    snprintf(buffer, sizeof(buffer), "%lld", value_to_convert);
+    if (VALUE_TYPE(arg) == TYPE_UINT64) {
+        /* A QWord above Int64's range is not negative. */
+        snprintf(buffer, sizeof(buffer), "%llu", (unsigned long long)value_to_convert);
+    } else {
+        snprintf(buffer, sizeof(buffer), "%lld", value_to_convert);
+    }
     return makeString(buffer);
 }
 
@@ -17818,6 +17851,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_float_to_str_f", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_shift", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("IfThen", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_fmt_settings", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

@@ -198,6 +198,10 @@ typedef struct StringObj {
     ObjHeader header; // header.type is TYPE_STRING or TYPE_UNICODE_STRING
     int max_length;   // -1 = unbounded (dynamic string); >0 = Pascal string[N]
     char *buffer;     // owned, NUL-terminated, or NULL; reassignable in place
+    // Pascal's s[0] := Chr(n) shortening a string keeps the characters it
+    // cut off here, as a ShortString keeps them past its length byte, so a
+    // later s[0] := Chr(m) brings them back. Owned, NUL-terminated, or NULL.
+    char *short_tail;
     // How many of header.refcount's references are character pointers
     // (PointerObj.retained_string) rather than Values holding the string.
     // A character pointer keeps the StringObj alive but is not a second

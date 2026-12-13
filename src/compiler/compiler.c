@@ -8117,6 +8117,15 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
             emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, pline);   /* g(p) for g(s: string) */
             return;
         }
+        if (pt && pt->var_type == TYPE_STRING && node->var_type == TYPE_CHAR) {
+            /* f('b') or f(c) for f(const s: string): the routine gets a
+             * one-character string; it got the Char, and Pos(x, s) and
+             * the like refused it. */
+            emitConstant(chunk, addStringConstant(chunk, ""), pline);
+            writeBytecodeChunk(chunk, SWAP, pline);
+            writeBytecodeChunk(chunk, ADD, pline);
+            return;
+        }
         if (node->type == AST_ADDR_OF && pascalPointerViewType(param_type_hint) != TYPE_UNKNOWN) {
             /* f(@b[k]) for f(w: PWord): Free Pascal's @ is an untyped
              * pointer, and w reads Words over the bytes there. */
@@ -13728,6 +13737,20 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                  * variables: @Input is the file's address, not a routine. */
                 if (psym && psym->type == TYPE_FILE) {
                     psym = NULL;
+                }
+                /* Nor is a unit's variable (@DefaultFormatSettings): it is
+                 * there as a global symbol, and was compiled as a routine
+                 * at address 0. */
+                if (psym) {
+                    char lowered[MAX_SYMBOL_LENGTH];
+                    snprintf(lowered, sizeof(lowered), "%s", pname);
+                    toLowerString(lowered);
+                    Symbol* gsym = lookupGlobalSymbol(lowered);
+                    if (!lookupProcedure(lowered) && gsym && resolveSymbolAlias(gsym) == psym &&
+                        !(psym->type_def && (psym->type_def->type == AST_PROCEDURE_DECL ||
+                                             psym->type_def->type == AST_FUNCTION_DECL))) {
+                        psym = NULL;
+                    }
                 }
                 if (psym) {
                     if (!emitProcedureReferenceLiteral(psym, chunk, line, node)) {

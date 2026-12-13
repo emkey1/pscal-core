@@ -1683,6 +1683,64 @@ static void aetherTextCell(Value* cell) {
 // checked by byte, or by code point for a UnicodeString. Pushes it, or a
 // STRING_LENGTH_SENTINEL pointer for Pascal's s[0], and returns false after
 // reporting an out-of-range index. The string must already be unique.
+/* Pascal's s[0] := Chr(n): sets a string's length as a ShortString's length
+ * byte does. Characters a shorter length cuts off are kept, as the
+ * ShortString keeps them past its length byte, and a longer one brings them
+ * back. A length past the characters the string has held is refused: their
+ * contents are not defined. */
+static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
+    if (!frontendIsPascal() || !sv || VALUE_TYPE(*sv) != TYPE_STRING) {
+        runtimeError(vm, "VM Error: Cannot assign to string length.");
+        return false;
+    }
+    long long n;
+    if (VALUE_TYPE(*nv) == TYPE_CHAR) n = (unsigned char)AS_CHAR(*nv);
+    else if (IS_INTLIKE(*nv)) n = AS_INTEGER(*nv);
+    else { runtimeError(vm, "Runtime Error: s[0] takes a Char."); return false; }
+    valueEnsureUnique(sv);
+    pscalStringEnsureObj(sv);
+    StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
+    const char* cur = so->buffer ? so->buffer : "";
+    size_t len = strlen(cur);
+    int maxlen = so->max_length > 0 ? so->max_length : 255;
+    if (n < 0 || n > maxlen) {
+        runtimeError(vm, "Runtime Error: s[0] := Chr(%lld) is past the string's size of %d.", n, maxlen);
+        return false;
+    }
+    size_t tail_len = so->short_tail ? strlen(so->short_tail) : 0;
+    if ((size_t)n == len) return true;
+    if ((size_t)n < len) {
+        size_t cut = len - (size_t)n;
+        char* tail = malloc(cut + tail_len + 1);
+        if (!tail) { runtimeError(vm, "Runtime Error: out of memory."); return false; }
+        memcpy(tail, cur + n, cut);
+        if (tail_len) memcpy(tail + cut, so->short_tail, tail_len);
+        tail[cut + tail_len] = '\0';
+        free(so->short_tail);
+        so->short_tail = tail;
+        so->buffer[n] = '\0';
+        return true;
+    }
+    size_t grow = (size_t)n - len;
+    if (grow > tail_len) {
+        runtimeError(vm, "Runtime Error: s[0] := Chr(%lld) lengthens the string past the %zu characters it has held.",
+                     n, len + tail_len);
+        return false;
+    }
+    /* A string[N] buffer holds N + 1 bytes; assignments may rely on it. */
+    size_t cap = (size_t)n;
+    if (so->max_length > 0 && (size_t)so->max_length > cap) cap = (size_t)so->max_length;
+    char* buf = malloc(cap + 1);
+    if (!buf) { runtimeError(vm, "Runtime Error: out of memory."); return false; }
+    memcpy(buf, cur, len);
+    memcpy(buf + len, so->short_tail, grow);
+    buf[n] = '\0';
+    memmove(so->short_tail, so->short_tail + grow, tail_len - grow + 1);
+    free(so->buffer);
+    so->buffer = buf;
+    return true;
+}
+
 static bool vmPushStringCharAddress(VM* vm, Value* string_val, long long raw_index, bool allow_length_query) {
     aetherTextCell(string_val);
     const char* str = AS_STRING(*string_val) ? AS_STRING(*string_val) : "";
@@ -14139,7 +14197,7 @@ dispatch_switch:
 
                 // Pin the character before releasing the base pointer.
                 Value popped_string_ptr = pop(vm);
-                bool pushed = vmPushStringCharAddress(vm, string_val, pscal_index, false);
+                bool pushed = vmPushStringCharAddress(vm, string_val, pscal_index, frontendIsPascal());
                 freeValue(&popped_string_ptr);
                 if (!pushed) {
                     return INTERPRET_RUNTIME_ERROR;
@@ -16100,7 +16158,8 @@ comparison_error_label:
                         }
 
                         if (!frontendIsZeroBasedStrings() && wants_length) {
-                            push(vm, makeInt((long long)len));
+                            /* Pascal's s[0] is the length byte, a Char. */
+                            push(vm, frontendIsPascal() ? makeChar((int)(len & 0xFF)) : makeInt((long long)len));
                             freeValue(&operand);
                             break;
                         }
@@ -16687,8 +16746,8 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                 } else if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == STRING_LENGTH_SENTINEL) {
-                    if (!frontendIsZeroBasedStrings()) {
-                        runtimeError(vm, "VM Error: Cannot assign to string length.");
+                    if (!frontendIsZeroBasedStrings() &&
+                        !vmSetPascalStringLength(vm, (Value*)AS_POINTER(pointer_to_lvalue), &value_to_set)) {
                         freeValue(&value_to_set);
                         freeValue(&pointer_to_lvalue);
                         return INTERPRET_RUNTIME_ERROR;
@@ -16865,7 +16924,7 @@ comparison_error_label:
                             ? utf8CodepointCount(AS_STRING(*str_val), byte_len)
                             : byte_len;
                     }
-                    push(vm, makeInt((long long)len));
+                    push(vm, frontendIsPascal() ? makeChar((int)(len & 0xFF)) : makeInt((long long)len));
                 } else if (PTR_BASE_TYPE_NODE(pointer_val) == SHELL_FUNCTION_PTR_SENTINEL ||
                            PTR_BASE_TYPE_NODE(pointer_val) == OPAQUE_POINTER_SENTINEL) {
                     runtimeError(vm, "VM Error: Cannot dereference opaque/function pointer constants.");
@@ -16937,11 +16996,13 @@ comparison_error_label:
                      const char* str = AS_STRING(base_val) ? AS_STRING(base_val) : "";
                      size_t len = strlen(str);
                      size_t char_offset = 0;
-                     if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, false, NULL)) {
+                     bool wants_length = false;
+                     if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal(), &wants_length)) {
                          freeValue(&index_val); freeValue(&base_val);
                          return INTERPRET_RUNTIME_ERROR;
                      }
-                     result_char = str[char_offset];
+                     /* Pascal's s[0] is the length byte, a Char. */
+                     result_char = wants_length ? (char)(len & 0xFF) : str[char_offset];
                      } else if (VALUE_TYPE(base_val) == TYPE_CHAR) {
                     long long expected_index = frontendIsZeroBasedStrings() ? 0 : 1;
                     if (pscal_index != expected_index) {

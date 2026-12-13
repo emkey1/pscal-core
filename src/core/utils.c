@@ -1353,7 +1353,39 @@ static bool fpcAllZero(const char *text) {
     return true;
 }
 
-/* Inserts ',' every three digits before the decimal point. */
+/* Free Pascal's DefaultFormatSettings as the number formatters see them:
+ * Pascal's SysUtils hands its current values to __pas_fmt_settings before a
+ * Format, FormatFloat or FloatToStrF call. Per thread; the defaults are
+ * fpc's ('.', ',', '$' after the amount, '-1$' for a negative). */
+typedef struct {
+    char dec, thou;
+    char cur[64];
+    int curfmt, negfmt, curdec;
+} PscalFpcFmt;
+static _Thread_local PscalFpcFmt g_fpc_fmt = { '.', ',', "$", 1, 5, 2 };
+
+void pscalFpcSetFormatSettings(char dec, char thou, const char *cur, int curfmt, int negfmt, int curdec) {
+    g_fpc_fmt.dec = dec ? dec : '.';
+    g_fpc_fmt.thou = thou;
+    snprintf(g_fpc_fmt.cur, sizeof(g_fpc_fmt.cur), "%s", cur ? cur : "");
+    g_fpc_fmt.curfmt = curfmt & 3;
+    g_fpc_fmt.negfmt = (negfmt >= 0 && negfmt <= 15) ? negfmt : 5;
+    g_fpc_fmt.curdec = curdec;
+}
+
+int pscalFpcCurrencyDecimals(void) {
+    return g_fpc_fmt.curdec;
+}
+
+/* The C text's '.' as the decimal separator. */
+static void fpcLocalizePoint(char *text) {
+    if (!text || g_fpc_fmt.dec == '.') return;
+    char *dot = strchr(text, '.');
+    if (dot) *dot = g_fpc_fmt.dec;
+}
+
+/* Inserts the thousands separator every three digits before the decimal
+ * point, which becomes the decimal separator. */
 static char *fpcGroupThousands(const char *text) {
     size_t len = strlen(text);
     const char *dot = strchr(text, '.');
@@ -1365,10 +1397,11 @@ static char *fpcGroupThousands(const char *text) {
     size_t w = 0;
     for (size_t i = 0; i < start; i++) out[w++] = text[i];
     for (size_t i = start; i < int_end; i++) {
-        if (i > start && (int_end - i) % 3 == 0) out[w++] = ',';
+        if (i > start && (int_end - i) % 3 == 0 && g_fpc_fmt.thou) out[w++] = g_fpc_fmt.thou;
         out[w++] = text[i];
     }
     memcpy(out + w, text + int_end, len - int_end + 1);
+    if (dot) out[w] = g_fpc_fmt.dec;
     return out;
 }
 
@@ -1468,11 +1501,11 @@ static void fpcPicWriteDigit(FpcPicture *p, char d) {
     if (d == '\0') return;
     p->dist--;
     if (p->dist == -1) {
-        fpcOutChar(p->out, '.');
+        fpcOutChar(p->out, g_fpc_fmt.dec);
         fpcOutChar(p->out, d);
     } else {
         fpcOutChar(p->out, d);
-        if (p->thousands && p->dist % 3 == 0 && p->dist > 1) fpcOutChar(p->out, ',');
+        if (p->thousands && p->dist % 3 == 0 && p->dist > 1 && g_fpc_fmt.thou) fpcOutChar(p->out, g_fpc_fmt.thou);
     }
 }
 
@@ -1696,6 +1729,7 @@ char *pscalFpcFloatToStrF(double x, int format, int precision, int digits) {
                 out = strdup("0");
             } else {
                 out = strdup(buf);
+                fpcLocalizePoint(out);
             }
             return out;
         }
@@ -1731,6 +1765,7 @@ char *pscalFpcFloatToStrF(double x, int format, int precision, int digits) {
         }
         buf[w] = '\0';
         out = strdup(buf);
+        fpcLocalizePoint(out);
     } else {
         int d = digits;
         if (d == -1) d = 2;
@@ -1741,24 +1776,48 @@ char *pscalFpcFloatToStrF(double x, int format, int precision, int digits) {
         if (!fixed) return NULL;
         char *body = fixed;
         while (*body == ' ') body++;
+        bool neg = body[0] == '-';
+        if (neg && fpcAllZero(body + 1)) {
+            neg = false;
+            body++;
+        }
         if (format == 2) {
             out = strdup(body);
+            fpcLocalizePoint(out);
         } else if (format == 3) {
             out = fpcGroupThousands(body);
         } else {
-            bool neg = body[0] == '-';
             char *grouped = fpcGroupThousands(neg ? body + 1 : body);
-            if (grouped && neg && fpcAllZero(grouped)) neg = false;
             if (grouped) {
-                size_t n = strlen(grouped) + 3;
+                /* CurrencyFormat for a positive amount, NegCurrFormat for a
+                 * negative one, as Free Pascal numbers them. */
+                static const char *const pos_forms[4] = { "$1", "1$", "$ 1", "1 $" };
+                static const char *const neg_forms[16] = {
+                    "($1)", "-$1", "$-1", "$1-", "(1$)", "-1$", "1-$", "1$-",
+                    "-1 $", "-$ 1", "1 $-", "$ 1-", "$ -1", "1- $", "($ 1)", "(1 $)" };
+                const char *form = neg ? neg_forms[g_fpc_fmt.negfmt] : pos_forms[g_fpc_fmt.curfmt];
+                size_t n = strlen(grouped) + strlen(g_fpc_fmt.cur) + 8;
                 out = (char *)malloc(n);
-                if (out) snprintf(out, n, "%s%s$", neg ? "-" : "", grouped);
+                if (out) {
+                    size_t w = 0;
+                    for (const char *f = form; *f; f++) {
+                        const char *piece = (*f == '$') ? g_fpc_fmt.cur : (*f == '1') ? grouped : NULL;
+                        if (piece) {
+                            size_t pl = strlen(piece);
+                            memcpy(out + w, piece, pl);
+                            w += pl;
+                        } else {
+                            out[w++] = *f;
+                        }
+                    }
+                    out[w] = '\0';
+                }
                 free(grouped);
             }
         }
         free(fixed);
     }
-    if (out && format != 4 && out[0] == '-' && out[1] && fpcAllZero(out + 1)) {
+    if (out && format < 2 && out[0] == '-' && out[1] && fpcAllZero(out + 1)) {
         memmove(out, out + 1, strlen(out));
     }
     return out;
@@ -2036,6 +2095,7 @@ static void stringObjDestroy(ObjHeader *header) {
     if (s->buffer) {
         free(s->buffer);
     }
+    free(s->short_tail);
     free(s);
 }
 
@@ -2057,6 +2117,7 @@ StringObj *pscalStringObjCreate(int max_length, VarType owner_type) {
     pscalObjHeaderInit(&s->header, owner_type);
     s->max_length = max_length;
     s->buffer = NULL;
+    s->short_tail = NULL;
     atomic_init(&s->pins, 0u);
     return s;
 }

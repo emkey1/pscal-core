@@ -1108,6 +1108,492 @@ static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
     return r;
 }
 
+/* ---- Free Pascal's type helpers and format settings ---------------------
+ * s.PadLeft(5), IntToStr(n).Trim, n.ToString, Integer.MaxValue and the like:
+ * SysUtils' standard helpers for strings, integers, floats and Booleans are
+ * calls of SysUtils routines (_HStr*, _HInt*, ...) with the receiver first.
+ * Format and FormatFloat are given DefaultFormatSettings' separators and
+ * currency fields through __pas_fmt_settings. */
+
+static AST* phNewNode(ASTNodeType type, TokenType tt, const char* text, int line) {
+    char lowered[MAX_SYMBOL_LENGTH];
+    if (text && tt == TOKEN_IDENTIFIER) {
+        /* Identifiers are lower case after parsing. */
+        snprintf(lowered, sizeof(lowered), "%s", text);
+        toLowerString(lowered);
+        text = lowered;
+    }
+    Token* t = text ? newToken(tt, text, line, 0) : NULL;
+    AST* n = newASTNode(type, t);
+    if (t) freeToken(t);
+    return n;
+}
+
+static int phLine(AST* n) {
+    return (n && n->token) ? n->token->line : 0;
+}
+
+static bool phIsStringType(VarType t) {
+    return t == TYPE_STRING || t == TYPE_UNICODE_STRING;
+}
+
+static bool phIsLvalue(AST* n) {
+    return n && (n->type == AST_VARIABLE || n->type == AST_FIELD_ACCESS ||
+                 n->type == AST_ARRAY_ACCESS || n->type == AST_DEREFERENCE);
+}
+
+/* The Pascal name of an integer receiver's type (byte, integer, int64, ...). */
+static const char* phIntTypeName(AST* recv) {
+    switch (recv->var_type) {
+        case TYPE_INT8: return "shortint";
+        case TYPE_UINT8: case TYPE_BYTE: return "byte";
+        case TYPE_INT16: return "smallint";
+        case TYPE_UINT16: case TYPE_WORD: return "word";
+        case TYPE_UINT32: return "cardinal";
+        case TYPE_INT64: return "int64";
+        case TYPE_UINT64: return "qword";
+        default: return "integer";
+    }
+}
+
+static int phIntSize(AST* recv) {
+    switch (recv->var_type) {
+        case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: return 1;
+        case TYPE_INT16: case TYPE_UINT16: case TYPE_WORD: return 2;
+        case TYPE_INT64: case TYPE_UINT64: return 8;
+        default: return 4;
+    }
+}
+
+/* Appends a routine's default arguments to a call this pass made. */
+static void phApplyDefaults(AST* call) {
+    if (!call || !call->token || !call->token->value) return;
+    Symbol* sym = resolveProcedureSymbolInScope(call->token->value, call, NULL);
+    if (!sym) {
+        char q[MAX_SYMBOL_LENGTH];
+        snprintf(q, sizeof(q), "sysutils.%s", call->token->value);
+        toLowerString(q);
+        sym = lookupProcedure(q);
+        if (sym) sym = resolveSymbolAlias(sym);
+    }
+    AST* decl = sym ? sym->type_def : NULL;
+    if (!decl || (decl->type != AST_PROCEDURE_DECL && decl->type != AST_FUNCTION_DECL)) return;
+    /* [a, b] for an open-array parameter is an array constructor. */
+    for (int i = 0; i < call->child_count && i < decl->child_count; i++) {
+        AST* arg = call->children[i];
+        AST* param = decl->children[i];
+        if (!arg || arg->type != AST_SET || !param || param->type != AST_VAR_DECL) continue;
+        AST* pt = param->right;
+        if (!pt || pt->type != AST_ARRAY_TYPE || pt->child_count != 0) continue;
+        arg->type = AST_ARRAY_LITERAL;
+        arg->var_type = TYPE_ARRAY;
+    }
+    for (int i = call->child_count; i < decl->child_count; i++) {
+        AST* param = decl->children[i];
+        if (!param || param->type != AST_VAR_DECL || !param->left) return;
+        AST* arg = copyAST(param->left);
+        if (!arg) return;
+        addChild(call, arg);
+    }
+}
+
+/* Makes `node` the call name(prefix..., old arguments...). */
+static void phBecomeCall(AST* node, const char* name, AST** prefix, int nprefix, int drop_args) {
+    int old = node->child_count;
+    AST** oldc = node->children;
+    int keep = old - drop_args;
+    if (keep < 0) keep = 0;
+    int total = nprefix + keep;
+    AST** nc = total ? (AST**)calloc((size_t)total, sizeof(AST*)) : NULL;
+    for (int i = 0; i < nprefix; i++) nc[i] = prefix[i];
+    for (int i = 0; i < keep; i++) nc[nprefix + i] = oldc[i];
+    for (int i = keep; i < old; i++) if (oldc[i]) freeAST(oldc[i]);
+    free(oldc);
+    node->children = nc;
+    node->child_count = total;
+    node->child_capacity = total;
+    for (int i = 0; i < total; i++) if (nc[i]) nc[i]->parent = node;
+    int line = phLine(node);
+    char lowered[MAX_SYMBOL_LENGTH];
+    snprintf(lowered, sizeof(lowered), "%s", name);
+    toLowerString(lowered);
+    Token* t = newToken(TOKEN_IDENTIFIER, lowered, line, 0);
+    if (node->token) freeToken(node->token);
+    node->token = t;
+    node->type = AST_PROCEDURE_CALL;
+    node->left = NULL;
+    node->var_type = TYPE_VOID;
+    node->type_def = NULL;
+}
+
+static AST* phTypeCall(const char* fn, const char* type_name, int line) {
+    AST* c = phNewNode(AST_PROCEDURE_CALL, TOKEN_IDENTIFIER, fn, line);
+    addChild(c, phNewNode(AST_VARIABLE, TOKEN_IDENTIFIER, type_name, line));
+    return c;
+}
+
+/* Turns node into an expression of another node (copying its fields over). */
+static void phReplaceWith(AST* node, AST* repl) {
+    AST* parent = node->parent;
+    for (int i = 0; i < node->child_count; i++) if (node->children[i]) freeAST(node->children[i]);
+    free(node->children);
+    if (node->left) freeAST(node->left);
+    if (node->token) freeToken(node->token);
+    node->type = repl->type;
+    node->token = repl->token; repl->token = NULL;
+    node->children = repl->children; repl->children = NULL;
+    node->child_count = repl->child_count; repl->child_count = 0;
+    node->child_capacity = repl->child_capacity; repl->child_capacity = 0;
+    node->left = repl->left; repl->left = NULL;
+    node->right = repl->right; repl->right = NULL;
+    node->var_type = TYPE_VOID;
+    node->type_def = NULL;
+    for (int i = 0; i < node->child_count; i++) if (node->children[i]) node->children[i]->parent = node;
+    if (node->left) node->left->parent = node;
+    if (node->right) node->right->parent = node;
+    node->parent = parent;
+    freeAST(repl);
+}
+
+typedef struct { const char* method; int min_args, max_args; const char* fn; } PhMethod;
+
+static const PhMethod kStringMethods[] = {
+    {"length", 0, 0, "length"},
+    {"toupper", 0, 0, "UpperCase"}, {"toupperinvariant", 0, 0, "UpperCase"},
+    {"tolower", 0, 0, "LowerCase"}, {"tolowerinvariant", 0, 0, "LowerCase"},
+    {"padleft", 1, 2, "_HStrPadLeft"}, {"padright", 1, 2, "_HStrPadRight"},
+    {"contains", 1, 1, "_HStrContains"},
+    {"startswith", 1, 2, "_HStrStartsWith"}, {"endswith", 1, 2, "_HStrEndsWith"},
+    {"indexof", 1, 3, "_HStrIndexOf"}, {"lastindexof", 1, 3, "_HStrLastIndexOf"},
+    {"indexofany", 1, 3, "_HStrIndexOfAny"}, {"lastindexofany", 1, 3, "_HStrLastIndexOfAny"},
+    {"substring", 1, 2, "_HStrSubstring"},
+    {"remove", 1, 2, "_HStrRemove"},
+    {"isempty", 0, 0, "_HStrIsEmpty"},
+    {"countchar", 1, 1, "_HStrCountChar"},
+    {"quotedstring", 0, 1, "_HStrQuotedString"}, {"dequotedstring", 0, 1, "_HStrDeQuotedString"},
+    {"equals", 1, 1, "_HStrEquals"}, {"compareto", 1, 1, "_HStrCompareTo"},
+    {"tointeger", 0, 0, "StrToInt"}, {"toint64", 0, 0, "StrToInt64"},
+    {"todouble", 0, 0, "StrToFloat"}, {"toextended", 0, 0, "StrToFloat"}, {"tosingle", 0, 0, "StrToFloat"},
+    {"toboolean", 0, 0, "StrToBool"},
+    {"tochararray", 0, 0, "_HStrToCharArray"},
+    {"lastdelimiter", 1, 1, "_HStrLastDelimiter"},
+    {NULL, 0, 0, NULL}
+};
+
+static const PhMethod* phFind(const PhMethod* table, const char* name) {
+    for (const PhMethod* m = table; m->method; m++) {
+        if (strcasecmp(m->method, name) == 0) return m;
+    }
+    return NULL;
+}
+
+static bool phArgIsStringArray(AST* a) {
+    if (!a || (a->type != AST_SET && a->type != AST_ARRAY_LITERAL) || a->child_count == 0) return false;
+    AST* e = a->children[0];
+    return e && phIsStringType(e->var_type);
+}
+
+/* The standard type a name stands for, or TYPE_VOID. */
+static VarType phBuiltinTypeName(const char* n) {
+    static const struct { const char* name; VarType vt; } k[] = {
+        {"string", TYPE_STRING}, {"ansistring", TYPE_STRING}, {"shortstring", TYPE_STRING},
+        {"unicodestring", TYPE_STRING},
+        {"integer", TYPE_INT32}, {"longint", TYPE_INT32}, {"cardinal", TYPE_UINT32},
+        {"longword", TYPE_UINT32}, {"int64", TYPE_INT64}, {"qword", TYPE_UINT64},
+        {"uint64", TYPE_UINT64}, {"byte", TYPE_BYTE}, {"shortint", TYPE_INT8},
+        {"word", TYPE_WORD}, {"smallint", TYPE_INT16}, {"nativeint", TYPE_INT64},
+        {"nativeuint", TYPE_UINT64},
+        {"double", TYPE_DOUBLE}, {"real", TYPE_DOUBLE}, {"extended", TYPE_DOUBLE},
+        {"single", TYPE_FLOAT},
+        {NULL, TYPE_VOID}
+    };
+    for (int i = 0; n && k[i].name; i++) {
+        if (strcasecmp(k[i].name, n) == 0) return k[i].vt;
+    }
+    return TYPE_VOID;
+}
+
+/* A static helper on a type name: string.Join, Integer.MaxValue, ... */
+static bool phRewriteStatic(AST* node, AST* recv, const char* method, int nargs, AST* scope, AST* global) {
+    const char* tn = recv->token->value;
+    VarType vt = phBuiltinTypeName(tn);
+    if (vt == TYPE_VOID) {
+        AST* td = lookupType(tn);
+        if (!td) return false;
+        AST* rt = resolveTypeAlias(td);
+        vt = rt ? rt->var_type : td->var_type;
+    }
+    int line = phLine(node);
+    if (phIsStringType(vt) || strcasecmp(tn, "string") == 0 || strcasecmp(tn, "ansistring") == 0) {
+        if (strcasecmp(method, "join") == 0 && nargs == 2) { phBecomeCall(node, "_HStrJoin", NULL, 0, 0); }
+        else if (strcasecmp(method, "isnullorempty") == 0 && nargs == 1) { phBecomeCall(node, "_HStrIsEmpty", NULL, 0, 0); }
+        else if (strcasecmp(method, "compare") == 0 && (nargs == 2 || nargs == 3)) { phBecomeCall(node, "_HStrCompare", NULL, 0, 0); }
+        else if (strcasecmp(method, "empty") == 0 && nargs == 0) {
+            AST* e = phNewNode(AST_STRING, TOKEN_STRING_CONST, "", line);
+            e->var_type = TYPE_STRING;
+            phReplaceWith(node, e);
+            node->var_type = TYPE_STRING;
+            return true;
+        } else return false;
+        phApplyDefaults(node);
+        return true;
+    }
+    if (isIntegerFamilyType(vt) || vt == TYPE_DOUBLE || vt == TYPE_FLOAT || vt == TYPE_LONG_DOUBLE) {
+        bool isint = isIntegerFamilyType(vt);
+        if ((strcasecmp(method, "maxvalue") == 0 || strcasecmp(method, "minvalue") == 0) && nargs == 0) {
+            if (isint) {
+                phReplaceWith(node, phTypeCall(strcasecmp(method, "maxvalue") == 0 ? "high" : "low", tn, line));
+            } else {
+                bool sgl = vt == TYPE_FLOAT;
+                const char* txt = strcasecmp(method, "maxvalue") == 0
+                    ? (sgl ? "3.40282346638528859811704183484516925440e+38" : "1.7976931348623157081e+308")
+                    : (sgl ? "-3.40282346638528859811704183484516925440e+38" : "-1.7976931348623157081e+308");
+                AST* num = phNewNode(AST_NUMBER, TOKEN_REAL_CONST, txt[0] == '-' ? txt + 1 : txt, line);
+                num->var_type = sgl ? TYPE_FLOAT : TYPE_DOUBLE;
+                if (txt[0] == '-') {
+                    AST* neg = phNewNode(AST_UNARY_OP, TOKEN_MINUS, "-", line);
+                    setLeft(neg, num);
+                    num = neg;
+                }
+                phReplaceWith(node, num);
+            }
+            annotateTypes(node, scope, global);
+            return true;
+        }
+        if (strcasecmp(method, "size") == 0 && nargs == 0) {
+            phReplaceWith(node, phTypeCall("sizeof", tn, line));
+            annotateTypes(node, scope, global);
+            return true;
+        }
+        if (isint && strcasecmp(method, "parse") == 0 && nargs == 1) {
+            phBecomeCall(node, vt == TYPE_INT64 || vt == TYPE_UINT64 ? "StrToInt64" : "StrToInt", NULL, 0, 0);
+            return true;
+        }
+        if (isint && strcasecmp(method, "tryparse") == 0 && nargs == 2) {
+            phBecomeCall(node, vt == TYPE_INT64 || vt == TYPE_UINT64 ? "TryStrToInt64" : "TryStrToInt", NULL, 0, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Rewrites a helper call; true when node changed. */
+static bool pascalRewriteTypeHelper(AST* node, AST* scope, AST* global) {
+    if (!frontendIsPascal()) return false;
+    if (node->type != AST_FIELD_ACCESS && node->type != AST_PROCEDURE_CALL) return false;
+    AST* recv = node->left;
+    if (!recv || !node->token || !node->token->value) return false;
+    const char* method = node->token->value;
+    int nargs = node->type == AST_PROCEDURE_CALL ? node->child_count : 0;
+    int line = phLine(node);
+    if (recv->type == AST_VARIABLE && recv->token && recv->token->value &&
+        (phBuiltinTypeName(recv->token->value) != TYPE_VOID ||
+         (lookupType(recv->token->value) &&
+          (recv->var_type == TYPE_VOID || recv->var_type == TYPE_UNKNOWN || recv->type_def == lookupType(recv->token->value))))) {
+        return phRewriteStatic(node, recv, method, nargs, scope, global);
+    }
+    VarType vt = recv->var_type;
+    if (phIsStringType(vt) && node->type == AST_FIELD_ACCESS && strcasecmp(method, "chars") == 0) {
+        /* s.Chars[i] is s[i + 1]: the helper's index counts from 0. */
+        AST* parent = node->parent;
+        if (!parent || parent->type != AST_ARRAY_ACCESS || parent->left != node || parent->child_count != 1) return false;
+        AST* idx = parent->children[0];
+        AST* plus = phNewNode(AST_BINARY_OP, TOKEN_PLUS, "+", line);
+        AST* one = phNewNode(AST_NUMBER, TOKEN_INTEGER_CONST, "1", line);
+        one->var_type = TYPE_INT32;
+        idx->parent = NULL;
+        setLeft(plus, idx);
+        setRight(plus, one);
+        parent->children[0] = plus;
+        plus->parent = parent;
+        annotateTypes(plus, scope, global);
+        node->left = NULL;
+        phReplaceWith(node, recv);
+        annotateTypes(node, scope, global);
+        return true;
+    }
+    if (phIsStringType(vt)) {
+        if (strcasecmp(method, "trim") == 0 || strcasecmp(method, "trimleft") == 0 || strcasecmp(method, "trimright") == 0) {
+            if (nargs > 1) return false;
+            const char* fn = nargs == 0
+                ? (strcasecmp(method, "trim") == 0 ? "Trim" : strcasecmp(method, "trimleft") == 0 ? "TrimLeft" : "TrimRight")
+                : (strcasecmp(method, "trim") == 0 ? "_HStrTrimChars" : strcasecmp(method, "trimleft") == 0 ? "_HStrTrimLeftChars" : "_HStrTrimRightChars");
+            AST* pre[1] = { recv };
+            phBecomeCall(node, fn, pre, 1, 0);
+            return true;
+        }
+        if (strcasecmp(method, "replace") == 0 && (nargs == 2 || nargs == 3)) {
+            AST* pre[1] = { recv };
+            phBecomeCall(node, nargs == 2 ? "_HStrReplace" : "StringReplace", pre, 1, 0);
+            return true;
+        }
+        if (strcasecmp(method, "insert") == 0 && nargs == 2) {
+            AST* pre[1] = { recv };
+            phBecomeCall(node, phIsLvalue(recv) ? "_HStrInsert" : "_HStrInsertValue", pre, 1, 0);
+            return true;
+        }
+        if (strcasecmp(method, "split") == 0 && nargs == 1) {
+            AST* a = node->children[0];
+            const char* fn = (a && (a->type == AST_SET || a->type == AST_ARRAY_LITERAL))
+                ? (phArgIsStringArray(a) ? "_HStrSplitStrings" : "_HStrSplitChars") : "_HStrSplitOne";
+            AST* pre[1] = { recv };
+            phBecomeCall(node, fn, pre, 1, 0);
+            return true;
+        }
+        const PhMethod* m = phFind(kStringMethods, method);
+        if (!m || nargs < m->min_args || nargs > m->max_args) return false;
+        AST* pre[1] = { recv };
+        phBecomeCall(node, m->fn, pre, 1, 0);
+        phApplyDefaults(node);
+        return true;
+    }
+    if (isIntegerFamilyType(vt)) {
+        AST* pre[2] = { recv, NULL };
+        if (strcasecmp(method, "tostring") == 0 && nargs == 0) { phBecomeCall(node, "IntToStr", pre, 1, 0); return true; }
+        if (strcasecmp(method, "tohexstring") == 0 && nargs <= 1) {
+            if (nargs == 0) {
+                char digits[8];
+                snprintf(digits, sizeof(digits), "%d", phIntSize(recv) * 2);
+                pre[1] = phNewNode(AST_NUMBER, TOKEN_INTEGER_CONST, digits, line);
+                pre[1]->var_type = TYPE_INT32;
+                phBecomeCall(node, "IntToHex", pre, 2, 0);
+            } else {
+                phBecomeCall(node, "IntToHex", pre, 1, 0);
+            }
+            return true;
+        }
+        if (strcasecmp(method, "toboolean") == 0 && nargs == 0) { phBecomeCall(node, "_HIntToBoolean", pre, 1, 0); return true; }
+        if ((strcasecmp(method, "todouble") == 0 || strcasecmp(method, "toextended") == 0 || strcasecmp(method, "tosingle") == 0) && nargs == 0) {
+            phBecomeCall(node, "_HIntToDouble", pre, 1, 0);
+            return true;
+        }
+        if ((strcasecmp(method, "maxvalue") == 0 || strcasecmp(method, "minvalue") == 0 || strcasecmp(method, "size") == 0) && nargs == 0) {
+            const char* tn = phIntTypeName(recv);
+            freeAST(recv);
+            node->left = NULL;
+            phReplaceWith(node, phTypeCall(strcasecmp(method, "maxvalue") == 0 ? "high" : strcasecmp(method, "minvalue") == 0 ? "low" : "sizeof", tn, line));
+            annotateTypes(node, scope, global);
+            return true;
+        }
+        return false;
+    }
+    if (vt == TYPE_DOUBLE || vt == TYPE_FLOAT || vt == TYPE_LONG_DOUBLE) {
+        AST* pre[1] = { recv };
+        if (strcasecmp(method, "tostring") == 0 && nargs == 0) { phBecomeCall(node, vt == TYPE_FLOAT ? "_HSingleToString" : "FloatToStr", pre, 1, 0); phApplyDefaults(node); return true; }
+        if (strcasecmp(method, "isnan") == 0 && nargs == 0) { phBecomeCall(node, "IsNaN", pre, 1, 0); return true; }
+        if (strcasecmp(method, "isinfinity") == 0 && nargs == 0) { phBecomeCall(node, "IsInfinite", pre, 1, 0); return true; }
+        if (strcasecmp(method, "ispositiveinfinity") == 0 && nargs == 0) { phBecomeCall(node, "_HFloatIsPosInf", pre, 1, 0); return true; }
+        if (strcasecmp(method, "isnegativeinfinity") == 0 && nargs == 0) { phBecomeCall(node, "_HFloatIsNegInf", pre, 1, 0); return true; }
+        return false;
+    }
+    if (vt == TYPE_BOOLEAN) {
+        if (strcasecmp(method, "tostring") == 0 && nargs <= 1) {
+            /* fpc 3.2.2's TBooleanHelper.ToString(B) gives BoolToStr(B):
+             * the receiver only counts when there is no argument. */
+            if (nargs == 1) {
+                freeAST(recv);
+                node->left = NULL;
+                phBecomeCall(node, "BoolToStr", NULL, 0, 0);
+            } else {
+                AST* pre[1] = { recv };
+                phBecomeCall(node, "BoolToStr", pre, 1, 0);
+            }
+            phApplyDefaults(node);
+            return true;
+        }
+        if (strcasecmp(method, "tointeger") == 0 && nargs == 0) {
+            AST* pre[1] = { recv };
+            phBecomeCall(node, "ord", pre, 1, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Is SysUtils' DefaultFormatSettings a program-wide variable here? */
+static bool phHaveFormatSettings(void) {
+    return lookupGlobalSymbol("defaultformatsettings") != NULL;
+}
+
+static AST* phField(AST* base, const char* field, int line) {
+    AST* fa = phNewNode(AST_FIELD_ACCESS, TOKEN_IDENTIFIER, field, line);
+    setLeft(fa, base);
+    return fa;
+}
+
+/* Format(f, args[, FS]) and FormatFloat(f, x[, FS]): the format argument
+ * becomes __pas_fmt_settings(<FS or DefaultFormatSettings fields>) + f. */
+/* FloatToStr(x, FS), DateToStr(d, FS), ...: SysUtils takes the settings as a
+ * PFormatSettings (nil for DefaultFormatSettings), so a TFormatSettings
+ * argument is passed by its address. */
+static void pascalAddressFormatSettingsArgs(AST* node) {
+    bool any = false;
+    for (int i = 0; i < node->child_count; i++) {
+        if (node->children[i] && node->children[i]->var_type == TYPE_RECORD) any = true;
+    }
+    if (!any) return;
+    Symbol* sym = resolveProcedureSymbolInScope(node->token->value, node, NULL);
+    AST* decl = sym ? sym->type_def : NULL;
+    if (!decl || (decl->type != AST_PROCEDURE_DECL && decl->type != AST_FUNCTION_DECL)) return;
+    for (int i = 0; i < node->child_count && i < decl->child_count; i++) {
+        AST* arg = node->children[i];
+        AST* param = decl->children[i];
+        if (!arg || arg->var_type != TYPE_RECORD || !param || param->type != AST_VAR_DECL) continue;
+        AST* pt = param->right;
+        if (!pt || !pt->token || !pt->token->value || strcasecmp(pt->token->value, "pformatsettings") != 0) continue;
+        AST* addr = phNewNode(AST_ADDR_OF, TOKEN_AT, "@", phLine(node));
+        arg->parent = NULL;
+        setLeft(addr, arg);
+        addr->var_type = TYPE_POINTER;
+        addr->type_def = pt;
+        node->children[i] = addr;
+        addr->parent = node;
+    }
+}
+
+static void pascalRewriteFormatSettings(AST* node, AST* scope, AST* global) {
+    if (!frontendIsPascal() || node->type != AST_PROCEDURE_CALL || node->left || !node->token || !node->token->value) return;
+    pascalAddressFormatSettingsArgs(node);
+    const char* name = node->token->value;
+    bool isFormat = strcasecmp(name, "format") == 0;
+    bool isFormatFloat = strcasecmp(name, "formatfloat") == 0;
+    if (!isFormat && !isFormatFloat) return;
+    if (node->child_count < 2 || node->child_count > 3) return;
+    AST* first = node->children[0];
+    if (!first) return;
+    if (first->type == AST_BINARY_OP && first->left && first->left->type == AST_PROCEDURE_CALL &&
+        first->left->token && first->left->token->value &&
+        (strcasecmp(first->left->token->value, "__pas_fmt_settings") == 0 ||
+         strcasecmp(first->left->token->value, "_fsprefix") == 0)) {
+        return;
+    }
+    if (isFormatFloat && !(phIsStringType(first->var_type) || first->var_type == TYPE_CHAR)) return;
+    AST* fs = NULL;
+    int line = phLine(node);
+    if (node->child_count == 3) {
+        AST* third = node->children[2];
+        if (!third || third->var_type != TYPE_RECORD) return;
+        fs = third;
+        node->children[2] = NULL;
+        node->child_count = 2;
+    } else {
+        if (!phHaveFormatSettings()) return;
+        fs = phNewNode(AST_VARIABLE, TOKEN_IDENTIFIER, "DefaultFormatSettings", line);
+    }
+    static const char* const fields[6] = { "DecimalSeparator", "ThousandSeparator", "CurrencyString",
+                                           "CurrencyFormat", "NegCurrFormat", "CurrencyDecimals" };
+    AST* call = phNewNode(AST_PROCEDURE_CALL, TOKEN_IDENTIFIER, "__pas_fmt_settings", line);
+    for (int i = 0; i < 6; i++) addChild(call, phField(i == 5 ? fs : copyAST(fs), fields[i], line));
+    AST* plus = phNewNode(AST_BINARY_OP, TOKEN_PLUS, "+", line);
+    setLeft(plus, call);
+    first->parent = NULL;
+    setRight(plus, first);
+    node->children[0] = plus;
+    plus->parent = node;
+    annotateTypes(call, scope, global);
+    plus->var_type = TYPE_STRING;
+}
+
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     if (!node) return;
 
@@ -1127,6 +1613,19 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
          if(node->children && node->children[i]) {
               annotateTypes(node->children[i], childScopeNode, globalProgramNode);
          }
+    }
+
+    if (frontendIsPascal() && (node->type == AST_FIELD_ACCESS || node->type == AST_PROCEDURE_CALL)) {
+        if (pascalRewriteTypeHelper(node, currentScopeNode, globalProgramNode) &&
+            node->type == AST_PROCEDURE_CALL) {
+            phApplyDefaults(node);
+            for (int i = 0; i < node->child_count; ++i) {
+                AST* c = node->children[i];
+                if (c && (c->var_type == TYPE_VOID || c->var_type == TYPE_UNKNOWN))
+                    annotateTypes(c, childScopeNode, globalProgramNode);
+            }
+        }
+        if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
     }
 
     if (node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN) {
@@ -1385,6 +1884,23 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                             }
                         }
 resolved_field: ;
+                    }
+                }
+                /* Inside a unit, the unit's own variables (interface or
+                 * implementation): a record's type was not found before, so
+                 * `G.A := ...` in the unit's routines had no fields. */
+                if (frontendIsPascal() &&
+                    (node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN ||
+                     ((node->var_type == TYPE_RECORD || node->var_type == TYPE_POINTER || node->var_type == TYPE_ARRAY) && !node->type_def))) {
+                    for (AST* up = node->parent; up; up = up->parent) {
+                        if (up->type != AST_UNIT) continue;
+                        AST* d = pascalFindProgramVarDecl(up->left, varName, 0);
+                        if (!d) d = pascalFindProgramVarDecl(up->extra, varName, 0);
+                        if (d && d->type == AST_VAR_DECL) {
+                            node->var_type = d->var_type;
+                            node->type_def = d->right;
+                        }
+                        break;
                     }
                 }
                 if (strcasecmp(varName, "result") == 0 && !frontendIsAether() &&
@@ -2114,6 +2630,7 @@ VarType getBuiltinReturnType(const char* name) {
         {"__pas_view_pointer", TYPE_POINTER},
         {"__pas_float_to_str_f", TYPE_STRING},
         {"__pas_shift", TYPE_INT64},
+        {"__pas_fmt_settings", TYPE_STRING},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
         {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},

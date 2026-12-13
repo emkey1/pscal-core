@@ -570,6 +570,8 @@ void pscalFormatRealRepr(double x, char *out, size_t n);
 char *pscalFormatFpcRealScientific(long double x, bool is_single, int width);
 char *pscalFormatFpcRealFixed(long double x, int width, int decimals);
 char *pscalFpcFloatToStrF(double x, int format, int precision, int digits);
+void pscalFpcSetFormatSettings(char dec, char thou, const char *cur, int curfmt, int negfmt, int curdec);
+int pscalFpcCurrencyDecimals(void);
 char *pscalFpcFormatFloat(const char *format, double x, char **error);
 // A Currency's text from its count of ten-thousandths: decimals < 0 for
 // Write(c) / Write(c:w), otherwise Write(c:w:d).
