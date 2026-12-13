@@ -9542,9 +9542,14 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
     // Sized for the whole field: `1e300:1:2` is over 300
     // characters, and a string may be any length.
     char* buf = NULL;
+    /* width -1: no width given at all (WriteStr's plain arguments). A real
+     * and a Currency then print as Write prints them alone, which is not
+     * their `:0` text; every other value as with width 0. */
+    bool no_width = width < 0;
+    if (no_width) width = 0;
 
     if (VALUE_TYPE(raw_val) == TYPE_CURRENCY && frontendIsPascal()) {
-        return pscalFormatFpcCurrency((int64_t)raw_val.bits, width, precision);
+        return pscalFormatFpcCurrency((int64_t)raw_val.bits, no_width ? -1 : width, precision);
     }
     if (VALUE_TYPE(raw_val) == TYPE_POINTER && frontendIsPascal() && AS_POINTER(raw_val) &&
         pascalValueIsPChar(&raw_val)) {
@@ -9571,7 +9576,7 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
             buf = vmFormatAlloc("%*.*Lf", width_int, precision, rv);
         } else if (frontendIsPascal()) {
             buf = pscalFormatFpcRealScientific(rv, VALUE_TYPE(raw_val) == TYPE_FLOAT,
-                                               width_int);
+                                               no_width ? -1 : width_int);
         } else if (frontendIsAether()) {
             /* D33: a width is a minimum and changes no value's
              * form, so a Real with a width alone prints as println
@@ -19012,6 +19017,7 @@ comparison_error_label:
                 int precision;
                 if (instruction_val == FORMAT_VALUE16) {
                     width = READ_SHORT(vm);
+                    if (width == 0xFFFF) width = -1; /* no width: Write's own text */
                     uint16_t precision_raw = READ_SHORT(vm);
                     precision = (precision_raw == 0xFFFF) ? -1 : precision_raw;
                 } else {

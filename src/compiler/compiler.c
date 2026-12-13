@@ -13659,12 +13659,15 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             // bytes (precision 0xFF meaning "not specified"); a width or
             // precision past them takes FORMAT_VALUE16 (`s:300` used to
             // print with width 300 & 0xFF = 44).
-            if (width < 0 || decimals < -1 || width > 0xFFFE || decimals > 0xFFFE) {
+            /* width -1: no width at all, the text Write gives the value
+             * alone (WriteStr's plain arguments); FORMAT_VALUE16 carries it
+             * as 0xFFFF. A real's text differs from its `:0` text. */
+            if (width < -1 || decimals < -1 || width > 0xFFFE || decimals > 0xFFFE) {
                 fprintf(stderr, "L%d: Compiler error: field width and precision must be between 0 and 65534.\n", line);
                 compiler_had_error = true;
                 break;
             }
-            if (width <= 0xFF && decimals < 0xFF) {
+            if (width >= 0 && width <= 0xFF && decimals < 0xFF) {
                 writeBytecodeChunk(chunk, FORMAT_VALUE, line);
                 writeBytecodeChunk(chunk, (uint8_t)width, line);
                 writeBytecodeChunk(chunk, (uint8_t)decimals, line);

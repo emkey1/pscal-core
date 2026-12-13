@@ -1596,7 +1596,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             fprintf(stderr, "%-16s width:%d prec:%d\n", "FORMAT_VALUE", width, (int8_t)precision);
             return offset + 3;
         }
-        case FORMAT_VALUE16: {
+        case FORMAT_VALUE16: { /* width 0xFFFF: no width */
             uint16_t width = (uint16_t)((chunk->code[offset + 1] << 8) | chunk->code[offset + 2]);
             uint16_t precision = (uint16_t)((chunk->code[offset + 3] << 8) | chunk->code[offset + 4]);
             fprintf(stderr, "%-16s width:%u prec:%d\n", "FORMAT_VALUE16", (unsigned)width,

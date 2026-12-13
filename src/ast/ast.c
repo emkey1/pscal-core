@@ -1419,6 +1419,64 @@ static void pascalRewriteRealOverload(AST* node) {
     phBecomeCall(node, to, NULL, 0, 0);
 }
 
+/* TypInfo's GetEnumName(TypeInfo(T), n) and GetEnumValue(TypeInfo(T), s)
+ * for an enumeration T: the unit's _TIEnumName(Ord(n), Names) and
+ * _TIEnumValue(s, Names), Names being T's value names as its declaration
+ * spells them. PSCAL has no run-time type information to hand over. */
+static void pascalRewriteTypInfo(AST* node) {
+    if (!node->token || !node->token->value || node->left || node->child_count != 2) return;
+    const char* n = node->token->value;
+    bool isName = strcasecmp(n, "getenumname") == 0;
+    if (!isName && strcasecmp(n, "getenumvalue") != 0) return;
+    /* Without `uses TypInfo` the call stays as written, and is undefined. */
+    if (!lookupProcedure(isName ? "_tienumname" : "_tienumvalue")) return;
+    Symbol* sym = resolveProcedureSymbolInScope(n, node, NULL);
+    if (sym) {
+        Symbol* own = lookupProcedure(isName ? "typinfo.getenumname" : "typinfo.getenumvalue");
+        if (!own || resolveSymbolAlias(sym) != resolveSymbolAlias(own)) return; /* the program's own */
+    }
+    AST* ti = node->children[0];
+    if (!ti || ti->type != AST_PROCEDURE_CALL || !ti->token || !ti->token->value ||
+        strcasecmp(ti->token->value, "typeinfo") != 0 || ti->child_count != 1 || !ti->children[0] ||
+        !ti->children[0]->token || !ti->children[0]->token->value) return;
+    AST* et = lookupType(ti->children[0]->token->value);
+    for (int i = 0; et && i < 16; i++) {
+        if (et->type == AST_TYPE_DECL && et->left) { et = et->left; continue; }
+        if (et->type == AST_TYPE_REFERENCE && et->right) { et = et->right; continue; }
+        if (et->type == AST_TYPE_REFERENCE && et->token && et->token->value) {
+            AST* next = lookupType(et->token->value);
+            if (next == et) break;
+            et = next;
+            continue;
+        }
+        break;
+    }
+    if (!et || et->type != AST_ENUM_TYPE) return;
+    int line = phLine(node);
+    AST* names = newASTNode(AST_ARRAY_LITERAL, NULL);
+    names->var_type = TYPE_ARRAY;
+    for (int i = 0; i < et->child_count; i++) {
+        AST* v = et->children[i];
+        const char* text = (v && v->token) ? (v->token->display ? v->token->display : v->token->value) : NULL;
+        AST* lit = phNewNode(AST_STRING, TOKEN_STRING_CONST, text ? text : "", line);
+        lit->var_type = TYPE_STRING;
+        addChild(names, lit);
+    }
+    AST* arg = node->children[1];
+    node->children[1] = NULL;
+    AST* prefix[2];
+    if (isName) {
+        AST* ord = phNewNode(AST_PROCEDURE_CALL, TOKEN_IDENTIFIER, "ord", line);
+        addChild(ord, arg);
+        ord->var_type = TYPE_INT64;
+        prefix[0] = ord;
+    } else {
+        prefix[0] = arg;
+    }
+    prefix[1] = names;
+    phBecomeCall(node, isName ? "_TIEnumName" : "_TIEnumValue", prefix, 2, 2);
+}
+
 /* An `array of const` parameter: the parser makes it an open array of
  * SysUtils' TVarRec. */
 static bool phIsArrayOfConstParam(AST* param) {
@@ -1814,6 +1872,17 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
         }
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteRealOverload(node);
+        if (node->type == AST_PROCEDURE_CALL) {
+            pascalRewriteTypInfo(node);
+            if (node->token && node->token->value && node->token->value[0] == '_' &&
+                strncmp(node->token->value, "_tienum", 7) == 0) {
+                for (int i = 0; i < node->child_count; ++i) {
+                    AST* c = node->children[i];
+                    if (c && (c->var_type == TYPE_VOID || c->var_type == TYPE_UNKNOWN))
+                        annotateTypes(c, childScopeNode, globalProgramNode);
+                }
+            }
+        }
         if (node->type == AST_PROCEDURE_CALL) pascalWrapArrayOfConst(node, currentScopeNode, globalProgramNode);
     }
 
