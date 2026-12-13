@@ -357,7 +357,7 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     fprintf(f, "    slots = vm->frames[vm->frameCount - 1].slots;\n");
     fprintf(f, "    { ptrdiff_t pc_ = vm->ip - vm->chunk->code;\n");
     fprintf(f, "      if (pc_ < 0 || pc_ >= %d || !T[pc_]) { fprintf(stderr, \"native: no instruction at %%ld\\n\", (long)pc_); return INTERPRET_RUNTIME_ERROR; }\n", n);
-    fprintf(f, "    fprintf(f, "      goto *T[pc_]; }\n");
+    fprintf(f, "      goto *T[pc_]; }\n");
 
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
         int len = getInstructionLength(chunk, pc);
@@ -408,6 +408,19 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
             case CALL_USER_PROC:
                 fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN()) ATTEND(); goto *T[t_]; }\n", pc);
                 continue;
+            case GET_GSLOT: {
+                // An inline scalar global, copied as GET_GSLOT copies it.
+                // Myself and TextAttr (first read sets it) stay in the VM.
+                int g = (code[pc + 1] << 8) | code[pc + 2];
+                const char* gname = (chunk->global_slot_names && g < chunk->global_slot_count) ? chunk->global_slot_names[g] : NULL;
+                if (g == chunk->global_myself_slot || !gname) break;
+                const char* dot = strrchr(gname, '.');
+                if (strcasecmp(dot ? dot + 1 : gname, "textattr") == 0) break;
+                fprintf(f, "    { ROOM(%d); Symbol* s_ = %d < vm->chunk->global_slot_count ? vm->chunk->global_slots[%d].symbol : NULL;\n"
+                           "      if (s_ && s_->value && INLINE_T(VALUE_TYPE(*s_->value))) { SP[0] = *s_->value; SP++; } else STEP(%d); }\n",
+                        pc, g, g, pc);
+                continue;
+            }
             case CALL_BUILTIN:
                 fprintf(f, "    { int r_ = pscalNativeCallBuiltin(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n", pc);
                 continue;
