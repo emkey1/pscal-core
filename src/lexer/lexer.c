@@ -40,6 +40,13 @@ void pscalLexerResetPackedSets(void) {
     sLexerPackEnum = 4;
 }
 
+/* A loaded chunk's record of the two switches SizeOf reads at run time
+ * (cache.c, the PSB3 header flags). */
+void pscalLexerSetRuntimeLayout(bool packedSets, int packEnum) {
+    sLexerPackedSets = packedSets;
+    sLexerPackEnum = packEnum;
+}
+
 int pscalLexerPackRecords(void) {
     return sLexerPackRecords;
 }

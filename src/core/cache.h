@@ -22,6 +22,13 @@ void saveBytecodeToCacheWithDependencies(const char* source_path,
                                          const BytecodeChunk* chunk);
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk);
 bool loadBytecodeFromFile(const char* file_path, BytecodeChunk* chunk);
+// As saveBytecodeToFile(), onto an open stream at its current position (no
+// META section, so no local paths); the container's offsets are relative to
+// where it starts. Returns false if a write failed.
+bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk* chunk);
+// As loadBytecodeFromFile(), from a container already in memory (the bytes
+// are copied). `label` names it in the messages printed on failure.
+bool loadBytecodeFromMemory(const void* data, size_t size, const char* label, BytecodeChunk* chunk);
 
 // Reads a chunk straight off disk without running the Phase 2b global-slot
 // link step or the Phase 1e verifier -- the raw, pre-link encoding a fresh
@@ -39,6 +46,9 @@ bool loadBytecodeFromFileUnlinked(const char* file_path, BytecodeChunk* chunk);
 // reader rejected. Empty after a call that succeeded. Frontends print it
 // under --verbose to explain a recompile.
 const char* pscalCacheLastLoadError(void);
+// Why the most recent save on this thread failed when the chunk itself was the
+// reason (a value with no bytecode encoding); empty otherwise.
+const char* pscalCacheLastSaveError(void);
 
 // Build the canonical path for the cache file corresponding to a source path.
 // Caller is responsible for freeing the returned string.

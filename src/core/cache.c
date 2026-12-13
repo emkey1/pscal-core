@@ -14,6 +14,8 @@
 #include "vm/string_sentinels.h"
 #include "common/frontend_kind.h"
 #include "ast/ast.h"
+#include "compiler/compiler.h" /* evaluateCompileTimeValue */
+#include "lexer/lexer.h"       /* the layout state SizeOf reads at run time */
 #if defined(PSCAL_TARGET_IOS)
 #include "runtime/vproc/vproc.h"
 #endif
@@ -100,9 +102,20 @@
  * could not tell from a spawn's [addr, ..., argc] when arg was an integer.
  * A format-5 chunk would hand an integer argument to the spawn path as its
  * argument count. */
-#define PSB3_FORMAT_VERSION 6u
+/* format_ver 7: each PROC entry ends with its routine's parameter nodes (the
+ * children of its type_def: node type, var_type, names, by-ref), which the CALL
+ * handlers coerce arguments by. Only a parse put them there before, so a chunk
+ * run with nothing parsed in front of it -- pscalvm, a bundled executable --
+ * passed ShowReal(2) an Integer and printed "2" for "2.0", and an Aether
+ * digitSum(n / 10) kept a Double in an Int parameter. A flags byte before
+ * them marks a virtual method, and each parameter carries its type by name: a
+ * record's layout gives it a vtable slot when one of its methods is virtual
+ * (utils.c recordTypeNeedsVTableSlot), and without that an Aether class's
+ * fields were read one slot off.
+ * Also in 7: an optional GVAR section (below). */
+#define PSB3_FORMAT_VERSION 7u
 
-/* Header `flags` layout. Bits 8..31 are still reserved and written 0.
+/* Header `flags` layout. Bits 11..31 are still reserved and written 0.
  *
  * The frontend kind lives in the fixed header rather than in a section for
  * two reasons: it has to be readable before any section body is parsed (the
@@ -113,6 +126,13 @@
  * `pscalvm prog.bc` is handed. A META field would have left distributable
  * bytecode with no frontend at all. */
 #define PSB3_FLAG_FRONTEND_MASK 0x000000FFu
+/* Bits 8..10 (format 7): the Pascal layout switches SizeOf reads at run time,
+ * as the compile left them -- {$mode delphi}/{$packset 1} packed sets (bit 8)
+ * and {$packenum N} (bits 9..10: 0 = 4 bytes, 1 = 1, 2 = 2). A run straight
+ * after the compile finds them in the lexer; a loaded chunk gets them here. */
+#define PSB3_FLAG_PACKED_SETS   0x00000100u
+#define PSB3_FLAG_PACKENUM_SHIFT 9
+#define PSB3_FLAG_PACKENUM_MASK (0x3u << PSB3_FLAG_PACKENUM_SHIFT)
 
 /* VM 2.0 Phase 1e (Docs/pscal_vm2_plan.md §5.5): the load-time verifier can
  * only be skipped via `PSCAL_VM_SKIP_VERIFY=1` in the *host process's*
@@ -139,6 +159,12 @@
 #define PSB3_SEC_BMAP  PSB3_FOURCC('B', 'M', 'A', 'P')
 #define PSB3_SEC_META  PSB3_FOURCC('M', 'E', 'T', 'A')
 #define PSB3_SEC_FILE  PSB3_FOURCC('F', 'I', 'L', 'E') /* optional, cache only */
+/* Optional: variables the compiler entered in the global table itself, with
+ * no DEFINE_GLOBAL in the code -- a Pascal unit's interface variables and the
+ * exception globals a raising unit adds. A run straight after the compile finds
+ * them in that table; a loaded chunk (pscalvm, a bundled executable) needs them
+ * entered again. Read after TYPE, so their types resolve. */
+#define PSB3_SEC_GVAR  PSB3_FOURCC('G', 'V', 'A', 'R')
 #define PSB3_SECTION_ALIGN 8u
 
 static PSCAL_THREAD_LOCAL uint32_t g_astCacheVersion = 0;
@@ -168,6 +194,18 @@ static void prefixLoadError(const char* path) {
 
 const char* pscalCacheLastLoadError(void) {
     return g_loadError;
+}
+
+// The value type the most recent save could not store (writeValue has no
+// encoding for it), or TYPE_UNKNOWN. Per thread; reset by each save.
+static PSCAL_THREAD_LOCAL int g_saveUnstorableType = TYPE_UNKNOWN;
+
+const char* pscalCacheLastSaveError(void) {
+    static PSCAL_THREAD_LOCAL char why[128];
+    if (g_saveUnstorableType == TYPE_UNKNOWN) return "";
+    snprintf(why, sizeof(why), "the program has a %s value (a constant) that bytecode files cannot hold yet",
+             varTypeToString((VarType)g_saveUnstorableType));
+    return why;
 }
 
 #define FNV1A64_OFFSET 1469598103934665603ULL
@@ -652,6 +690,8 @@ static bool writePointerValue(ByteBuf* out, const Value* v);
 static bool readPointerValue(Cursor* in, Value* out);
 static void countProceduresRecursive(HashTable* table, int* count);
 static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table);
+static void writeShallowTypeAst(ByteBuf* out, const AST* node, int depth);
+static AST* readShallowTypeAst(Cursor* in, int depth);
 static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_version);
 static void hashValue(uint64_t* hash, const Value* v, ChunkHashContext* ctx);
 static uint64_t computeChunkHashInternal(const BytecodeChunk* chunk, ChunkHashContext* ctx);
@@ -1035,6 +1075,47 @@ static Token* readToken(Cursor* in) {
     return tok;
 }
 
+static void writeAst(ByteBuf* out, const AST* node);
+
+/* One end of a subrange. A constant expression there (0..(1 shl Bits) - 1) is
+ * evaluated against the compiler's constant table whenever the type is sized
+ * or instantiated -- at run time too -- and that table is gone in a loaded
+ * chunk (pscalvm, a bundled executable). While it is still here, store the
+ * value instead: an integer as a number node, a character as a one-character
+ * string, which is what a literal bound parses to. Anything else (an enum
+ * member, which the run-time global table still names) is stored as it is. */
+static void writeSubrangeBound(ByteBuf* out, const AST* bound) {
+    if (!bound || bound->type == AST_NUMBER || bound->type == AST_STRING) {
+        writeAst(out, bound);
+        return;
+    }
+    Value v = evaluateCompileTimeValue((AST*)bound);
+    char text[32];
+    Token tok = {0};
+    AST node = {0};
+    if (isIntegerFamilyType(VALUE_TYPE(v))) {
+        snprintf(text, sizeof(text), "%lld", (long long)AS_INTEGER(v));
+        tok.type = TOKEN_INTEGER_CONST;
+        node.type = AST_NUMBER;
+        node.var_type = TYPE_INTEGER;
+    } else if (VALUE_TYPE(v) == TYPE_CHAR) {
+        text[0] = (char)AS_CHAR(v);
+        text[1] = '\0';
+        tok.type = TOKEN_STRING_CONST;
+        node.type = AST_STRING;
+        node.var_type = TYPE_CHAR;
+    } else {
+        freeValue(&v);
+        writeAst(out, bound);
+        return;
+    }
+    freeValue(&v);
+    tok.value = text;
+    tok.length = strlen(text);
+    node.token = &tok;
+    writeAst(out, &node);
+}
+
 static void writeAst(ByteBuf* out, const AST* node) {
     bufU8(out, node != NULL ? 1 : 0);
     if (!node) return;
@@ -1048,8 +1129,13 @@ static void writeAst(ByteBuf* out, const AST* node) {
     bufU8(out, flags);
     writeToken(out, node->token);
     bufI32LE(out, (int32_t)node->i_val);
-    writeAst(out, node->left);
-    writeAst(out, node->right);
+    if (node->type == AST_SUBRANGE) {
+        writeSubrangeBound(out, node->left);
+        writeSubrangeBound(out, node->right);
+    } else {
+        writeAst(out, node->left);
+        writeAst(out, node->right);
+    }
     writeAst(out, node->extra);
     bufI32LE(out, (int32_t)node->child_count);
     for (int i = 0; i < node->child_count; i++) {
@@ -1112,6 +1198,42 @@ static AST* readAstNested(Cursor* in) {
 }
 
 
+/* A parameter's type node, by name: node type, var type, token, and for a
+ * pointer or array its target the same way. A named type is resolved again
+ * through the type table (TYPE section), so no subtree is copied -- a method's
+ * `self: ^Class` would otherwise carry the whole class with every method. */
+#define SHALLOW_TYPE_MAX_DEPTH 4
+static void writeShallowTypeAst(ByteBuf* out, const AST* node, int depth) {
+    if (!node || depth > SHALLOW_TYPE_MAX_DEPTH) {
+        bufU8(out, 0);
+        return;
+    }
+    bufU8(out, 1);
+    bufU32LE(out, (uint32_t)node->type);
+    bufU32LE(out, (uint32_t)node->var_type);
+    writeToken(out, node->token);
+    bool follow = node->type == AST_POINTER_TYPE || node->type == AST_ARRAY_TYPE;
+    writeShallowTypeAst(out, follow ? node->right : NULL, depth + 1);
+}
+
+static AST* readShallowTypeAst(Cursor* in, int depth) {
+    uint8_t has = curU8(in);
+    if (in->error || !has) return NULL;
+    if (depth > SHALLOW_TYPE_MAX_DEPTH) { in->error = true; return NULL; }
+    uint32_t node_type = curU32LE(in);
+    VarType vt = (VarType)curU32LE(in);
+    Token* tok = readToken(in);
+    if (in->error || node_type > (uint32_t)AST_FOR_IN) { if (tok) freeToken(tok); in->error = true; return NULL; }
+    AST* right = readShallowTypeAst(in, depth + 1);
+    if (in->error) { if (tok) freeToken(tok); freeAST(right); return NULL; }
+    AST* node = newASTNode((ASTNodeType)node_type, tok); /* copies tok */
+    if (tok) freeToken(tok);
+    if (!node) { freeAST(right); return NULL; }
+    setTypeAST(node, vt);
+    if (right) setRight(node, right);
+    return node;
+}
+
 /* Value payloads, little-endian (VM 2.0 plan §5.2: "reals as IEEE754 bits").
  * TYPE_LONG_DOUBLE is stored as a plain f64: every deployment target in the
  * fleet already has sizeof(long double) == sizeof(double) (ARM64 macOS and
@@ -1172,7 +1294,7 @@ static bool writeValue(ByteBuf* out, const Value* v) {
         case TYPE_CHANNEL:
             // Only the unset handle a declaration pools (makeValueForType); a
             // live task or channel has no meaning outside the process.
-            if (PSCAL_VALUE_PTR(*v, void)) return false;
+            if (PSCAL_VALUE_PTR(*v, void)) { g_saveUnstorableType = (int)v->type; return false; }
             break;
         case TYPE_VOID:
             break;
@@ -1267,6 +1389,7 @@ static bool writeValue(ByteBuf* out, const Value* v) {
         case TYPE_POINTER:
             return writePointerValue(out, v);
         default:
+            g_saveUnstorableType = (int)v->type;
             return false;
     }
     return true;
@@ -1583,6 +1706,65 @@ static bool readProcsSection(Cursor* in, BytecodeChunk* chunk) {
         } else {
             freeValue(&val);
         }
+        free(name);
+    }
+    return true;
+}
+
+/* Non-constant, non-alias globals: name, type, type definition, by name so
+ * that the bytes do not depend on the table's chain order (pscalasm rebuilds
+ * a chunk from pscald's text and must write the same section). Returns how
+ * many it wrote; the section is left out when that is none. */
+static int compareSymbolNames(const void* a, const void* b) {
+    const Symbol* sa = *(const Symbol* const*)a;
+    const Symbol* sb = *(const Symbol* const*)b;
+    return strcmp(sa->name, sb->name);
+}
+
+static int writeGlobalVarsSection(ByteBuf* out) {
+    int count = 0;
+    if (globalSymbols) {
+        for (int i = 0; i < HASHTABLE_SIZE; i++) {
+            for (Symbol* sym = globalSymbols->buckets[i]; sym; sym = sym->next) {
+                if (sym->is_alias || sym->is_const || !sym->name) continue;
+                count++;
+            }
+        }
+    }
+    Symbol** syms = count > 0 ? (Symbol**)malloc(sizeof(Symbol*) * (size_t)count) : NULL;
+    if (!syms) count = 0;
+    int n = 0;
+    for (int i = 0; syms && i < HASHTABLE_SIZE; i++) {
+        for (Symbol* sym = globalSymbols->buckets[i]; sym; sym = sym->next) {
+            if (sym->is_alias || sym->is_const || !sym->name) continue;
+            syms[n++] = sym;
+        }
+    }
+    if (n > 1) qsort(syms, (size_t)n, sizeof(Symbol*), compareSymbolNames);
+    bufVarint(out, (uint64_t)n);
+    for (int i = 0; i < n; i++) {
+        bufLenPrefixedBytes(out, syms[i]->name, strlen(syms[i]->name));
+        bufU32LE(out, (uint32_t)syms[i]->type);
+        writeAst(out, syms[i]->type_def);
+    }
+    free(syms);
+    return n;
+}
+
+static bool readGlobalVarsSection(Cursor* in) {
+    uint64_t count = curVarint(in);
+    if (in->error || count > (uint64_t)INT32_MAX) return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        size_t name_len = 0;
+        char* name = curLenPrefixedString(in, &name_len);
+        if (in->error || !name) { free(name); return false; }
+        VarType type = (VarType)curU32LE(in);
+        AST* type_def = readAst(in);
+        if (in->error) { free(name); freeAST(type_def); return false; }
+        if (!lookupGlobalSymbol(name)) {
+            insertGlobalSymbol(name, type, type_def); /* deep-copies type_def */
+        }
+        freeAST(type_def);
         free(name);
     }
     return true;
@@ -2375,6 +2557,22 @@ static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table) {
                 bufU8(out, sym->upvalues[uv].isLocal ? 1 : 0);
                 bufU8(out, sym->upvalues[uv].is_ref ? 1 : 0);
             }
+            {
+                AST* td = sym->type_def;
+                bufU8(out, (td && td->is_virtual) ? 1 : 0);
+                int params = (td && td->children) ? td->child_count : 0;
+                if (params > 255) params = 255;
+                bufU8(out, (uint8_t)params);
+                for (int p = 0; p < params; p++) {
+                    AST* param = td->children[p];
+                    bufU16LE(out, param ? (uint16_t)param->type : 0);
+                    bufU32LE(out, param ? (uint32_t)param->var_type : 0);
+                    int names = param ? param->child_count : 0;
+                    bufU8(out, (uint8_t)(names > 255 ? 255 : (names < 0 ? 0 : names)));
+                    bufU8(out, (param && param->by_ref) ? 1 : 0);
+                    writeShallowTypeAst(out, param ? param->right : NULL, 0);
+                }
+            }
             if (sym->type_def && sym->type_def->symbol_table) {
                 HashTable* nested = (HashTable*)sym->type_def->symbol_table;
                 if (!writeProcedureEntriesRecursive(out, nested)) return false;
@@ -2642,6 +2840,45 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
             sym->upvalues[uv].is_ref = (bool)isRef;
         }
 
+        /* The parameter nodes. A parse has put the full ones there already (a cache
+         * hit); with nothing parsed (pscalvm, a bundle) these are all the CALL
+         * handlers have to coerce arguments by. */
+        uint8_t routine_flags = upvalues_ok ? curU8(in) : 0;
+        uint8_t param_count = upvalues_ok ? curU8(in) : 0;
+        bool build_params = upvalues_ok && (param_count > 0 || routine_flags != 0) &&
+                            (!sym->type_def || sym->type_def->child_count == 0);
+        if (build_params && !sym->type_def) {
+            sym->type_def = newASTNode(type == TYPE_VOID ? AST_PROCEDURE_DECL : AST_FUNCTION_DECL, NULL);
+            if (!sym->type_def) upvalues_ok = false;
+        }
+        if (build_params && sym->type_def && (routine_flags & 0x01)) {
+            /* A virtual method: a record's layout gives it a vtable slot by this. */
+            sym->type_def->is_virtual = true;
+        }
+        for (int p = 0; upvalues_ok && p < param_count; p++) {
+            uint16_t node_type = curU16LE(in);
+            uint32_t var_type = curU32LE(in);
+            uint8_t names = curU8(in);
+            uint8_t by_ref = curU8(in);
+            AST* param_type = readShallowTypeAst(in, 0);
+            if (in->error || node_type > (uint16_t)AST_FOR_IN) {
+                freeAST(param_type);
+                upvalues_ok = false;
+                break;
+            }
+            if (!build_params) { freeAST(param_type); continue; }
+            AST* param = newASTNode((ASTNodeType)node_type, NULL);
+            if (!param) { freeAST(param_type); upvalues_ok = false; break; }
+            if (param_type) setRight(param, param_type);
+            setTypeAST(param, (VarType)var_type);
+            param->by_ref = by_ref != 0;
+            for (int n = 0; n < names; n++) {
+                AST* name_node = newASTNode(AST_VARIABLE, NULL);
+                if (name_node) addChild(param, name_node);
+            }
+            addChild(sym->type_def, param);
+        }
+
         if (!upvalues_ok) {
             if (enclosing_name) free(enclosing_name);
             free(name);
@@ -2830,12 +3067,32 @@ static bool psb3Load(const char* path, Psb3File* pf) {
     return true;
 }
 
+/* As psb3Load, from bytes already in memory (copied: the Psb3File owns its
+ * buffer). A bundled executable's program comes this way (core/bundle.c). */
+static bool psb3LoadMemory(const void* data, size_t size, Psb3File* pf) {
+    memset(pf, 0, sizeof(*pf));
+    pf->file_data = (uint8_t*)malloc(size > 0 ? size : 1);
+    if (!pf->file_data) return loadFail("out of memory");
+    if (size > 0) memcpy(pf->file_data, data, size);
+    pf->file_size = size;
+    if (!psb3ParseHeader(pf)) {
+        psb3FileFree(pf);
+        return false;
+    }
+    return true;
+}
+
 static bool psb3ReadChunk(const Psb3File* pf, BytecodeChunk* chunk) {
     chunk->version = pf->vm_version;
     /* Overwrites what initBytecodeChunk() stamped from the *loading* process's
      * frontend: the file's own record is what governs, which is the whole
      * point for a host like pscalvm that has no frontend of its own. */
     chunk->frontend_kind = pf->frontend_kind;
+    {
+        uint32_t enum_code = (pf->flags & PSB3_FLAG_PACKENUM_MASK) >> PSB3_FLAG_PACKENUM_SHIFT;
+        pscalLexerSetRuntimeLayout((pf->flags & PSB3_FLAG_PACKED_SETS) != 0,
+                                   enum_code == 1 ? 1 : (enum_code == 2 ? 2 : 4));
+    }
     chunk->code = NULL;
     chunk->lines = NULL;
     chunk->file_spans = NULL;
@@ -2871,6 +3128,10 @@ static bool psb3ReadChunk(const Psb3File* pf, BytecodeChunk* chunk) {
     else if (!readBmapSection(&bmap_c, chunk)) { failed = "BMAP"; at = &bmap_c; }
     else if (!readProcsSection(&procs_c, chunk)) { failed = "PROC"; at = &procs_c; }
     else if (!readTypesSection(&types_c)) { failed = "TYPE"; at = &types_c; }
+    Cursor gvar_c;
+    if (!failed && psb3FindSection(pf, PSB3_SEC_GVAR, &gvar_c) && !readGlobalVarsSection(&gvar_c)) {
+        failed = "GVAR"; at = &gvar_c;
+    }
     if (!failed) {
         Cursor file_c;
         if (psb3FindSection(pf, PSB3_SEC_FILE, &file_c)) readFileSection(&file_c, chunk);
@@ -2908,26 +3169,28 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
                       const char* source_path,
                       uint64_t source_hash, uint64_t combined_hash,
                       bool include_meta) {
-    ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf, file_buf;
+    ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf, file_buf, gvar_buf;
     bufInit(&code_buf); bufInit(&lines_buf); bufInit(&const_buf);
     bufInit(&bmap_buf); bufInit(&procs_buf); bufInit(&types_buf); bufInit(&meta_buf);
-    bufInit(&file_buf);
+    bufInit(&file_buf); bufInit(&gvar_buf);
 
     uint32_t prev_version = g_astCacheVersion;
     g_astCacheVersion = chunk->version;
+    g_saveUnstorableType = TYPE_UNKNOWN;
     writeCodeSection(&code_buf, chunk);
     writeLinesSection(&lines_buf, chunk);
     bool consts_ok = writeConstSection(&const_buf, chunk);
     writeBmapSection(&bmap_buf, chunk);
     bool procs_ok = writeProcsSection(&procs_buf);
     writeTypesSection(&types_buf);
+    int gvar_count = writeGlobalVarsSection(&gvar_buf);
     g_astCacheVersion = prev_version;
     if (include_meta) {
         writeMetaSection(&meta_buf, source_path, source_hash, combined_hash);
         if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk);
     }
 
-    struct { uint32_t id; ByteBuf* buf; } sections[8];
+    struct { uint32_t id; ByteBuf* buf; } sections[9];
     int n = 0;
     sections[n].id = PSB3_SEC_CODE; sections[n++].buf = &code_buf;
     sections[n].id = PSB3_SEC_LINE; sections[n++].buf = &lines_buf;
@@ -2935,6 +3198,9 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     sections[n].id = PSB3_SEC_BMAP; sections[n++].buf = &bmap_buf;
     sections[n].id = PSB3_SEC_PROC; sections[n++].buf = &procs_buf;
     sections[n].id = PSB3_SEC_TYPE; sections[n++].buf = &types_buf;
+    if (gvar_count > 0) {
+        sections[n].id = PSB3_SEC_GVAR; sections[n++].buf = &gvar_buf;
+    }
     if (include_meta) {
         sections[n].id = PSB3_SEC_META; sections[n++].buf = &meta_buf;
         if (chunk->file_span_count > 0) {
@@ -2950,14 +3216,21 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     /* The chunk's own record, not frontendGetKind(): a chunk can be written
      * by a process whose pushed kind has since changed (and pscalasm builds
      * chunks with no frontend at all while pushing Pascal). */
-    bufU32LE(&header, (uint32_t)chunk->frontend_kind & PSB3_FLAG_FRONTEND_MASK);
+    {
+        uint32_t header_flags = (uint32_t)chunk->frontend_kind & PSB3_FLAG_FRONTEND_MASK;
+        if (pscalLexerPackedSets()) header_flags |= PSB3_FLAG_PACKED_SETS;
+        int pack_enum = pscalLexerPackEnum();
+        uint32_t enum_code = pack_enum == 1 ? 1u : (pack_enum == 2 ? 2u : 0u);
+        header_flags |= enum_code << PSB3_FLAG_PACKENUM_SHIFT;
+        bufU32LE(&header, header_flags);
+    }
     bufU32LE(&header, (uint32_t)n);
 
     size_t dir_entry_size = 12;
     size_t running_offset = header.len + (size_t)n * dir_entry_size;
     running_offset = (running_offset + (PSB3_SECTION_ALIGN - 1)) & ~((size_t)PSB3_SECTION_ALIGN - 1);
 
-    uint32_t offsets[8];
+    uint32_t offsets[9];
     for (int i = 0; i < n; ++i) {
         offsets[i] = (uint32_t)running_offset;
         running_offset += sections[i].buf->len;
@@ -3002,7 +3275,7 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     }
 
     bufFree(&code_buf); bufFree(&lines_buf); bufFree(&const_buf);
-    bufFree(&bmap_buf); bufFree(&procs_buf); bufFree(&types_buf); bufFree(&meta_buf); bufFree(&file_buf);
+    bufFree(&bmap_buf); bufFree(&procs_buf); bufFree(&types_buf); bufFree(&meta_buf); bufFree(&file_buf); bufFree(&gvar_buf);
     bufFree(&header); bufFree(&directory);
     return ok;
 }
@@ -3238,6 +3511,8 @@ bool loadBytecodeFromCache(const char* source_path,
     return ok;
 }
 
+static bool loadBytecodeFromPsb3(const char* file_path, Psb3File* loaded, BytecodeChunk* chunk);
+
 // Reports every failure on stderr itself, with the reason, so callers need
 // not add their own line.
 bool loadBytecodeFromFile(const char* file_path, BytecodeChunk* chunk) {
@@ -3247,6 +3522,24 @@ bool loadBytecodeFromFile(const char* file_path, BytecodeChunk* chunk) {
         fprintf(stderr, "Failed to load bytecode from %s: %s\n", file_path, g_loadError);
         return false;
     }
+    return loadBytecodeFromPsb3(file_path, &pf, chunk);
+}
+
+bool loadBytecodeFromMemory(const void* data, size_t size, const char* label, BytecodeChunk* chunk) {
+    g_loadError[0] = '\0';
+    if (!label) label = "<memory>";
+    Psb3File pf;
+    if (!psb3LoadMemory(data, size, &pf)) {
+        fprintf(stderr, "Failed to load bytecode from %s: %s\n", label, g_loadError);
+        return false;
+    }
+    return loadBytecodeFromPsb3(label, &pf, chunk);
+}
+
+/* The rest of loadBytecodeFromFile(), for a container already read and
+ * parsed: version check, read, link, verify. Frees *loaded. */
+static bool loadBytecodeFromPsb3(const char* file_path, Psb3File* loaded, BytecodeChunk* chunk) {
+    Psb3File pf = *loaded;
 
     const char* strict_env = getenv("PSCAL_STRICT_VM");
     bool strict = strict_env && strict_env[0] != '\0';
@@ -3388,6 +3681,14 @@ void saveBytecodeToCacheWithDependencies(const char* source_path,
     }
     free(tmp_path);
     free(cache_path);
+}
+
+bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk* chunk) {
+    if (!chunk || !f) return false;
+    uint64_t source_hash = 0, combined_hash = 0;
+    computeSourceHash(source_path, false, &source_hash);
+    combined_hash = computeCombinedHash(source_hash, chunk);
+    return serializeBytecodeChunk(f, source_path, chunk, source_hash, combined_hash, false);
 }
 
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk) {

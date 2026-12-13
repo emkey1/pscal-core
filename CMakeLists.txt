@@ -111,7 +111,7 @@ set(PSCAL_CORE_SOURCES
     ${SRC}/backend_ast/builtin.c ${_PSCAL_NETWORK_API_SRC}
     ${SRC}/backend_ast/shell_runtime_stub.c ${SRC}/backend_ast/thread_wrappers.c
     ${SRC}/compiler/bytecode.c ${SRC}/compiler/bytecode_verify.c ${SRC}/compiler/bytecode_link.c ${SRC}/compiler/compiler.c
-    ${SRC}/core/cache.c
+    ${SRC}/core/cache.c ${SRC}/core/bundle.c
     ${SRC}/common/runtime_params.c ${SRC}/common/runtime_tty.c ${SRC}/common/runtime_clipboard.c
     ${SRC}/common/env_snapshot.c ${SRC}/common/pscal_hosts.c ${SRC}/common/path_truncate.c ${SRC}/common/net_snapshot.c
     ${SRC}/common/path_virtualization.c ${SRC}/common/pscal_terminal_host.c

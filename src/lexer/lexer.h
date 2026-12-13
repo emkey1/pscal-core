@@ -35,6 +35,7 @@ bool pscalLexerTakeOverflowChecks(void);
 bool pscalLexerOverflowChecksSeen(void);
 bool pscalLexerPackedSets(void);
 void pscalLexerResetPackedSets(void);
+void pscalLexerSetRuntimeLayout(bool packedSets, int packEnum);
 int pscalLexerPackRecords(void);
 int pscalLexerPackEnum(void);
 void pscalLexerResetOverflowChecksSeen(void);
