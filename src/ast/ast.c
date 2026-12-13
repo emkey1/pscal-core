@@ -1091,6 +1091,23 @@ bool procPtrTypesHaveSameShape(AST* a, AST* b) {
     return true;
 }
 
+/* The program-level `var` declaration of name (not one inside a routine). */
+static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
+    if (!n || !name || depth > 64) return NULL;
+    if (n->type == AST_PROCEDURE_DECL || n->type == AST_FUNCTION_DECL) return NULL;
+    if (n->type == AST_VAR_DECL) {
+        for (int i = 0; i < n->child_count; i++) {
+            AST* v = n->children[i];
+            if (v && v->token && v->token->value && strcasecmp(v->token->value, name) == 0) return n;
+        }
+        return NULL;
+    }
+    AST* r = pascalFindProgramVarDecl(n->left, name, depth + 1);
+    if (!r) r = pascalFindProgramVarDecl(n->right, name, depth + 1);
+    for (int i = 0; !r && i < n->child_count; i++) r = pascalFindProgramVarDecl(n->children[i], name, depth + 1);
+    return r;
+}
+
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     if (!node) return;
 
@@ -1254,6 +1271,43 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                 // First, consult the global symbol table.  This handles variables
                 // and constants imported from units via linkUnit.
                 Symbol* sym = lookupGlobalSymbol(varName);
+                /* Pascal: a program's own variable named Input, Output or
+                 * ErrOutput hides the standard file of that name. */
+                if (sym && sym->type == TYPE_FILE && frontendIsPascal() &&
+                    (strcasecmp(varName, "input") == 0 || strcasecmp(varName, "output") == 0 ||
+                     strcasecmp(varName, "erroutput") == 0 || strcasecmp(varName, "stderr") == 0)) {
+                    AST* own = findStaticDeclarationInASTWithRef(varName, childScopeNode, node, globalProgramNode);
+                    /* A parameter or local of an enclosing routine, then the program's. */
+                    for (AST* up = node->parent; !own && up; up = up->parent) {
+                        if (up->type != AST_PROCEDURE_DECL && up->type != AST_FUNCTION_DECL) continue;
+                        for (int pi = 0; !own && pi < up->child_count; pi++) {
+                            AST* pd = up->children[pi];
+                            if (!pd || pd->type != AST_VAR_DECL) continue;
+                            for (int pj = 0; pj < pd->child_count; pj++) {
+                                AST* pv = pd->children[pj];
+                                if (pv && pv->token && pv->token->value && strcasecmp(pv->token->value, varName) == 0) {
+                                    own = pd;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!own && up->extra) own = pascalFindProgramVarDecl(up->extra, varName, 0);
+                        if (!own && up->right && up->right->type == AST_BLOCK) own = pascalFindProgramVarDecl(up->right, varName, 0);
+                    }
+                    if (!own) own = pascalFindProgramVarDecl(globalProgramNode, varName, 0);
+                    if (own && (own->type == AST_VAR_DECL || own->type == AST_CONST_DECL)) {
+                        node->var_type = own->var_type;
+                        node->type_def = own->right;
+                        break;
+                    }
+                }
+                /* Free Pascal's Pi, written without parentheses. */
+                if (!sym && frontendIsPascal() && strcasecmp(varName, "pi") == 0 &&
+                    !findStaticDeclarationInASTWithRef(varName, childScopeNode, node, globalProgramNode)) {
+                    node->var_type = TYPE_DOUBLE;
+                    node->type_def = NULL;
+                    break;
+                }
                 if (sym) {
                     node->var_type = sym->type;
                     node->type_def = sym->type_def;
@@ -1496,6 +1550,12 @@ resolved_field: ;
                 }
                 if (procSymbol) {
                     node->var_type = procSymbol->type;
+                    /* A pointer result keeps its type, so F(x)^.Field resolves. */
+                    if (frontendIsPascal() && !node->type_def && procSymbol->type == TYPE_POINTER &&
+                        procSymbol->type_def && procSymbol->type_def->type == AST_FUNCTION_DECL &&
+                        procSymbol->type_def->right) {
+                        node->type_def = procSymbol->type_def->right;
+                    }
                 } else {
                     AST *castType = (node->token && node->child_count == 1 && !isBuiltin(node->token->value))
                                         ? resolveTypeAlias(lookupType(node->token->value)) : NULL;

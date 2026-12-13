@@ -4667,7 +4667,8 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
     Value arg = args[0];
-    if (IS_INTLIKE(arg)) {
+    /* Pascal: a Char stays a Char (Succ('Z') is '['); IS_INTLIKE takes it too. */
+    if (!(frontendIsPascal() && VALUE_TYPE(arg) == TYPE_CHAR) && IS_INTLIKE(arg)) {
         // The successor of the type's largest value does not exist: it was a
         // signed overflow (undefined behaviour, wrapping to the minimum).
         long long cur = AS_INTEGER(arg);

@@ -945,6 +945,24 @@ Token *getNextToken(Lexer *lexer) {
             }
             return newToken(TOKEN_SLASH, "/", start_line, start_column);
         }
+        /* Free Pascal's %1010 (binary) and &17 (octal) literals, handed on as
+         * the hex constant of the same value. */
+        if ((lexer->current_char == '%' &&
+             (lexer->text[lexer->pos + 1] == '0' || lexer->text[lexer->pos + 1] == '1')) ||
+            (lexer->current_char == '&' &&
+             lexer->text[lexer->pos + 1] >= '0' && lexer->text[lexer->pos + 1] <= '7')) {
+            int base = lexer->current_char == '%' ? 2 : 8;
+            advance(lexer);
+            unsigned long long v = 0;
+            while ((lexer->current_char >= '0' && lexer->current_char < (char)('0' + base)) ||
+                   lexer->current_char == '_') {
+                if (lexer->current_char != '_') v = v * (unsigned long long)base + (unsigned long long)(lexer->current_char - '0');
+                advance(lexer);
+            }
+            char hex_str[24];
+            snprintf(hex_str, sizeof(hex_str), "%llX", v);
+            return newToken(TOKEN_HEX_CONST, hex_str, start_line, start_column);
+        }
         if (lexer->current_char == '%') {
             advance(lexer);
             if (lexer->current_char == '=') {

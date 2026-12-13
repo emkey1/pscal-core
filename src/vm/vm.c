@@ -15591,7 +15591,8 @@ comparison_error_label:
                     freeValue(&operand);
                     return INTERPRET_RUNTIME_ERROR;
                 } else {
-                    runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    else runtimeError(vm, "Cannot index this value: it is not an array.");
                     if (indices != indices_inline) free(indices);
                     freeValue(&operand);
                     return INTERPRET_RUNTIME_ERROR;
@@ -15956,7 +15957,8 @@ comparison_error_label:
                 } else if (VALUE_TYPE(operand) == TYPE_ARRAY) {
                     array_val_ptr = &operand;
                 } else {
-                    runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    else runtimeError(vm, "Cannot index this value: it is not an array.");
                     freeValue(&operand);
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -16289,7 +16291,8 @@ comparison_error_label:
                     if (!pushed) return INTERPRET_RUNTIME_ERROR;
                     break;
                 } else {
-                    runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    else runtimeError(vm, "Cannot index this value: it is not an array.");
                     if (indices != indices_inline) free(indices);
                     freeValue(&operand);
                     return INTERPRET_RUNTIME_ERROR;
@@ -16531,7 +16534,8 @@ comparison_error_label:
                     if (!pushed) return INTERPRET_RUNTIME_ERROR;
                     break;
                 } else {
-                    runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+                    else runtimeError(vm, "Cannot index this value: it is not an array.");
                     freeValue(&operand);
                     return INTERPRET_RUNTIME_ERROR;
                 }
