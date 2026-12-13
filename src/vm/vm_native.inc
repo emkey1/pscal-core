@@ -427,7 +427,7 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     for (int i = 0; i <= n / 8; i++) {
         unsigned byte = 0;
         for (int b = 0; b < 8; b++) if (i * 8 + b < n && live[i * 8 + b]) byte |= 1u << b;
-        fprintf(f, "%s%u", i % 32 ? "," : "\n    ", byte);
+        fprintf(f, "%s%s%u", i ? "," : "", i % 32 ? "" : "\n    ", byte);
     }
     fprintf(f, "};\n");
     fprintf(f, "#define FUSED(PC, FOP) do { vm->ip = vm->chunk->code + (PC) + 1; int f_ = pscalNativeFused(vm, (FOP)); if (f_ == 1) goto dispatch_go; if (f_ == 2) goto dispatch; if (f_ == 3) return INTERPRET_RUNTIME_ERROR; } while (0)\n");
