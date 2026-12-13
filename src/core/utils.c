@@ -1733,7 +1733,7 @@ static void recordObjDestroy(ObjHeader *header) {
     for (uint32_t i = 0; i < r->field_count; i++) {
         FieldValue *f = &r->field_block[i];
         if (f->owns_storage) {
-            freeValue(fieldValueStorage(f));
+            freeValue(f->storage ? f->storage : &f->value);
         }
     }
     free(r);
@@ -1747,13 +1747,14 @@ static void registerRecordObjDestructor(void) {
 }
 
 // A record with `count` zeroed fields, each next-linked to the one after it.
-static RecordObj *recordObjAllocate(uint32_t count) {
+// `extra` bytes follow the field block (a RecordOverlay).
+static RecordObj *recordObjAllocateExtra(uint32_t count, size_t extra) {
     PSCAL_ENSURE_DESTRUCTOR(g_record_obj_destructor_registered, g_record_obj_destructor_once, registerRecordObjDestructor);
-    if ((size_t)count > (SIZE_MAX - sizeof(RecordObj)) / sizeof(FieldValue)) {
+    if ((size_t)count > (SIZE_MAX - sizeof(RecordObj) - extra) / sizeof(FieldValue)) {
         fprintf(stderr, "FATAL: Record of %u fields is too large\n", (unsigned)count);
         EXIT_FAILURE_HANDLER();
     }
-    RecordObj *r = calloc(1, sizeof(RecordObj) + (size_t)count * sizeof(FieldValue));
+    RecordObj *r = calloc(1, sizeof(RecordObj) + (size_t)count * sizeof(FieldValue) + extra);
     if (!r) {
         fprintf(stderr, "FATAL: Memory allocation failed in pscalRecordObjCreate\n");
         EXIT_FAILURE_HANDLER();
@@ -1765,6 +1766,10 @@ static RecordObj *recordObjAllocate(uint32_t count) {
         r->field_block[i].next = &r->field_block[i + 1];
     }
     return r;
+}
+
+static RecordObj *recordObjAllocate(uint32_t count) {
+    return recordObjAllocateExtra(count, 0);
 }
 
 RecordObj *pscalRecordObjCreate(FieldValue *fields) {
@@ -1833,8 +1838,16 @@ RecordObj *pscalRecordObjCreateAnonymous(uint32_t field_count) {
 
 RecordObj *pscalRecordObjCopy(const RecordObj *src) {
     uint32_t count = src ? src->field_count : 0;
-    RecordObj *r = recordObjAllocate(count);
+    RecordOverlay *sov = recordOverlayOf((RecordObj *)src);
+    size_t extra = sov ? recordOverlayAllocSize(sov->nfields, sov->nbytes) : 0;
+    RecordObj *r = recordObjAllocateExtra(count, extra);
     r->pack_align = src ? src->pack_align : 0;
+    if (sov) {
+        // The copy's values are the source's, so the same field is newer
+        // than the same bytes.
+        memcpy(&r->field_block[count], sov, extra);
+        r->has_overlay = 1;
+    }
     for (uint32_t i = 0; i < count; i++) {
         const FieldValue *s = &src->field_block[i];
         FieldValue *d = &r->field_block[i];
@@ -1845,6 +1858,7 @@ RecordObj *pscalRecordObjCopy(const RecordObj *src) {
         d->variant_shared = s->variant_shared;
         d->variant_section = s->variant_section;
         d->variant_arm = s->variant_arm;
+        d->overlay_index = sov ? s->overlay_index : 0;
 
         // A field sharing an earlier field's storage (a variant or a
         // redeclared slot) shares the copy of it.
@@ -2515,6 +2529,7 @@ typedef struct RecordLayoutField {
     int owner;          // field whose storage this one uses (itself when it owns it)
     bool is_vtable;     // the hidden __vtable field, which starts as nil
     bool shared;        // its storage is shared with another field (a variant)
+    bool overlay;       // a variant field of a fixed-size type: its own Value, kept with the part's bytes
     uint16_t variant_section; // FieldValue's: the variant part and arm it is in
     uint16_t variant_arm;
 } RecordLayoutField;
@@ -2522,6 +2537,12 @@ typedef struct RecordLayoutField {
 typedef struct RecordTypeLayout {
     _Atomic uint32_t refcount;
     bool cacheable;     // built without printing a diagnostic
+    bool has_overlay_fields;
+    // Free Pascal's offsets and sizes of the fields (2 * field_count, NULL
+    // until measured) and the record's size, for a RecordOverlay; set once,
+    // under g_record_layout_lock.
+    int32_t *overlay_layout;
+    uint32_t overlay_nbytes;
     uint64_t generation;
     const void *procedure_table;
     const void *type_table;
@@ -2714,6 +2735,19 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
                 .variant_section = (uint16_t)((unsigned)fieldDecl->i_val >> 16),
                 .variant_arm = (uint16_t)((unsigned)fieldDecl->i_val & 0xFFFFu),
             };
+            if (field.variant_section != 0 && slotIndex >= 0) {
+                // A variant field of a fixed-size type keeps its own Value,
+                // and the record keeps the variant part's bytes with it
+                // (RecordOverlay); other arms (pointers, ...) share a slot's
+                // storage, as they always did.
+                Value probe = makeValueForType(fieldType, fieldTypeDef, NULL);
+                field.overlay = pscalOverlayEncodable(&probe, fieldTypeDef, 0);
+                freeValue(&probe);
+            }
+            if (field.overlay) {
+                recordLayoutBuilderPush(b, field);
+                continue;
+            }
             if (slotIndex >= 0 && slotOwners[slotIndex] >= 0) {
                 // A variant or redeclared slot: share the storage of the
                 // field that claimed it first.
@@ -2732,6 +2766,7 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
 
 static void recordTypeLayoutRelease(RecordTypeLayout *layout) {
     if (layout && atomic_fetch_sub_explicit(&layout->refcount, 1u, memory_order_acq_rel) == 1u) {
+        free(layout->overlay_layout);
         free(layout);
     }
 }
@@ -2753,6 +2788,13 @@ static RecordTypeLayout *recordTypeLayoutBuild(AST *recordType) {
     layout->procedure_table = NULL;
     layout->type_table = NULL;
     layout->field_count = b.count;
+    layout->has_overlay_fields = false;
+    layout->overlay_layout = NULL;
+    layout->overlay_nbytes = 0;
+    for (int i = 0; i < b.count; i++) {
+        if (b.fields[i].overlay) layout->has_overlay_fields = true;
+    }
+    if (b.count > 0xFFF0) layout->has_overlay_fields = false; // overlay_index is 16 bits
     if (b.count > 0) {
         memcpy(layout->fields, b.fields, sizeof(RecordLayoutField) * (size_t)b.count);
     }
@@ -2831,7 +2873,55 @@ static int variantArmKind(VarType t) {
     }
 }
 
+static inline RecordObj *overlayFieldRecord(FieldValue *field) {
+    FieldValue *first = field - (field->overlay_index - 1);
+    return (RecordObj *)(void *)((char *)first - offsetof(RecordObj, field_block));
+}
+
+RecordOverlay *pscalRecordOverlayFlush(RecordObj *r) {
+    RecordOverlay *ov = recordOverlayOf(r);
+    if (!ov) return NULL;
+    int32_t a = ov->active;
+    if (a >= 0 && (uint32_t)a < r->field_count && (uint32_t)a < ov->nfields) {
+        FieldValue *f = &r->field_block[a];
+        int32_t off = recordOverlayOffsets(ov)[a], size = recordOverlaySizes(ov)[a];
+        if (off >= 0 && size > 0 && (uint32_t)off + (uint32_t)size <= ov->nbytes) {
+            pscalOverlayEncode(&f->value, f->type_def, recordOverlayBytes(ov) + off, size);
+        }
+    }
+    ov->active = -1;
+    return ov;
+}
+
+static void overlayReadField(RecordOverlay *ov, FieldValue *f, int32_t index) {
+    if ((uint32_t)index >= ov->nfields) return;
+    int32_t off = recordOverlayOffsets(ov)[index], size = recordOverlaySizes(ov)[index];
+    if (off >= 0 && size > 0 && (uint32_t)off + (uint32_t)size <= ov->nbytes) {
+        pscalOverlayDecode(&f->value, f->type_def, recordOverlayBytes(ov) + off, size);
+    }
+}
+
+void pscalRecordOverlaySync(RecordObj *r) {
+    RecordOverlay *ov = pscalRecordOverlayFlush(r);
+    if (!ov) return;
+    for (uint32_t i = 0; i < r->field_count; i++) {
+        if (r->field_block[i].overlay_index) overlayReadField(ov, &r->field_block[i], (int32_t)i);
+    }
+}
+
 void pscalVariantArmClaim(FieldValue *field) {
+    if (field->overlay_index) {
+        // This field's Value is about to be read or written: the bytes get
+        // the field used last, and this one reads them.
+        RecordObj *r = overlayFieldRecord(field);
+        RecordOverlay *ov = recordOverlayOf(r);
+        int32_t index = (int32_t)field->overlay_index - 1;
+        if (!ov || ov->active == index) return;
+        pscalRecordOverlayFlush(r);
+        overlayReadField(ov, field, index);
+        ov->active = index;
+        return;
+    }
     Value *st = field->storage ? field->storage : &field->value;
     VarType want = field->declared_type;
     VarType have = VALUE_TYPE(*st);
@@ -2845,6 +2935,70 @@ void pscalVariantArmClaim(FieldValue *field) {
     }
     freeValue(st);
     *st = fresh;
+}
+
+static void recordFillFieldsFromLayout(RecordObj *r, const RecordTypeLayout *layout, bool overlay) {
+    for (int i = 0; i < layout->field_count; i++) {
+        const RecordLayoutField *lf = &layout->fields[i];
+        FieldValue *f = &r->field_block[i];
+        f->name = lf->name;
+        f->type_def = lf->type_def;
+        f->declared_type = lf->declared_type;
+        f->slot_index = lf->slot_index;
+        f->variant_shared = lf->shared;
+        f->variant_section = lf->variant_section;
+        f->variant_arm = lf->variant_arm;
+        f->overlay_index = (overlay && lf->overlay) ? (uint16_t)(i + 1) : 0;
+        if (lf->owner == i) {
+            // Recursively create the default value for this field's type
+            f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);
+            f->storage = &f->value;
+            f->owns_storage = true;
+        } else {
+            f->value.type = TYPE_VOID;
+            f->storage = &r->field_block[lf->owner].value;
+            f->owns_storage = false;
+        }
+    }
+}
+
+/* Free Pascal's offsets and sizes of a record type's fields (2 * count
+ * entries) and its size, measured on a record of the type; NULL when it
+ * cannot be measured. Cached on a cached layout. */
+static int32_t *recordTypeOverlayLayout(AST *recordType, RecordTypeLayout *layout, uint32_t *out_nbytes) {
+    pthread_mutex_lock(&g_record_layout_lock);
+    int32_t *known = layout->overlay_layout;
+    uint32_t known_bytes = layout->overlay_nbytes;
+    pthread_mutex_unlock(&g_record_layout_lock);
+    if (known) {
+        *out_nbytes = known_bytes;
+        return known;
+    }
+    int n = layout->field_count;
+    int32_t *measured = malloc(sizeof(int32_t) * 2 * (size_t)(n > 0 ? n : 1));
+    if (!measured) return NULL;
+    RecordObj *probe = recordObjAllocate((uint32_t)n);
+    probe->pack_align = (uint8_t)pascalRecordTypePack(recordType);
+    recordFillFieldsFromLayout(probe, layout, false);
+    long long total = 0;
+    bool ok = pscalOverlayMeasure(probe, measured, measured + n, &total) &&
+              total > 0 && total < (1LL << 24);
+    recordObjDestroy(&probe->header);
+    if (!ok) {
+        free(measured);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_record_layout_lock);
+    if (!layout->overlay_layout) {
+        layout->overlay_layout = measured;
+        layout->overlay_nbytes = (uint32_t)total;
+        measured = NULL;
+    }
+    int32_t *result = layout->overlay_layout;
+    *out_nbytes = layout->overlay_nbytes;
+    pthread_mutex_unlock(&g_record_layout_lock);
+    free(measured);
+    return result;
 }
 
 RecordObj *pscalRecordObjCreateForType(AST *recordType) {
@@ -2864,29 +3018,25 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
     }
 
     t_record_embed_depth++;
-    RecordObj *r = recordObjAllocate((uint32_t)layout->field_count);
-    r->pack_align = (uint8_t)pascalRecordTypePack(recordType);
-    for (int i = 0; i < layout->field_count; i++) {
-        const RecordLayoutField *lf = &layout->fields[i];
-        FieldValue *f = &r->field_block[i];
-        f->name = lf->name;
-        f->type_def = lf->type_def;
-        f->declared_type = lf->declared_type;
-        f->slot_index = lf->slot_index;
-        f->variant_shared = lf->shared;
-        f->variant_section = lf->variant_section;
-        f->variant_arm = lf->variant_arm;
-        if (lf->owner == i) {
-            // Recursively create the default value for this field's type
-            f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);
-            f->storage = &f->value;
-            f->owns_storage = true;
-        } else {
-            f->value.type = TYPE_VOID;
-            f->storage = &r->field_block[lf->owner].value;
-            f->owns_storage = false;
-        }
+    int32_t *overlay_layout = NULL;
+    uint32_t overlay_bytes = 0;
+    if (layout->has_overlay_fields) {
+        overlay_layout = recordTypeOverlayLayout(recordType, layout, &overlay_bytes);
     }
+    uint32_t n = (uint32_t)layout->field_count;
+    size_t extra = overlay_layout ? recordOverlayAllocSize(n, overlay_bytes) : 0;
+    RecordObj *r = recordObjAllocateExtra(n, extra);
+    r->pack_align = (uint8_t)pascalRecordTypePack(recordType);
+    if (overlay_layout) {
+        r->has_overlay = 1;
+        RecordOverlay *ov = recordOverlayOf(r);
+        ov->active = -1;
+        ov->nbytes = overlay_bytes;
+        ov->nfields = n;
+        memcpy(recordOverlayOffsets(ov), overlay_layout, sizeof(int32_t) * 2 * (size_t)n);
+        // The bytes start as zeros, which every field's zero value is.
+    }
+    recordFillFieldsFromLayout(r, layout, overlay_layout != NULL);
     t_record_embed_depth--;
     recordTypeLayoutRelease(layout);
     return r;
@@ -2927,7 +3077,7 @@ void freeFieldValue(FieldValue *fv) {
         FieldValue *next = current->next; // Store next pointer before freeing current node's contents
         if (current->owns_storage) {
             // Recursively free the value stored in the field.
-            freeValue(fieldValueStorage(current));
+            freeValue(current->storage ? current->storage : &current->value);
         }
         // Free the FieldValue struct itself (its name is interned)
         free(current);
@@ -6165,11 +6315,22 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
         if (!aggregateIsUnshared(&dst->header) || !recordShapesMatch(dst->fields, from->fields)) {
             return false;
         }
+        RecordOverlay *dov = recordOverlayOf(dst), *sov = recordOverlayOf(from);
+        if ((dov == NULL) != (sov == NULL) ||
+            (dov && (dov->nfields != sov->nfields || dov->nbytes != sov->nbytes))) {
+            return false;
+        }
+        if (dov) {
+            // The values below are the source's, so its bytes and its
+            // active field come too.
+            memcpy(dov, sov, recordOverlayAllocSize(sov->nfields, sov->nbytes));
+        }
         // Aliased (variant/slot-sharing) fields follow their owner's storage.
+        // Raw storage: a variant overlay field is copied as it is.
         const FieldValue *s = from->fields;
         for (FieldValue *d = dst->fields; d && s; d = d->next, s = s->next) {
             if (!d->owns_storage) continue;
-            Value *dv = fieldValueStorage(d);
+            Value *dv = d->storage ? d->storage : &d->value;
             const Value *sv = fieldValueStorageConst(s);
             if (!dv || !sv) continue;
             if (!valueAssignAggregateInPlace(dv, sv)) {

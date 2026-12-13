@@ -1059,6 +1059,9 @@ typedef struct FieldValue {
     // its arm there from 1; 0 and 0 for a field of the fixed part.
     uint16_t variant_section;
     uint16_t variant_arm;
+    // 1 + the field's index in its record's field_block when it takes part
+    // in the record's variant byte overlay (RecordOverlay in utils.h), else 0.
+    uint16_t overlay_index;
     struct FieldValue *next;
 } FieldValue;
 
@@ -1085,6 +1088,9 @@ typedef struct RecordObj {
     // Pascal's natural alignment, 1 for a packed record, N under
     // {$packrecords N} or {$A N}.
     uint8_t pack_align;
+    // A Pascal record with a variant part: a RecordOverlay (utils.h) follows
+    // field_block in the same allocation.
+    uint8_t has_overlay;
     FieldValue field_block[];
 } RecordObj;
 

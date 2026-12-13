@@ -1072,6 +1072,9 @@ static bool typedRecordSize(const Value* rec, long long* out) {
 }
 
 static bool typedWriteRecord(FILE* stream, const Value* rec, int* outErrno) {
+    /* Every variant field reads the part's bytes, so the arms written agree
+     * and read back to the same bytes. */
+    pscalRecordOverlaySync(PSCAL_VALUE_PTR(*rec, RecordObj));
     for (FieldValue* f = AS_RECORD(*rec); f; f = f->next) {
         const Value* v = fieldValueStorageConst(f);
         VarType t = typedFieldType(f, v);
@@ -1689,7 +1692,14 @@ static bool pascalOrdinalTypeRange(AST *t, long long *lo, long long *hi, int dep
 /* Free Pascal's SizeOf for a set type: in Delphi mode (or {$packset 1}) the
  * bytes from its first element's to its last's (3 rounds to 4); otherwise 4
  * when no element is past 31, else 32. */
+/* With *out_base, the ordinal of the first byte's bit 0. */
+static bool pascalSetTypeShape(AST *set_type, long long *out_bytes, long long *out_base);
+
 bool pascalSetTypeSize(AST *set_type, long long *out_bytes) {
+    return pascalSetTypeShape(set_type, out_bytes, NULL);
+}
+
+static bool pascalSetTypeShape(AST *set_type, long long *out_bytes, long long *out_base) {
     for (int hops = 0; set_type && hops < 16; hops++) {
         if (set_type->type == AST_TYPE_DECL && set_type->left) { set_type = set_type->left; continue; }
         if (set_type->type == AST_TYPE_REFERENCE && set_type->token && set_type->token->value) {
@@ -1706,8 +1716,10 @@ bool pascalSetTypeSize(AST *set_type, long long *out_bytes) {
     if (pscalLexerPackedSets()) {
         long long n = hi / 8 - lo / 8 + 1;
         *out_bytes = (n == 3) ? 4 : n;
+        if (out_base) *out_base = lo / 8 * 8;
     } else {
         *out_bytes = hi <= 31 ? 4 : 32;
+        if (out_base) *out_base = 0;
     }
     return true;
 }
@@ -1825,7 +1837,17 @@ static bool pascalFieldLayout(const FieldValue *f, int depth, long long *size, l
     return pascalValueLayout(stored, f->type_def, depth + 1, size, align);
 }
 
+/* With `offsets` and `sizes` (field_count entries each), each field's byte
+ * offset in the record and its size are stored too. */
+static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size, long long *align,
+                                 int32_t *offsets, int32_t *sizes);
+
 static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, long long *align) {
+    return pascalRecordLayoutAt(r, depth, size, align, NULL, NULL);
+}
+
+static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size, long long *align,
+                                 int32_t *offsets, int32_t *sizes) {
     long long cap = r->pack_align > 0 ? r->pack_align : 1 << 30;
     long long offset = 0, ralign = 1;
     uint32_t n = r->field_count;
@@ -1836,7 +1858,9 @@ static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, l
             long long fs = 0, fa = 1;
             if (!pascalFieldLayout(f, depth, &fs, &fa)) return false;
             if (fa > cap) fa = cap;
-            offset = layoutAlignUp(offset, fa) + fs;
+            offset = layoutAlignUp(offset, fa);
+            if (offsets) { offsets[i] = (int32_t)offset; sizes[i] = (int32_t)fs; }
+            offset += fs;
             if (fa > ralign) ralign = fa;
             i++;
             continue;
@@ -1845,12 +1869,12 @@ static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, l
         uint16_t section = f->variant_section;
         uint32_t end = i;
         long long part_align = 1;
-        long long sizes[64], aligns[64];
+        long long part_sizes[64], aligns[64];
         while (end < n && fields[end].variant_section == section) {
             long long fs = 0, fa = 1;
             if (!pascalFieldLayout(&fields[end], depth, &fs, &fa)) return false;
             if (fa > cap) fa = cap;
-            if (end - i < 64) { sizes[end - i] = fs; aligns[end - i] = fa; }
+            if (end - i < 64) { part_sizes[end - i] = fs; aligns[end - i] = fa; }
             if (fa > part_align) part_align = fa;
             end++;
         }
@@ -1863,7 +1887,9 @@ static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, l
                 arm = fields[k].variant_arm;
                 arm_off = start;
             }
-            arm_off = layoutAlignUp(arm_off, aligns[k - i]) + sizes[k - i];
+            arm_off = layoutAlignUp(arm_off, aligns[k - i]);
+            if (offsets) { offsets[k] = (int32_t)arm_off; sizes[k] = (int32_t)part_sizes[k - i]; }
+            arm_off += part_sizes[k - i];
             if (arm_off > part_end) part_end = arm_off;
         }
         offset = part_end;
@@ -1939,6 +1965,358 @@ static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long lon
             return true;
         }
     }
+}
+
+/* ---- Variant parts as bytes ----
+ * Free Pascal overlays a variant part's arms on the same bytes. A record
+ * with a variant part keeps a RecordOverlay (utils.h): the part's bytes,
+ * laid out as above, and which field's Value is newer than them. Using
+ * another field writes that one's Value into the bytes and reads this one's
+ * from them (pscalVariantArmClaim). The functions below turn a value of a
+ * fixed-size type into its Free Pascal bytes (little-endian, as every
+ * target is) and back. */
+
+bool pscalOverlayMeasure(const RecordObj *r, int32_t *offsets, int32_t *sizes, long long *total) {
+    long long align = 1;
+    if (!r) return false;
+    for (uint32_t i = 0; i < r->field_count; i++) {
+        offsets[i] = -1;
+        sizes[i] = 0;
+    }
+    return pascalRecordLayoutAt(r, 0, total, &align, offsets, sizes);
+}
+
+bool pscalOverlayEncodable(const Value *v, AST *type_def, int depth) {
+    if (!v || depth > 16) return false;
+    VarType t = VALUE_TYPE(*v);
+    if (isIntlikeType(t) && t != TYPE_THREAD) return true;
+    if (isRealType(t) || t == TYPE_ENUM) return true;
+    switch (t) {
+        case TYPE_STRING:
+            return STRING_MAX_LENGTH(*v) > 0 && STRING_MAX_LENGTH(*v) <= 255;
+        case TYPE_SET: {
+            long long bytes = 0, base = 0;
+            return pascalSetTypeShape(type_def, &bytes, &base);
+        }
+        case TYPE_ARRAY: {
+            const ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+            if (!a || a->is_dynamic || a->view_of) return false;
+            if (a->is_packed) return true;
+            long long total = calculateArrayTotalSize(v);
+            if (total <= 0) return false;
+            return pscalOverlayEncodable(&a->elements[0], a->element_type_def, depth + 1);
+        }
+        case TYPE_RECORD: {
+            const RecordObj *r = PSCAL_VALUE_PTR(*v, RecordObj);
+            if (!r) return false;
+            /* A record's own variant arms of other types are left out of
+             * its bytes; its fixed fields must all have bytes. */
+            for (uint32_t i = 0; i < r->field_count; i++) {
+                const FieldValue *f = &r->field_block[i];
+                if (f->variant_section != 0) continue;
+                if (!pscalOverlayEncodable(fieldValueStorageConst(f), f->type_def, depth + 1)) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+static void overlayPutUInt(uint8_t *dst, long long size, uint64_t bits) {
+    for (long long k = 0; k < size; k++) {
+        dst[k] = k < 8 ? (uint8_t)(bits >> (8 * k)) : 0;
+    }
+}
+
+static uint64_t overlayGetUInt(const uint8_t *src, long long size) {
+    uint64_t bits = 0;
+    for (long long k = 0; k < size && k < 8; k++) {
+        bits |= (uint64_t)src[k] << (8 * k);
+    }
+    return bits;
+}
+
+static bool overlaySignedType(VarType t) {
+    return t == TYPE_INT8 || t == TYPE_INT16 || t == TYPE_INT32 || t == TYPE_INT64;
+}
+
+static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long long size, int depth);
+
+static void overlayEncodeRecord(RecordObj *r, uint8_t *dst, long long size, int depth) {
+    uint32_t n = r->field_count;
+    if (n == 0) return;
+    RecordOverlay *ov = pscalRecordOverlayFlush(r);
+    int32_t local_off[32], local_size[32];
+    int32_t *offsets = local_off, *sizes = local_size;
+    int32_t *heap = NULL;
+    long long total = 0;
+    if (ov) {
+        offsets = recordOverlayOffsets(ov);
+        sizes = recordOverlaySizes(ov);
+    } else {
+        if (n > 32) {
+            heap = malloc(sizeof(int32_t) * 2 * (size_t)n);
+            if (!heap) return;
+            offsets = heap;
+            sizes = heap + n;
+        }
+        if (!pscalOverlayMeasure(r, offsets, sizes, &total)) { free(heap); return; }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const FieldValue *f = &r->field_block[i];
+        long long off = offsets[i], fs = sizes[i];
+        if (off < 0 || fs <= 0 || off + fs > size) continue;
+        if (f->overlay_index && ov) {
+            memcpy(dst + off, recordOverlayBytes(ov) + off, (size_t)fs);
+        } else if (f->variant_section == 0) {
+            overlayEncodeAt(fieldValueStorageConst(f), f->type_def, dst + off, fs, depth + 1);
+        }
+    }
+    free(heap);
+}
+
+static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long long size, int depth) {
+    if (!v || size <= 0 || depth > 16) return;
+    VarType t = VALUE_TYPE(*v);
+    switch (t) {
+        case TYPE_CURRENCY:
+            overlayPutUInt(dst, size, v->bits);
+            return;
+        case TYPE_FLOAT: {
+            float x = (float)AS_REAL(*v);
+            if (size >= 4) memcpy(dst, &x, 4);
+            return;
+        }
+        case TYPE_DOUBLE:
+        case TYPE_LONG_DOUBLE: {
+#if defined(__x86_64__) || defined(__i386__)
+            if (t == TYPE_LONG_DOUBLE && size >= 10) {
+                long double x = AS_REAL(*v);
+                memcpy(dst, &x, 10);
+                return;
+            }
+#endif
+            double x = (double)AS_REAL(*v);
+            if (size >= 8) memcpy(dst, &x, 8);
+            return;
+        }
+        case TYPE_ENUM:
+            overlayPutUInt(dst, size, (uint64_t)(int64_t)AS_ENUM(*v).ordinal);
+            return;
+        case TYPE_STRING: {
+            int cap = STRING_MAX_LENGTH(*v);
+            const char *text = AS_STRING(*v) ? AS_STRING(*v) : "";
+            size_t len = strlen(text);
+            if (cap <= 0 || cap > 255) return;
+            if (len > (size_t)cap) len = (size_t)cap;
+            if ((long long)len + 1 > size) len = (size_t)(size - 1);
+            dst[0] = (uint8_t)len;
+            memcpy(dst + 1, text, len);
+            return;
+        }
+        case TYPE_SET: {
+            long long bytes = 0, base = 0;
+            const SetObj *so = PSCAL_VALUE_PTR(*v, SetObj);
+            if (!pascalSetTypeShape(type_def, &bytes, &base)) return;
+            if (bytes > size) bytes = size;
+            memset(dst, 0, (size_t)bytes);
+            for (int k = 0; so && k < so->set_size; k++) {
+                long long bit = so->set_values[k] - base;
+                if (bit >= 0 && bit < bytes * 8) dst[bit / 8] |= (uint8_t)(1u << (bit % 8));
+            }
+            return;
+        }
+        case TYPE_ARRAY: {
+            const ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+            long long total = calculateArrayTotalSize(v);
+            if (!a || a->is_dynamic || total <= 0) return;
+            if (a->is_packed) {
+                memcpy(dst, a->raw, (size_t)(total < size ? total : size));
+                return;
+            }
+            long long es = size / total;
+            for (long long k = 0; k < total && es > 0; k++) {
+                overlayEncodeAt(&a->elements[k], a->element_type_def, dst + k * es, es, depth + 1);
+            }
+            return;
+        }
+        case TYPE_RECORD: {
+            RecordObj *r = PSCAL_VALUE_PTR(*v, RecordObj);
+            if (r) overlayEncodeRecord(r, dst, size, depth);
+            return;
+        }
+        default:
+            if (isIntlikeType(t) && t != TYPE_THREAD) {
+                overlayPutUInt(dst, size, (uint64_t)AS_INTEGER(*v));
+            }
+            return;
+    }
+}
+
+void pscalOverlayEncode(const Value *v, AST *type_def, uint8_t *dst, long long size) {
+    overlayEncodeAt(v, type_def, dst, size, 0);
+}
+
+/* Puts `fresh` in the cell and frees what was there. */
+static void overlayReplace(Value *cell, Value fresh) {
+    Value old = *cell;
+    pthread_mutex_lock(&value_cell_mutex);
+    *cell = fresh;
+    pthread_mutex_unlock(&value_cell_mutex);
+    freeValue(&old);
+}
+
+static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long long size, int depth);
+
+/* Decodes into a record of this cell's own (unshared) making. */
+static void overlayDecodeRecord(RecordObj *r, const uint8_t *src, long long size, int depth) {
+    uint32_t n = r->field_count;
+    if (n == 0) return;
+    RecordOverlay *ov = pscalRecordOverlayFlush(r);
+    int32_t local_off[32], local_size[32];
+    int32_t *offsets = local_off, *sizes = local_size;
+    int32_t *heap = NULL;
+    long long total = 0;
+    if (ov) {
+        offsets = recordOverlayOffsets(ov);
+        sizes = recordOverlaySizes(ov);
+    } else {
+        if (n > 32) {
+            heap = malloc(sizeof(int32_t) * 2 * (size_t)n);
+            if (!heap) return;
+            offsets = heap;
+            sizes = heap + n;
+        }
+        if (!pscalOverlayMeasure(r, offsets, sizes, &total)) { free(heap); return; }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        FieldValue *f = &r->field_block[i];
+        long long off = offsets[i], fs = sizes[i];
+        if (off < 0 || fs <= 0 || off + fs > size) continue;
+        if (f->overlay_index && ov) {
+            memcpy(recordOverlayBytes(ov) + off, src + off, (size_t)fs);
+        } else if (f->variant_section == 0) {
+            overlayDecodeAt(f->storage ? f->storage : &f->value, f->type_def, src + off, fs, depth + 1);
+        }
+    }
+    if (ov) ov->active = -1; /* every arm reads the new bytes */
+    free(heap);
+}
+
+static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long long size, int depth) {
+    if (!cell || size <= 0 || depth > 16) return;
+    VarType t = VALUE_TYPE(*cell);
+    switch (t) {
+        case TYPE_CURRENCY:
+            cell->bits = overlayGetUInt(src, size);
+            return;
+        case TYPE_FLOAT: {
+            float x = 0;
+            if (size >= 4) memcpy(&x, src, 4);
+            SET_REAL_VALUE(cell, x);
+            return;
+        }
+        case TYPE_DOUBLE:
+        case TYPE_LONG_DOUBLE: {
+#if defined(__x86_64__) || defined(__i386__)
+            if (t == TYPE_LONG_DOUBLE && size >= 10) {
+                long double x = 0;
+                memcpy(&x, src, 10);
+                SET_REAL_VALUE(cell, x);
+                return;
+            }
+#endif
+            double x = 0;
+            if (size >= 8) memcpy(&x, src, 8);
+            SET_REAL_VALUE(cell, x);
+            return;
+        }
+        case TYPE_ENUM: {
+            int32_t ord = (int32_t)overlayGetUInt(src, size < 4 ? size : 4);
+            if (AS_ENUM(*cell).ordinal == ord) return;
+            Value fresh = makeEnum(AS_ENUM(*cell).enum_name, ord);
+            ENUM_META(fresh) = ENUM_META(*cell);
+            ENUM_TYPE_DEF(fresh) = ENUM_TYPE_DEF(*cell);
+            overlayReplace(cell, fresh);
+            return;
+        }
+        case TYPE_STRING: {
+            int cap = STRING_MAX_LENGTH(*cell);
+            if (cap <= 0 || cap > 255) return;
+            size_t len = src[0];
+            if (len > (size_t)cap) len = (size_t)cap;
+            if ((long long)len + 1 > size) len = (size_t)(size - 1);
+            /* A NUL ends a string here, as nowhere in Free Pascal. */
+            size_t shown = strnlen((const char *)src + 1, len);
+            builtinRebindStringValue(cell, (const char *)src + 1, shown);
+            return;
+        }
+        case TYPE_SET: {
+            long long bytes = 0, base = 0;
+            if (!pascalSetTypeShape(type_def, &bytes, &base)) return;
+            if (bytes > size) bytes = size;
+            SetObj *so = pscalSetObjCreate();
+            for (long long bit = 0; bit < bytes * 8; bit++) {
+                if (!(src[bit / 8] & (1u << (bit % 8)))) continue;
+                if (so->set_size >= so->capacity) {
+                    int cap = so->capacity ? so->capacity * 2 : 8;
+                    long long *grown = realloc(so->set_values, sizeof(long long) * (size_t)cap);
+                    if (!grown) break;
+                    so->set_values = grown;
+                    so->capacity = cap;
+                }
+                so->set_values[so->set_size++] = base + bit;
+            }
+            Value fresh;
+            memset(&fresh, 0, sizeof(fresh));
+            fresh.type = TYPE_SET;
+            pscalValueSetHeapPtrBits(&fresh, so);
+            overlayReplace(cell, fresh);
+            return;
+        }
+        case TYPE_ARRAY: {
+            const ArrayObj *a = PSCAL_VALUE_PTR(*cell, ArrayObj);
+            long long total = calculateArrayTotalSize(cell);
+            if (!a || a->is_dynamic || total <= 0) return;
+            Value fresh = makeCopyOfValue(cell);
+            ArrayObj *b = PSCAL_VALUE_PTR(fresh, ArrayObj);
+            if (!b || b == a) { freeValue(&fresh); return; }
+            if (b->is_packed) {
+                memcpy(b->raw, src, (size_t)(total < size ? total : size));
+            } else {
+                long long es = size / total;
+                for (long long k = 0; k < total && es > 0; k++) {
+                    overlayDecodeAt(&b->elements[k], b->element_type_def, src + k * es, es, depth + 1);
+                }
+            }
+            overlayReplace(cell, fresh);
+            return;
+        }
+        case TYPE_RECORD: {
+            Value fresh = makeCopyOfValue(cell);
+            RecordObj *r = PSCAL_VALUE_PTR(fresh, RecordObj);
+            if (!r || r == PSCAL_VALUE_PTR(*cell, RecordObj)) { freeValue(&fresh); return; }
+            overlayDecodeRecord(r, src, size, depth);
+            overlayReplace(cell, fresh);
+            return;
+        }
+        default:
+            if (isIntlikeType(t) && t != TYPE_THREAD) {
+                uint64_t bits = overlayGetUInt(src, size);
+                long long val = (long long)bits;
+                if (overlaySignedType(t) && size < 8) {
+                    int shift = (int)(64 - 8 * size);
+                    val = (long long)((int64_t)(bits << shift) >> shift);
+                }
+                SET_INT_VALUE(cell, val);
+            }
+            return;
+    }
+}
+
+void pscalOverlayDecode(Value *cell, AST *type_def, const uint8_t *src, long long size) {
+    overlayDecodeAt(cell, type_def, src, size, 0);
 }
 
 static bool computeValueSizeBytesInternal(const Value *value, long long *out_bytes, int depth) {

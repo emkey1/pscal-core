@@ -29,9 +29,22 @@ A record value is one `RecordObj` allocation: the header followed by its
 Copying a record (copy‑on‑write clone, by‑value argument, return) is one
 allocation plus a copy of each field's value. Field names are interned
 (`pscalInternName`) and shared by every record carrying them. Fields that
-overlay one storage cell (variant parts, a redeclared slot) point at the
-first such field's value, within the same block, and a copy keeps that
-sharing inside the copy.
+overlay one storage cell (a redeclared slot, variant arms of types with no
+fixed bytes such as pointers) point at the first such field's value, within
+the same block, and a copy keeps that sharing inside the copy.
+
+A Pascal record with variant fields of fixed-size types (integers, reals,
+chars, booleans, enumerations, sets, static arrays, short strings, records
+of those) keeps Free Pascal's bytes of the record after `field_block`, in
+the same allocation (`RecordOverlay`, `RecordObj.has_overlay`): every
+field's offset and size as `SizeOf` lays them out, then the bytes. Each such
+field keeps its own value; `FieldValue.overlay_index` names it. The overlay
+remembers which variant field was used last (`active`): its value is newer
+than the bytes. `fieldValueStorage` on another variant field first writes the
+active one's value into the bytes, then reads its own value from them, so
+`v.i := 70000; v.w` reads the low 16 bits of `i`. A copy or an in-place
+assignment carries the bytes and the active field with the values. The
+offsets are measured once per type and cached on its `RecordTypeLayout`.
 
 What building a record from its type (`pscalRecordObjCreateForType`)
 derives — each field's name, declared type and slot, the vtable slot,

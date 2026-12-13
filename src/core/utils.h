@@ -351,15 +351,50 @@ SetObj *pscalSetObjCreate(void); // VM 2.0 Phase 4c: refcount=1, empty
 // are interned and stay).
 void freeFieldValue(FieldValue *fv);
 
+// Free Pascal's bytes of a record's variant part, after its field_block
+// (RecordObj.has_overlay): the byte offset and size of every field of the
+// record (-1 and 0 where unknown), then the record's bytes, of which only
+// the variant fields' are kept up to date. `active` is the field_block
+// index of the variant field whose Value is newer than the bytes, or -1.
+typedef struct RecordOverlay {
+    int32_t active;
+    uint32_t nbytes;
+    uint32_t nfields;
+    uint32_t reserved;
+} RecordOverlay;
+
+static inline RecordOverlay *recordOverlayOf(RecordObj *r) {
+    return (r && r->has_overlay) ? (RecordOverlay *)(void *)&r->field_block[r->field_count] : NULL;
+}
+static inline int32_t *recordOverlayOffsets(RecordOverlay *ov) { return (int32_t *)(void *)(ov + 1); }
+static inline int32_t *recordOverlaySizes(RecordOverlay *ov) { return recordOverlayOffsets(ov) + ov->nfields; }
+static inline uint8_t *recordOverlayBytes(RecordOverlay *ov) { return (uint8_t *)(void *)(recordOverlaySizes(ov) + ov->nfields); }
+static inline size_t recordOverlayAllocSize(uint32_t nfields, uint32_t nbytes) {
+    return (sizeof(RecordOverlay) + sizeof(int32_t) * 2 * (size_t)nfields + nbytes + 7) & ~(size_t)7;
+}
+// Writes the active field's Value into the bytes (none is then active);
+// returns the overlay, or NULL for a record without one.
+RecordOverlay *pscalRecordOverlayFlush(RecordObj *r);
+// The variant fields' Values all read from the bytes, for walks that read
+// every field (typed files).
+void pscalRecordOverlaySync(RecordObj *r);
+// builtin.c: Free Pascal's layout of a record and the bytes of a value.
+bool pscalOverlayMeasure(const RecordObj *r, int32_t *offsets, int32_t *sizes, long long *total);
+bool pscalOverlayEncodable(const Value *v, struct AST *type_def, int depth);
+void pscalOverlayEncode(const Value *v, struct AST *type_def, uint8_t *dst, long long size);
+void pscalOverlayDecode(Value *cell, struct AST *type_def, const uint8_t *src, long long size);
+
 // A variant arm whose shared storage holds another arm's kind of value is
-// given its own type first (see pscalVariantArmClaim in utils.c).
+// given its own type first, and a field of a variant overlay reads the
+// part's bytes when another field was used last (see pscalVariantArmClaim
+// in utils.c).
 void pscalVariantArmClaim(FieldValue *field);
 
 static inline Value *fieldValueStorage(FieldValue *field) {
     if (!field) {
         return NULL;
     }
-    if (field->variant_shared) {
+    if (field->variant_shared || field->overlay_index) {
         pscalVariantArmClaim(field);
     }
     return field->storage ? field->storage : &field->value;
