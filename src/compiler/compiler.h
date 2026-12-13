@@ -17,6 +17,10 @@ typedef struct {
 void resetCompilerConstants(void);
 void addCompilerConstant(const char* name_original_case, const Value* value, int line);
 Value* findCompilerConstant(const char* name_original_case);
+/* Bracket a routine's declarations: constants added between the two calls
+ * are dropped by the second, and hide outer ones of the same name. */
+int compilerConstantsEnterRoutine(void);
+void compilerConstantsLeaveRoutine(int outer);
 /* The file whose constants are declared and read from here on; NULL is the main program. */
 void compilerSetConstantScope(const char* scope);
 const char* compilerGetConstantScope(void);

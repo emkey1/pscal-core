@@ -5873,6 +5873,29 @@ static bool sameConstantScope(const char* a, const char* b) {
     return (!a && !b) || (a && b && strcmp(a, b) == 0);
 }
 
+/* A routine's constants are seen from their declaration to the routine's end,
+ * and hide one of the same name outside it. The entries from this index on
+ * belong to the routine being parsed or compiled; it is 0 outside routines. */
+static PSCAL_THREAD_LOCAL int compilerConstantRoutineBase = 0;
+
+int compilerConstantsEnterRoutine(void) {
+    int outer = compilerConstantRoutineBase;
+    compilerConstantRoutineBase = compilerConstantCount;
+    return outer;
+}
+
+void compilerConstantsLeaveRoutine(int outer) {
+    while (compilerConstantCount > compilerConstantRoutineBase) {
+        compilerConstantCount--;
+        free(compilerConstants[compilerConstantCount].name);
+        compilerConstants[compilerConstantCount].name = NULL;
+        free(compilerConstants[compilerConstantCount].scope);
+        compilerConstants[compilerConstantCount].scope = NULL;
+        freeValue(&compilerConstants[compilerConstantCount].value);
+    }
+    compilerConstantRoutineBase = outer < compilerConstantCount ? outer : compilerConstantCount;
+}
+
 static void initFunctionCompiler(FunctionCompilerState* fc) {
     fc->local_count = 0;
     fc->max_local_count = 0;
@@ -6624,7 +6647,9 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
 
     /* `shapes.UNIT` is one constant, whichever file reads it. */
     const char* scope = strchr(canonical_name, '.') ? NULL : compilerConstantScope;
-    for (int i = 0; i < compilerConstantCount; i++) {
+    /* In a routine, only its own constants can be redefined; one outside it
+     * is hidden by a new entry. */
+    for (int i = compilerConstantRoutineBase; i < compilerConstantCount; i++) {
         if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0 &&
             sameConstantScope(compilerConstants[i].scope, scope)) {
             /* Aether reports a const declared twice itself (NAME-001); two
@@ -6673,13 +6698,14 @@ Value* findCompilerConstant(const char* name_original_case) {
      * last keeps what a name meant before constants had a file. */
     Value* any = NULL;
     Value* shared = NULL;
-    for (int i = 0; i < compilerConstantCount; ++i) {
+    /* Newest first: a routine's constant hides an outer one. */
+    for (int i = compilerConstantCount - 1; i >= 0; --i) {
         if (!compilerConstants[i].name || strcmp(compilerConstants[i].name, canonical_name) != 0) continue;
         if (sameConstantScope(compilerConstants[i].scope, compilerConstantScope)) {
             return &compilerConstants[i].value;
         }
-        if (!compilerConstants[i].scope) shared = &compilerConstants[i].value;
-        any = &compilerConstants[i].value;
+        if (!compilerConstants[i].scope && !shared) shared = &compilerConstants[i].value;
+        if (!any) any = &compilerConstants[i].value;
     }
     return shared ? shared : any;
 }
@@ -10054,14 +10080,9 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     sym->is_const = true;
                 }
 
-                insertGlobalSymbol(node->token->value, const_val.type, actual_type_def_node);
-                Symbol* global_sym = lookupGlobalSymbol(node->token->value);
-                if (global_sym && global_sym->value) {
-                    freeValue(global_sym->value);
-                    *(global_sym->value) = makeCopyOfValue(&const_val);
-                    global_sym->is_const = true;
-                }
-                insertConstGlobalSymbol(node->token->value, const_val);
+                /* Seen by compile-time expressions to the routine's end, and
+                 * not after it: a global of the same name is not this. */
+                addCompilerConstant(node->token->value, &const_val, line);
             }
 
             freeValue(&const_val);
@@ -10326,6 +10347,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     initFunctionCompiler(&fc);
     fc.enclosing = current_function_compiler;
     current_function_compiler = &fc;
+    int outer_constants = compilerConstantsEnterRoutine();
 
     FunctionCompilerState* outer_fc = fc.enclosing;
     const char* func_name = func_decl_node->token->value;
@@ -10436,6 +10458,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
         current_class_const_table = saved_class_const_table;
         current_class_record_type = saved_class_record_type;
         current_function_compiler = NULL;
+        compilerConstantsLeaveRoutine(outer_constants);
         restoreLocalEnv(&env_snap);
         return;
     }
@@ -10709,6 +10732,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     current_class_const_table = saved_class_const_table;
     current_class_record_type = saved_class_record_type;
     current_function_compiler = fc.enclosing;
+    compilerConstantsLeaveRoutine(outer_constants);
     restoreLocalEnv(&env_snap);
     if (proc_symbol) {
         captureListCompiled(proc_symbol);
