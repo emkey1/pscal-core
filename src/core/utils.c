@@ -3995,8 +3995,63 @@ static void releaseStringCharPin(StringObj *s) {
     pscalObjRelease(&s->header);
 }
 
+// Drops a variant field pointer's pin and reference (PointerObj.overlay_record).
+void pscalPointerReleaseOverlay(PointerObj *po) {
+    RecordObj *r = po ? po->overlay_record : NULL;
+    if (!r) return;
+    po->overlay_record = NULL;
+    po->overlay_field = 0;
+    atomic_fetch_sub_explicit(&r->pins, 1u, memory_order_relaxed);
+    pscalObjRelease(&r->header);
+}
+
+// Makes `po` point at variant field `index` (1-based) of r, retained and
+// pinned; any record it pointed into before is let go.
+static void pscalPointerTakeOverlay(PointerObj *po, RecordObj *r, uint16_t index) {
+    if (!po || po->overlay_record == r) {
+        if (po) po->overlay_field = r ? index : 0;
+        return;
+    }
+    pscalPointerReleaseOverlay(po);
+    if (!r || !index) return;
+    // A pin count that would wrap leaves the pointer untagged: it then sees
+    // the arms only as fieldValueStorage keeps them.
+    if (atomic_load_explicit(&r->pins, memory_order_relaxed) >= 0xFFF0u) return;
+    pscalObjRetain(&r->header);
+    atomic_fetch_add_explicit(&r->pins, 1u, memory_order_relaxed);
+    po->overlay_record = r;
+    po->overlay_field = index;
+}
+
+void pscalPointerCopyOverlay(PointerObj *dst, const PointerObj *src) {
+    if (!dst || dst == src) return;
+    pscalPointerTakeOverlay(dst, src ? src->overlay_record : NULL, src ? src->overlay_field : 0);
+}
+
+void pscalPointerOverlayClaim(PointerObj *po) {
+    RecordObj *r = po->overlay_record;
+    uint32_t index = po->overlay_field;
+    // The field itself or a part of it (an element of an array arm). Using
+    // a field is always safe: it only brings its value up to date.
+    if (!r || index == 0 || index > r->field_count) return;
+    FieldValue *f = &r->field_block[index - 1];
+    if (f->overlay_index != index) return;
+    pscalVariantArmClaim(f);
+}
+
+Value makeFieldAddressPointer(FieldValue *field, AST *base_type_node, ArrayObj *owner) {
+    Value v = makeRetainedArrayElementPointer(fieldValueStorage(field), base_type_node, owner);
+    if (field && field->overlay_index) {
+        FieldValue *first = field - (field->overlay_index - 1);
+        RecordObj *r = (RecordObj *)(void *)((char *)first - offsetof(RecordObj, field_block));
+        pscalPointerTakeOverlay(PSCAL_VALUE_PTR(v, PointerObj), r, field->overlay_index);
+    }
+    return v;
+}
+
 void pscalPointerDropOwners(PointerObj *po) {
     if (!po) return;
+    pscalPointerReleaseOverlay(po);
     if (po->retained_array) {
         pthread_mutex_lock(&dynamic_array_refcount_mutex);
         pscalObjRelease(&po->retained_array->header);
@@ -4416,6 +4471,7 @@ void freeValue(Value *v) {
                     releaseStringCharPin(po->retained_string);
                     po->retained_string = NULL;
                 }
+                pscalPointerReleaseOverlay(po);
                 pscalObjRelease(&po->header);
             }
             pscalValueSetHeapPtrBits(v, NULL);
@@ -6053,6 +6109,8 @@ Value makeCopyOfValue(const Value *src) {
                 po->string_index = src_po->string_index;
                 po->string_index_is_codepoint = src_po->string_index_is_codepoint;
             }
+            // And a variant field's pointer: each copy holds its own pin.
+            pscalPointerCopyOverlay(po, src_po);
             break;
         }
         case TYPE_FILE: {
@@ -6117,7 +6175,10 @@ static ObjHeader *valueCowHeader(const Value *target, uint32_t *out_pins) {
         }
         case TYPE_RECORD: {
             RecordObj *r = PSCAL_VALUE_PTR(*target, RecordObj);
-            if (r) hdr = &r->header;
+            if (r) {
+                hdr = &r->header;
+                pins = atomic_load_explicit(&r->pins, memory_order_acquire);
+            }
             break;
         }
         case TYPE_ENUM: {
@@ -6298,12 +6359,6 @@ static void assignArrayElements(ArrayObj *dst, const ArrayObj *src, size_t total
     }
 }
 
-// Retain-shared (copyValueForStack) or otherwise aliased storage must be
-// cloned, not written: the caller's replacement path does exactly that.
-static bool aggregateIsUnshared(const ObjHeader *hdr) {
-    return atomic_load_explicit(&((ObjHeader *)hdr)->refcount, memory_order_acquire) == 1;
-}
-
 bool valueAssignAggregateInPlace(Value *target, const Value *src) {
     if (!target || !src || target->type != src->type) return false;
 
@@ -6312,7 +6367,13 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
         RecordObj *from = PSCAL_VALUE_PTR(*src, RecordObj);
         if (!dst || !from) return false;
         if (dst == from) return true; // r := r
-        if (!aggregateIsUnshared(&dst->header) || !recordShapesMatch(dst->fields, from->fields)) {
+        // Retain-shared (copyValueForStack) or otherwise aliased storage must
+        // be cloned, not written: the caller's replacement path does that.
+        // Pointers to its variant fields (pins) are not sharers: they are
+        // to see what is assigned.
+        if (atomic_load_explicit(&dst->header.refcount, memory_order_acquire) !=
+                1u + atomic_load_explicit(&dst->pins, memory_order_acquire) ||
+            !recordShapesMatch(dst->fields, from->fields)) {
             return false;
         }
         RecordOverlay *dov = recordOverlayOf(dst), *sov = recordOverlayOf(from);

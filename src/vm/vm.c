@@ -11486,6 +11486,24 @@ static bool vmStoreByteThroughAddress(VM* vm, uint8_t* byte_target_addr, const V
     return true;
 }
 
+// A pointer to a Pascal variant field (PointerObj.overlay_record), or to a
+// byte or element of one, brings that field up to date with the other arms
+// before it is read or written through.
+static inline void vmPointerClaimOverlay(const Value* ptr) {
+    if (VALUE_TYPE(*ptr) != TYPE_POINTER) return;
+    PointerObj* po = PSCAL_VALUE_PTR(*ptr, PointerObj);
+    if (po && po->overlay_record) pscalPointerOverlayClaim(po);
+}
+
+// The element address just pushed from `base` takes base's variant field.
+static void vmPointerInheritOverlay(VM* vm, const Value* base) {
+    PointerObj* bpo = PSCAL_VALUE_PTR(*base, PointerObj);
+    if (!bpo || !bpo->overlay_record || vm->stackTop <= vm->stack) return;
+    Value* top = vm->stackTop - 1;
+    if (VALUE_TYPE(*top) != TYPE_POINTER) return;
+    pscalPointerCopyOverlay(PSCAL_VALUE_PTR(*top, PointerObj), bpo);
+}
+
 static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
                                       bool have_resolved, AST* resolved, Value* value_to_set);
 
@@ -11661,6 +11679,7 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
                 nil_po->retained_array = NULL;
                 pscalPointerReleaseArray(old);
             }
+            pscalPointerReleaseOverlay(nil_po);
             if (nil_po && nil_po->retained_string) {
                 StringObj* old_str = nil_po->retained_string;
                 nil_po->retained_string = NULL;
@@ -11730,6 +11749,10 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
                 pscalPointerRetainArray(src_po->retained_array);
                 dst_po->retained_array = src_po->retained_array;
                 pscalPointerReleaseArray(old);
+            }
+            /* A variant field's address brings the record it pins. */
+            if (dst_po && src_po && dst_po != src_po) {
+                pscalPointerCopyOverlay(dst_po, src_po);
             }
             /* A character pointer (a PChar into a string) brings the string
              * it pins and its place in it. */
@@ -12165,7 +12188,7 @@ static bool vmFuseLocalPointerField(VM* vm, Value* local) {
         vmPushFieldStorageValue(vm, fieldValueStorage(current));
     } else {
         ArrayObj* owner = vmRetainPointerOwner(local);
-        push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+        push(vm, makeFieldAddressPointer(current, current->type_def, owner));
     }
     return true;
 }
@@ -12751,7 +12774,7 @@ static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value*
         // have owned it: the pointer base's retained array (none for an
         // array reached by its address).
         vm->ip = (uint8_t*)after;
-        push(vm, makeRetainedArrayElementPointer(storage, f->type_def, vmRetainPointerOwner(base_ptr)));
+        push(vm, makeFieldAddressPointer(f, f->type_def, vmRetainPointerOwner(base_ptr)));
         return VM_FUSED_NEXT;
     }
     AST* fused_type = NULL;
@@ -15033,7 +15056,7 @@ comparison_error_label:
                 ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
                 Value popped_base_val = pop(vm);
                 freeValue(&popped_base_val);
-                push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+                push(vm, makeFieldAddressPointer(current, current->type_def, owner));
                 break;
             }
             case GET_FIELD_OFFSET16: {
@@ -15074,7 +15097,7 @@ comparison_error_label:
                 ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
                 Value popped_base_val = pop(vm);
                 freeValue(&popped_base_val);
-                push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+                push(vm, makeFieldAddressPointer(current, current->type_def, owner));
                 break;
             }
             case LOAD_FIELD_VALUE: {
@@ -15139,7 +15162,7 @@ comparison_error_label:
                     ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
                     Value popped_base_val = pop(vm);
                     freeValue(&popped_base_val);
-                    push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+                    push(vm, makeFieldAddressPointer(current, current->type_def, owner));
                     goto next_instruction;
                 }
 
@@ -15192,7 +15215,7 @@ comparison_error_label:
                     ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
                     Value popped_base_val = pop(vm);
                     freeValue(&popped_base_val);
-                    push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def, owner));
+                    push(vm, makeFieldAddressPointer(current, current->type_def, owner));
                     goto next_instruction;
                 }
 
@@ -15233,7 +15256,7 @@ comparison_error_label:
 
                 FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
-                    push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def,
+                    push(vm, makeFieldAddressPointer(current, current->type_def,
                                                               vmRetainPointerOwner(base_val_ptr)));
                     goto next_instruction;
                 }
@@ -15275,7 +15298,7 @@ comparison_error_label:
 
                 FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
-                    push(vm, makeRetainedArrayElementPointer(fieldValueStorage(current), current->type_def,
+                    push(vm, makeFieldAddressPointer(current, current->type_def,
                                                               vmRetainPointerOwner(base_val_ptr)));
                     goto next_instruction;
                 }
@@ -15782,6 +15805,9 @@ comparison_error_label:
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
+                    /* An element of a variant array field: its pointer
+                     * brings the field up to date too. */
+                    vmPointerInheritOverlay(vm, &operand);
                     freeValue(&operand);
                 }
                 if (using_wrapper) {
@@ -16020,6 +16046,9 @@ comparison_error_label:
                 }
 
                 if (VALUE_TYPE(operand) == TYPE_POINTER) {
+                    /* An element of a variant array field: its pointer
+                     * brings the field up to date too. */
+                    vmPointerInheritOverlay(vm, &operand);
                     freeValue(&operand);
                 }
                 if (using_wrapper) {
@@ -16550,6 +16579,7 @@ comparison_error_label:
             case SET_INDIRECT: {
                 Value value_to_set = pop(vm);
                 Value pointer_to_lvalue = pop(vm);
+                vmPointerClaimOverlay(&pointer_to_lvalue);
                 if (vmPasExceptionPending(vm)) {
                     freeValue(&value_to_set);
                     freeValue(&pointer_to_lvalue);
@@ -16765,6 +16795,7 @@ comparison_error_label:
 
             case GET_INDIRECT: {
                 Value pointer_val = pop(vm);
+                vmPointerClaimOverlay(&pointer_val);
                 if (VALUE_TYPE(pointer_val) != TYPE_POINTER) {
                     runtimeError(vm, "VM Error: GET_INDIRECT requires an address on the stack.");
                     return INTERPRET_RUNTIME_ERROR;

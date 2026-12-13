@@ -44,7 +44,19 @@ than the bytes. `fieldValueStorage` on another variant field first writes the
 active one's value into the bytes, then reads its own value from them, so
 `v.i := 70000; v.w` reads the low 16 bits of `i`. A copy or an in-place
 assignment carries the bytes and the active field with the values. The
-offsets are measured once per type and cached on its `RecordTypeLayout`.
+offsets are measured once per type and cached on its `RecordTypeLayout`; a
+variant part nested in an arm is laid out from where that arm has got to.
+
+A pointer made from such a field (GET_FIELD_ADDRESS, so `@r.f` and VAR
+arguments) or from an element of one (GET_ELEMENT_ADDRESS on that pointer)
+carries the record and the field (`PointerObj.overlay_record`,
+`overlay_field`). It holds a reference and a pin (`RecordObj.pins`), which
+copy-on-write and in-place assignment discount, as an array's element
+pointers are discounted. `AS_POINTER` and GET_INDIRECT/SET_INDIRECT use the
+field (`pscalVariantArmClaim`) before handing out the address, so stores
+through the pointer and stores to the other arms land in order. An array or
+record arm that nothing else shares is decoded in place, so pointers to its
+elements stay valid.
 
 What building a record from its type (`pscalRecordObjCreateForType`)
 derives — each field's name, declared type and slot, the vtable slot,

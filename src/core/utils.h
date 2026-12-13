@@ -514,6 +514,12 @@ void pscalPointerReleaseArray(ArrayObj* owner);
 // it points into, a pinned string, the recorded extent): for a pointer
 // variable that is about to point somewhere else in place, e.g. new(p).
 void pscalPointerDropOwners(PointerObj *po);
+// A pointer to a record field (GET_FIELD_ADDRESS); one to a variant field
+// that shares its record's bytes is tagged with it (PointerObj.overlay_record).
+Value makeFieldAddressPointer(FieldValue *field, struct AST *base_type_node, struct ArrayObj *owner);
+void pscalPointerReleaseOverlay(PointerObj *po);
+// dst takes src's variant-field tag (pin and reference), dropping its own.
+void pscalPointerCopyOverlay(PointerObj *dst, const PointerObj *src);
 // A STRING_CHAR_PTR_SENTINEL pointer to character `index` (a byte offset, or
 // a code point index when `index_is_codepoint`) of the string in
 // `*string_val`, at raw `address`. Retains and pins the string's StringObj

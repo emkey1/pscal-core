@@ -1846,56 +1846,103 @@ static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, l
     return pascalRecordLayoutAt(r, depth, size, align, NULL, NULL);
 }
 
+/* Lays out the variant part whose first field is fields[i], from `offset`:
+ * it runs on while fields belong to it, its own (section S) or those of a
+ * part nested in one of its arms (a section not yet open). A nested part
+ * starts where its arm has got to; a field of an enclosing part (`open`) or
+ * of the fixed part ends it. Sets *end to the first field after it and
+ * returns its end offset (or -1). */
+static long long pascalVariantPartLayout(const FieldValue *fields, uint32_t n, uint32_t i, long long offset,
+                                         const long long *fsz, const long long *fal,
+                                         uint16_t *open, int depth, uint32_t *end, long long *part_align,
+                                         int32_t *offsets, int32_t *sizes) {
+    if (depth >= 32) return -1;
+    uint16_t section = fields[i].variant_section;
+    open[depth] = section;
+    uint32_t j = i;
+    long long palign = 1;
+    while (j < n) {
+        uint16_t sec = fields[j].variant_section;
+        bool enclosing = sec == 0;
+        for (int d = 0; d < depth && !enclosing; d++) enclosing = open[d] == sec;
+        if (enclosing) break;
+        if (fal[j] > palign) palign = fal[j];
+        j++;
+    }
+    long long start = layoutAlignUp(offset, palign);
+    long long part_end = start, arm_off = start;
+    int arm = -1;
+    for (uint32_t k = i; k < j; ) {
+        if (fields[k].variant_section == section) {
+            if ((int)fields[k].variant_arm != arm) {
+                arm = fields[k].variant_arm;
+                arm_off = start;
+            }
+            arm_off = layoutAlignUp(arm_off, fal[k]);
+            if (offsets) { offsets[k] = (int32_t)arm_off; sizes[k] = (int32_t)fsz[k]; }
+            arm_off += fsz[k];
+            k++;
+        } else {
+            uint32_t nested_end = k;
+            long long nested_align = 1;
+            long long e = pascalVariantPartLayout(fields, j, k, arm_off, fsz, fal, open, depth + 1,
+                                                  &nested_end, &nested_align, offsets, sizes);
+            if (e < 0 || nested_end <= k) return -1;
+            arm_off = e;
+            k = nested_end;
+        }
+        if (arm_off > part_end) part_end = arm_off;
+    }
+    *end = j;
+    *part_align = palign;
+    return part_end;
+}
+
 static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size, long long *align,
                                  int32_t *offsets, int32_t *sizes) {
     long long cap = r->pack_align > 0 ? r->pack_align : 1 << 30;
     long long offset = 0, ralign = 1;
     uint32_t n = r->field_count;
     const FieldValue *fields = r->field_block;
+    long long local[2 * 64];
+    long long *fsz = local, *fal = local + 64;
+    long long *heap = NULL;
+    if (n > 64) {
+        heap = malloc(sizeof(long long) * 2 * (size_t)n);
+        if (!heap) return false;
+        fsz = heap;
+        fal = heap + n;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        long long fs = 0, fa = 1;
+        if (!pascalFieldLayout(&fields[i], depth, &fs, &fa)) { free(heap); return false; }
+        if (fa > cap) fa = cap;
+        fsz[i] = fs;
+        fal[i] = fa;
+    }
+    bool ok = true;
     for (uint32_t i = 0; i < n; ) {
         const FieldValue *f = &fields[i];
         if (f->variant_section == 0) {
-            long long fs = 0, fa = 1;
-            if (!pascalFieldLayout(f, depth, &fs, &fa)) return false;
-            if (fa > cap) fa = cap;
-            offset = layoutAlignUp(offset, fa);
-            if (offsets) { offsets[i] = (int32_t)offset; sizes[i] = (int32_t)fs; }
-            offset += fs;
-            if (fa > ralign) ralign = fa;
+            offset = layoutAlignUp(offset, fal[i]);
+            if (offsets) { offsets[i] = (int32_t)offset; sizes[i] = (int32_t)fsz[i]; }
+            offset += fsz[i];
+            if (fal[i] > ralign) ralign = fal[i];
             i++;
             continue;
         }
-        /* A variant part: its fields run on while the section is the same. */
-        uint16_t section = f->variant_section;
+        uint16_t open[32];
         uint32_t end = i;
         long long part_align = 1;
-        long long part_sizes[64], aligns[64];
-        while (end < n && fields[end].variant_section == section) {
-            long long fs = 0, fa = 1;
-            if (!pascalFieldLayout(&fields[end], depth, &fs, &fa)) return false;
-            if (fa > cap) fa = cap;
-            if (end - i < 64) { part_sizes[end - i] = fs; aligns[end - i] = fa; }
-            if (fa > part_align) part_align = fa;
-            end++;
-        }
-        if (end - i > 64) return false;
-        long long start = layoutAlignUp(offset, part_align);
-        long long part_end = start, arm_off = start;
-        uint16_t arm = 0;
-        for (uint32_t k = i; k < end; k++) {
-            if (fields[k].variant_arm != arm) {
-                arm = fields[k].variant_arm;
-                arm_off = start;
-            }
-            arm_off = layoutAlignUp(arm_off, aligns[k - i]);
-            if (offsets) { offsets[k] = (int32_t)arm_off; sizes[k] = (int32_t)part_sizes[k - i]; }
-            arm_off += part_sizes[k - i];
-            if (arm_off > part_end) part_end = arm_off;
-        }
-        offset = part_end;
+        long long e = pascalVariantPartLayout(fields, n, i, offset, fsz, fal, open, 0, &end, &part_align,
+                                              offsets, sizes);
+        if (e < 0 || end <= i) { ok = false; break; }
+        offset = e;
         if (part_align > ralign) ralign = part_align;
         i = end;
     }
+    free(heap);
+    if (!ok) return false;
     *size = layoutAlignUp(offset, ralign);
     *align = ralign;
     return true;
@@ -2279,9 +2326,13 @@ static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long
             const ArrayObj *a = PSCAL_VALUE_PTR(*cell, ArrayObj);
             long long total = calculateArrayTotalSize(cell);
             if (!a || a->is_dynamic || total <= 0) return;
-            Value fresh = makeCopyOfValue(cell);
+            /* Unshared (pointers to its elements only pin it): in place, so
+             * those pointers see the bytes; otherwise into a copy. */
+            bool in_place = atomic_load_explicit(&((ArrayObj *)a)->header.refcount, memory_order_acquire) <=
+                            1u + atomic_load_explicit(&((ArrayObj *)a)->pins, memory_order_acquire);
+            Value fresh = in_place ? *cell : makeCopyOfValue(cell);
             ArrayObj *b = PSCAL_VALUE_PTR(fresh, ArrayObj);
-            if (!b || b == a) { freeValue(&fresh); return; }
+            if (!b || (!in_place && b == a)) { if (!in_place) freeValue(&fresh); return; }
             if (b->is_packed) {
                 memcpy(b->raw, src, (size_t)(total < size ? total : size));
             } else {
@@ -2290,13 +2341,20 @@ static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long
                     overlayDecodeAt(&b->elements[k], b->element_type_def, src + k * es, es, depth + 1);
                 }
             }
-            overlayReplace(cell, fresh);
+            if (!in_place) overlayReplace(cell, fresh);
             return;
         }
         case TYPE_RECORD: {
+            RecordObj *cur = PSCAL_VALUE_PTR(*cell, RecordObj);
+            if (!cur) return;
+            if (atomic_load_explicit(&cur->header.refcount, memory_order_acquire) <=
+                1u + atomic_load_explicit(&cur->pins, memory_order_acquire)) {
+                overlayDecodeRecord(cur, src, size, depth);
+                return;
+            }
             Value fresh = makeCopyOfValue(cell);
             RecordObj *r = PSCAL_VALUE_PTR(fresh, RecordObj);
-            if (!r || r == PSCAL_VALUE_PTR(*cell, RecordObj)) { freeValue(&fresh); return; }
+            if (!r || r == cur) { freeValue(&fresh); return; }
             overlayDecodeRecord(r, src, size, depth);
             overlayReplace(cell, fresh);
             return;

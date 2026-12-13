@@ -464,7 +464,24 @@ typedef struct PointerObj {
     // 0 = the pointer's own element. Set by __pas_view_pointer and by an
     // assignment of a byte address to a typed pointer variable.
     uint8_t view_type;
+    // The address of a Pascal variant field that shares its record's bytes
+    // (FieldValue.overlay_index): the record, retained and pinned
+    // (RecordObj.pins), and 1 + the field's index. AS_POINTER brings the
+    // field up to date with the other arms before handing out `address`, so
+    // reads and writes through the pointer (a VAR parameter, @r.f) meet the
+    // arms' stores in order, as Free Pascal's shared bytes do.
+    struct RecordObj *overlay_record;
+    uint16_t overlay_field;
 } PointerObj;
+
+void pscalPointerOverlayClaim(PointerObj *po);
+
+static inline struct ValueStruct **pscalPointerAddressSlot(PointerObj *po) {
+    if (po->overlay_record) {
+        pscalPointerOverlayClaim(po);
+    }
+    return &po->address;
+}
 
 // VM 2.0 Phase 4i checkpoint 3a (Docs/pscal_vm2_plan.md sec 5.10.3/
 // 5.10.4): TYPE_CLOSURE/TYPE_INTERFACE were never actually boxed into a
@@ -966,7 +983,7 @@ static inline long double pscalValueDecodeRealLD(Value v) {
 // ValueStruct*); AS_POINTER dereferences it so existing `AS_POINTER(v)`
 // reads/writes (an address) keep working unchanged, given the wrapper
 // already exists (see pscalPointerEnsureObj for chicken-egg sites).
-#define AS_POINTER(v)    (PSCAL_VALUE_PTR(v, PointerObj)->address)
+#define AS_POINTER(v)    (*pscalPointerAddressSlot(PSCAL_VALUE_PTR(v, PointerObj)))
 // VM 2.0 Phase 4g: enum_val is now an EnumObj* (was an embedded struct);
 // AS_ENUM dereferences it so existing `AS_ENUM(v).enum_name`/`.ordinal`
 // call sites keep working with `.` unchanged (EnumObj's field names match
@@ -1091,6 +1108,10 @@ typedef struct RecordObj {
     // A Pascal record with a variant part: a RecordOverlay (utils.h) follows
     // field_block in the same allocation.
     uint8_t has_overlay;
+    // References from pointers to its variant fields (PointerObj.
+    // overlay_record): they keep it alive without sharing its value, so
+    // copy-on-write discounts them.
+    _Atomic uint16_t pins;
     FieldValue field_block[];
 } RecordObj;
 
