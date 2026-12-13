@@ -1645,6 +1645,35 @@ static void compileGotoStatement(AST* node, BytecodeChunk* chunk, int line) {
     LabelInfo* info = findLabelInfo(current_label_table, node->token->value);
     int report_line = node->token->line > 0 ? node->token->line : line;
     if (!info) {
+        /* A label of an enclosing routine: Free Pascal's non-local goto,
+         * which unwinds every call in between. */
+        bool enclosing = false;
+        int routines = 0;
+        for (AST* up = node->parent; up && !enclosing; up = up->parent) {
+            if (up->type != AST_PROCEDURE_DECL && up->type != AST_FUNCTION_DECL) continue;
+            if (routines++ == 0) continue;
+            AST* body = up->type == AST_PROCEDURE_DECL ? up->right : up->extra;
+            AST* decls = (body && body->type == AST_BLOCK && body->child_count > 0) ? body->children[0] : NULL;
+            for (int i = 0; decls && i < decls->child_count && !enclosing; i++) {
+                AST* d = decls->children[i];
+                if (d && d->type == AST_LABEL_DECL && d->token && d->token->value &&
+                    strcasecmp(d->token->value, node->token->value) == 0) enclosing = true;
+                for (int j = 0; d && d->type == AST_COMPOUND && j < d->child_count && !enclosing; j++) {
+                    AST* l = d->children[j];
+                    if (l && l->type == AST_LABEL_DECL && l->token && l->token->value &&
+                        strcasecmp(l->token->value, node->token->value) == 0) enclosing = true;
+                }
+            }
+        }
+        if (enclosing) {
+            fprintf(stderr,
+                    "L%d: Compiler Error: goto %s leaves this routine for a label of an enclosing one "
+                    "(a non-local goto), which PSCAL does not support; raise an exception or return "
+                    "a flag to unwind instead.\n",
+                    report_line, node->token->value);
+            compiler_had_error = true;
+            return;
+        }
         fprintf(stderr,
                 "L%d: Compiler Error: goto target '%s' is not declared in this routine.\n",
                 report_line,
@@ -11920,6 +11949,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     emitEmptyArrayLiteralForType(lvalue->type_def, chunk, getLine(rvalue));
                 } else {
                     compileRValue(rvalue, chunk, getLine(rvalue));
+                    /* A := B where B is a var or const array parameter: the
+                     * read leaves B's address (indexing wants it); the store
+                     * wants B's elements, or A would hold a pointer. */
+                    if (lvalue->var_type == TYPE_ARRAY && shouldDereferenceByRefArrayArgument(rvalue)) {
+                        writeBytecodeChunk(chunk, GET_INDIRECT, line);
+                    }
                     /* Pascal PChar conversions: p := 'text' / p := s points p
                      * at the characters; s := p takes them up to the #0. */
                     if (frontendIsPascal() && rvalue) {
@@ -14493,6 +14528,31 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     break;
                 }
                 freeValue(&bound);
+            }
+            /* Low/High of a row of a multi-dimensional array, Grid[R] of
+             * array[-2..2, 10..13]: the next dimension's bounds. */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && (strcasecmp(node->token->value, "high") == 0 ||
+                                       strcasecmp(node->token->value, "low") == 0) &&
+                node->children[0] && node->children[0]->type == AST_ARRAY_ACCESS &&
+                node->children[0]->left && !lookupProcedure("high")) {
+                AST* acc = node->children[0];
+                AST* at = resolveTypeAlias(acc->left->type_def);
+                if (at && at->type == AST_TYPE_DECL && at->left) at = resolveTypeAlias(at->left);
+                int used = acc->child_count;
+                if (at && at->type == AST_ARRAY_TYPE && at->child_count > used && used > 0) {
+                    AST* range = at->children[used];
+                    if (range && range->type == AST_SUBRANGE && range->left && range->right) {
+                        bool is_high = strcasecmp(node->token->value, "high") == 0;
+                        Value b = evaluateCompileTimeValue(is_high ? range->right : range->left);
+                        if (VALUE_TYPE(b) != TYPE_VOID && VALUE_TYPE(b) != TYPE_UNKNOWN) {
+                            emitConstant(chunk, addConstantToChunk(chunk, &b), line);
+                            freeValue(&b);
+                            break;
+                        }
+                        freeValue(&b);
+                    }
+                }
             }
             /* Low/High of a string variable: a string[N] or ShortString runs
              * 0..N (N is 255 for a ShortString), a long string 1..Length, as

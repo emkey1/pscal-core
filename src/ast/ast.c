@@ -5,6 +5,7 @@
 #include "core/globals.h"
 #include "symbol/symbol.h"
 #include "backend_ast/builtin.h"
+#include "lexer/lexer.h"
 #include "common/frontend_kind.h"
 #include <string.h>
 
@@ -1005,7 +1006,12 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
         while (!foundDecl && parentScope) {
             if (parentScope->type == AST_PROCEDURE_DECL ||
                 parentScope->type == AST_FUNCTION_DECL) {
-                foundDecl = findDeclarationInScope(varName, parentScope, parentScope);
+                /* Measured from the reference: an enclosing routine's locals
+                 * come after its own heading, so with the heading as the
+                 * reference they were all taken as declared too late and an
+                 * outer Int64 had no type (`Acc and $FF` was Boolean). */
+                foundDecl = findDeclarationInScope(varName, parentScope,
+                                                   referenceNode ? referenceNode : parentScope);
                 if (foundDecl) break;
             }
             parentScope = parentScope->parent;
@@ -1477,6 +1483,92 @@ static void pascalRewriteTypInfo(AST* node) {
     phBecomeCall(node, isName ? "_TIEnumName" : "_TIEnumValue", prefix, 2, 2);
 }
 
+/* Free Pascal's Swap(X) function: the high and low halves of X exchanged
+ * (the bytes of a Word or SmallInt, the words of a LongInt or LongWord, the
+ * dwords of an Int64 or QWord), the result of X's type. PSCAL's Swap(A, B)
+ * procedure keeps its two-argument form. */
+static AST* phBin(TokenType tt, const char* op, AST* l, AST* r, int line) {
+    AST* b = phNewNode(AST_BINARY_OP, tt, op, line);
+    setLeft(b, l);
+    setRight(b, r);
+    return b;
+}
+
+static AST* phInt(long long v, int line) {
+    char txt[32];
+    snprintf(txt, sizeof(txt), "%lld", v);
+    AST* n = phNewNode(AST_NUMBER, TOKEN_INTEGER_CONST, txt, line);
+    n->var_type = TYPE_INT64;
+    n->i_val = v;
+    return n;
+}
+
+static bool pascalRewriteSwapFunction(AST* node, AST* scope, AST* root) {
+    if (!node->token || !node->token->value || node->left || node->child_count != 1 ||
+        strcasecmp(node->token->value, "swap") != 0) return false;
+    AST* own = findStaticDeclarationInAST("swap", node, root);
+    if (own && (own->type == AST_FUNCTION_DECL || own->type == AST_PROCEDURE_DECL)) return false;
+    AST* x = node->children[0];
+    if (!x) return false;
+    const char* tname = NULL;
+    int half = 0;
+    switch (x->var_type) {
+        case TYPE_WORD: case TYPE_UINT16: tname = "word"; half = 8; break;
+        case TYPE_INT16: tname = "smallint"; half = 8; break;
+        case TYPE_INT32: tname = "longint"; half = 16; break;
+        case TYPE_UINT32: tname = "longword"; half = 16; break;
+        case TYPE_INT64: tname = "int64"; half = 32; break;
+        case TYPE_UINT64: tname = "qword"; half = 32; break;
+        default: return false;
+    }
+    int line = phLine(node);
+    long long mask = (1LL << half) - 1;
+    node->children[0] = NULL;
+    AST* x2 = copyAST(x);
+    AST* lowUp = phBin(TOKEN_SHL, "shl", phBin(TOKEN_AND, "and", x, phInt(mask, line), line), phInt(half, line), line);
+    AST* highDown = phBin(TOKEN_AND, "and", phBin(TOKEN_SHR, "shr", x2, phInt(half, line), line), phInt(mask, line), line);
+    AST* both = phBin(TOKEN_OR, "or", lowUp, highDown, line);
+    phBecomeCall(node, tname, &both, 1, 1);
+    annotateTypes(node, scope, root);
+    return true;
+}
+
+/* R.Fn(x) where Fn is a record field of a procedural type: a call through
+ * the field's value, like Ops[i](x). The parser reads it as a call of Fn
+ * with R as its receiver. */
+static bool pascalRewriteProcFieldCall(AST* node, AST* scope, AST* root) {
+    /* Pred(13) where the program's own variable Pred holds a function: a
+     * call through the variable, which hides the built-in of that name. */
+    if (!node->left && node->token && node->token->value && isBuiltin(node->token->value) &&
+        !lookupProcedure(node->token->value)) {
+        AST* decl = findStaticDeclarationInAST(node->token->value, node, root);
+        AST* dt = (decl && decl->type == AST_VAR_DECL) ? resolveTypeAlias(decl->right) : NULL;
+        if (dt && dt->type == AST_PROC_PTR_TYPE) {
+            AST* callee = newASTNode(AST_VARIABLE, node->token);
+            setLeft(node, callee);
+            freeToken(node->token);
+            node->token = NULL;
+            annotateTypes(callee, scope, root);
+            return true;
+        }
+        return false;
+    }
+    if (!node->left || !node->token || !node->token->value) return false;
+    AST* recv = node->left;
+    if (recv->var_type != TYPE_RECORD || !recv->type_def) return false;
+    AST* fieldDecl = findRecordFieldDecl(recv->type_def, node->token->value);
+    AST* ft = fieldDecl ? resolveTypeAlias(fieldDecl->right) : NULL;
+    if (!ft || ft->type != AST_PROC_PTR_TYPE) return false;
+    AST* fa = newASTNode(AST_FIELD_ACCESS, node->token);
+    node->left = NULL;
+    setLeft(fa, recv);
+    setLeft(node, fa);
+    freeToken(node->token);
+    node->token = NULL;
+    annotateTypes(fa, scope, root);
+    return true;
+}
+
 /* An `array of const` parameter: the parser makes it an open array of
  * SysUtils' TVarRec. */
 static bool phIsArrayOfConstParam(AST* param) {
@@ -1860,6 +1952,8 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
          }
     }
 
+    if (frontendIsPascal() && node->type == AST_PROCEDURE_CALL)
+        pascalRewriteProcFieldCall(node, currentScopeNode, globalProgramNode);
     if (frontendIsPascal() && (node->type == AST_FIELD_ACCESS || node->type == AST_PROCEDURE_CALL)) {
         if (pascalRewriteTypeHelper(node, currentScopeNode, globalProgramNode) &&
             node->type == AST_PROCEDURE_CALL) {
@@ -1872,6 +1966,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
         }
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteRealOverload(node);
+        if (node->type == AST_PROCEDURE_CALL) pascalRewriteSwapFunction(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) {
             pascalRewriteTypInfo(node);
             if (node->token && node->token->value && node->token->value[0] == '_' &&
@@ -2163,8 +2258,14 @@ resolved_field: ;
                 }
                 if (strcasecmp(varName, "result") == 0 && !frontendIsAether() &&
                     childScopeNode && childScopeNode->type == AST_FUNCTION_DECL) {
-                    if (childScopeNode->right) node->var_type = childScopeNode->right->var_type;
-                    else node->var_type = TYPE_VOID;
+                    if (childScopeNode->right) {
+                        node->var_type = childScopeNode->right->var_type;
+                        /* Result.Field passed by reference needs the record's
+                         * definition for the field's type. */
+                        if (!node->type_def) node->type_def = childScopeNode->right;
+                    } else {
+                        node->var_type = TYPE_VOID;
+                    }
                 }
                 break;
             }
@@ -2386,6 +2487,31 @@ resolved_field: ;
                              if (formalType && formalType->type == AST_RECORD_TYPE) {
                                  applyRecordLiteralType(actual, formal->right);
                              }
+                         }
+                     }
+                     /* Delphi and MacPas modes: Apply(Square, 3) passes the
+                      * routine Square, as Apply(@Square, 3) does. */
+                     if (frontendIsPascal() && pscalLexerBareRoutineValues()) {
+                         for (int i = 0; i < expected && i < given; ++i) {
+                             AST* formal = decl->children[i];
+                             AST* actual = node->children[i];
+                             if (!formal || !actual || !actual->token || !actual->token->value || actual->left ||
+                                 actual->child_count != 0 ||
+                                 (actual->type != AST_PROCEDURE_CALL && actual->type != AST_VARIABLE)) continue;
+                             AST* ftype = resolveTypeAlias(formal->right);
+                             if (!ftype || ftype->type != AST_PROC_PTR_TYPE) continue;
+                             AST* at = actual->type_def ? resolveTypeAlias(actual->type_def) : NULL;
+                             if (at && at->type == AST_PROC_PTR_TYPE) continue;   /* a routine variable */
+                             Symbol* rs = resolveProcedureSymbolInScope(actual->token->value, actual, globalProgramNode);
+                             AST* rdecl = rs ? rs->type_def : NULL;
+                             if (!rdecl || (rdecl->type != AST_PROCEDURE_DECL && rdecl->type != AST_FUNCTION_DECL)) continue;
+                             AST* addr = newASTNode(AST_ADDR_OF, NULL);
+                             AST* name = newASTNode(AST_VARIABLE, actual->token);
+                             setLeft(addr, name);
+                             addr->parent = node;
+                             node->children[i] = addr;
+                             freeAST(actual);
+                             annotateTypes(addr, currentScopeNode, globalProgramNode);
                          }
                      }
                      if (pascal_semantic_pass_active && given >= expected) {

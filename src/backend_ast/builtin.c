@@ -7397,6 +7397,17 @@ Value vmBuiltinCopy(VM* vm, int arg_count, Value* args) {
         IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
         return copyArraySlice(vm, &args[0], AS_INTEGER(args[1]), AS_INTEGER(args[2]));
     }
+    /* Free Pascal's shorter forms: Copy(A) is all of a dynamic array,
+     * Copy(A, I) and Copy(S, I) everything from I on. */
+    if (frontendIsPascal() && (arg_count == 1 || (arg_count == 2 && IS_INTLIKE(args[1])))) {
+        if (VALUE_TYPE(args[0]) == TYPE_ARRAY) {
+            return copyArraySlice(vm, &args[0], arg_count == 2 ? AS_INTEGER(args[1]) : 0, LLONG_MAX / 2);
+        }
+        if (arg_count == 2 && (isPascalStringType(VALUE_TYPE(args[0])) || isPascalCharType(VALUE_TYPE(args[0])))) {
+            Value full[3] = { args[0], args[1], makeInt(INT32_MAX) };
+            return vmBuiltinCopy(vm, 3, full);
+        }
+    }
     // Allow the first argument to be a char
     if (arg_count != 3 || (!isPascalStringType(VALUE_TYPE(args[0])) && !isPascalCharType(VALUE_TYPE(args[0]))) || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2])) {
         runtimeError(vm, "Copy expects (String/Char, Integer, Integer).");

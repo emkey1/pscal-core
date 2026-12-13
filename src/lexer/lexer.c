@@ -29,6 +29,13 @@ static PSCAL_THREAD_LOCAL bool sLexerPackedSets = false;
  * bytes, 4 unless Delphi mode (1). */
 static PSCAL_THREAD_LOCAL int sLexerPackRecords = 0;
 static PSCAL_THREAD_LOCAL int sLexerPackEnum = 4;
+/* {$mode delphi} and {$mode macpas}: a routine's bare name passed where a
+ * routine type is expected is the routine itself (other modes want @). */
+static PSCAL_THREAD_LOCAL bool sLexerBareRoutineValues = false;
+
+bool pscalLexerBareRoutineValues(void) {
+    return sLexerBareRoutineValues;
+}
 
 bool pscalLexerPackedSets(void) {
     return sLexerPackedSets;
@@ -38,6 +45,7 @@ void pscalLexerResetPackedSets(void) {
     sLexerPackedSets = false;
     sLexerPackRecords = 0;
     sLexerPackEnum = 4;
+    sLexerBareRoutineValues = false;
 }
 
 /* A loaded chunk's record of the two switches SizeOf reads at run time
@@ -177,6 +185,7 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
             const char *arg = sw + 4;
             while (*arg == ' ' || *arg == '\t') arg++;
             lexer->long_strings = (strncmp(arg, "delphi", 6) == 0);
+            sLexerBareRoutineValues = lexer->long_strings || strncmp(arg, "macpas", 6) == 0;
             sLexerPackedSets = lexer->long_strings;
             sLexerPackEnum = lexer->long_strings ? 1 : 4;
         } else if (strncmp(sw, "packrecords", 11) == 0 && (sw[11] == ' ' || sw[11] == '\t')) {
