@@ -43,5 +43,7 @@ bool pscalNativeElemLoadLocalConst(VM* vm, uint8_t slot, uint32_t flat);
 bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta);
 long pscalNativeCallUserProc(VM* vm, uint32_t pc);
 int pscalNativeReturn(VM* vm);
+int pscalNativeAttend(VM* vm);
+int pscalNativeCallBuiltin(VM* vm, uint32_t pc);
 
 #endif // PSCAL_VM_NATIVE_H

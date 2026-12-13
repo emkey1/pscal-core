@@ -13286,6 +13286,179 @@ static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
     return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
 
+// CALL_BUILTIN after its operands are read: shared by the dispatch loop and
+// translated programs (vm_native.inc). INTERPRET_OK with *halted_out set
+// when the builtin ended the program.
+static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM* vm, uint16_t name_const_idx,
+                                                                             uint8_t arg_count, bool* halted_out) {
+    *halted_out = false;
+
+    if (vm->stackTop - vm->stack < arg_count) {
+        runtimeError(vm, "VM Stack underflow for built-in arguments.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    Value* args = vm->stackTop - arg_count;
+    for (int i = 0; i < arg_count; i++) {
+        if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
+    }
+    if (!vm->chunk || name_const_idx >= vm->chunk->constants_count) {
+        runtimeError(vm, "VM Error: Invalid built-in name index %u.", name_const_idx);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    Value* name_val = &vm->chunk->constants[name_const_idx];
+    const char* builtin_name_original_case = NULL;
+    if (VALUE_TYPE(*name_val) == TYPE_STRING) {
+        builtin_name_original_case = AS_STRING(*name_val);
+    }
+
+    const char* builtin_name_lower = NULL;
+    int lower_idx = getBuiltinLowercaseIndex(vm->chunk, (int)name_const_idx);
+    if (lower_idx >= 0 && lower_idx < vm->chunk->constants_count) {
+        Value* lower_val = &vm->chunk->constants[lower_idx];
+        if (VALUE_TYPE(*lower_val) == TYPE_STRING) {
+            builtin_name_lower = AS_STRING(*lower_val);
+        }
+    }
+
+    int mapped_builtin_id = -1;
+    VmBuiltinFn handler = NULL;
+    const char* canonical_name = NULL;
+    bool have_mapping = false;
+
+    if (vm->chunk && vm->chunk->builtin_resolved_ids &&
+        name_const_idx < vm->chunk->constants_count) {
+        mapped_builtin_id = atomic_load(&vm->chunk->builtin_resolved_ids[name_const_idx]);
+        if (mapped_builtin_id >= 0) {
+            handler = getVmBuiltinHandlerById(mapped_builtin_id);
+            canonical_name = getVmBuiltinNameById(mapped_builtin_id);
+            have_mapping = handler != NULL;
+        } else if (mapped_builtin_id == -1) {
+            have_mapping = false;
+        } else {
+            VmBuiltinMapping mapping;
+            if (builtin_name_lower && builtin_name_lower[0]) {
+                have_mapping = getVmBuiltinMappingCanonical(builtin_name_lower, &mapping, &mapped_builtin_id);
+            }
+            if (!have_mapping) {
+                have_mapping = getVmBuiltinMapping(builtin_name_original_case, &mapping, &mapped_builtin_id);
+            }
+            if (have_mapping) {
+                handler = mapping.handler;
+                canonical_name = mapping.name;
+            } else {
+                mapped_builtin_id = -1;
+            }
+            atomic_store(&vm->chunk->builtin_resolved_ids[name_const_idx], mapped_builtin_id);
+        }
+    } else {
+        VmBuiltinMapping mapping;
+        if (builtin_name_lower && builtin_name_lower[0]) {
+            have_mapping = getVmBuiltinMappingCanonical(builtin_name_lower, &mapping, &mapped_builtin_id);
+        }
+        if (!have_mapping) {
+            have_mapping = getVmBuiltinMapping(builtin_name_original_case, &mapping, &mapped_builtin_id);
+        }
+        if (have_mapping) {
+            handler = mapping.handler;
+            canonical_name = mapping.name;
+        }
+    }
+
+    if (handler) {
+        bool needs_lock = vmBuiltinNeedsGlobalLockCached(mapped_builtin_id,
+            canonical_name ? canonical_name : builtin_name_original_case);
+        if (needs_lock) pthread_mutex_lock(&globals_mutex);
+
+        const char* context_name = builtin_name_original_case && *builtin_name_original_case
+            ? builtin_name_original_case
+            : canonical_name;
+        const char* previous_builtin_name = vm->current_builtin_name;
+        vm->current_builtin_name = context_name;
+
+        Value result;
+        bool fx_replayed = false;
+        EffectMask fx_mask = FX_PURE;
+        InterpretResult fx_status = vmApplyFxPolicy(vm, mapped_builtin_id, context_name, arg_count, args,
+                                                    &result, &fx_replayed, &fx_mask);
+        if (fx_status != INTERPRET_OK) {
+            if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+            vm->current_builtin_name = previous_builtin_name;
+            vm->stackTop -= arg_count;
+            for (int i = 0; i < arg_count; i++) {
+                freeValue(&args[i]);
+            }
+            return fx_status;
+        }
+        if (!fx_replayed) {
+            result = handler(vm, arg_count, args);
+            if (fx_mask != FX_PURE && pscalFxRecordActive()) {
+                pscalFxRecordCall(context_name, arg_count, args, &result);
+            }
+        }
+
+        if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+        vm->current_builtin_name = previous_builtin_name;
+
+        vm->stackTop -= arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            freeValue(&args[i]);
+        }
+
+        if (vm->abort_requested) {
+            freeValue(&result);
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        /* An Aether Text counts characters. Many builtins return a
+         * TYPE_STRING, so `length(trim(s))`, a TOON getter or
+         * sqlite_column_text used directly was measured by bytes
+         * (2026-12-02); a variable in between hid it. */
+        if (frontendIsAether() && VALUE_TYPE(result) == TYPE_STRING) {
+            /* Setting the type clears the payload: put the same string back. */
+            StringObj *text = PSCAL_VALUE_PTR(result, StringObj);
+            SET_VALUE_TYPE(&result, TYPE_UNICODE_STRING);
+            pscalValueSetHeapPtrBits(&result, text);
+        }
+        const char* type_name = canonical_name ? canonical_name : context_name;
+        if (vmBuiltinTypeCached(mapped_builtin_id, type_name) == BUILTIN_TYPE_FUNCTION) {
+            push(vm, result);
+        } else {
+            freeValue(&result);
+        }
+        if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
+            vm->pas_unwind_after_builtin = false;
+            if (!vmPascalUnwindToTry(vm)) {
+                runtimeError(vm, "Unhandled exception.");
+                return INTERPRET_RUNTIME_ERROR;
+            }
+            return INTERPRET_OK;
+        }
+    } else {
+        runtimeError(vm, "VM Error: Unimplemented or unknown built-in '%s' called.", builtin_name_original_case);
+        vm->stackTop -= arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            freeValue(&args[i]);
+        }
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    if (vm->exit_requested) {
+        bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
+        bool halted = false;
+        InterpretResult res = returnFromCall(vm, &halted);
+        if (res != INTERPRET_OK) return res;
+        if (halted) {
+            vm->exit_requested = false;
+            vm->suspend_unwind_requested = false;
+            *halted_out = true;
+            return INTERPRET_OK;
+        }
+        vm->exit_requested = suspend_unwind;
+    }
+    return INTERPRET_OK;
+}
+
 // CALL_USER_PROC's call, shared with the prototype C translation
 // (vm_native_spike.inc): the frame for the routine the call site names, its
 // arguments converted to the parameter types, its locals nil. False after a
@@ -13561,6 +13734,8 @@ native_step_resume:;
     bool opcode_profile_enabled = vmOpcodeProfileIsEnabled();
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
 #if VM_STEP_MODE
+    // native_step 2 (pscalNativeAttend): only the loop-top checks.
+    if (vm->native_step == 2) goto native_attend_top;
     goto fetch_instruction;
 #endif
 
@@ -14144,6 +14319,9 @@ native_step_resume:;
 #endif
     uint8_t instruction_val;
     for (;;) {
+#if VM_STEP_MODE
+native_attend_top:;
+#endif
 #if defined(PSCAL_TARGET_IOS)
         /* `kill` cancels a job's thread, and a loop that makes no calls has no other place to
          * stop. Between instructions it holds no lock. */
@@ -18347,169 +18525,10 @@ comparison_error_label:
             case CALL_BUILTIN: {
                 uint16_t name_const_idx = READ_SHORT(vm);
                 uint8_t arg_count = READ_BYTE();
-
-                if (vm->stackTop - vm->stack < arg_count) {
-                    runtimeError(vm, "VM Stack underflow for built-in arguments.");
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                Value* args = vm->stackTop - arg_count;
-                for (int i = 0; i < arg_count; i++) {
-                    if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
-                }
-                if (!vm->chunk || name_const_idx >= vm->chunk->constants_count) {
-                    runtimeError(vm, "VM Error: Invalid built-in name index %u.", name_const_idx);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                Value* name_val = &vm->chunk->constants[name_const_idx];
-                const char* builtin_name_original_case = NULL;
-                if (VALUE_TYPE(*name_val) == TYPE_STRING) {
-                    builtin_name_original_case = AS_STRING(*name_val);
-                }
-
-                const char* builtin_name_lower = NULL;
-                int lower_idx = getBuiltinLowercaseIndex(vm->chunk, (int)name_const_idx);
-                if (lower_idx >= 0 && lower_idx < vm->chunk->constants_count) {
-                    Value* lower_val = &vm->chunk->constants[lower_idx];
-                    if (VALUE_TYPE(*lower_val) == TYPE_STRING) {
-                        builtin_name_lower = AS_STRING(*lower_val);
-                    }
-                }
-
-                int mapped_builtin_id = -1;
-                VmBuiltinFn handler = NULL;
-                const char* canonical_name = NULL;
-                bool have_mapping = false;
-
-                if (vm->chunk && vm->chunk->builtin_resolved_ids &&
-                    name_const_idx < vm->chunk->constants_count) {
-                    mapped_builtin_id = atomic_load(&vm->chunk->builtin_resolved_ids[name_const_idx]);
-                    if (mapped_builtin_id >= 0) {
-                        handler = getVmBuiltinHandlerById(mapped_builtin_id);
-                        canonical_name = getVmBuiltinNameById(mapped_builtin_id);
-                        have_mapping = handler != NULL;
-                    } else if (mapped_builtin_id == -1) {
-                        have_mapping = false;
-                    } else {
-                        VmBuiltinMapping mapping;
-                        if (builtin_name_lower && builtin_name_lower[0]) {
-                            have_mapping = getVmBuiltinMappingCanonical(builtin_name_lower, &mapping, &mapped_builtin_id);
-                        }
-                        if (!have_mapping) {
-                            have_mapping = getVmBuiltinMapping(builtin_name_original_case, &mapping, &mapped_builtin_id);
-                        }
-                        if (have_mapping) {
-                            handler = mapping.handler;
-                            canonical_name = mapping.name;
-                        } else {
-                            mapped_builtin_id = -1;
-                        }
-                        atomic_store(&vm->chunk->builtin_resolved_ids[name_const_idx], mapped_builtin_id);
-                    }
-                } else {
-                    VmBuiltinMapping mapping;
-                    if (builtin_name_lower && builtin_name_lower[0]) {
-                        have_mapping = getVmBuiltinMappingCanonical(builtin_name_lower, &mapping, &mapped_builtin_id);
-                    }
-                    if (!have_mapping) {
-                        have_mapping = getVmBuiltinMapping(builtin_name_original_case, &mapping, &mapped_builtin_id);
-                    }
-                    if (have_mapping) {
-                        handler = mapping.handler;
-                        canonical_name = mapping.name;
-                    }
-                }
-
-                if (handler) {
-                    bool needs_lock = vmBuiltinNeedsGlobalLockCached(mapped_builtin_id,
-                        canonical_name ? canonical_name : builtin_name_original_case);
-                    if (needs_lock) pthread_mutex_lock(&globals_mutex);
-
-                    const char* context_name = builtin_name_original_case && *builtin_name_original_case
-                        ? builtin_name_original_case
-                        : canonical_name;
-                    const char* previous_builtin_name = vm->current_builtin_name;
-                    vm->current_builtin_name = context_name;
-
-                    Value result;
-                    bool fx_replayed = false;
-                    EffectMask fx_mask = FX_PURE;
-                    InterpretResult fx_status = vmApplyFxPolicy(vm, mapped_builtin_id, context_name, arg_count, args,
-                                                                &result, &fx_replayed, &fx_mask);
-                    if (fx_status != INTERPRET_OK) {
-                        if (needs_lock) pthread_mutex_unlock(&globals_mutex);
-                        vm->current_builtin_name = previous_builtin_name;
-                        vm->stackTop -= arg_count;
-                        for (int i = 0; i < arg_count; i++) {
-                            freeValue(&args[i]);
-                        }
-                        return fx_status;
-                    }
-                    if (!fx_replayed) {
-                        result = handler(vm, arg_count, args);
-                        if (fx_mask != FX_PURE && pscalFxRecordActive()) {
-                            pscalFxRecordCall(context_name, arg_count, args, &result);
-                        }
-                    }
-
-                    if (needs_lock) pthread_mutex_unlock(&globals_mutex);
-                    vm->current_builtin_name = previous_builtin_name;
-
-                    vm->stackTop -= arg_count;
-                    for (int i = 0; i < arg_count; i++) {
-                        freeValue(&args[i]);
-                    }
-
-                    if (vm->abort_requested) {
-                        freeValue(&result);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-
-                    /* An Aether Text counts characters. Many builtins return a
-                     * TYPE_STRING, so `length(trim(s))`, a TOON getter or
-                     * sqlite_column_text used directly was measured by bytes
-                     * (2026-12-02); a variable in between hid it. */
-                    if (frontendIsAether() && VALUE_TYPE(result) == TYPE_STRING) {
-                        /* Setting the type clears the payload: put the same string back. */
-                        StringObj *text = PSCAL_VALUE_PTR(result, StringObj);
-                        SET_VALUE_TYPE(&result, TYPE_UNICODE_STRING);
-                        pscalValueSetHeapPtrBits(&result, text);
-                    }
-                    const char* type_name = canonical_name ? canonical_name : context_name;
-                    if (vmBuiltinTypeCached(mapped_builtin_id, type_name) == BUILTIN_TYPE_FUNCTION) {
-                        push(vm, result);
-                    } else {
-                        freeValue(&result);
-                    }
-                    if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
-                        vm->pas_unwind_after_builtin = false;
-                        if (!vmPascalUnwindToTry(vm)) {
-                            runtimeError(vm, "Unhandled exception.");
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        break;
-                    }
-                } else {
-                    runtimeError(vm, "VM Error: Unimplemented or unknown built-in '%s' called.", builtin_name_original_case);
-                    vm->stackTop -= arg_count;
-                    for (int i = 0; i < arg_count; i++) {
-                        freeValue(&args[i]);
-                    }
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                if (vm->exit_requested) {
-                    bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
-                    bool halted = false;
-                    InterpretResult res = returnFromCall(vm, &halted);
-                    if (res != INTERPRET_OK) return res;
-                    if (halted) {
-                        vm->exit_requested = false;
-                        vm->suspend_unwind_requested = false;
-                        return INTERPRET_OK;
-                    }
-                    vm->exit_requested = suspend_unwind;
-                }
+                bool builtin_halted = false;
+                InterpretResult builtin_res = vmCallBuiltinOp(vm, name_const_idx, arg_count, &builtin_halted);
+                if (builtin_res != INTERPRET_OK) return builtin_res;
+                if (builtin_halted) return INTERPRET_OK;
                 break;
             }
             case CALL_USER_PROC: {
