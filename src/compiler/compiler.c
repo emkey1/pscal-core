@@ -4455,7 +4455,9 @@ static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, in
     if (current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
         return emitArrayLiteralRuntime(arrayLiteral, chunk, line);
     }
-    if (frontendIsAether() && !current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
+    /* Pascal too: Max([x, 7]) in the main program has a variable in it. */
+    if ((frontendIsAether() || frontendIsPascal()) && !current_function_compiler &&
+        arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
         return emitTopLevelArrayLiteral(arrayLiteral, chunk, line);
     }
 
@@ -5687,6 +5689,41 @@ static bool compilerProcPointerParamByRef(AST* param) {
     return param ? (param->by_ref != 0) : false;
 }
 
+static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool user_routine);
+/* Pascal: Ops[i](a, b) or P^(x), a call whose callee is an expression that
+ * holds a routine (node->left; the call has no name). The arguments go on
+ * the stack, then the routine, then an indirect call. False when node is not
+ * such a call. */
+static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int line, bool want_value) {
+    if (!frontendIsPascal() || !node || node->token || !node->left) return false;
+    AST* ptype = node->left->type_def ? resolveTypeAlias(node->left->type_def) : NULL;
+    if (!ptype || ptype->type != AST_PROC_PTR_TYPE) {
+        fprintf(stderr, "L%d: Compiler error: only a routine can be called.\n", line);
+        compiler_had_error = true;
+        if (want_value) emitConstant(chunk, addNilConstant(chunk), line);
+        return true;
+    }
+    AST* params = ptype->child_count > 0 ? ptype->children[0] : NULL;
+    int expected = params ? params->child_count : 0;
+    if (expected != node->child_count) {
+        fprintf(stderr, "L%d: Compiler error: the routine takes %d argument(s), got %d.\n",
+                line, expected, node->child_count);
+        compiler_had_error = true;
+        if (want_value) emitConstant(chunk, addNilConstant(chunk), line);
+        return true;
+    }
+    for (int i = 0; i < node->child_count; i++) {
+        AST* param = params->children[i];
+        AST* arg = node->children[i];
+        if (param && param->by_ref) compileVarArgument(arg, chunk, getLine(arg), true);
+        else compileRValue(arg, chunk, getLine(arg));
+    }
+    compileRValue(node->left, chunk, line);
+    writeBytecodeChunk(chunk, want_value ? CALL_INDIRECT : PROC_CALL_INDIRECT, line);
+    writeBytecodeChunk(chunk, (uint8_t)node->child_count, line);
+    return true;
+}
+
 static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_node) {
     if (!expectedProcPtr || expectedProcPtr->type != AST_PROC_PTR_TYPE || !arg_node) {
         return true;
@@ -5701,6 +5738,19 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
                arg_node->type_def &&
                arg_node->type_def->type == AST_PROC_PTR_TYPE) {
         aname = arg_node->token->value;
+    } else if (frontendIsPascal() &&
+               ((arg_node->type_def && resolveTypeAlias(arg_node->type_def) &&
+                 resolveTypeAlias(arg_node->type_def)->type == AST_PROC_PTR_TYPE) ||
+                arg_node->type == AST_NIL)) {
+        /* A variable, field or element holding a routine (Funcs[i].F), or nil,
+         * when its procedure type has the parameter's shape. */
+        AST* atype = arg_node->type == AST_NIL ? NULL : resolveTypeAlias(arg_node->type_def);
+        if (atype && atype != expectedProcPtr && !procPtrTypesHaveSameShape(atype, expectedProcPtr)) {
+            fprintf(stderr, "Type error: the argument's procedure type does not match the parameter's.\n");
+            compiler_had_error = true;
+            return false;
+        }
+        return true;
     } else {
         fprintf(stderr, "Type error: expected '@proc' or anonymous routine literal for procedure pointer argument.\n");
         compiler_had_error = true;
@@ -12110,6 +12160,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 compileReaStringMethodCall(node, chunk, line)) {
                 break;
             }
+            if (compilePascalExpressionCall(node, chunk, line, false)) break;
             const char* calleeName = (node->token && node->token->value)
                                          ? node->token->value
                                          : NULL;
@@ -14170,8 +14221,36 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             break;
                         case TOKEN_MOD:           writeBytecodeChunk(chunk, MOD, line); break;
                         // AND and OR are now handled above
-                        case TOKEN_SHL:           writeBytecodeChunk(chunk, SHL, line); break;
-                        case TOKEN_SHR:           writeBytecodeChunk(chunk, SHR, line); break;
+                        case TOKEN_SHL:
+                        case TOKEN_SHR: {
+                            /* Pascal: fpc's widths and logical shr (__pas_shift). */
+                            AST *lt_node = node->left ? resolveTypeAlias(node->left->type_def) : NULL;
+                            VarType lt = lt_node ? lt_node->var_type : (node->left ? node->left->var_type : TYPE_UNKNOWN);
+                            if (!isIntegerFamilyType(lt) && node->left) lt = node->left->var_type;
+                            /* Free Pascal folds a shift of two constants (1 shl 62)
+                             * in 64 bits; only a variable operand narrows it. */
+                            bool both_const = false;
+                            if (frontendIsPascal()) {
+                                Value cl = evaluateCompileTimeValue(node->left);
+                                Value cr = evaluateCompileTimeValue(node->right);
+                                both_const = IS_INTLIKE(cl) && IS_INTLIKE(cr);
+                                freeValue(&cl);
+                                freeValue(&cr);
+                            }
+                            if (frontendIsPascal() && !both_const && isIntegerFamilyType(lt) && lt != TYPE_BOOLEAN) {
+                                /* A Byte or Word shifts as a Cardinal, a ShortInt
+                                 * or SmallInt as a Longint. */
+                                VarType shift_t = lt;
+                                if (lt == TYPE_BYTE || lt == TYPE_UINT8 || lt == TYPE_WORD || lt == TYPE_UINT16) shift_t = TYPE_UINT32;
+                                else if (lt == TYPE_INT8 || lt == TYPE_INT16) shift_t = TYPE_INT32;
+                                long long kind = (long long)shift_t + (node_token->type == TOKEN_SHR ? 256 : 0);
+                                emitConstant(chunk, addIntConstant(chunk, kind), line);
+                                emitPascalCastBuiltin(chunk, "__pas_shift", 3, line);
+                            } else {
+                                writeBytecodeChunk(chunk, node_token->type == TOKEN_SHL ? SHL : SHR, line);
+                            }
+                            break;
+                        }
                         case TOKEN_EQUAL:         writeBytecodeChunk(chunk, EQUAL, line); break;
                         case TOKEN_NOT_EQUAL:     writeBytecodeChunk(chunk, NOT_EQUAL, line); break;
                         case TOKEN_LESS:          writeBytecodeChunk(chunk, LESS, line); break;
@@ -14307,6 +14386,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 break;
             }
 
+            if (compilePascalExpressionCall(node, chunk, line, true)) break;
             const char* functionName = NULL;
             const char* methodIdentifier = NULL;
             bool isCallQualified = false;
@@ -14868,6 +14948,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                 is_const_param = param_node->is_const_param;
                                 param_type_hint = param_node->type_def ? param_node->type_def
                                                                        : (param_node->right ? param_node->right : param_node);
+                                /* A routine given for a procedure-type parameter is
+                                 * checked as in a procedure call statement. */
+                                AST* proc_param = frontendIsPascal() ? resolveTypeAlias(getParameterTypeAST(param_node)) : NULL;
+                                if (proc_param && proc_param->type == AST_PROC_PTR_TYPE && !is_var_param)
+                                    (void)validateCompilerProcPointerArgument(proc_param, node->children[i]);
                             }
                         } else if (functionName && param_index == 0 &&
                                    (strcasecmp(functionName, "eof") == 0 ||

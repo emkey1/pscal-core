@@ -1067,6 +1067,30 @@ AST* findStaticDeclarationInAST(const char* varName, AST* currentScopeNode, AST*
     return findStaticDeclarationInASTWithRef(varName, currentScopeNode, currentScopeNode, globalProgramNode);
 }
 
+/* Parameter count of a procedure type (its list's names, group by group). */
+static int procPtrParamCount(AST* t) {
+    int n = 0;
+    AST* list = (t && t->child_count > 0) ? t->children[0] : NULL;
+    for (int i = 0; list && i < list->child_count; i++) {
+        AST* group = list->children[i];
+        if (!group) continue;
+        n += group->child_count > 0 ? group->child_count : 1;
+    }
+    return n;
+}
+
+/* True when two procedure types take as many parameters and give the same
+ * kind of result (a function and a procedure never match). */
+bool procPtrTypesHaveSameShape(AST* a, AST* b) {
+    if (!a || !b) return true;
+    if (procPtrParamCount(a) != procPtrParamCount(b)) return false;
+    AST* ra = a->right ? resolveTypeAlias(a->right) : NULL;
+    AST* rb = b->right ? resolveTypeAlias(b->right) : NULL;
+    if ((ra == NULL) != (rb == NULL)) return false;
+    if (ra && rb && ra->var_type != rb->var_type) return false;
+    return true;
+}
+
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     if (!node) return;
 
@@ -1461,6 +1485,15 @@ resolved_field: ;
                 break;
             case AST_PROCEDURE_CALL: {
                  Symbol *procSymbol = node->token ? resolveProcedureSymbolInScope(node->token->value, node, globalProgramNode) : NULL;
+                AST *calleeType = (!node->token && node->left && node->left->type_def)
+                                      ? resolveTypeAlias(node->left->type_def) : NULL;
+                if (calleeType && calleeType->type == AST_PROC_PTR_TYPE) {
+                    /* Ops[i](a, b): the routine's result type. */
+                    AST *ret = calleeType->right ? resolveTypeAlias(calleeType->right) : NULL;
+                    node->var_type = ret ? ret->var_type : TYPE_VOID;
+                    node->type_def = calleeType->right;
+                    break;
+                }
                 if (procSymbol) {
                     node->var_type = procSymbol->type;
                 } else {
@@ -1539,12 +1572,29 @@ resolved_field: ;
                                      aname = actual->token->value;
                                  }
 
-                                 if (aname) {
+                                 if (aname && actual->type == AST_PROCEDURE_CALL &&
+                                     resolveTypeAlias(actual->type_def) != ftype &&
+                                     !procPtrTypesHaveSameShape(resolveTypeAlias(actual->type_def), ftype)) {
+                                     fprintf(stderr, "Type error: argument %d's procedure type does not match the parameter's.\n", i + 1);
+                                     pascal_semantic_error_count++;
+                                 } else if (aname) {
                                      Symbol* as = resolveProcedureSymbolInScope(aname, node, globalProgramNode);
                                      if (as && as->type_def) {
                                          verifyProcPointerAgainstDecl(ftype, as->type_def, aname, true);
                                      } else {
                                          fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", aname);
+                                         pascal_semantic_error_count++;
+                                     }
+                                 } else if (actual->type == AST_NIL) {
+                                     /* nil passes as it is. */
+                                 } else if (actual->type_def && resolveTypeAlias(actual->type_def) &&
+                                            resolveTypeAlias(actual->type_def)->type == AST_PROC_PTR_TYPE) {
+                                     /* A variable, field or element that holds a routine
+                                      * of a procedure type (Funcs[i].F) passes as it is,
+                                      * when its type has the parameter's shape. */
+                                     AST* atype = resolveTypeAlias(actual->type_def);
+                                     if (atype != ftype && !procPtrTypesHaveSameShape(atype, ftype)) {
+                                         fprintf(stderr, "Type error: argument %d's procedure type does not match the parameter's.\n", i + 1);
                                          pascal_semantic_error_count++;
                                      }
                                  } else {
@@ -1601,6 +1651,20 @@ resolved_field: ;
                             node->var_type = arg->var_type;
                             node->type_def = arg->type_def;
                         }
+                    } else if (strcasecmp(builtin_name, "ifthen") == 0 && frontendIsPascal() &&
+                               node->child_count >= 2 && node->children[1]) {
+                        /* The type its values share (vmBuiltinPascalIfThen). */
+                        VarType ta = node->children[1]->var_type;
+                        VarType tb = node->child_count > 2 && node->children[2] ? node->children[2]->var_type : ta;
+                        if (ta == TYPE_STRING || ta == TYPE_CHAR || tb == TYPE_STRING || tb == TYPE_CHAR)
+                            node->var_type = TYPE_STRING;
+                        else if (isRealType(ta) || isRealType(tb))
+                            node->var_type = TYPE_DOUBLE;
+                        else if (ta == TYPE_INT64 || ta == TYPE_UINT64 || tb == TYPE_INT64 || tb == TYPE_UINT64)
+                            node->var_type = TYPE_INT64;
+                        else
+                            node->var_type = TYPE_INT32;
+                        node->type_def = NULL;
                     } else if (strcasecmp(builtin_name, "abs") == 0) {
                         AST* arg = node->children[0];
                         node->var_type = arg->var_type;
@@ -1989,6 +2053,7 @@ VarType getBuiltinReturnType(const char* name) {
         {"syserrormessage", TYPE_STRING},
         {"__pas_view_pointer", TYPE_POINTER},
         {"__pas_float_to_str_f", TYPE_STRING},
+        {"__pas_shift", TYPE_INT64},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
         {"strcat", TYPE_POINTER},           {"strend", TYPE_POINTER},

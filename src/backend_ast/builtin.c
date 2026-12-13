@@ -3532,6 +3532,8 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"stralloc", vmBuiltinPascalStrAlloc},
     {"strdispose", vmBuiltinPascalStrDispose},
     {"__pas_float_to_str_f", vmBuiltinPascalFloatToStrF},
+    {"__pas_shift", vmBuiltinPascalShift},
+    {"ifthen", vmBuiltinPascalIfThen},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3703,6 +3705,8 @@ static const struct {
     {"syserrormessage", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"__pas_view_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_float_to_str_f", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_shift", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"ifthen", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -5409,6 +5413,72 @@ Value vmBuiltinPascalAnsiCompareText(VM *vm, int arg_count, Value *args) {
 }
 Value vmBuiltinPascalAnsiCompareStr(VM *vm, int arg_count, Value *args) {
     return pascalCompareStrings(vm, arg_count, args, "AnsiCompareStr", 3);
+}
+
+/* IfThen(Cond, A, B): StrUtils' and Math's IfThen, one routine for all their
+ * overloads. Both arguments are evaluated, as for any function. The result
+ * is a string when either is text, a Double when either is real, an Int64
+ * when either is 64-bit, an Integer otherwise; B defaults to '' or 0. */
+Value vmBuiltinPascalIfThen(VM *vm, int arg_count, Value *args) {
+    if ((arg_count != 2 && arg_count != 3) || !IS_BOOLEAN(args[0])) {
+        runtimeError(vm, "IfThen expects (Boolean, Value, Value).");
+        return makeInt(0);
+    }
+    Value *a = &args[1];
+    Value *b = arg_count == 3 ? &args[2] : NULL;
+    VarType ta = VALUE_TYPE(*a), tb = b ? VALUE_TYPE(*b) : ta;
+    bool text = isPascalStringType(ta) || ta == TYPE_CHAR || isPascalStringType(tb) || tb == TYPE_CHAR;
+    bool real = !text && (isRealType(ta) || isRealType(tb));
+    bool wide = !text && !real && (ta == TYPE_INT64 || ta == TYPE_UINT64 || tb == TYPE_INT64 || tb == TYPE_UINT64);
+    bool chosen_a = AS_BOOLEAN(args[0]);
+    Value *pick = chosen_a ? a : b;
+    if (text) {
+        if (!pick) return makeString("");
+        if (VALUE_TYPE(*pick) == TYPE_CHAR) {
+            char one[2] = { (char)AS_CHAR(*pick), 0 };
+            return makeString(one);
+        }
+        if (isPascalStringType(VALUE_TYPE(*pick))) return makeString(AS_STRING(*pick) ? AS_STRING(*pick) : "");
+        runtimeError(vm, "IfThen: both values must be strings.");
+        return makeString("");
+    }
+    if (!pick) return real ? makeDouble(0.0) : (wide ? makeInt64(0) : makeInt(0));
+    if (real) {
+        if (isRealType(VALUE_TYPE(*pick))) return makeDouble((double)AS_REAL(*pick));
+        if (IS_INTLIKE(*pick)) return makeDouble((double)AS_INTEGER(*pick));
+    } else if (IS_INTLIKE(*pick)) {
+        return wide ? makeInt64(AS_INTEGER(*pick)) : makeInt(AS_INTEGER(*pick));
+    }
+    runtimeError(vm, "IfThen: the values must be numbers or strings.");
+    return makeInt(0);
+}
+
+/* __pas_shift(a, count, kind): Free Pascal's shl and shr on a 64-bit target.
+ * kind is the left operand's VarType, plus 256 for shr. An operand of 32
+ * bits or fewer is shifted as a 32-bit value (a Byte or Word as a Longint, a
+ * Cardinal as itself), anything wider as 64 bits; the count is taken modulo
+ * the width, as the hardware does; shr is always a logical shift. So
+ * `1 shl 63` is $80000000 (a Longint), and a negative Longint shr 3 has
+ * zeros shifted in at bit 31. */
+Value vmBuiltinPascalShift(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2])) {
+        runtimeError(vm, "Operands for 'shl' and 'shr' must be integers.");
+        return makeInt(0);
+    }
+    long long kind = AS_INTEGER(args[2]);
+    bool shr = (kind & 256) != 0;
+    VarType lt = (VarType)(kind & 255);
+    bool wide = (lt == TYPE_INT64 || lt == TYPE_UINT64);
+    unsigned long long a = (unsigned long long)AS_INTEGER(args[0]);
+    unsigned long long count = (unsigned long long)AS_INTEGER(args[1]) & (wide ? 63u : 31u);
+    if (wide) {
+        unsigned long long r = shr ? (a >> count) : (a << count);
+        return (lt == TYPE_UINT64) ? makeUInt64(r) : makeInt64((long long)r);
+    }
+    uint32_t a32 = (uint32_t)a;
+    uint32_t r32 = shr ? (a32 >> count) : (a32 << count);
+    if (lt == TYPE_UINT32) return makeUInt32(r32);
+    return makeInt((long long)(int32_t)r32);
 }
 
 /* __pas_float_to_str_f(x, format, precision, digits): SysUtils.FloatToStrF,
@@ -7191,6 +7261,43 @@ static Value copyArraySlice(VM* vm, const Value* src, long long index, long long
 }
 
 Value vmBuiltinCopy(VM* vm, int arg_count, Value* args) {
+    /* Free Pascal: a static array of Char stands for the string it holds (up
+     * to its first #0 when it starts at 0), so Copy(chars, 1, 4) is text. */
+    if (frontendIsPascal() && arg_count == 3 && VALUE_TYPE(args[0]) == TYPE_ARRAY &&
+        IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
+        ArrayObj *ca = PSCAL_VALUE_PTR(args[0], ArrayObj);
+        if (ca && !ca->is_dynamic && ca->dimensions == 1 && ca->element_type == TYPE_CHAR &&
+            ca->lower_bounds && ca->upper_bounds && (ca->is_packed ? ca->raw != NULL : ca->elements != NULL)) {
+            long long lower = ca->lower_bounds[0];
+            long long n = (long long)ca->upper_bounds[0] - lower + 1;
+            if (n < 0) n = 0;
+            char *text = (char *)malloc((size_t)n + 1);
+            if (!text) {
+                runtimeError(vm, "Copy: out of memory.");
+                return makeString("");
+            }
+            long long len = 0;
+            for (long long k = 0; k < n; k++) {
+                char c = ca->is_packed ? (char)ca->raw[k] : (char)AS_CHAR(ca->elements[k]);
+                if (c == '\0' && lower == 0) break;
+                text[len++] = c;
+            }
+            text[len] = '\0';
+            long long start = AS_INTEGER(args[1]);
+            long long count = AS_INTEGER(args[2]);
+            if (start < 1) start = 1;
+            Value out;
+            if (start > len || count <= 0) {
+                out = makeString("");
+            } else {
+                if (count > len - start + 1) count = len - start + 1;
+                text[start - 1 + count] = '\0';
+                out = makeString(text + start - 1);
+            }
+            free(text);
+            return out;
+        }
+    }
     if (arg_count == 3 && VALUE_TYPE(args[0]) == TYPE_ARRAY &&
         IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
         return copyArraySlice(vm, &args[0], AS_INTEGER(args[1]), AS_INTEGER(args[2]));
@@ -8460,8 +8567,9 @@ Value vmBuiltinFormat(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinFormatfloat(VM* vm, int arg_count, Value* args) {
-    /* Free Pascal's FormatFloat(pattern, value). */
-    if (arg_count == 2 && (isPascalStringType(VALUE_TYPE(args[0])) || VALUE_TYPE(args[0]) == TYPE_CHAR) &&
+    /* Free Pascal's FormatFloat(pattern, value); other front ends keep
+     * (number, places) and refuse a string. */
+    if (frontendIsPascal() && arg_count == 2 && (isPascalStringType(VALUE_TYPE(args[0])) || VALUE_TYPE(args[0]) == TYPE_CHAR) &&
         IS_NUMERIC(args[1])) {
         double x = isRealType(VALUE_TYPE(args[1])) ? (double)AS_REAL(args[1]) : (double)AS_INTEGER(args[1]);
         char one[2] = { 0, 0 };
@@ -17707,6 +17815,8 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("SysErrorMessage", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_view_pointer", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_float_to_str_f", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_shift", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("IfThen", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

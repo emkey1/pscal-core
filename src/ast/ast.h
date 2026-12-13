@@ -65,4 +65,8 @@ AST *newThreadJoin(AST *expr);
 AST *newLabelDeclaration(Token *labelToken);
 AST *newLabelStatement(Token *labelToken, AST *statement);
 AST *newGotoStatement(Token *labelToken);
+/* True when two procedure types take as many parameters and give the same
+ * kind of result. */
+bool procPtrTypesHaveSameShape(AST* a, AST* b);
+
 #endif // AST_H
