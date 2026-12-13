@@ -12220,6 +12220,19 @@ enum { VM_FE_LOAD, VM_FE_STORE, VM_FE_FIELD_LOAD, VM_FE_FIELD_STORE, VM_FE_FIELD
 // Called once per chunk, before its code is protected and before any of it
 // runs. Runs never overlap: after one is fused the walk continues past its
 // end, so every byte after a run's first is still the original code.
+// The length of a FIELD_ELEM_* run starting at pc (GET_LOCAL[_ADDRESS] s;
+// GET_FIELD_ADDRESS[16] f; then LOAD_ELEMENT_VALUE 1, or GET_ELEMENT_ADDRESS 1;
+// SWAP; SET_INDIRECT), or 0.
+static int vmFieldElemRun(const uint8_t* code, int pc, int n) {
+    int e = pc + 2 + (code[pc + 2] == GET_FIELD_ADDRESS ? 2 : 3);
+    if (e + 2 <= n && code[e] == LOAD_ELEMENT_VALUE && code[e + 1] == 1) return e + 2 - pc;
+    if (e + 4 <= n && code[e] == GET_ELEMENT_ADDRESS && code[e + 1] == 1 && code[e + 2] == SWAP &&
+        code[e + 3] == SET_INDIRECT) {
+        return e + 4 - pc;
+    }
+    return 0;
+}
+
 static void vmFuseChunk(BytecodeChunk* chunk) {
     if (!chunk || !chunk->code || chunk->count <= 0 || chunk->code_is_mapped) return;
     uint8_t* code = chunk->code;
@@ -12324,6 +12337,17 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
         } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 3 <= n && code[pc + 2] == GET_INDIRECT) {
             fused = LOCAL_ADDR_LOAD;
             run = 3;
+        } else if (run == 0 && op == CONSTANT && pc + 4 <= n && code[pc + 2] == LOAD_ELEMENT_VALUE &&
+                   code[pc + 3] == 1) {
+            fused = CONST_ELEM_LOAD;
+            run = 4;
+        } else if (run == 0 && (op == GET_LOCAL_ADDRESS || op == GET_LOCAL) && pc + 6 <= n &&
+                   (code[pc + 2] == GET_FIELD_ADDRESS || code[pc + 2] == GET_FIELD_ADDRESS16) &&
+                   vmFieldElemRun(code, pc, n) > 0) {
+            bool store_form = code[pc + (code[pc + 2] == GET_FIELD_ADDRESS ? 4 : 5)] == GET_ELEMENT_ADDRESS;
+            fused = op == GET_LOCAL ? (store_form ? FIELD_ELEM_STORE_PTR : FIELD_ELEM_LOAD_PTR)
+                                    : (store_form ? FIELD_ELEM_STORE_LOCAL : FIELD_ELEM_LOAD_LOCAL);
+            run = vmFieldElemRun(code, pc, n);
         } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 4 <= n &&
                    (code[pc + 2] == LOAD_FIELD_VALUE_BY_NAME || code[pc + 2] == LOAD_FIELD_VALUE_BY_NAME16)) {
             fused = LOCAL_FIELD_LOAD;
@@ -12942,6 +12966,119 @@ static __attribute__((noinline)) int vmFusedLocalAddrLoad(VM* vm) {
     if (t == TYPE_VOID || !vmTypeIsInlineScalar(t)) return VM_FUSED_UNFUSED;
     vm->ip = (uint8_t*)at + 3;
     push(vm, *slot);
+    return VM_FUSED_NEXT;
+}
+
+// FIELD_ELEM_*: f[i] for an array field f of the record a pointer local
+// points to (a VAR record parameter: Sim.F[k]) or of the record in a local
+// slot, the index already on the stack. GET_FIELD_ADDRESS's record and
+// GET_ELEMENT_ADDRESS's array are unshared before a store, as there. One
+// thread, a one-dimensional array, an index in range; anything else (and a
+// one-past permission left by `@a[i]`) runs unfused and reports there.
+static inline __attribute__((always_inline)) int vmFusedFieldElemImpl(VM* vm, bool via_ptr, bool store) {
+    const uint8_t* at = vm->ip - 1;
+    if (pscalCellLocksNeeded() || vm->pascal_addr_one_past) return VM_FUSED_UNFUSED;
+    if (vm->stackTop - vm->stack < (store ? 2 : 1)) return VM_FUSED_UNFUSED;
+    if (!vmLocalSlotInFrameQuiet(vm, at[1], 0)) return VM_FUSED_UNFUSED;
+    Value* slot = &vm->frames[vm->frameCount - 1].slots[at[1]];
+    Value* rec = slot;
+    if (via_ptr) {
+        if (VALUE_TYPE(*slot) != TYPE_POINTER) return VM_FUSED_UNFUSED;
+        bool invalid_type = false;
+        rec = resolveRecord(slot, &invalid_type);
+        if (invalid_type || !rec) return VM_FUSED_UNFUSED;
+    }
+    if (VALUE_TYPE(*rec) != TYPE_RECORD) return VM_FUSED_UNFUSED;
+    const uint8_t* fop = at + 2;
+    bool wide = *fop == GET_FIELD_ADDRESS16;
+    uint16_t name_idx = wide ? (uint16_t)((fop[1] << 8) | fop[2]) : fop[1];
+    if (name_idx >= (uint16_t)vm->chunk->constants_count ||
+        VALUE_TYPE(vm->chunk->constants[name_idx]) != TYPE_STRING) {
+        return VM_FUSED_UNFUSED;
+    }
+    const char* field_name = AS_STRING(vm->chunk->constants[name_idx]);
+    if (!field_name) return VM_FUSED_UNFUSED;
+    const uint8_t* eop = fop + (wide ? 3 : 2);
+    long long ord;
+    if (!tryValueToOrdinal(&vm->stackTop[-1], &ord)) return VM_FUSED_UNFUSED;
+    if (store) valueEnsureUnique(rec);
+    FieldValue* f = vmFindRecordField(vm, rec, field_name, name_idx);
+    if (!f) return VM_FUSED_UNFUSED;
+    Value* cell = fieldValueStorage(f);
+    if (!cell || VALUE_TYPE(*cell) != TYPE_ARRAY) return VM_FUSED_UNFUSED;
+    ArrayObj* arr = PSCAL_VALUE_PTR(*cell, ArrayObj);
+    if (!arr || arr->dimensions != 1 || !arr->lower_bounds || !arr->upper_bounds ||
+        ord < arr->lower_bounds[0] || ord > arr->upper_bounds[0]) {
+        return VM_FUSED_UNFUSED;
+    }
+    int off = (int)(ord - arr->lower_bounds[0]);
+    if (!store) {
+        Value v;
+        if (ARRAY_IS_PACKED(*cell)) {
+            if (!AS_ARRAY_RAW(*cell)) return VM_FUSED_UNFUSED;
+            v = makeByte(AS_ARRAY_RAW(*cell)[off]);
+        } else {
+            if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+            v = vmCopyCellForStack(&AS_ARRAY(*cell)[off]);
+        }
+        VM_FREE_TEMP(&vm->stackTop[-1]);
+        vm->stackTop[-1] = v; // the index's place
+        vm->ip = (uint8_t*)eop + 2;
+        return VM_FUSED_NEXT;
+    }
+    valueEnsureUnique(cell);
+    AST* element_base_type = ARRAY_ELEMENT_TYPE_DEF(*cell);
+    bool stored;
+    if (ARRAY_IS_PACKED(*cell)) {
+        if (!AS_ARRAY_RAW(*cell)) return VM_FUSED_UNFUSED;
+        Value idx = pop(vm);
+        VM_FREE_TEMP(&idx);
+        vm->ip = (uint8_t*)eop + 2; // at the SWAP, as vmFusedElementStore expects
+        stored = vmFusedElementStore(vm, NULL, &AS_ARRAY_RAW(*cell)[off], NULL, NULL);
+    } else {
+        if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+        Value* element = &AS_ARRAY(*cell)[off];
+        AST* fused_type = NULL;
+        if (!vmFusedStoreScalarElement(element, element_base_type, &fused_type)) return VM_FUSED_UNFUSED;
+        Value idx = pop(vm);
+        VM_FREE_TEMP(&idx);
+        vm->ip = (uint8_t*)eop + 2;
+        stored = vmFusedElementStore(vm, element, NULL, element_base_type, fused_type);
+    }
+    return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
+}
+static __attribute__((noinline)) int vmFusedFieldElemLoadPtr(VM* vm) { return vmFusedFieldElemImpl(vm, true, false); }
+static __attribute__((noinline)) int vmFusedFieldElemStorePtr(VM* vm) { return vmFusedFieldElemImpl(vm, true, true); }
+static __attribute__((noinline)) int vmFusedFieldElemLoadLocal(VM* vm) { return vmFusedFieldElemImpl(vm, false, false); }
+static __attribute__((noinline)) int vmFusedFieldElemStoreLocal(VM* vm) { return vmFusedFieldElemImpl(vm, false, true); }
+
+// CONST_ELEM_LOAD: k[i] for a typed constant array k, read in the constant
+// pool instead of pushing a copy of the whole array to index once. A
+// one-dimensional array and an index in range; anything else runs unfused.
+static __attribute__((noinline)) int vmFusedConstElemLoad(VM* vm) {
+    const uint8_t* at = vm->ip - 1;
+    if (vm->stackTop <= vm->stack || at[1] >= (unsigned)vm->chunk->constants_count) return VM_FUSED_UNFUSED;
+    Value* cell = &vm->chunk->constants[at[1]];
+    if (VALUE_TYPE(*cell) != TYPE_ARRAY) return VM_FUSED_UNFUSED;
+    ArrayObj* arr = PSCAL_VALUE_PTR(*cell, ArrayObj);
+    long long ord;
+    if (!arr || arr->dimensions != 1 || !arr->lower_bounds || !arr->upper_bounds ||
+        !tryValueToOrdinal(&vm->stackTop[-1], &ord) || ord < arr->lower_bounds[0] ||
+        ord > arr->upper_bounds[0]) {
+        return VM_FUSED_UNFUSED;
+    }
+    int off = (int)(ord - arr->lower_bounds[0]);
+    Value v;
+    if (ARRAY_IS_PACKED(*cell)) {
+        if (!AS_ARRAY_RAW(*cell)) return VM_FUSED_UNFUSED;
+        v = makeByte(AS_ARRAY_RAW(*cell)[off]);
+    } else {
+        if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+        v = vmCopyCellForStack(&AS_ARRAY(*cell)[off]);
+    }
+    VM_FREE_TEMP(&vm->stackTop[-1]);
+    vm->stackTop[-1] = v;
+    vm->ip = (uint8_t*)at + 4;
     return VM_FUSED_NEXT;
 }
 
@@ -13880,6 +14017,11 @@ dispatch_switch:
             case RESET_LOCAL_CONST:      VM_FUSED_DISPATCH(vmFusedResetLocalConst(vm));
             case LOCAL_FIELD_LOAD:       VM_FUSED_DISPATCH(vmFusedLocalField(vm, false));
             case LOCAL_FIELD_STORE:      VM_FUSED_DISPATCH(vmFusedLocalField(vm, true));
+            case FIELD_ELEM_LOAD_PTR:    VM_FUSED_DISPATCH(vmFusedFieldElemLoadPtr(vm));
+            case FIELD_ELEM_STORE_PTR:   VM_FUSED_DISPATCH(vmFusedFieldElemStorePtr(vm));
+            case FIELD_ELEM_LOAD_LOCAL:  VM_FUSED_DISPATCH(vmFusedFieldElemLoadLocal(vm));
+            case FIELD_ELEM_STORE_LOCAL: VM_FUSED_DISPATCH(vmFusedFieldElemStoreLocal(vm));
+            case CONST_ELEM_LOAD:        VM_FUSED_DISPATCH(vmFusedConstElemLoad(vm));
             case TOP_LOCAL_OP:           VM_FUSED_DISPATCH(vmFusedTopLocal(vm));
             case TOP_CONST_OP:           VM_FUSED_DISPATCH(vmFusedTopConst(vm));
 #undef VM_FUSED_DISPATCH

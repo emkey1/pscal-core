@@ -308,7 +308,7 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 
 // --- Load-time fused instructions (superinstructions) ---
 // NEVER emitted by a compiler and NEVER valid in bytecode on disk: the
-// verifier rejects every opcode from LOCAL_LOCAL_OP to LOCAL_FIELD_STORE.
+// verifier rejects every opcode from LOCAL_LOCAL_OP to CONST_ELEM_LOAD.
 // interpretBytecode()'s one-time chunk preparation (vmFuseChunk in vm/vm.c)
 // writes them over the FIRST opcode byte of a matching run of ordinary
 // instructions, after the .bc cache has been written and before the code is
@@ -358,6 +358,14 @@ OP(FORMAT_VALUE16,             0x69, "ww",   1,  1)
 //                                                        push s.f (s a record)
 //   LOCAL_FIELD_STORE    GET_LOCAL_ADDRESS s; GET_FIELD_ADDRESS[16] f; SWAP;
 //                        SET_INDIRECT                      s.f := pop
+//   FIELD_ELEM_LOAD_PTR    GET_LOCAL p; GET_FIELD_ADDRESS[16] f; LOAD_ELEMENT_VALUE 1
+//                          push p^.f[i], i already on the stack
+//   FIELD_ELEM_STORE_PTR   GET_LOCAL p; GET_FIELD_ADDRESS[16] f; GET_ELEMENT_ADDRESS 1;
+//                          SWAP; SET_INDIRECT          p^.f[i] := v (v, i on the stack)
+//   FIELD_ELEM_{LOAD,STORE}_LOCAL  the same with GET_LOCAL_ADDRESS s, a record
+//                          in local slot s
+//   CONST_ELEM_LOAD      CONSTANT k; LOAD_ELEMENT_VALUE 1   push k[i] (a typed
+//                        constant array), i already on the stack
 //   RESET_LOCAL_CONST    RESET_LOCAL s; CONSTANT[16] k | CONST_0 | CONST_1;
 //                        SET_LOCAL s                         s := k (a local's start)
 //   TOP_LOCAL_OP         GET_LOCAL b; OP           top := top OP b
@@ -403,3 +411,8 @@ OP(LOCAL_ADDR_LOAD,            0x8C, "b",    0,  1)
 OP(RESET_LOCAL_CONST,          0x8D, "b",    0,  0)
 OP(LOCAL_FIELD_LOAD,           0x8E, "b",    0,  1)
 OP(LOCAL_FIELD_STORE,          0x8F, "b",    1,  1)
+OP(FIELD_ELEM_LOAD_PTR,        0x90, "b",    0,  1)
+OP(FIELD_ELEM_STORE_PTR,       0x91, "b",    0,  1)
+OP(FIELD_ELEM_LOAD_LOCAL,      0x92, "b",    0,  1)
+OP(FIELD_ELEM_STORE_LOCAL,     0x93, "b",    0,  1)
+OP(CONST_ELEM_LOAD,            0x94, "k",    0,  1)
