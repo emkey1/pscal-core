@@ -995,7 +995,7 @@ static inline bool vmEnsureFrameCapacity(VM* vm) {
 // Resolve a value to its underlying record by chasing pointer chains.
 // Returns NULL if a nil pointer is encountered.  If the original value is
 // neither a pointer nor a record, *invalid_type is set to true.
-static void push(VM* vm, Value value);
+static inline void push(VM* vm, Value value);
 static Value copyValueForStack(const Value* src);
 
 // --- dispose() quarantine (see vmDisposeValueCell in vm.h) ---
@@ -3201,7 +3201,7 @@ static ThreadJob* vmThreadJobCreate(VM* vm,
 }
 
 // Forward declarations for helpers used by threadStart.
-static void push(VM* vm, Value value);
+static inline void push(VM* vm, Value value);
 static Symbol* findProcedureByAddress(HashTable* table, uint32_t address);
 static void vmPopulateProcedureAddressCache(VM* vm);
 static Symbol* vmGetProcedureByAddress(VM* vm, uint32_t address);
@@ -8020,13 +8020,25 @@ static Value copyValueForStack(const Value* src) {
     return copy;
 }
 
-static void push(VM* vm, Value value) { // Using your original name 'push'
+// A push that needs more stack: grow it, or report the overflow. Out of line,
+// so the common push is a compare, a store and an increment wherever it is
+// used (out of line it was 7% of a record-heavy program's time).
+static __attribute__((noinline, cold)) void vmPushSlow(VM* vm, Value value) {
     size_t used = (size_t)(vm->stackTop - vm->stack);
     if (used >= vm->stackCommittedValues && !vmGrowStackStorage(vm, used + 1)) {
         /* A push cannot stop its instruction, and the ones after it reported the same
          * again: seven times for one runaway recursion under Aether. */
         if (!(frontendIsAether() && vm->runtime_error_raised))
             runtimeError(vm, "VM Error: Stack overflow.");
+        return;
+    }
+    *vm->stackTop = value;
+    vm->stackTop++;
+}
+
+static inline __attribute__((always_inline)) void push(VM* vm, Value value) {
+    if (__builtin_expect((size_t)(vm->stackTop - vm->stack) >= vm->stackCommittedValues, 0)) {
+        vmPushSlow(vm, value);
         return;
     }
     *vm->stackTop = value;
@@ -10661,17 +10673,8 @@ static inline uint32_t READ_UINT32(VM* vm_param) {
 // TO_BOOL) expect; without this check that walks vm->stackTop out of the
 // VM_s.stack array bounds -- real memory corruption, not just a wrong
 // result.
-static inline void vmFastPushUnchecked(VM* vm, Value value) {
-    size_t used = (size_t)(vm->stackTop - vm->stack);
-    if (used >= vm->stackCommittedValues && !vmGrowStackStorage(vm, used + 1)) {
-        /* A push cannot stop its instruction, and the ones after it reported the same
-         * again: seven times for one runaway recursion under Aether. */
-        if (!(frontendIsAether() && vm->runtime_error_raised))
-            runtimeError(vm, "VM Error: Stack overflow.");
-        return;
-    }
-    *vm->stackTop = value;
-    vm->stackTop++;
+static inline __attribute__((always_inline)) void vmFastPushUnchecked(VM* vm, Value value) {
+    push(vm, value);
 }
 
 static inline Value vmFastPopUnchecked(VM* vm) {
@@ -12321,6 +12324,18 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
         } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 3 <= n && code[pc + 2] == GET_INDIRECT) {
             fused = LOCAL_ADDR_LOAD;
             run = 3;
+        } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 4 <= n &&
+                   (code[pc + 2] == LOAD_FIELD_VALUE_BY_NAME || code[pc + 2] == LOAD_FIELD_VALUE_BY_NAME16)) {
+            fused = LOCAL_FIELD_LOAD;
+            run = code[pc + 2] == LOAD_FIELD_VALUE_BY_NAME ? 4 : 5;
+            if (pc + run > n) { fused = 0; run = 0; }
+        } else if (run == 0 && op == GET_LOCAL_ADDRESS && pc + 4 <= n &&
+                   (code[pc + 2] == GET_FIELD_ADDRESS || code[pc + 2] == GET_FIELD_ADDRESS16)) {
+            int fl = code[pc + 2] == GET_FIELD_ADDRESS ? 2 : 3;
+            if (pc + 2 + fl + 2 <= n && code[pc + 2 + fl] == SWAP && code[pc + 3 + fl] == SET_INDIRECT) {
+                fused = LOCAL_FIELD_STORE;
+                run = 2 + fl + 2;
+            }
         } else if (run == 0 && op == RESET_LOCAL && pc + 3 <= n) {
             uint8_t c = code[pc + 2];
             int clen = (c == CONST_0 || c == CONST_1) ? 1 : c == CONSTANT ? 2 : c == CONSTANT16 ? 3 : 0;
@@ -12930,6 +12945,19 @@ static __attribute__((noinline)) int vmFusedLocalAddrLoad(VM* vm) {
     return VM_FUSED_NEXT;
 }
 
+// LOCAL_FIELD_LOAD / LOCAL_FIELD_STORE: s.f for a record in local slot s (a
+// value parameter or a local; a VAR parameter's slot holds an address and
+// runs unfused), read or stored as the element-field forms do it, without
+// the pointer GET_LOCAL_ADDRESS would make. One thread only, as there.
+static __attribute__((noinline)) int vmFusedLocalField(VM* vm, bool store) {
+    const uint8_t* at = vm->ip - 1;
+    if (pscalCellLocksNeeded()) return VM_FUSED_UNFUSED;
+    if (store && (vm->pascal_addr_one_past || vm->stackTop <= vm->stack)) return VM_FUSED_UNFUSED;
+    if (!vmLocalSlotInFrameQuiet(vm, at[1], store ? 1 : 0)) return VM_FUSED_UNFUSED;
+    Value* cell = &vm->frames[vm->frameCount - 1].slots[at[1]];
+    return vmFusedFieldImpl(vm, cell, at + 2, store ? VM_FE_FIELD_STORE : VM_FE_FIELD_LOAD, NULL, NULL);
+}
+
 // STORE_LOCAL and DUP_STORE_LOCAL_POP: GET_LOCAL_ADDRESS's one-store path
 // (see there); in the DUP ... POP form the copy DUP made is the one POP frees.
 static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
@@ -13151,6 +13179,24 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
 
 #define BINARY_OP(op_char_for_error_msg, current_instruction_code) \
     do { \
+        /* Two Doubles: the Double case below, ahead of the ~300 lines of \
+         * tests for every other operand kind (a zero divisor goes there to \
+         * report). The operands own nothing, so the result replaces them. */ \
+        if ((current_instruction_code == ADD || current_instruction_code == SUBTRACT || \
+             current_instruction_code == MULTIPLY || current_instruction_code == DIVIDE) && \
+            vm->stackTop - vm->stack >= 2 && VALUE_TYPE(vm->stackTop[-1]) == TYPE_DOUBLE && \
+            VALUE_TYPE(vm->stackTop[-2]) == TYPE_DOUBLE) { \
+            double fdb = VAL_REAL64(vm->stackTop[-1]); \
+            double fda = VAL_REAL64(vm->stackTop[-2]); \
+            if (current_instruction_code != DIVIDE || fdb != 0.0) { \
+                double fdr = current_instruction_code == ADD ? fda + fdb : \
+                             current_instruction_code == SUBTRACT ? fda - fdb : \
+                             current_instruction_code == MULTIPLY ? fda * fdb : fda / fdb; \
+                vm->stackTop[-2] = vmMakeDoubleValue(fdr); \
+                vm->stackTop--; \
+                break; \
+            } \
+        } \
         Value b_val_popped = FAST_POP(); \
         Value a_val_popped = FAST_POP(); \
         Value result_val; \
@@ -13832,6 +13878,8 @@ dispatch_switch:
             case ELEMFIELD_ADDR_PTR:     VM_FUSED_DISPATCH(vmFusedElemFieldAddrPtr(vm));
             case LOCAL_ADDR_LOAD:        VM_FUSED_DISPATCH(vmFusedLocalAddrLoad(vm));
             case RESET_LOCAL_CONST:      VM_FUSED_DISPATCH(vmFusedResetLocalConst(vm));
+            case LOCAL_FIELD_LOAD:       VM_FUSED_DISPATCH(vmFusedLocalField(vm, false));
+            case LOCAL_FIELD_STORE:      VM_FUSED_DISPATCH(vmFusedLocalField(vm, true));
             case TOP_LOCAL_OP:           VM_FUSED_DISPATCH(vmFusedTopLocal(vm));
             case TOP_CONST_OP:           VM_FUSED_DISPATCH(vmFusedTopConst(vm));
 #undef VM_FUSED_DISPATCH
@@ -16925,6 +16973,18 @@ comparison_error_label:
                 if (vmPasExceptionPending(vm)) {
                     freeValue(&value_from_stack);
                     break;
+                }
+                // The same inline scalar type in and out (a Double into a
+                // Double, an Integer into an Integer): the value as it is,
+                // which every branch below leaves it for these types.
+                {
+                    VarType st = VALUE_TYPE(value_from_stack);
+                    if (VALUE_TYPE(*target_slot) == st && st != TYPE_VOID && st != TYPE_CURRENCY &&
+                        vmTypeIsInlineScalar(st)) {
+                        target_slot->bits = value_from_stack.bits;
+                        VM_NEXT_SIMPLE();
+                        break;
+                    }
                 }
 
                 // --- START CORRECTED LOGIC ---
