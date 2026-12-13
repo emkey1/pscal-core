@@ -336,7 +336,13 @@ bool vmNativeEmitC(BytecodeChunk* chunk, FILE* f) {
     fprintf(f, "#define ATTEND() do { int r_ = pscalNativeAttend(vm); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; } while (0)\n");
     fprintf(f, "#define SP (vm->stackTop)\n");
     fprintf(f, "#define ROOM(PC) do { if (__builtin_expect((size_t)(SP - vm->stack) >= vm->stackCommittedValues, 0)) STEP(PC); } while (0)\n");
-    fprintf(f, "#define INLINE_T(t) pscalNativeInlineScalar(t)\n");
+    {
+        // The inline scalar types as a constant mask: a call per fast path
+        // into the binary was a large part of their cost.
+        unsigned long long mask = 0;
+        for (int t = 0; t < 64; t++) if (vmTypeIsInlineScalar((VarType)t)) mask |= 1ULL << t;
+        fprintf(f, "#define INLINE_T(t) ((unsigned)(t) < 64 ? (int)((0x%llxULL >> (unsigned)(t)) & 1) : (int)pscalNativeInlineScalar(t))\n", mask);
+    }
     // What the VM's loop top tests before every instruction. Tested here on
     // backward jumps and at dispatch; a hit runs the instruction in the VM,
     // which then acts on it exactly as the VM would.
