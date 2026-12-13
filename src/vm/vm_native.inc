@@ -416,6 +416,23 @@ static void vmNativeReachable(BytecodeChunk* chunk, HashTable* procedures, const
     free(work);
 }
 
+// Instructions where translated code beats the VM: arithmetic, compares,
+// branches, calls and returns, local counters, and the VM's fused forms.
+// Elsewhere (loads, stores, record work) the two run alike, so the VM is
+// left to run through them.
+static bool vmNativeIsGainful(uint8_t op, uint8_t fused_op) {
+    if (fused_op != op && fused_op >= PSCAL_FIRST_FUSED_OPCODE && fused_op <= PSCAL_LAST_FUSED_OPCODE) return true;
+    switch (op) {
+        case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
+        case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
+        case JUMP: case JUMP_IF_FALSE: case CALL_USER_PROC: case CALL_BUILTIN: case RETURN: case EXIT:
+        case INC_LOCAL: case DEC_LOCAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // One instruction's C, without its label: a fast path, or STEP.
 static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start,
                               bool exc, int pc) {
@@ -689,14 +706,39 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
         }
         prev_live = true;
         fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
+        // Where the VM takes over (no fast path, or one whose test fails),
+        // it runs on to the next instruction where translated code gains
+        // (vmNativeIsGainful): one call, not one per instruction, and loads,
+        // stores and record work run as fast in the VM.
+        int end = pc + len;
+        while (end < n && live[end] && !vmNativeIsGainful(code[end], fc.code[end])) end += getInstructionLength(chunk, end);
         if (plain[pc]) {
-            // No fast path: the VM runs from here until control leaves this
-            // stretch of such instructions (one call, not one per instruction).
-            int end = pc;
-            while (end < n && live[end] && plain[end]) end += getInstructionLength(chunk, end);
             fprintf(f, "    RUN(%d, %d);\n", pc, end);
         } else {
-            vmNativeEmitInstr(f, chunk, &fc, start, exc, pc);
+            char* buf = NULL;
+            size_t sz = 0;
+            FILE* m = open_memstream(&buf, &sz);
+            if (m) {
+                vmNativeEmitInstr(m, chunk, &fc, start, exc, pc);
+                fclose(m);
+            }
+            if (!m || !buf) {
+                vmNativeEmitInstr(f, chunk, &fc, start, exc, pc);
+            } else {
+                char step[32], run[48];
+                snprintf(step, sizeof(step), "STEP(%d)", pc);
+                snprintf(run, sizeof(run), "RUN(%d, %d)", pc, end);
+                size_t sl = strlen(step);
+                for (const char* q = buf; *q;) {
+                    if (strncmp(q, step, sl) == 0) {
+                        fputs(run, f);
+                        q += sl;
+                    } else {
+                        fputc(*q++, f);
+                    }
+                }
+            }
+            free(buf);
         }
     }
     fprintf(f, "    return INTERPRET_OK;\n}\n");
