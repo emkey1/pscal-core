@@ -48,5 +48,6 @@ int pscalNativeReturn(VM* vm);
 int pscalNativeAttend(VM* vm);
 int pscalNativeCallBuiltin(VM* vm, uint32_t pc);
 int pscalNativeRunVm(VM* vm, const unsigned char* live);
+int pscalNativeRunRange(VM* vm, uint32_t pc, uint32_t end);
 
 #endif // PSCAL_VM_NATIVE_H

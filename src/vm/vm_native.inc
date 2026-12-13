@@ -210,6 +210,20 @@ int pscalNativeRunVm(VM* vm, const unsigned char* live) {
     return vm->native_step_done ? 0 : 2;
 }
 
+// Run the VM from pc until control leaves [pc, end): 0 to go on at vm->ip,
+// 1 after an error, 2 when the program ended.
+int pscalNativeRunRange(VM* vm, uint32_t pc, uint32_t end) {
+    vm->ip = vm->chunk->code + pc;
+    gNativeRunLo = pc;
+    gNativeRunHi = end;
+    vm->native_step = 4;
+    vm->native_step_done = 0;
+    InterpretResult r = vmInterpretStep(vm, vm->chunk, NULL, NULL, NULL, 0);
+    vm->native_step = 0;
+    if (r != INTERPRET_OK) return 1;
+    return vm->native_step_done ? 0 : 2;
+}
+
 // RETURN / EXIT: 0 to go on at vm->ip, 1 after an error, 2 when the program ended.
 int pscalNativeReturn(VM* vm) {
     bool halted = false;
@@ -401,6 +415,187 @@ static void vmNativeReachable(BytecodeChunk* chunk, HashTable* procedures, const
     free(work);
 }
 
+// One instruction's C, without its label: a fast path, or STEP.
+static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start,
+                              bool exc, int pc) {
+    int n = chunk->count;
+    uint8_t* code = chunk->code;
+    const BytecodeChunk fc = *fcp;
+    int len = getInstructionLength(chunk, pc);
+    uint8_t op = code[pc];
+    int next = pc + len;
+    (void)n; (void)start; (void)exc; (void)next; (void)len; (void)fc;
+    if (fc.code[pc] != op && fc.code[pc] >= PSCAL_FIRST_FUSED_OPCODE && fc.code[pc] <= PSCAL_LAST_FUSED_OPCODE) {
+        fprintf(f, "    FUSED(%d, %d); /* %s */\n", pc, fc.code[pc], kOpcodeNames[fc.code[pc]]);
+    }
+    switch (op) {
+        case CONST_0:
+        case CONST_1:
+            fprintf(f, "    ROOM(%d); *SP++ = makeInt(%d);\n", pc, op == CONST_1);
+            return;
+        case CONST_TRUE:
+        case CONST_FALSE:
+            fprintf(f, "    ROOM(%d); *SP++ = makeBoolean(%d);\n", pc, op == CONST_TRUE);
+            return;
+        case PUSH_IMMEDIATE_INT8: {
+            uint8_t raw = code[pc + 1];
+            long long imm = (raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL);
+            fprintf(f, "    ROOM(%d); *SP++ = makeInt(%lldLL);\n", pc, imm);
+            return;
+        }
+        case CONSTANT:
+        case CONSTANT16: {
+            int idx = op == CONSTANT ? code[pc + 1] : ((code[pc + 1] << 8) | code[pc + 2]);
+            if (idx < chunk->constants_count && vmNativeIsScalarConst(&chunk->constants[idx])) {
+                fprintf(f, "    ROOM(%d); *SP++ = K[%d];\n", pc, idx);
+                return;
+            }
+            break;
+        }
+        case GET_LOCAL: {
+            int s = code[pc + 1];
+            fprintf(f, "    ROOM(%d); if (INLINE_T(VALUE_TYPE(slots[%d]))) { *SP++ = slots[%d]; } else STEP(%d);\n", pc, s, s, pc);
+            return;
+        }
+        case SET_LOCAL: {
+            if (exc) break;
+            int s = code[pc + 1];
+            fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
+            fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; }\n"
+                       "      else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d] = SP[-1]; SP--; }\n"
+                       // A Double local taking a Single or an Integer: SET_LOCAL's real
+                       // case, which re-boxes the value as a double.
+                       "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_FLOAT) { slots[%d].bits = pscalBoxDouble(VAL_REAL64(SP[-1])); SP--; }\n"
+                       "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_INT32) { slots[%d].bits = pscalBoxDouble((double)VAL_INT(SP[-1])); SP--; }\n"
+                       "      else STEP(%d); }\n", s, s, s, s, s, s, s, s, pc);
+            return;
+        }
+        case CALL_USER_PROC:
+            fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN() || !T[t_]) goto dispatch; goto *T[t_]; }\n", pc);
+            return;
+        case GET_GSLOT: {
+            // An inline scalar global, copied as GET_GSLOT copies it.
+            // Myself and TextAttr (first read sets it) stay in the VM.
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            const char* gname = (chunk->global_slot_names && g < chunk->global_slot_count) ? chunk->global_slot_names[g] : NULL;
+            if (g == chunk->global_myself_slot || !gname) break;
+            const char* dot = strrchr(gname, '.');
+            if (strcasecmp(dot ? dot + 1 : gname, "textattr") == 0) break;
+            fprintf(f, "    { ROOM(%d); Symbol* s_ = %d < vm->chunk->global_slot_count ? vm->chunk->global_slots[%d].symbol : NULL;\n"
+                       "      if (s_ && s_->value && INLINE_T(VALUE_TYPE(*s_->value))) { SP[0] = *s_->value; SP++; } else STEP(%d); }\n",
+                    pc, g, g, pc);
+            return;
+        }
+        case CALL_BUILTIN:
+            fprintf(f, "    { int r_ = pscalNativeCallBuiltin(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n", pc);
+            return;
+        case RETURN:
+        case EXIT:
+            fprintf(f, "    { int r_ = pscalNativeReturn(vm); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n");
+            return;
+        case INC_LOCAL:
+        case DEC_LOCAL:
+            fprintf(f, "    if (!pscalNativeAdjustLocal(vm, %d, %d)) return INTERPRET_RUNTIME_ERROR;\n", code[pc + 1], op == INC_LOCAL ? 1 : -1);
+            return;
+        case RESET_LOCAL:
+            fprintf(f, "    if (INLINE_T(VALUE_TYPE(slots[%d]))) slots[%d] = makeNil(); else STEP(%d);\n", code[pc + 1], code[pc + 1], pc);
+            return;
+        case GET_LOCAL_ADDRESS: {
+            int s = code[pc + 1];
+            if (pc + 3 < n && code[pc + 2] == LOAD_ELEMENT_VALUE && code[pc + 3] == 1) {
+                fprintf(f, "    if (pscalNativeElemLoadLocal(vm, %d)) goto L%d; else STEP(%d);\n", s, pc + 4, pc);
+                return;
+            }
+            if (pc + 6 < n && code[pc + 2] == LOAD_ELEMENT_VALUE_CONST) {
+                uint32_t k = ((uint32_t)code[pc + 3] << 24) | ((uint32_t)code[pc + 4] << 16) | ((uint32_t)code[pc + 5] << 8) | code[pc + 6];
+                fprintf(f, "    if (pscalNativeElemLoadLocalConst(vm, %d, %uu)) goto L%d; else STEP(%d);\n", s, k, pc + 7, pc);
+                return;
+            }
+            if (!exc && pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) {
+                fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
+                fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; goto L%d; } else STEP(%d); }\n", s, s, pc + 4, pc);
+                return;
+            }
+            break;
+        }
+        case SWAP:
+            fprintf(f, "    { Value t_ = SP[-1]; SP[-1] = SP[-2]; SP[-2] = t_; }\n");
+            return;
+        case DUP:
+            fprintf(f, "    ROOM(%d); if (INLINE_T(VALUE_TYPE(SP[-1]))) { SP[0] = SP[-1]; SP++; } else STEP(%d);\n", pc, pc);
+            return;
+        case POP:
+            fprintf(f, "    if (INLINE_T(VALUE_TYPE(SP[-1]))) { SP--; } else STEP(%d);\n", pc);
+            return;
+        case JUMP: {
+            int target = next + vmNativeRel32(code + pc + 1);
+            if (target >= 0 && target < n && start[target]) {
+                if (target <= pc) fprintf(f, "    if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); }\n", target);
+                fprintf(f, "    goto L%d;\n", target);
+                return;
+            }
+            break;
+        }
+        case JUMP_IF_FALSE: {
+            int target = next + vmNativeRel32(code + pc + 1);
+            if (target >= 0 && target < n && start[target]) {
+                if (target <= pc) {
+                    fprintf(f, "    if (VALUE_TYPE(SP[-1]) == TYPE_BOOLEAN) { SP--; if (!AS_BOOLEAN(SP[0])) { if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); } goto L%d; } } else STEP(%d);\n", target, target, pc);
+                } else {
+                    fprintf(f, "    if (VALUE_TYPE(SP[-1]) == TYPE_BOOLEAN) { SP--; if (!AS_BOOLEAN(SP[0])) goto L%d; } else STEP(%d);\n", target, pc);
+                }
+                return;
+            }
+            break;
+        }
+        case ADD:
+        case SUBTRACT:
+        case MULTIPLY:
+        case EQUAL:
+        case NOT_EQUAL:
+        case GREATER:
+        case GREATER_EQUAL:
+        case LESS:
+        case LESS_EQUAL:
+        case INT_DIV:
+        case MOD:
+        case DIVIDE: {
+            const char* cmp = vmNativeCmpOp(op);
+            fprintf(f, "    { Value* a_ = &SP[-2]; Value* b_ = &SP[-1]; Value o_;\n");
+            if (cmp) {
+                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = makeBoolean(VAL_INT(*a_) %s VAL_INT(*b_)); *a_ = o_; SP--; }\n", cmp);
+            } else if (op == ADD) {
+                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultNarrow((long long)VAL_INT(*a_) + VAL_INT(*b_)); *a_ = o_; SP--; }\n");
+            } else if (op == SUBTRACT || op == MULTIPLY) {
+                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultLike2(*a_, *b_, (long long)VAL_INT(*a_) %c VAL_INT(*b_)); *a_ = o_; SP--; }\n", op == SUBTRACT ? '-' : '*');
+            } else {
+                fprintf(f, "      if (0) {}\n");
+            }
+            fprintf(f, "      else if (INLINE_T(VALUE_TYPE(*a_)) && INLINE_T(VALUE_TYPE(*b_)) && pscalNativeIntOp(%d, a_, b_, &o_)) { *a_ = o_; SP--; }\n", op);
+            fprintf(f, "      else STEP(%d); }\n", pc);
+            return;
+        }
+        default:
+            break;
+    }
+    fprintf(f, "    STEP(%d);\n", pc);
+}
+
+// True when the instruction at pc has no fast path: its C is STEP alone.
+static bool vmNativeIsPlainStep(BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start, bool exc, int pc) {
+    char* buf = NULL;
+    size_t sz = 0;
+    FILE* m = open_memstream(&buf, &sz);
+    if (!m) return false;
+    vmNativeEmitInstr(m, chunk, fcp, start, exc, pc);
+    fclose(m);
+    char want[64];
+    snprintf(want, sizeof(want), "    STEP(%d);\n", pc);
+    bool plain = buf && strcmp(buf, want) == 0;
+    free(buf);
+    return plain;
+}
+
 bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     int n = chunk->count;
     uint8_t* code = chunk->code;
@@ -417,6 +612,8 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     vmNativeReachable(chunk, procedures, start, live);
     int live_count = 0, all_count = 0;
     for (int pc = 0; pc < n; pc++) { live_count += live[pc]; all_count += start[pc]; }
+    bool* plain = calloc((size_t)n + 1, 1);
+    for (int pc = 0; pc < n; pc++) if (live[pc] && plain) plain[pc] = vmNativeIsPlainStep(chunk, &fc, start, exc, pc);
 
     fprintf(f, "// Generated by PSCAL_EMIT_C (prototype). %d bytes of bytecode.\n", n);
     fprintf(f, "#include \"core/utils.h\"\n#include \"vm/vm_native.h\"\n#include \"compiler/bytecode.h\"\n#include \"backend_ast/runtime_signal_flags.h\"\n\n");
@@ -434,6 +631,7 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     // STEP: one instruction in the VM, which takes its loop-top checks after
     // it. ATTEND: those checks alone, when ATTN() says one may act.
     fprintf(f, "#define STEP(PC) do { int r_ = pscalNativeStep(vm, (PC)); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; } while (0)\n");
+    fprintf(f, "#define RUN(PC, END) do { int r_ = pscalNativeRunRange(vm, (PC), (END)); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; } while (0)\n");
     fprintf(f, "#define ATTEND() do { int r_ = pscalNativeAttend(vm); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; } while (0)\n");
     fprintf(f, "#define SP (vm->stackTop)\n");
     fprintf(f, "#define ROOM(PC) do { if (__builtin_expect((size_t)(SP - vm->stack) >= vm->stackCommittedValues, 0)) STEP(PC); } while (0)\n");
@@ -481,164 +679,20 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
         }
         prev_live = true;
         fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
-        if (fc.code[pc] != op && fc.code[pc] >= PSCAL_FIRST_FUSED_OPCODE && fc.code[pc] <= PSCAL_LAST_FUSED_OPCODE) {
-            fprintf(f, "    FUSED(%d, %d); /* %s */\n", pc, fc.code[pc], kOpcodeNames[fc.code[pc]]);
+        if (plain[pc]) {
+            // No fast path: the VM runs from here until control leaves this
+            // stretch of such instructions (one call, not one per instruction).
+            int end = pc;
+            while (end < n && live[end] && plain[end]) end += getInstructionLength(chunk, end);
+            fprintf(f, "    RUN(%d, %d);\n", pc, end);
+        } else {
+            vmNativeEmitInstr(f, chunk, &fc, start, exc, pc);
         }
-        switch (op) {
-            case CONST_0:
-            case CONST_1:
-                fprintf(f, "    ROOM(%d); *SP++ = makeInt(%d);\n", pc, op == CONST_1);
-                continue;
-            case CONST_TRUE:
-            case CONST_FALSE:
-                fprintf(f, "    ROOM(%d); *SP++ = makeBoolean(%d);\n", pc, op == CONST_TRUE);
-                continue;
-            case PUSH_IMMEDIATE_INT8: {
-                uint8_t raw = code[pc + 1];
-                long long imm = (raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL);
-                fprintf(f, "    ROOM(%d); *SP++ = makeInt(%lldLL);\n", pc, imm);
-                continue;
-            }
-            case CONSTANT:
-            case CONSTANT16: {
-                int idx = op == CONSTANT ? code[pc + 1] : ((code[pc + 1] << 8) | code[pc + 2]);
-                if (idx < chunk->constants_count && vmNativeIsScalarConst(&chunk->constants[idx])) {
-                    fprintf(f, "    ROOM(%d); *SP++ = K[%d];\n", pc, idx);
-                    continue;
-                }
-                break;
-            }
-            case GET_LOCAL: {
-                int s = code[pc + 1];
-                fprintf(f, "    ROOM(%d); if (INLINE_T(VALUE_TYPE(slots[%d]))) { *SP++ = slots[%d]; } else STEP(%d);\n", pc, s, s, pc);
-                continue;
-            }
-            case SET_LOCAL: {
-                if (exc) break;
-                int s = code[pc + 1];
-                fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
-                fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; }\n"
-                           "      else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d] = SP[-1]; SP--; }\n"
-                           // A Double local taking a Single or an Integer: SET_LOCAL's real
-                           // case, which re-boxes the value as a double.
-                           "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_FLOAT) { slots[%d].bits = pscalBoxDouble(VAL_REAL64(SP[-1])); SP--; }\n"
-                           "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_INT32) { slots[%d].bits = pscalBoxDouble((double)VAL_INT(SP[-1])); SP--; }\n"
-                           "      else STEP(%d); }\n", s, s, s, s, s, s, s, s, pc);
-                continue;
-            }
-            case CALL_USER_PROC:
-                fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN() || !T[t_]) goto dispatch; goto *T[t_]; }\n", pc);
-                continue;
-            case GET_GSLOT: {
-                // An inline scalar global, copied as GET_GSLOT copies it.
-                // Myself and TextAttr (first read sets it) stay in the VM.
-                int g = (code[pc + 1] << 8) | code[pc + 2];
-                const char* gname = (chunk->global_slot_names && g < chunk->global_slot_count) ? chunk->global_slot_names[g] : NULL;
-                if (g == chunk->global_myself_slot || !gname) break;
-                const char* dot = strrchr(gname, '.');
-                if (strcasecmp(dot ? dot + 1 : gname, "textattr") == 0) break;
-                fprintf(f, "    { ROOM(%d); Symbol* s_ = %d < vm->chunk->global_slot_count ? vm->chunk->global_slots[%d].symbol : NULL;\n"
-                           "      if (s_ && s_->value && INLINE_T(VALUE_TYPE(*s_->value))) { SP[0] = *s_->value; SP++; } else STEP(%d); }\n",
-                        pc, g, g, pc);
-                continue;
-            }
-            case CALL_BUILTIN:
-                fprintf(f, "    { int r_ = pscalNativeCallBuiltin(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n", pc);
-                continue;
-            case RETURN:
-            case EXIT:
-                fprintf(f, "    { int r_ = pscalNativeReturn(vm); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n");
-                continue;
-            case INC_LOCAL:
-            case DEC_LOCAL:
-                fprintf(f, "    if (!pscalNativeAdjustLocal(vm, %d, %d)) return INTERPRET_RUNTIME_ERROR;\n", code[pc + 1], op == INC_LOCAL ? 1 : -1);
-                continue;
-            case RESET_LOCAL:
-                fprintf(f, "    if (INLINE_T(VALUE_TYPE(slots[%d]))) slots[%d] = makeNil(); else STEP(%d);\n", code[pc + 1], code[pc + 1], pc);
-                continue;
-            case GET_LOCAL_ADDRESS: {
-                int s = code[pc + 1];
-                if (pc + 3 < n && code[pc + 2] == LOAD_ELEMENT_VALUE && code[pc + 3] == 1) {
-                    fprintf(f, "    if (pscalNativeElemLoadLocal(vm, %d)) goto L%d; else STEP(%d);\n", s, pc + 4, pc);
-                    continue;
-                }
-                if (pc + 6 < n && code[pc + 2] == LOAD_ELEMENT_VALUE_CONST) {
-                    uint32_t k = ((uint32_t)code[pc + 3] << 24) | ((uint32_t)code[pc + 4] << 16) | ((uint32_t)code[pc + 5] << 8) | code[pc + 6];
-                    fprintf(f, "    if (pscalNativeElemLoadLocalConst(vm, %d, %uu)) goto L%d; else STEP(%d);\n", s, k, pc + 7, pc);
-                    continue;
-                }
-                if (!exc && pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) {
-                    fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
-                    fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; goto L%d; } else STEP(%d); }\n", s, s, pc + 4, pc);
-                    continue;
-                }
-                break;
-            }
-            case SWAP:
-                fprintf(f, "    { Value t_ = SP[-1]; SP[-1] = SP[-2]; SP[-2] = t_; }\n");
-                continue;
-            case DUP:
-                fprintf(f, "    ROOM(%d); if (INLINE_T(VALUE_TYPE(SP[-1]))) { SP[0] = SP[-1]; SP++; } else STEP(%d);\n", pc, pc);
-                continue;
-            case POP:
-                fprintf(f, "    if (INLINE_T(VALUE_TYPE(SP[-1]))) { SP--; } else STEP(%d);\n", pc);
-                continue;
-            case JUMP: {
-                int target = next + vmNativeRel32(code + pc + 1);
-                if (target >= 0 && target < n && start[target]) {
-                    if (target <= pc) fprintf(f, "    if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); }\n", target);
-                    fprintf(f, "    goto L%d;\n", target);
-                    continue;
-                }
-                break;
-            }
-            case JUMP_IF_FALSE: {
-                int target = next + vmNativeRel32(code + pc + 1);
-                if (target >= 0 && target < n && start[target]) {
-                    if (target <= pc) {
-                        fprintf(f, "    if (VALUE_TYPE(SP[-1]) == TYPE_BOOLEAN) { SP--; if (!AS_BOOLEAN(SP[0])) { if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); } goto L%d; } } else STEP(%d);\n", target, target, pc);
-                    } else {
-                        fprintf(f, "    if (VALUE_TYPE(SP[-1]) == TYPE_BOOLEAN) { SP--; if (!AS_BOOLEAN(SP[0])) goto L%d; } else STEP(%d);\n", target, pc);
-                    }
-                    continue;
-                }
-                break;
-            }
-            case ADD:
-            case SUBTRACT:
-            case MULTIPLY:
-            case EQUAL:
-            case NOT_EQUAL:
-            case GREATER:
-            case GREATER_EQUAL:
-            case LESS:
-            case LESS_EQUAL:
-            case INT_DIV:
-            case MOD:
-            case DIVIDE: {
-                const char* cmp = vmNativeCmpOp(op);
-                fprintf(f, "    { Value* a_ = &SP[-2]; Value* b_ = &SP[-1]; Value o_;\n");
-                if (cmp) {
-                    fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = makeBoolean(VAL_INT(*a_) %s VAL_INT(*b_)); *a_ = o_; SP--; }\n", cmp);
-                } else if (op == ADD) {
-                    fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultNarrow((long long)VAL_INT(*a_) + VAL_INT(*b_)); *a_ = o_; SP--; }\n");
-                } else if (op == SUBTRACT || op == MULTIPLY) {
-                    fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultLike2(*a_, *b_, (long long)VAL_INT(*a_) %c VAL_INT(*b_)); *a_ = o_; SP--; }\n", op == SUBTRACT ? '-' : '*');
-                } else {
-                    fprintf(f, "      if (0) {}\n");
-                }
-                fprintf(f, "      else if (INLINE_T(VALUE_TYPE(*a_)) && INLINE_T(VALUE_TYPE(*b_)) && pscalNativeIntOp(%d, a_, b_, &o_)) { *a_ = o_; SP--; }\n", op);
-                fprintf(f, "      else STEP(%d); }\n", pc);
-                continue;
-            }
-            default:
-                break;
-        }
-        fprintf(f, "    STEP(%d);\n", pc);
     }
     fprintf(f, "    return INTERPRET_OK;\n}\n");
     free(start);
     free(live);
+    free(plain);
     free(fc.code);
     return !ferror(f);
 }
