@@ -13673,9 +13673,11 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
             }
             bool caches_ok = (chunk->cache_count == 0) || (chunk->caches != NULL);
             // Superinstructions: not under -O0, nor while opcodes are counted
-            // or traced one by one.
+            // or traced one by one. A translated program keeps them: its C
+            // was made from the code before fusion, which changes only each
+            // run's first byte, and what it hands back to the VM runs fused.
             if (caches_ok && !vm->opt_disabled && !vmOpcodeProfileIsEnabled() &&
-                vm->trace_head_instructions <= 0 && !gPscalNativeMain) {
+                vm->trace_head_instructions <= 0) {
                 vmFuseChunk(chunk);
             }
             bool protect_ok = caches_ok && pscalProtectChunkCode(chunk);
