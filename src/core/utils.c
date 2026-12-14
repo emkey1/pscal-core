@@ -3169,7 +3169,6 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
         fprintf(stderr, "FATAL: calloc failed for record slot owner table in createEmptyRecord.\n");
         EXIT_FAILURE_HANDLER();
     }
-    int sequentialSlot = slotBias + inheritedSlotCount;
 
     if (needsVTableSlot) {
         RecordLayoutField vtableField = {
@@ -3183,11 +3182,20 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
         recordLayoutBuilderPush(b, vtableField);
     }
 
+    // Where this record's own fields start: after every slot the inherited
+    // layout uses. That includes a hidden __vtable slot the base brings
+    // (getRecordSlotCount counts only declared fields), which otherwise put
+    // this record's first field in the base's first field's slot, sharing
+    // its storage (`inherit` of a record with virtual methods lost writes).
+    int ownSlotBase = slotBias + inheritedSlotCount;
     if (hasParent) {
         int first = b->count;
         buildRecordLayoutFields(b, parentRecord, depth + 1);
         for (int k = first; k < b->count; k++) {
             RecordLayoutField *field = &b->fields[k];
+            if (field->slot_index >= ownSlotBase) {
+                ownSlotBase = field->slot_index + 1;
+            }
             if (field->slot_index >= 0) {
                 if (!ensureFieldSlotCapacity(&slotOwners, &slotOwnerCapacity, field->slot_index + 1)) {
                     fprintf(stderr, "FATAL: realloc failed for inherited record slot owner table in createEmptyRecord.\n");
@@ -3200,6 +3208,8 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
             }
         }
     }
+
+    int sequentialSlot = ownSlotBase;
 
     // Iterate through the children of the RECORD_TYPE node (these should be VAR_DECLs for fields)
     for (int i = 0; i < recordType->child_count; i++) {
@@ -3239,7 +3249,7 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
 
             bool usesExplicitSlots = (recordType->i_val > 0);
             int slotIndex = usesExplicitSlots
-                                ? (slotBias + inheritedSlotCount + varNode->i_val)
+                                ? (ownSlotBase + varNode->i_val)
                                 : sequentialSlot++;
             if (slotIndex >= 0 &&
                 !ensureFieldSlotCapacity(&slotOwners, &slotOwnerCapacity, slotIndex + 1)) {
@@ -4592,6 +4602,7 @@ ClosureCell* closureCellCreate(Value value) {
     }
     atomic_init(&cell->refcount, 1);
     cell->value = value;
+    cell->origin = NULL;
     return cell;
 }
 

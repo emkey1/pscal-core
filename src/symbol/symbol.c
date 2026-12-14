@@ -1035,7 +1035,11 @@ void nullifyPointerAliasesByAddrValue(HashTable* table, uintptr_t disposedAddrVa
         Symbol* current = table->buckets[i];
         while (current) {
             // Compare the stored pointer address (cast to integer) with the disposed address value
+            // The value's own type, not only the symbol's: a procedure
+            // variable is declared as a pointer and can hold a closure,
+            // which AS_POINTER would read as a pointer object.
             if (current->value && current->type == TYPE_POINTER &&
+                VALUE_TYPE(*current->value) == TYPE_POINTER &&
                 ((uintptr_t)AS_POINTER(*current->value)) == disposedAddrValue) {
                 #ifdef DEBUG
                 fprintf(stderr, "[DEBUG DISPOSE] Nullifying alias '%s' in bucket %d which pointed to disposed memory address 0x%lx.\n",

@@ -642,6 +642,7 @@ void releaseClosureEnv(ClosureEnvPayload* env);
 typedef struct ClosureCell {
     _Atomic uint32_t refcount;
     Value value;
+    const Value* origin;   // the stack slot it was moved out of, or NULL
 } ClosureCell;
 // Returns a cell with refcount 1 that takes ownership of `value`.
 ClosureCell* closureCellCreate(Value value);

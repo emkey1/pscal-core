@@ -686,6 +686,35 @@ static void captureForNestedCall(Symbol* callee) {
     passOnCaptureGrowth();
 }
 
+// A closure literal's capture list is fixed when it is emitted. A routine it
+// calls that is still being compiled (the literal sits inside it and calls it
+// back, or calls a sibling being compiled around it) may capture more of its
+// enclosing routine afterwards, which the literal could then not pass on: on
+// a worker thread, with no frame of the enclosing routine to fall back on,
+// that call failed. Have such a callee capture every variable of its
+// enclosing routine now, and the literal take them, before it is fixed.
+static void captureForLiteralCallees(Symbol* literal) {
+    if (!literal || inline_routine_active) return;
+    for (int i = 0; i < nested_call_capture_count; i++) {
+        if (nested_call_captures[i].caller != literal) continue;
+        Symbol* callee = nested_call_captures[i].callee;
+        FunctionCompilerState* calleeFc = liveFunctionCompilerFor(callee);
+        FunctionCompilerState* encl = calleeFc ? calleeFc->enclosing : NULL;
+        if (!encl || !callee->enclosing || encl->function_symbol != callee->enclosing) continue;
+        for (int l = 0; l < encl->local_count && l < 256; l++) {
+            if (!encl->locals[l].name) continue;
+            if (findCapture(callee, true, (uint8_t)l) >= 0) continue;
+            encl->locals[l].is_captured = true;
+            if (addUpvalue(calleeFc, (uint8_t)l, true, false, encl->locals[l].is_ref) < 0) break;
+        }
+        for (int u = 0; u < encl->upvalue_count; u++) {
+            if (findCapture(callee, false, (uint8_t)u) >= 0) continue;
+            if (addUpvalue(calleeFc, (uint8_t)u, false, false, encl->upvalues[u].source_is_ref) < 0) break;
+        }
+        captureCalleeVariables(literal, callee);
+    }
+}
+
 // The body of `sym` has been compiled and its symbol holds its capture list.
 static void captureListCompiled(Symbol* sym) {
     if (inline_routine_active) {
@@ -2015,6 +2044,7 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
         return false;
     }
 
+    captureForLiteralCallees(psym);
     int capture_count = psym->upvalue_count;
     if (capture_count > 0 && !current_function_compiler) {
         fprintf(stderr, "L%d: Compiler error: capturing closure cannot escape global scope.\n", line);
@@ -2073,6 +2103,30 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
     writeBytecodeChunk(chunk, CALL_HOST, line);
     writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_CLOSURE, line);
     return true;
+}
+
+// A function with no parameters whose result is a procedure value: its bare
+// name in a procedure-variable context is a call, not a reference.
+static bool pascalRoutineReturnsProcValue(Symbol *psym) {
+    /* An anonymous routine literal is always the routine itself, also one
+     * that returns a procedure value (`Result := function: TStep ...`). */
+    if (psym && psym->name && strncasecmp(psym->name, "__anon_", 7) == 0) {
+        return false;
+    }
+    AST *fdecl = psym ? psym->type_def : NULL;
+    if (!fdecl || fdecl->type != AST_FUNCTION_DECL) {
+        return false;
+    }
+    for (int pi = 0; pi < fdecl->child_count; pi++) {
+        if (fdecl->children[pi] && fdecl->children[pi]->type == AST_VAR_DECL) {
+            return false;
+        }
+    }
+    AST *fres = fdecl->right;
+    if (fres && fres->type == AST_TYPE_REFERENCE && fres->right) {
+        fres = fres->right;
+    }
+    return fres && fres->type == AST_PROC_PTR_TYPE;
 }
 
 static bool procedureSymbolNeedsClosureLiteral(Symbol *psym) {
@@ -3301,7 +3355,18 @@ static AST* getInterfaceTypeFromExpression(AST* expr) {
         return NULL;
     }
 
-    AST* type_node = resolveTypeAlias(expr->type_def);
+    AST* type_node = NULL;
+    /* A method's result type written while its interface was still being
+     * declared (IBuilder.Add returning IBuilder) refers to an empty copy of
+     * it: the named type's definition has the methods. */
+    if (expr->type_def && expr->type_def->type == AST_TYPE_REFERENCE &&
+        expr->type_def->token && expr->type_def->token->value) {
+        AST* named = resolveTypeAlias(lookupType(expr->type_def->token->value));
+        if (named && named->var_type == TYPE_INTERFACE) {
+            type_node = named;
+        }
+    }
+    if (!type_node) type_node = resolveTypeAlias(expr->type_def);
     if (!type_node && expr->type == AST_VARIABLE && expr->token && expr->token->value) {
         Symbol* sym = lookupSymbolOptional(expr->token->value);
         if (sym && sym->type_def) {
@@ -5134,6 +5199,15 @@ static bool recordTypeHasVTable(AST* recordType) {
                 }
             }
             sym = sym->next;
+        }
+    }
+    // A record that `inherit`s one with virtual methods has them too, even
+    // when it declares none of its own.
+    AST* parent = recordType->extra;
+    if (parent && parent->type == AST_TYPE_REFERENCE && parent->token && parent->token->value) {
+        AST* looked = lookupType(parent->token->value);
+        if (looked && looked != recordType) {
+            return recordTypeHasVTable(looked);
         }
     }
     return false;
@@ -12469,6 +12543,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             }
             if (treat_as_literal) {
                 Symbol *closure_sym = resolveProcedureSymbolInScope(node->token->value, node, gCurrentProgramRoot);
+                // A parameterless function whose result is itself a
+                // procedure value is called (`f := MakeFn`), as in Free
+                // Pascal; `@MakeFn` takes its address.
+                if (pascalRoutineReturnsProcValue(closure_sym)) {
+                    closure_sym = NULL;
+                }
                 if (closure_sym) {
                     if (!emitClosureLiteral(closure_sym, chunk, line)) {
                         break;
@@ -12602,7 +12682,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             int interfaceArgStart = 0;
 
             if (isCallQualified) {
-                if (node->child_count > 0) {
+                /* With the receiver in node->left (a.Link(b)), the first
+                 * argument is an argument even when it is an interface. */
+                if (node->child_count > 0 && !node->left) {
                     AST* candidate = node->children[0];
                     AST* candidateType = getInterfaceTypeFromExpression(candidate);
                     if (candidateType || candidate->var_type == TYPE_INTERFACE) {
@@ -14889,6 +14971,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             }
             if (treat_as_literal) {
                 Symbol *closure_sym = resolveProcedureSymbolInScope(node->token->value, node, gCurrentProgramRoot);
+                // A parameterless function whose result is itself a
+                // procedure value is called (`f := MakeFn`), as in Free
+                // Pascal; `@MakeFn` takes its address.
+                if (pascalRoutineReturnsProcValue(closure_sym)) {
+                    closure_sym = NULL;
+                }
                 if (closure_sym) {
                     if (!emitProcedureReferenceLiteral(closure_sym, chunk, line, node)) {
                         emitConstant(chunk, addNilConstant(chunk), line);
@@ -15049,7 +15137,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             int interfaceArgStart = 0;
 
             if (isCallQualified) {
-                if (node->child_count > 0) {
+                /* With the receiver in node->left (a.Link(b)), the first
+                 * argument is an argument even when it is an interface. */
+                if (node->child_count > 0 && !node->left) {
                     AST* candidate = node->children[0];
                     AST* candidateType = getInterfaceTypeFromExpression(candidate);
                     if (candidateType || candidate->var_type == TYPE_INTERFACE) {

@@ -206,6 +206,7 @@ bool pscalLinkGlobalSlots(BytecodeChunk* chunk, char* err_buf, size_t err_buf_si
         chunk->global_myself_slot = -1;
         chunk->global_pas_exc_pending_slot = -1;
         chunk->global_pas_exc_message_slot = -1;
+        chunk->global_pas_exc_class_slot = -1;
         chunk->globals_linked = true;
         return true;
     }
@@ -293,7 +294,7 @@ bool pscalLinkGlobalSlots(BytecodeChunk* chunk, char* err_buf, size_t err_buf_si
     // neither table (the common case: an ordinary `var` declaration) is
     // left with symbol=NULL here, to be populated by DEFINE_GLOBAL_SLOT's
     // handler the first (and only) time it executes for that slot.
-    int myself_slot = -1, pending_slot = -1, message_slot = -1;
+    int myself_slot = -1, pending_slot = -1, message_slot = -1, class_slot = -1;
     for (int i = 0; i < count; i++) {
         names[i] = list.items[i].name; // ownership transferred, do not free via slotListFree below
         slots[i].define_pc = -1; // calloc's 0 is a valid code offset, so say "never defined" explicitly
@@ -310,6 +311,7 @@ bool pscalLinkGlobalSlots(BytecodeChunk* chunk, char* err_buf, size_t err_buf_si
         if (strcmp(names[i], "myself") == 0) myself_slot = i;
         else if (strcmp(names[i], "__pas_exc_pending") == 0) pending_slot = i;
         else if (strcmp(names[i], "__pas_exc_message") == 0) message_slot = i;
+        else if (strcmp(names[i], "__pas_exc_class") == 0) class_slot = i;
     }
     free(list.items); // names[] now owns the strings; only the array itself is freed here
 
@@ -320,6 +322,7 @@ bool pscalLinkGlobalSlots(BytecodeChunk* chunk, char* err_buf, size_t err_buf_si
     chunk->global_myself_slot = myself_slot;
     chunk->global_pas_exc_pending_slot = pending_slot;
     chunk->global_pas_exc_message_slot = message_slot;
+    chunk->global_pas_exc_class_slot = class_slot;
     chunk->globals_linked = true;
     return true;
 }

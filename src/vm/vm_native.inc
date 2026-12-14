@@ -1135,6 +1135,13 @@ static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, 
 // the instructions a fused op at pc covers, 0 where none starts).
 static PSCAL_THREAD_LOCAL const int* sNativeFusedRun = NULL;
 
+// The Pascal exception globals live in each VM (vm->pasExc), not in their
+// symbols: the VM's global instructions divert them, so they stay there.
+static bool vmNativeIsPasExcSlot(const BytecodeChunk* chunk, int g) {
+    return g == chunk->global_pas_exc_pending_slot || g == chunk->global_pas_exc_message_slot ||
+           g == chunk->global_pas_exc_class_slot;
+}
+
 // One instruction's C, without its label: a fast path, or STEP.
 static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start,
                               bool exc, int pc) {
@@ -1247,7 +1254,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             // Myself and TextAttr (first read sets it) stay in the VM.
             int g = (code[pc + 1] << 8) | code[pc + 2];
             const char* gname = (chunk->global_slot_names && g < chunk->global_slot_count) ? chunk->global_slot_names[g] : NULL;
-            if (g == chunk->global_myself_slot || !gname) break;
+            if (g == chunk->global_myself_slot || vmNativeIsPasExcSlot(chunk, g) || !gname) break;
             const char* dot = strrchr(gname, '.');
             if (strcasecmp(dot ? dot + 1 : gname, "textattr") == 0) break;
             fprintf(f, "    { ROOM(%d); Symbol* s_ = %d < vm->chunk->global_slot_count ? vm->chunk->global_slots[%d].symbol : NULL;\n"
@@ -1346,7 +1353,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             // Myself stays in the VM. `g := v` is one store; anywhere else a
             // plain pointer to the global's cell, as for a local.
             int g = (code[pc + 1] << 8) | code[pc + 2];
-            if (g >= chunk->global_slot_count || g == chunk->global_myself_slot) break;
+            if (g >= chunk->global_slot_count || g == chunk->global_myself_slot || vmNativeIsPasExcSlot(chunk, g)) break;
             if (pc + 4 < n && code[pc + 3] == SWAP && code[pc + 4] == SET_INDIRECT) {
                 fprintf(f, "    if (pscalNativeStoreGlobalAddr(vm, %d, %d)) return INTERPRET_RUNTIME_ERROR;\n", g, pc);
                 if (pc + 5 < n) fprintf(f, "    goto L%d;\n", pc + 5);
