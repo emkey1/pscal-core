@@ -393,6 +393,45 @@ int pscalNativeStoreLocalAddr(VM* vm, uint8_t slot, uint32_t pc) {
     return stored ? 0 : 1;
 }
 
+// __pascal_to_ordinal on two integers at the top of the stack: its result
+// in their place.
+bool pscalNativeToOrdinal(VM* vm) {
+    Value* a = vm->stackTop - 2;
+    if (!frontendIsPascal() || gVmBuiltinProfileEnabled) return false;
+    if (!isIntlikeType(VALUE_TYPE(a[0])) || !isIntlikeType(VALUE_TYPE(a[1]))) return false;
+    Value r = vmBuiltinPascalToOrdinal(vm, 2, a);
+    vm->stackTop -= 2;
+    *vm->stackTop++ = r;
+    return true;
+}
+
+// Global slot g's cell, or NULL when it has none (the VM reports that).
+Value* pscalNativeGlobalCell(VM* vm, int g) {
+    Symbol* sym = vm->chunk->global_slots[g].symbol;
+    return (sym && sym->value) ? sym->value : NULL;
+}
+
+// <v> GET_GSLOT_ADDRESS g; SWAP; SET_INDIRECT at pc: the VM's one-store
+// form. 0, or 1 after an error.
+int pscalNativeStoreGlobalAddr(VM* vm, int g, uint32_t pc) {
+    Value* cell = pscalNativeGlobalCell(vm, g);
+    vm->lastInstruction = vm->chunk->code + pc + 4;
+    vm->ip = vm->chunk->code + pc + 5;
+    if (!cell) {
+        const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[g] : "?";
+        runtimeError(vm, "Runtime Error: Global '%s' not found in symbol table.", name);
+        return 1;
+    }
+    Value v = pop(vm);
+    if (vmPasExceptionPending(vm)) {
+        freeValue(&v);
+        return 0;
+    }
+    bool stored = vmStoreThroughAddress(vm, cell, NULL, &v);
+    freeValue(&v);
+    return stored ? 0 : 1;
+}
+
 // MAKE_SET_SINGLETON of an ordinal: the set in its place.
 bool pscalNativeSetSingleton(VM* vm) {
     long long ordinal = 0;
@@ -581,6 +620,33 @@ int pscalNativeRunRange(VM* vm, uint32_t pc, uint32_t end) {
 
 // RETURN / EXIT: 0 to go on at vm->ip, 1 after an error, 2 when the program ended.
 int pscalNativeReturn(VM* vm) {
+    // returnFromCall's common case inline: a caller to return to, no
+    // captures, closure or owned upvalues, a result (if any) already of the
+    // declared type, and nothing below it that needs freeing.
+    if (vm->frameCount > 1 && !vmCapturesToClose(vm)) {
+        CallFrame* fr = &vm->frames[vm->frameCount - 1];
+        Symbol* fs = fr->function_symbol;
+        if (fs && !fr->closureEnv && !fr->owns_upvalues && !fr->discard_result_on_return &&
+            vm->stackTop > fr->slots) {
+            bool has = fs->type != TYPE_VOID;
+            Value* end = has ? vm->stackTop - 1 : vm->stackTop;
+            if (!has || VALUE_TYPE(*end) == fs->type) {
+                bool plain = true;
+                for (Value* sl = fr->slots; sl < end; sl++) {
+                    if (!vmTypeIsInlineScalar(VALUE_TYPE(*sl))) { plain = false; break; }
+                }
+                if (plain) {
+                    Value r = has ? *end : makeVoid();
+                    vm->ip = fr->return_address;
+                    vm->stackTop = fr->slots;
+                    fr->slotCount = 0;
+                    vm->frameCount--;
+                    if (has) *vm->stackTop++ = r;
+                    return 0;
+                }
+            }
+        }
+    }
     bool halted = false;
     if (returnFromCall(vm, &halted) != INTERPRET_OK) return 1;
     return halted ? 2 : 0;
@@ -789,7 +855,7 @@ static bool vmNativeIsGainful(uint8_t op, uint8_t fused_op) {
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
         case JUMP: case JUMP_IF_FALSE: case CALL_USER_PROC: case CALL_BUILTIN: case CALL_BUILTIN_PROC:
         case RETURN: case EXIT: case INC_LOCAL: case DEC_LOCAL: case NEGATE:
-        case AND: case OR: case XOR: case SHL: case SHR: case NOT: case GET_CHAR_FROM_STRING: case IN: case LOAD_ELEMENT_VALUE:
+        case AND: case OR: case XOR: case SHL: case SHR: case NOT: case GET_CHAR_FROM_STRING: case IN: case LOAD_ELEMENT_VALUE: case GET_FIELD_ADDRESS: case GET_GSLOT_ADDRESS:
             return true;
         default:
             return false;
@@ -1139,7 +1205,16 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                     pc, g, g, pc);
             return;
         }
-        case CALL_BUILTIN:
+        case CALL_BUILTIN: {
+            // __pascal_to_ordinal(int, type), the Pascal front end's narrowing
+            // of an argument: its handler called directly (it is pure).
+            int ni = (code[pc + 1] << 8) | code[pc + 2];
+            if (code[pc + 3] == 2 && ni < chunk->constants_count && VALUE_TYPE(chunk->constants[ni]) == TYPE_STRING &&
+                AS_STRING(chunk->constants[ni]) && strcmp(AS_STRING(chunk->constants[ni]), "__pascal_to_ordinal") == 0) {
+                fprintf(f, "    if (pscalNativeToOrdinal(vm)) goto L%d;\n", pc + 4);
+            }
+        }
+        /* fall through */
             // Back at the next instruction unless the builtin moved ip (an
             // exception) or needs attention; the frame's slots reread.
             fprintf(f, "    { int r_ = pscalNativeCallBuiltin(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK;\n"
@@ -1210,6 +1285,23 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             return;
         case IN:
             fprintf(f, "    if (!pscalNativeIn(vm)) STEP(%d);\n", pc);
+            return;
+        case GET_GSLOT_ADDRESS: {
+            // Myself stays in the VM. `g := v` is one store; anywhere else a
+            // plain pointer to the global's cell, as for a local.
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            if (g >= chunk->global_slot_count || g == chunk->global_myself_slot) break;
+            if (pc + 4 < n && code[pc + 3] == SWAP && code[pc + 4] == SET_INDIRECT) {
+                fprintf(f, "    if (pscalNativeStoreGlobalAddr(vm, %d, %d)) return INTERPRET_RUNTIME_ERROR;\n", g, pc);
+                if (pc + 5 < n) fprintf(f, "    goto L%d;\n", pc + 5);
+                return;
+            }
+            fprintf(f, "    { Value* c_ = pscalNativeGlobalCell(vm, %d); if (!c_) STEP(%d); ROOM(%d); *SP++ = makePointer(c_, NULL); }\n", g, pc, pc);
+            return;
+        }
+        case GET_FIELD_ADDRESS:
+            fprintf(f, "    vm->lastInstruction = vm->chunk->code + %d; vm->ip = vm->chunk->code + %d;\n"
+                       "    if (pscalNativeGetFieldAddress(vm, %d) != INTERPRET_OK) return INTERPRET_RUNTIME_ERROR;\n", pc, pc + 2, code[pc + 1]);
             return;
         case LOAD_ELEMENT_VALUE:
             // The VM's case, called; a raised Pascal exception moves ip.

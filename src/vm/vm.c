@@ -13303,6 +13303,65 @@ static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
     return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
 
+// GET_FIELD_ADDRESS with its operand read: the whole case, shared with
+// translated code.
+static InterpretResult vmGetFieldAddressOp(VM* vm, uint8_t field_name_idx) {
+    if (!vmStackHasOperands(vm, GET_FIELD_ADDRESS, 1)) {
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    const char* field_name = vmFieldNameOperand(vm, field_name_idx);
+    if (!field_name) {
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    Value* base_val_ptr = vm->stackTop - 1;
+    if (VALUE_TYPE(*base_val_ptr) == TYPE_RECORD) {
+        // A record value, not its address: this opcode pops the
+        // base, which frees the storage the field address would
+        // point into. No compiler emits this.
+        runtimeError(vm, "VM Error: GET_FIELD_ADDRESS needs a pointer to the record, not a record value.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    bool invalid_type = false;
+    Value* record_struct_ptr = resolveRecord(base_val_ptr, &invalid_type);
+    if (invalid_type) {
+        runtimeError(vm, "VM Error: Cannot access field on a non-record/non-pointer type.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    if (record_struct_ptr == NULL) {
+        runtimeError(vm, "VM Error: Cannot access field on a nil pointer.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    if (VALUE_TYPE(*record_struct_ptr) != TYPE_RECORD) {
+        vmReportFieldBaseNotRecord(vm, record_struct_ptr);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    // VM 2.0 Phase 4j (Stage B): this address is about to be
+    // handed out for a potential in-place mutation (SET_INDIRECT,
+    // further field/element chaining, or VAR-param aliasing) --
+    // clone the RecordObj here if it's still shared, before
+    // resolving the field's storage address.
+    valueEnsureUnique(record_struct_ptr);
+
+    FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
+    if (current) {
+        // A field of a dynamic array's element: the new address keeps
+        // that array alive as the element pointer did (retained_array).
+        ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
+        Value popped_base_val = pop(vm);
+        freeValue(&popped_base_val);
+        push(vm, makeFieldAddressPointer(current, current->type_def, owner));
+        return INTERPRET_OK;
+    }
+
+    runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+    return INTERPRET_RUNTIME_ERROR;
+}
+
+InterpretResult pscalNativeGetFieldAddress(VM* vm, uint8_t field_name_idx) {
+    return vmGetFieldAddressOp(vm, field_name_idx);
+}
+
 // LOAD_ELEMENT_VALUE with its dimension count read: the whole case, so
 // translated code runs it without a return to the VM.
 static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
@@ -16216,56 +16275,8 @@ comparison_error_label:
             }
             case GET_FIELD_ADDRESS: {
                 uint8_t field_name_idx = READ_BYTE();
-                if (!vmStackHasOperands(vm, GET_FIELD_ADDRESS, 1)) {
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                const char* field_name = vmFieldNameOperand(vm, field_name_idx);
-                if (!field_name) {
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                Value* base_val_ptr = vm->stackTop - 1;
-                if (VALUE_TYPE(*base_val_ptr) == TYPE_RECORD) {
-                    // A record value, not its address: this opcode pops the
-                    // base, which frees the storage the field address would
-                    // point into. No compiler emits this.
-                    runtimeError(vm, "VM Error: GET_FIELD_ADDRESS needs a pointer to the record, not a record value.");
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                bool invalid_type = false;
-                Value* record_struct_ptr = resolveRecord(base_val_ptr, &invalid_type);
-                if (invalid_type) {
-                    runtimeError(vm, "VM Error: Cannot access field on a non-record/non-pointer type.");
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                if (record_struct_ptr == NULL) {
-                    runtimeError(vm, "VM Error: Cannot access field on a nil pointer.");
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                if (VALUE_TYPE(*record_struct_ptr) != TYPE_RECORD) {
-                    vmReportFieldBaseNotRecord(vm, record_struct_ptr);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                // VM 2.0 Phase 4j (Stage B): this address is about to be
-                // handed out for a potential in-place mutation (SET_INDIRECT,
-                // further field/element chaining, or VAR-param aliasing) --
-                // clone the RecordObj here if it's still shared, before
-                // resolving the field's storage address.
-                valueEnsureUnique(record_struct_ptr);
-
-                FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
-                if (current) {
-                    // A field of a dynamic array's element: the new address keeps
-                    // that array alive as the element pointer did (retained_array).
-                    ArrayObj* owner = vmRetainPointerOwner(base_val_ptr);
-                    Value popped_base_val = pop(vm);
-                    freeValue(&popped_base_val);
-                    push(vm, makeFieldAddressPointer(current, current->type_def, owner));
-                    goto next_instruction;
-                }
-
-                runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
-                return INTERPRET_RUNTIME_ERROR;
+                if (vmGetFieldAddressOp(vm, field_name_idx) != INTERPRET_OK) return INTERPRET_RUNTIME_ERROR;
+                break;
             }
             case GET_FIELD_ADDRESS16: {
                 uint16_t field_name_idx = READ_SHORT(vm);
