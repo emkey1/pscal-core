@@ -3603,6 +3603,9 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_fmt_settings", vmBuiltinPascalFmtSettings},
     {"__pas_qarith", vmBuiltinPascalQArith},
     {"__pas_range", vmBuiltinPascalRange},
+    {"__pas_randseed", vmBuiltinPascalRandSeed},
+    {"__pas_mt_random", vmBuiltinPascalMtRandom},
+    {"__pas_mt_random_real", vmBuiltinPascalMtRandomReal},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3802,6 +3805,9 @@ static const struct {
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_qarith", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_range", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_randseed", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_mt_random", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_mt_random_real", LANG_BIT(FRONTEND_KIND_PASCAL)},
 };
 #define LANGUAGE_ONLY_BUILTIN_COUNT (sizeof(languageOnlyBuiltins) / sizeof(languageOnlyBuiltins[0]))
 static int g_language_only_ids[LANGUAGE_ONLY_BUILTIN_COUNT];
@@ -5643,6 +5649,117 @@ Value vmBuiltinPascalShift(VM *vm, int arg_count, Value *args) {
     uint32_t r32 = shr ? (a32 >> count) : (a32 << count);
     if (lt == TYPE_UINT32) return makeUInt32(r32);
     return makeInt((long long)(int32_t)r32);
+}
+
+/* ---- Free Pascal 3.2.2's RandSeed, Random and Randomize, for a Pascal
+ * program that names RandSeed (the semantic pass rewrites its calls to
+ * these). The generator is the Mersenne Twister MT19937 as fpc's System unit
+ * runs it, so a seed gives fpc's numbers: Random reseeds whenever RandSeed is
+ * not what it left there, and leaves `not RandSeed` behind so that setting
+ * the same seed again restarts the sequence. Like fpc's, the state is the
+ * program's, shared by its threads (one per tab in the iOS app). ---- */
+#define PAS_MT_N 624
+#define PAS_MT_M 397
+typedef struct {
+    uint32_t state[PAS_MT_N];
+    uint32_t index;
+    uint32_t randseed;
+    uint32_t old_randseed;
+} PascalMtRng;
+static PSCAL_THREAD_LOCAL PascalMtRng gPasMt = { {0}, PAS_MT_N + 1, 0, 0 };
+static pthread_mutex_t gPasMtLock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t pasMtTwist(uint32_t u, uint32_t v) {
+    uint32_t mix = (u & 0x80000000u) | (v & 0x7FFFFFFFu);
+    return (mix >> 1) ^ ((uint32_t)(-(int32_t)(v & 1u)) & 0x9908B0DFu);
+}
+
+static uint32_t pasMtNextLocked(void) {
+    PascalMtRng *g = &gPasMt;
+    uint32_t idx = g->index++;
+    if (g->randseed != g->old_randseed || idx >= PAS_MT_N + 1) {
+        g->state[0] = g->randseed;
+        for (uint32_t i = 1; i < PAS_MT_N; i++) {
+            g->state[i] = 1812433253u * (g->state[i - 1] ^ (g->state[i - 1] >> 30)) + i;
+        }
+        g->randseed = ~g->randseed;
+        g->old_randseed = g->randseed;
+        idx = PAS_MT_N;
+    }
+    if (idx == PAS_MT_N) {
+        /* fpc's update: N-M iterations, then the rest, then the last. */
+        int k;
+        for (k = 0; k < PAS_MT_N - PAS_MT_M; k++)
+            g->state[k] = g->state[k + PAS_MT_M] ^ pasMtTwist(g->state[k], g->state[k + 1]);
+        for (; k < PAS_MT_N - 1; k++)
+            g->state[k] = g->state[k + (PAS_MT_M - PAS_MT_N)] ^ pasMtTwist(g->state[k], g->state[k + 1]);
+        g->state[PAS_MT_N - 1] = g->state[PAS_MT_M - 1] ^ pasMtTwist(g->state[PAS_MT_N - 1], g->state[0]);
+        idx = 0;
+        g->index = 1;
+    }
+    uint32_t r = g->state[idx];
+    r ^= r >> 11;
+    r ^= (r << 7) & 0x9D2C5680u;
+    r ^= (r << 15) & 0xEFC60000u;
+    r ^= r >> 18;
+    return r;
+}
+
+/* __pas_randseed(op, value): op 0 reads RandSeed, 1 stores value into it,
+ * 2 is Randomize (RandSeed from the clock, as fpc does on Unix). */
+Value vmBuiltinPascalRandSeed(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
+        runtimeError(vm, "__pas_randseed expects (op, value).");
+        return makeUInt32(0);
+    }
+    long long op = AS_INTEGER(args[0]);
+    pthread_mutex_lock(&gPasMtLock);
+    if (op == 1) {
+        gPasMt.randseed = (uint32_t)AS_INTEGER(args[1]);
+    } else if (op == 2) {
+        gPasMt.randseed = (uint32_t)time(NULL);
+    }
+    uint32_t seed = gPasMt.randseed;
+    pthread_mutex_unlock(&gPasMtLock);
+    return makeUInt32(seed);
+}
+
+/* __pas_mt_random(l): fpc's Random(l), its Int64 version for an Int64 or
+ * QWord l and its Longint version for anything narrower. */
+Value vmBuiltinPascalMtRandom(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) {
+        runtimeError(vm, "Random expects an integer argument.");
+        return makeInt(0);
+    }
+    long long l = AS_INTEGER(args[0]);
+    VarType lt = VALUE_TYPE(args[0]);
+    bool wide = (lt == TYPE_INT64 || lt == TYPE_UINT64);
+    pthread_mutex_lock(&gPasMtLock);
+    if (!wide) {
+        int32_t l32 = (int32_t)l;
+        if (l32 < 0) l32++;
+        uint32_t u = pasMtNextLocked();
+        pthread_mutex_unlock(&gPasMtLock);
+        return makeInt((long long)(int32_t)(((int64_t)u * (int64_t)l32) >> 32));
+    }
+    uint64_t lo = pasMtNextLocked();
+    uint64_t hi = pasMtNextLocked();
+    pthread_mutex_unlock(&gPasMtLock);
+    int64_t r = (int64_t)(lo | ((hi << 32) & (uint64_t)INT64_MAX));
+    return makeInt64(l != 0 ? r % l : 0);
+}
+
+/* __pas_mt_random_real(): fpc's Random with no argument, in [0, 1). */
+Value vmBuiltinPascalMtRandomReal(VM *vm, int arg_count, Value *args) {
+    (void)args;
+    if (arg_count != 0) {
+        runtimeError(vm, "Random with no argument takes none.");
+        return makeReal(0.0);
+    }
+    pthread_mutex_lock(&gPasMtLock);
+    uint32_t u = pasMtNextLocked();
+    pthread_mutex_unlock(&gPasMtLock);
+    return makeReal((long double)u * (1.0L / 4294967296.0L));
 }
 
 /* __pas_fmt_settings(DecimalSeparator, ThousandSeparator, CurrencyString,
@@ -18247,6 +18364,9 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_fmt_settings", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_qarith", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_range", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_randseed", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_mt_random", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_mt_random_real", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

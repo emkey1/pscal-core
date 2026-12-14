@@ -3402,6 +3402,8 @@ VarType getBuiltinReturnType(const char* name) {
         {"__pas_view_pointer", TYPE_POINTER},
         {"__pas_float_to_str_f", TYPE_STRING},
         {"__pas_shift", TYPE_INT64},
+        {"__pas_randseed", TYPE_UINT32},   {"__pas_mt_random", TYPE_INT64},
+        {"__pas_mt_random_real", TYPE_REAL},
         {"__pas_fmt_settings", TYPE_STRING},
         {"strcopy", TYPE_POINTER},          {"strpcopy", TYPE_POINTER},
         {"strlcopy", TYPE_POINTER},         {"strplcopy", TYPE_POINTER},
