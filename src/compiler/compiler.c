@@ -390,6 +390,7 @@ typedef struct {
     int depth; // Scope depth
     bool is_ref;
     bool is_captured;
+    bool boxed;   // lives in a cell from the routine's start (see pascalBoxEscapingLocals)
     AST* decl_node;
 } CompilerLocal;
 
@@ -441,6 +442,7 @@ typedef struct FunctionCompilerState {
     int upvalue_count;
     bool returns_value;
     bool locals_full; // "Too many local variables" was said for this routine
+    AST* box_block;   // the routine's block, whose boxed locals are boxed after its declarations
 } FunctionCompilerState;
 
 static PSCAL_THREAD_LOCAL FunctionCompilerState* current_function_compiler = NULL;
@@ -451,6 +453,7 @@ static PSCAL_THREAD_LOCAL int inline_routine_exit_count = 0;
 static PSCAL_THREAD_LOCAL int inline_routine_exit_capacity = 0;
 
 static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bool is_ref, bool source_is_ref);
+static void emitPascalLocalBoxes(BytecodeChunk* chunk, int line);
 
 /* Captures for nested routines reached from below their enclosing routine.
  *
@@ -570,11 +573,16 @@ static int addCapture(Symbol* sym, bool isLocal, uint8_t index, bool source_is_r
     if (sym->upvalue_count >= NESTED_CAPTURE_LIST_MAX || captureListIsFixed(sym)) {
         return -1;
     }
+    bool boxed = false;
+    if (isLocal) {
+        FunctionCompilerState* home = sym->enclosing ? liveFunctionCompilerFor(sym->enclosing) : NULL;
+        boxed = home && index < home->local_count && home->locals[index].boxed;
+    }
     int at = sym->upvalue_count++;
     sym->upvalues[at].index = index;
     sym->upvalues[at].isLocal = isLocal;
-    sym->upvalues[at].is_ref = false;
-    sym->upvalues[at].source_is_ref = source_is_ref;
+    sym->upvalues[at].is_ref = boxed;
+    sym->upvalues[at].source_is_ref = boxed ? false : source_is_ref;
     appendCaptureSymbol(&grown_capture_lists, &grown_capture_list_count, &grown_capture_list_capacity, sym);
     return at;
 }
@@ -2081,6 +2089,11 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
             }
             writeBytecodeChunk(chunk, GET_UPVALUE_ADDRESS, line);
             writeBytecodeChunk(chunk, (uint8_t)via, line);
+        } else if (isLocal && psym->upvalues[i].is_ref) {
+            // A boxed local: its slot holds the cell's address, which the
+            // closure binds to (vmFindCaptureCell).
+            writeBytecodeChunk(chunk, GET_LOCAL, line);
+            writeBytecodeChunk(chunk, slot_index, line);
         } else if (isLocal) {
             // The slot itself, also for a VAR parameter: the routine's code
             // reads such an upvalue as the slot holding the reference, as a
@@ -6113,6 +6126,7 @@ static void initFunctionCompiler(FunctionCompilerState* fc) {
     fc->upvalue_count = 0;
     fc->returns_value = false;
     fc->locals_full = false;
+    fc->box_block = NULL;
 }
 
 static void compilerBeginScope(FunctionCompilerState* fc) {
@@ -6737,6 +6751,7 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
     local->depth = fc->scope_depth;
     local->is_ref = is_ref;
     local->is_captured = false;
+    local->boxed = false;
     local->decl_node = NULL;
 }
 
@@ -6798,6 +6813,14 @@ static void updateMaxSlotFromBytecode(FunctionCompilerState* fc, BytecodeChunk* 
 }
 
 static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bool is_ref, bool source_is_ref) {
+    // A boxed local of the enclosing routine: its slot holds the address of
+    // the cell, which the upvalue is bound to (is_ref marks the descriptor
+    // for the VM), so the routine reads it like any other upvalue.
+    if (isLocal && fc->enclosing && index < fc->enclosing->local_count &&
+        fc->enclosing->locals[index].boxed) {
+        is_ref = true;
+        source_is_ref = false;
+    }
     for (int i = 0; i < fc->upvalue_count; i++) {
         CompilerUpvalue* up = &fc->upvalues[i];
         if (up->index == index && up->isLocal == isLocal) {
@@ -9994,6 +10017,9 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     }
                 }
             }
+            if (current_function_compiler && current_function_compiler->box_block == node) {
+                emitPascalLocalBoxes(chunk, line);
+            }
 
             if (at_program_level) {
                 emitVTables(chunk);
@@ -10731,6 +10757,165 @@ static void pascalRebaseOpenArrayParams(AST* func_decl_node) {
     }
 }
 
+/* Locals that escape to other threads.
+ *
+ * A closure's captures point at its routine's stack slots while the routine
+ * runs, and move into cells when it returns (vmCloseCaptures). A closure
+ * running on another thread meanwhile can write the slot after the move, or
+ * keep an address into the released frame. So a local that a routine able to
+ * leave the frame captures (a literal, a nested routine spawned or used as a
+ * value, or a routine one of those calls) lives in a cell from the routine's
+ * start: the routine reaches it through its slot like a VAR parameter, and
+ * closures bind the cell itself. The test is by name, so it can box more than
+ * needed, never less. Pascal only. */
+typedef struct {
+    const char** items;
+    int count, cap;
+} BoxNameList;
+
+static bool boxNameListHas(const BoxNameList* l, const char* name) {
+    for (int i = 0; i < l->count; i++) {
+        if (strcasecmp(l->items[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void boxNameListAdd(BoxNameList* l, const char* name) {
+    if (!name || boxNameListHas(l, name)) return;
+    if (l->count == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 32;
+        const char** grown = (const char**)realloc(l->items, sizeof(const char*) * (size_t)cap);
+        if (!grown) return;
+        l->items = grown;
+        l->cap = cap;
+    }
+    l->items[l->count++] = name;
+}
+
+typedef struct {
+    AST** items;
+    int count, cap;
+} BoxDeclList;
+
+static void boxDeclListAdd(BoxDeclList* l, AST* decl) {
+    for (int i = 0; i < l->count; i++) {
+        if (l->items[i] == decl) return;
+    }
+    if (l->count == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 16;
+        AST** grown = (AST**)realloc(l->items, sizeof(AST*) * (size_t)cap);
+        if (!grown) return;
+        l->items = grown;
+        l->cap = cap;
+    }
+    l->items[l->count++] = decl;
+}
+
+static bool boxIsRoutineDecl(const AST* n) {
+    return n && (n->type == AST_PROCEDURE_DECL || n->type == AST_FUNCTION_DECL);
+}
+
+static void boxCollectDecls(AST* n, BoxDeclList* decls, int depth) {
+    if (!n || depth > 4096) return;
+    if (boxIsRoutineDecl(n)) boxDeclListAdd(decls, n);
+    boxCollectDecls(n->left, decls, depth + 1);
+    boxCollectDecls(n->right, decls, depth + 1);
+    boxCollectDecls(n->extra, decls, depth + 1);
+    for (int i = 0; i < n->child_count; i++) boxCollectDecls(n->children[i], decls, depth + 1);
+}
+
+static AST* boxFindDecl(const BoxDeclList* decls, const char* name) {
+    for (int i = 0; i < decls->count; i++) {
+        AST* d = decls->items[i];
+        if (d->token && d->token->value && strcasecmp(d->token->value, name) == 0) return d;
+    }
+    return NULL;
+}
+
+// Marks escaping the routines named in a spawn or used other than by a call.
+static void boxFindEscapes(AST* n, const BoxDeclList* decls, BoxDeclList* escaping, int depth) {
+    if (!n || depth > 4096) return;
+    if (n->type == AST_THREAD_SPAWN && n->left && n->left->token && n->left->token->value) {
+        AST* d = boxFindDecl(decls, n->left->token->value);
+        if (d) boxDeclListAdd(escaping, d);
+    } else if (n->token && n->token->value && n->token->type == TOKEN_IDENTIFIER &&
+               n->type != AST_PROCEDURE_CALL && !boxIsRoutineDecl(n)) {
+        AST* d = boxFindDecl(decls, n->token->value);
+        if (d) boxDeclListAdd(escaping, d);
+    }
+    boxFindEscapes(n->left, decls, escaping, depth + 1);
+    boxFindEscapes(n->right, decls, escaping, depth + 1);
+    boxFindEscapes(n->extra, decls, escaping, depth + 1);
+    for (int i = 0; i < n->child_count; i++) boxFindEscapes(n->children[i], decls, escaping, depth + 1);
+}
+
+// The identifiers in `n`; routines it names join `work`.
+static void boxCollectNames(AST* n, const BoxDeclList* decls, BoxDeclList* work, BoxNameList* names, int depth) {
+    if (!n || depth > 4096) return;
+    if (n->token && n->token->value && n->token->type == TOKEN_IDENTIFIER) {
+        boxNameListAdd(names, n->token->value);
+        if (!boxIsRoutineDecl(n)) {
+            AST* d = boxFindDecl(decls, n->token->value);
+            if (d) boxDeclListAdd(work, d);
+        }
+    }
+    boxCollectNames(n->left, decls, work, names, depth + 1);
+    boxCollectNames(n->right, decls, work, names, depth + 1);
+    boxCollectNames(n->extra, decls, work, names, depth + 1);
+    for (int i = 0; i < n->child_count; i++) boxCollectNames(n->children[i], decls, work, names, depth + 1);
+}
+
+static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, int first_boxable_end,
+                                    int result_slot) {
+    if (!frontendIsPascal() || inline_routine_active || !blockNode || blockNode->type != AST_BLOCK ||
+        blockNode->child_count < 1) {
+        return;
+    }
+    BoxDeclList decls = {0};
+    boxCollectDecls(blockNode->children[0], &decls, 0);
+    if (decls.count == 0) return;
+    BoxDeclList work = {0};
+    for (int i = 0; i < decls.count; i++) {
+        AST* d = decls.items[i];
+        if (d->token && d->token->value && strncasecmp(d->token->value, "__anon_", 7) == 0) {
+            boxDeclListAdd(&work, d);
+        }
+    }
+    boxFindEscapes(blockNode, &decls, &work, 0);
+    BoxNameList names = {0};
+    for (int w = 0; w < work.count; w++) {  // work grows with the routines named
+        boxCollectNames(work.items[w], &decls, &work, &names, 0);
+    }
+    bool any = false;
+    for (int l = 0; l < first_boxable_end && l < fc->local_count && l < 256; l++) {
+        CompilerLocal* local = &fc->locals[l];
+        if (!local->name || local->is_ref || l == result_slot || strcasecmp(local->name, "result") == 0) continue;
+        if (boxNameListHas(&names, local->name)) {
+            local->boxed = true;
+            any = true;
+        }
+    }
+    if (any) fc->box_block = blockNode;
+    free(decls.items);
+    free(work.items);
+    free(names.items);
+}
+
+// After the block's declarations and routines: each boxed local moves into a
+// cell, and the slot keeps its address.
+static void emitPascalLocalBoxes(BytecodeChunk* chunk, int line) {
+    FunctionCompilerState* fc = current_function_compiler;
+    for (int l = 0; l < fc->local_count; l++) {
+        if (!fc->locals[l].boxed || fc->locals[l].is_ref) continue;
+        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
+        writeBytecodeChunk(chunk, (uint8_t)l, line);
+        writeBytecodeChunk(chunk, CALL_HOST, line);
+        writeBytecodeChunk(chunk, (uint8_t)HOST_FN_BOX_LOCAL, line);
+        writeBytecodeChunk(chunk, POP, line);
+        fc->locals[l].is_ref = true;
+    }
+}
+
 static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, int line) {
     pascalRebaseOpenArrayParams(func_decl_node);
     SymbolEnvSnapshot env_snap;
@@ -10966,6 +11151,10 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                 }
             }
         }
+    }
+
+    if (blockNode && blockNode->type == AST_BLOCK) {
+        pascalBoxEscapingLocals(&fc, blockNode, fc.local_count, return_value_slot);
     }
 
     // Step 4: Compile the function body.

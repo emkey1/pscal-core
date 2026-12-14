@@ -96,6 +96,7 @@ typedef enum {
     HOST_FN_INTERFACE_IS,
     HOST_FN_INTERFACE_ASSERT,
     HOST_FN_SHELL_SCOPE_IS_READY,
+    HOST_FN_BOX_LOCAL,
     // ... add other host function IDs here ...
     HOST_FN_COUNT
 } HostFunctionID;
@@ -366,6 +367,12 @@ typedef struct VM_s {
     int openCaptureCount;
     int openCaptureCapacity;
     Value* openCaptureHigh;
+    // Locals that live in a cell from their routine's start (Pascal locals
+    // that escaping closures capture, HOST_FN_BOX_LOCAL): the slot holds the
+    // cell's address and the frame one reference, dropped when it returns.
+    struct VmBoxedLocal* boxedLocals;
+    int boxedLocalCount;
+    int boxedLocalCapacity;
     // Closure envs that worker threads built over this VM's stack slots
     // (reached through the closure a worker runs), handed over by
     // vmPostForeignCapture and adopted into openCaptures by this VM's own
