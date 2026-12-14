@@ -35,6 +35,15 @@ bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, si
 // notice on stderr, if any step fails: the program then runs in the VM.
 bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose);
 
+// --build: emits and compiles as vmNativePrepare does, without loading, and
+// puts the library's path (in the native cache) in `path`. False, with the
+// reason on stderr, if a step fails.
+bool vmNativeBuildLibrary(BytecodeChunk* chunk, HashTable* procedures, bool verbose, char* path, size_t pathlen);
+
+// A built executable's library (core/bundle.h): written to the native cache
+// under the hash of its bytes, then loaded as vmNativeAttachLibrary does.
+bool vmNativeAttachEmbedded(BytecodeChunk* chunk, const uint8_t* data, size_t len, char* err, size_t errlen);
+
 // --- Called by generated code ---------------------------------------------
 int pscalNativeStep(VM* vm, uint32_t pc);
 int pscalNativeFused(VM* vm, uint8_t fop);

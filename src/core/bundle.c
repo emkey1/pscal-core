@@ -19,6 +19,15 @@
  *                            0 in bundles from before 2026-12-14
  *       u8  magic[8]         "PSCALBDL", the file's last bytes
  *
+ * `--build` adds the program translated to C, as a shared library, after the
+ * file name. Its trailer is version 2, 96 bytes: 32 bytes before the 64 above
+ *       u64 native_offset
+ *       u64 native_length
+ *       u64 reserved[2]      0
+ * with trailer_version 2 and trailer_size 96, and payload_hash also covering
+ * the library's bytes. The library was built against this same executable
+ * (core/vm_native.h), so its build id always matches.
+ *
  * The executable is the one that wrote the bundle, so its VM always matches
  * the bytecode; the PSB3 header's own version checks still apply. Data after
  * the end of an executable is ignored by the loaders on Linux and macOS, and a
@@ -47,11 +56,14 @@
 #define PSCAL_BUNDLE_TRAILER_SIZE 64u
 #define PSCAL_BUNDLE_TRAILER_VERSION 1u
 #define PSCAL_BUNDLE_NAME_MAX 4096u
+#define PSCAL_BUNDLE_NATIVE_TRAILER_SIZE 96u
+#define PSCAL_BUNDLE_NATIVE_TRAILER_VERSION 2u
 
 void pscalBundleFree(PscalBundle *bundle) {
     if (!bundle) return;
     free(bundle->chunk_data);
     free(bundle->source);
+    free(bundle->native_data);
     free(bundle->exe_path);
     free(bundle->source_name);
     memset(bundle, 0, sizeof(*bundle));
@@ -111,6 +123,11 @@ bool pscalBundleWrite(const char *out_path, const char *source_path,
                       const char *source, size_t source_size) {
     (void)out_path; (void)source_path; (void)chunk; (void)source; (void)source_size;
     fprintf(stderr, "--bundle is not available in the iOS app\n");
+    return false;
+}
+
+bool pscalBundleAttachNative(const char *out_path, const char *lib_path) {
+    (void)out_path; (void)lib_path;
     return false;
 }
 
@@ -215,13 +232,30 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
     uint32_t kind = getU32(t + 40), version = getU32(t + 44), tsize = getU32(t + 48);
     uint32_t name_len = getU32(t + 52);
     uint64_t name_off = src_len > 0 ? src_off + src_len : chunk_off + chunk_len;
-    uint64_t payload_end = (uint64_t)st.st_size - PSCAL_BUNDLE_TRAILER_SIZE;
-    if (version != PSCAL_BUNDLE_TRAILER_VERSION || tsize != PSCAL_BUNDLE_TRAILER_SIZE) {
+    uint64_t nat_off = 0, nat_len = 0;
+    if (version == PSCAL_BUNDLE_NATIVE_TRAILER_VERSION && tsize == PSCAL_BUNDLE_NATIVE_TRAILER_SIZE) {
+        uint8_t pre[PSCAL_BUNDLE_NATIVE_TRAILER_SIZE - PSCAL_BUNDLE_TRAILER_SIZE];
+        if (st.st_size < (off_t)PSCAL_BUNDLE_NATIVE_TRAILER_SIZE ||
+            !readExact(fd, pre, sizeof(pre), st.st_size - (off_t)PSCAL_BUNDLE_NATIVE_TRAILER_SIZE)) {
+            why = "its trailer could not be read";
+        } else {
+            nat_off = getU64(pre + 0);
+            nat_len = getU64(pre + 8);
+        }
+    } else if (version != PSCAL_BUNDLE_TRAILER_VERSION || tsize != PSCAL_BUNDLE_TRAILER_SIZE) {
         why = "its trailer is from another version of the bundle format";
+    }
+    uint64_t payload_end = (uint64_t)st.st_size - tsize;
+    uint64_t text_end = name_off + name_len;  /* the library follows the file name */
+    if (why) {
+        /* reported below */
     } else if (chunk_len == 0 || chunk_off > payload_end || chunk_len > payload_end - chunk_off ||
                (src_len > 0 && (src_off < chunk_off + chunk_len || src_off > payload_end ||
                                 src_len > payload_end - src_off)) ||
-               chunk_len > (uint64_t)SIZE_MAX - 1 || src_len > (uint64_t)SIZE_MAX - 1) {
+               (nat_len > 0 && (nat_off < text_end || nat_off > payload_end ||
+                                nat_len > payload_end - nat_off)) ||
+               chunk_len > (uint64_t)SIZE_MAX - 1 || src_len > (uint64_t)SIZE_MAX - 1 ||
+               nat_len > (uint64_t)SIZE_MAX - 1) {
         why = "its trailer points outside the file";
     } else if (name_len > PSCAL_BUNDLE_NAME_MAX || name_off > payload_end || name_len > payload_end - name_off) {
         why = "its trailer points outside the file";
@@ -239,17 +273,21 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
         out->chunk_data = (uint8_t *)malloc((size_t)chunk_len);
         out->source = src_len > 0 ? (char *)malloc((size_t)src_len + 1) : NULL;
         out->source_name = name_len > 0 ? (char *)calloc(1, (size_t)name_len + 1) : NULL;
-        if (!out->chunk_data || (src_len > 0 && !out->source) || (name_len > 0 && !out->source_name)) {
+        out->native_data = nat_len > 0 ? (uint8_t *)malloc((size_t)nat_len) : NULL;
+        if (!out->chunk_data || (src_len > 0 && !out->source) || (name_len > 0 && !out->source_name) ||
+            (nat_len > 0 && !out->native_data)) {
             why = "out of memory";
         } else if (!readExact(fd, out->chunk_data, (size_t)chunk_len, (off_t)chunk_off) ||
                    (src_len > 0 && !readExact(fd, out->source, (size_t)src_len, (off_t)src_off)) ||
-                   (name_len > 0 && !readExact(fd, out->source_name, name_len, (off_t)name_off))) {
+                   (name_len > 0 && !readExact(fd, out->source_name, name_len, (off_t)name_off)) ||
+                   (nat_len > 0 && !readExact(fd, out->native_data, (size_t)nat_len, (off_t)nat_off))) {
             why = "it could not be read in full";
         } else {
             uint64_t hash = FNV1A64_OFFSET_BASIS;
             fnvUpdate(&hash, out->chunk_data, (size_t)chunk_len);
             if (src_len > 0) fnvUpdate(&hash, (const uint8_t *)out->source, (size_t)src_len);
             if (name_len > 0) fnvUpdate(&hash, (const uint8_t *)out->source_name, name_len);
+            if (nat_len > 0) fnvUpdate(&hash, out->native_data, (size_t)nat_len);
             if (name_len > 0 && memchr(out->source_name, '\0', name_len)) why = "its file name holds a NUL";
             if (!why && hash != want_hash) why = "its program does not match the trailer's hash (damaged or altered)";
         }
@@ -266,6 +304,7 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
         out->source[src_len] = '\0';
         out->source_size = (size_t)src_len;
     }
+    out->native_size = (size_t)nat_len;
     out->frontend_kind = (int)kind;
     out->exe_path = exe;
     return 1;
@@ -397,6 +436,61 @@ bool pscalBundleWrite(const char *out_path, const char *source_path,
     free(tmp);
     free(exe);
     return why == NULL;
+}
+
+bool pscalBundleAttachNative(const char *out_path, const char *lib_path) {
+    const char *why = NULL;
+    int fd = open(out_path, O_RDWR | O_CLOEXEC);
+    int lib = open(lib_path, O_RDONLY | O_CLOEXEC);
+    struct stat st, lst;
+    uint8_t t[PSCAL_BUNDLE_TRAILER_SIZE];
+    if (fd < 0 || lib < 0 || fstat(fd, &st) != 0 || fstat(lib, &lst) != 0 || lst.st_size <= 0) {
+        why = strerror(errno ? errno : EINVAL);
+    } else if (st.st_size < (off_t)PSCAL_BUNDLE_TRAILER_SIZE ||
+               !readExact(fd, t, sizeof(t), st.st_size - (off_t)PSCAL_BUNDLE_TRAILER_SIZE) ||
+               memcmp(t + 56, PSCAL_BUNDLE_MAGIC, 8) != 0 ||
+               getU32(t + 44) != PSCAL_BUNDLE_TRAILER_VERSION ||
+               getU32(t + 48) != PSCAL_BUNDLE_TRAILER_SIZE) {
+        why = "not a bundle without translated code";
+    }
+    /* The library goes where the trailer was; the hash continues over it. */
+    off_t nat_off = st.st_size - (off_t)PSCAL_BUNDLE_TRAILER_SIZE;
+    uint64_t hash = why ? 0 : getU64(t + 32);
+    off_t pos = nat_off;
+    while (!why) {
+        uint8_t buf[65536];
+        ssize_t n = read(lib, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) why = "reading the library failed";
+        if (n <= 0) break;
+        fnvUpdate(&hash, buf, (size_t)n);
+        for (ssize_t done = 0; done < n && !why;) {
+            ssize_t w = pwrite(fd, buf + done, (size_t)(n - done), pos);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) why = "write failed";
+            else { done += w; pos += w; }
+        }
+    }
+    if (!why && pos - nat_off != lst.st_size) why = "the library changed while it was copied";
+    if (!why) {
+        uint8_t nt[PSCAL_BUNDLE_NATIVE_TRAILER_SIZE];
+        memset(nt, 0, sizeof(nt));
+        putU64(nt + 0, (uint64_t)nat_off);
+        putU64(nt + 8, (uint64_t)(pos - nat_off));
+        uint8_t *v1 = nt + (PSCAL_BUNDLE_NATIVE_TRAILER_SIZE - PSCAL_BUNDLE_TRAILER_SIZE);
+        memcpy(v1, t, sizeof(t));
+        putU64(v1 + 32, hash);
+        putU32(v1 + 44, PSCAL_BUNDLE_NATIVE_TRAILER_VERSION);
+        putU32(v1 + 48, PSCAL_BUNDLE_NATIVE_TRAILER_SIZE);
+        if (pwrite(fd, nt, sizeof(nt), pos) != (ssize_t)sizeof(nt)) why = "writing the trailer failed";
+    }
+    if (lib >= 0) close(lib);
+    if (fd >= 0 && close(fd) != 0 && !why) why = "write failed";
+    if (why) {
+        fprintf(stderr, "--build: %s: %s\n", out_path, why);
+        return false;
+    }
+    return true;
 }
 
 #endif /* PSCAL_TARGET_IOS */

@@ -24,6 +24,8 @@ typedef struct PscalBundle {
     size_t chunk_size;
     char *source;          /* NUL-terminated program text, or NULL */
     size_t source_size;
+    uint8_t *native_data;  /* the program translated to C, a shared library (--build), or NULL */
+    size_t native_size;
     int frontend_kind;     /* FrontendKind of the frontend that wrote it */
     char *exe_path;        /* the executable it was read from */
     char *source_name;     /* the source's file name, no directory, or NULL */
@@ -46,6 +48,11 @@ void pscalBundleFree(PscalBundle *bundle);
 bool pscalBundleWrite(const char *out_path, const char *source_path,
                       const BytecodeChunk *chunk,
                       const char *source, size_t source_size);
+
+/* `--build`: appends the shared library at `lib_path` (the program translated
+ * to C, built against this executable) to the bundle `out_path` has just been
+ * written as. Prints the reason on failure; the bundle is then unusable. */
+bool pscalBundleAttachNative(const char *out_path, const char *lib_path);
 
 /* The output a `--bundle` without `-o` writes: the source's file name without
  * its extension, in the working directory ("a.out" if that leaves nothing).

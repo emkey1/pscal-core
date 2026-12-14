@@ -25,6 +25,16 @@ bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, si
     return false;
 }
 bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) { (void)chunk; (void)procedures; (void)verbose; return false; }
+bool vmNativeBuildLibrary(BytecodeChunk* chunk, HashTable* procedures, bool verbose, char* path, size_t pathlen) {
+    (void)chunk; (void)procedures; (void)verbose; (void)path; (void)pathlen;
+    fprintf(stderr, "--build is not available in the iOS app\n");
+    return false;
+}
+bool vmNativeAttachEmbedded(BytecodeChunk* chunk, const uint8_t* data, size_t len, char* err, size_t errlen) {
+    (void)chunk; (void)data; (void)len;
+    snprintf(err, errlen, "translated code cannot run in the iOS app");
+    return false;
+}
 static void vmNativeLoad(BytecodeChunk* chunk) { (void)chunk; }
 static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char* path) { (void)chunk; (void)procedures; (void)path; }
 #else
@@ -789,26 +799,27 @@ static bool vmNativeCacheDir(char* out, size_t outlen) {
     return true;
 }
 
-bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) {
+// Compiles `chunk`'s C into the cache (or finds it there) and puts the
+// library's path in `path`. `what` names the option in notices.
+static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool verbose, const char* what,
+                            char* path, size_t pathlen) {
+    const char* tail = strcmp(what, "--native") == 0 ? "; running in the VM" : "";
     char dir[PATH_MAX];
     if (!vmNativeCacheDir(dir, sizeof(dir))) {
-        fprintf(stderr, "--native: no cache directory; running in the VM.\n");
+        fprintf(stderr, "%s: no cache directory%s.\n", what, tail);
         return false;
     }
     char lib[PATH_MAX + 64];
     unsigned long long hash = (unsigned long long)vmNativeProgramHash(chunk);
     snprintf(lib, sizeof(lib), "%s/p%016llx.so", dir, hash);
-    char err[1024];
+    snprintf(path, pathlen, "%s", lib);
     if (access(lib, R_OK) == 0) {
-        if (vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) {
-            if (verbose) fprintf(stderr, "--native: using %s\n", lib);
-            return true;
-        }
-        unlink(lib);
+        if (verbose) fprintf(stderr, "%s: using %s\n", what, lib);
+        return true;
     }
     char* flags = vmNativeCompileFlags();
     if (!flags) {
-        fprintf(stderr, "--native: this build has no compile flags for translated programs; running in the VM.\n");
+        fprintf(stderr, "%s: this build has no compile flags for translated programs%s.\n", what, tail);
         return false;
     }
     char src[PATH_MAX + 64], tmp[PATH_MAX + 64];
@@ -818,7 +829,7 @@ bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) 
     bool ok = f && vmNativeEmitC(chunk, procedures, f);
     if (f && fclose(f) != 0) ok = false;
     if (!ok) {
-        fprintf(stderr, "--native: cannot write %s; running in the VM.\n", src);
+        fprintf(stderr, "%s: cannot write %s%s.\n", what, src, tail);
         free(flags);
         unlink(src);
         return false;
@@ -841,26 +852,66 @@ bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) 
     snprintf(cmd, cmdlen, "%s -O2 -std=gnu11 -fPIC %s -w %s -o '%s' '%s'%s", cc, shared, flags, tmp, src,
              verbose ? "" : " 2>/dev/null");
     free(flags);
-    if (verbose) fprintf(stderr, "--native: %s\n", cmd);
+    if (verbose) fprintf(stderr, "%s: %s\n", what, cmd);
     int rc = system(cmd);
     free(cmd);
     if (!verbose) unlink(src);
     if (rc != 0) {
-        fprintf(stderr, "--native: the C compiler failed (%s); running in the VM.\n", cc);
+        fprintf(stderr, "%s: the C compiler failed (%s)%s.\n", what, cc, tail);
         unlink(tmp);
         return false;
     }
     if (rename(tmp, lib) != 0) {
         unlink(tmp);
-        fprintf(stderr, "--native: cannot store %s; running in the VM.\n", lib);
+        fprintf(stderr, "%s: cannot store %s%s.\n", what, lib, tail);
         return false;
     }
-    if (!vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) {
-        fprintf(stderr, "--native: %s; running in the VM.\n", err);
-        return false;
-    }
-    if (verbose) fprintf(stderr, "--native: built %s\n", lib);
+    if (verbose) fprintf(stderr, "%s: built %s\n", what, lib);
     return true;
+}
+
+bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) {
+    char lib[PATH_MAX + 64], err[1024];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!vmNativeCompile(chunk, procedures, verbose, "--native", lib, sizeof(lib))) return false;
+        if (vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) return true;
+        unlink(lib);  // a stale or damaged cache entry: build it again, once
+    }
+    fprintf(stderr, "--native: %s; running in the VM.\n", err);
+    return false;
+}
+
+bool vmNativeBuildLibrary(BytecodeChunk* chunk, HashTable* procedures, bool verbose, char* path, size_t pathlen) {
+    return vmNativeCompile(chunk, procedures, verbose, "--build", path, pathlen);
+}
+
+// Where an executable's embedded library is written to be loaded: the
+// native cache, named by the bytes' hash, so each run after the first
+// finds it there; the temporary directory if the cache cannot be written.
+bool vmNativeAttachEmbedded(BytecodeChunk* chunk, const uint8_t* data, size_t len, char* err, size_t errlen) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) { h ^= data[i]; h *= 1099511628211ULL; }
+    char dir[PATH_MAX];
+    if (!vmNativeCacheDir(dir, sizeof(dir))) {
+        const char* t = getenv("TMPDIR");
+        snprintf(dir, sizeof(dir), "%s", t && *t ? t : "/tmp");
+    }
+    char lib[PATH_MAX + 64];
+    snprintf(lib, sizeof(lib), "%s/e%016llx.so", dir, (unsigned long long)h);
+    struct stat st;
+    if (stat(lib, &st) != 0 || st.st_size != (off_t)len) {
+        char tmp[PATH_MAX + 96];
+        snprintf(tmp, sizeof(tmp), "%s.%d.tmp", lib, (int)getpid());
+        FILE* f = fopen(tmp, "wb");
+        bool ok = f && fwrite(data, 1, len, f) == len;
+        if (f && fclose(f) != 0) ok = false;
+        if (!ok || rename(tmp, lib) != 0) {
+            snprintf(err, errlen, "cannot write %s: %s", tmp, strerror(errno));
+            unlink(tmp);
+            return false;
+        }
+    }
+    return vmNativeAttachLibrary(chunk, lib, err, errlen);
 }
 
 static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char* path) {
