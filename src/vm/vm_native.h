@@ -61,6 +61,8 @@ bool pscalNativeLocalDeref(VM* vm, uint8_t slot);
 bool pscalNativeLocalDerefField(VM* vm, uint8_t slot, uint32_t field_pc);
 int pscalNativeLocalDerefFieldStore(VM* vm, uint8_t slot, uint32_t field_pc);
 bool pscalNativeLogicOp(uint8_t op, const Value* a, const Value* b, Value* out);
+bool pscalNativeCharFromString(VM* vm);
+bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot);
 bool pscalNativeSetLocalRecord(VM* vm, uint8_t slot);
 bool pscalNativeTypeDefault(VM* vm, uint8_t type, uint16_t type_name_idx);
 bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta);

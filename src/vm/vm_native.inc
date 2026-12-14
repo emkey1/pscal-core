@@ -305,6 +305,51 @@ bool pscalNativeLogicOp(uint8_t op, const Value* a, const Value* b, Value* out) 
     return false;
 }
 
+// A byte string's character index, where the VM's would succeed without
+// asking for the length (s[0] in Pascal): the offset, or -1 (the VM then
+// runs it, and reports what is wrong).
+static long pscalNativeCharOffset(VM* vm, const Value* idx, size_t len) {
+    if (!isIntlikeType(VALUE_TYPE(*idx))) return -1;
+    long long i = VAL_INT(*idx);
+    if (vm->zeroBasedIndexing) return (i >= 0 && (size_t)i < len) ? (long)i : -1;
+    return (i >= 1 && (size_t)i <= len) ? (long)(i - 1) : -1;
+}
+
+// GET_CHAR_FROM_STRING on a byte string: the character in place of the two
+// operands.
+bool pscalNativeCharFromString(VM* vm) {
+    Value* base = &vm->stackTop[-2];
+    if (VALUE_TYPE(*base) != TYPE_STRING) return false;
+    const char* str = AS_STRING(*base) ? AS_STRING(*base) : "";
+    long off = pscalNativeCharOffset(vm, &vm->stackTop[-1], strlen(str));
+    if (off < 0) return false;
+    Value ch = makeChar(str[off]);
+    freeValue(base);
+    *base = ch;
+    vm->stackTop--;
+    return true;
+}
+
+// [c] GET_LOCAL_ADDRESS s; GET_LOCAL i; GET_CHAR_ADDRESS; SWAP; SET_INDIRECT
+// (s[i] := c) for a byte string local and a Char: the character written in
+// place after the string is made unique, as the VM's character address and
+// store come to. False, with nothing done, for anything else.
+bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
+    if (vm->opt_disabled || vm->stackTop <= vm->stack || VALUE_TYPE(vm->stackTop[-1]) != TYPE_CHAR) return false;
+    Value* slots = vm->frames[vm->frameCount - 1].slots;
+    Value* str_val = &slots[s_slot];
+    if (VALUE_TYPE(*str_val) != TYPE_STRING || !AS_STRING(*str_val)) return false;
+    if (vmPasExceptionPending(vm)) return false;
+    long off = pscalNativeCharOffset(vm, &slots[i_slot], strlen(AS_STRING(*str_val)));
+    if (off < 0) return false;
+    valueEnsureUnique(str_val);
+    aetherTextCell(str_val);
+    if (VALUE_TYPE(*str_val) != TYPE_STRING || !AS_STRING(*str_val)) return false;
+    AS_STRING(*str_val)[off] = (char)AS_CHAR(vm->stackTop[-1]);
+    vm->stackTop--;
+    return true;
+}
+
 // INIT_LOCAL_POINTER, as the VM runs it.
 void pscalNativeInitLocalPointer(VM* vm, uint8_t slot, uint16_t type_name_idx) {
     vmInitLocalPointer(vm, slot, type_name_idx);
@@ -668,7 +713,7 @@ static bool vmNativeIsGainful(uint8_t op, uint8_t fused_op) {
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
         case JUMP: case JUMP_IF_FALSE: case CALL_USER_PROC: case CALL_BUILTIN: case CALL_BUILTIN_PROC:
         case RETURN: case EXIT: case INC_LOCAL: case DEC_LOCAL: case NEGATE:
-        case AND: case OR: case XOR: case SHL: case SHR: case NOT:
+        case AND: case OR: case XOR: case SHL: case SHR: case NOT: case GET_CHAR_FROM_STRING:
             return true;
         default:
             return false;
@@ -1046,6 +1091,10 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                 fprintf(f, "    ROOM(%d); *SP++ = makePointer(&slots[%d], NULL);\n", pc, s);
                 return;
             }
+            if (!exc && pc + 7 < n && code[pc + 2] == GET_LOCAL && code[pc + 4] == GET_CHAR_ADDRESS &&
+                code[pc + 5] == SWAP && code[pc + 6] == SET_INDIRECT) {
+                fprintf(f, "    if (pscalNativeLocalCharStore(vm, %d, %d)) goto L%d;\n", s, code[pc + 3], pc + 7);
+            }
             if (!exc && pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) {
                 fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
                 fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; goto L%d; } else STEP(%d); }\n", s, s, pc + 4, pc);
@@ -1058,6 +1107,9 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             return;
         case GET_INDIRECT:
             fprintf(f, "    if (!pscalNativeGetIndirect(vm)) STEP(%d);\n", pc);
+            return;
+        case GET_CHAR_FROM_STRING:
+            fprintf(f, "    if (!pscalNativeCharFromString(vm)) STEP(%d);\n", pc);
             return;
         case AND: case OR: case XOR: case SHL: case SHR:
             fprintf(f, "    { Value o_; if (INLINE_T(VALUE_TYPE(SP[-2])) && INLINE_T(VALUE_TYPE(SP[-1])) && pscalNativeLogicOp(%d, &SP[-2], &SP[-1], &o_)) { SP[-2] = o_; SP--; } else STEP(%d); }\n", op, pc);
