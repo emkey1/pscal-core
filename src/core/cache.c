@@ -1523,11 +1523,17 @@ static bool readLinesSection(Cursor* in, BytecodeChunk* chunk) {
 }
 
 /* FILE: where the code of each module starts, and its path (empty: the
- * program's own file). */
-static void writeFileSection(ByteBuf* out, const BytecodeChunk* chunk) {
+ * program's own file). `names_only` keeps just each file's name, for a bundle:
+ * its run-time errors name the module a stop is in, and the directories are
+ * the writer's machine's. */
+static void writeFileSection(ByteBuf* out, const BytecodeChunk* chunk, bool names_only) {
     bufVarint(out, (uint64_t)chunk->file_span_count);
     for (int i = 0; i < chunk->file_span_count; ++i) {
         const char* path = chunk->file_spans[i].path ? chunk->file_spans[i].path : "";
+        if (names_only) {
+            const char* slash = strrchr(path, '/');
+            if (slash) path = slash + 1;
+        }
         bufVarint(out, (uint64_t)chunk->file_spans[i].start);
         bufLenPrefixedBytes(out, path, strlen(path));
     }
@@ -2928,8 +2934,20 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
         Symbol* parent_sym = NULL;
         HashTable* scope_table = procedure_table;
         if (has_enclosing) {
-            scope_table = findProcedureScope(procedure_table, enclosing_name, &parent_sym);
-            if (!scope_table || !parent_sym) {
+            /* A method of a type declared inside a routine (`fn label() { type Tag
+             * { fn shout() ... } }`) sits in the top table with that routine as its
+             * enclosing one, and may come before it. With nothing parsed (a bundle,
+             * pscalvm) the routine is not there yet: the load stopped, "PROC
+             * section: malformed data". File it at the top, as written, and set
+             * its enclosing routine by name with the other fixups below. A routine
+             * in another's own table always comes after it. */
+            if (!findProcedureSymbolDeep(procedure_table, enclosing_name)) {
+                scope_table = procedure_table;
+                parent_sym = NULL;
+            } else {
+                scope_table = findProcedureScope(procedure_table, enclosing_name, &parent_sym);
+            }
+            if (!scope_table || (!parent_sym && scope_table != procedure_table)) {
                 free(name);
                 if (enclosing_name) free(enclosing_name);
                 ok = false;
@@ -3324,7 +3342,7 @@ static bool psb3ReadMeta(const Psb3File* pf, MetaSection* meta) {
 static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
                       const char* source_path,
                       uint64_t source_hash, uint64_t combined_hash,
-                      bool include_meta) {
+                      bool include_meta, bool file_names) {
     ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf, file_buf, gvar_buf;
     bufInit(&code_buf); bufInit(&lines_buf); bufInit(&const_buf);
     bufInit(&bmap_buf); bufInit(&procs_buf); bufInit(&types_buf); bufInit(&meta_buf);
@@ -3343,7 +3361,9 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     g_astCacheVersion = prev_version;
     if (include_meta) {
         writeMetaSection(&meta_buf, source_path, source_hash, combined_hash);
-        if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk);
+        if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk, false);
+    } else if (file_names && chunk->file_span_count > 0) {
+        writeFileSection(&file_buf, chunk, true);
     }
 
     struct { uint32_t id; ByteBuf* buf; } sections[9];
@@ -3359,9 +3379,9 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     }
     if (include_meta) {
         sections[n].id = PSB3_SEC_META; sections[n++].buf = &meta_buf;
-        if (chunk->file_span_count > 0) {
-            sections[n].id = PSB3_SEC_FILE; sections[n++].buf = &file_buf;
-        }
+    }
+    if ((include_meta || file_names) && chunk->file_span_count > 0) {
+        sections[n].id = PSB3_SEC_FILE; sections[n++].buf = &file_buf;
     }
 
     ByteBuf header;
@@ -3775,7 +3795,7 @@ static bool serializeBytecodeChunk(FILE* f,
                                    uint64_t combined_hash,
                                    bool include_meta) {
     if (!f) return false;
-    return psb3Write(f, chunk, source_path, source_hash, combined_hash, include_meta);
+    return psb3Write(f, chunk, source_path, source_hash, combined_hash, include_meta, false);
 }
 
 void saveBytecodeToCache(const char* source_path, const char* compiler_id, const BytecodeChunk* chunk) {
@@ -3844,7 +3864,8 @@ bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk*
     uint64_t source_hash = 0, combined_hash = 0;
     computeSourceHash(source_path, false, &source_hash);
     combined_hash = computeCombinedHash(source_hash, chunk);
-    return serializeBytecodeChunk(f, source_path, chunk, source_hash, combined_hash, false);
+    /* A bundle's container: module file names, no directories, no META. */
+    return psb3Write(f, chunk, source_path, source_hash, combined_hash, false, true);
 }
 
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk) {

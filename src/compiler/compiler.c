@@ -4300,6 +4300,17 @@ static VarType resolveArrayLiteralElementType(AST* arrayLiteral, AST** out_type_
     for (int i = 0; i < arrayLiteral->child_count; i++) {
         AST* el = arrayLiteral->children[i];
         if (!el) continue;
+        /* Aether: a character of a Text (`[t[1], "word"]`) is a Text. The read comes
+         * typed as a pointer to Text's internal type, so the list was one of
+         * pointers, and only that type's node, which the bytecode cache does not
+         * keep, turned the character into a Text: from the cache or a bundle the
+         * list held the character and the next longer Text stopped ("Cannot assign
+         * multi-character string to WIDECHAR"). */
+        if (frontendIsAether() && el->type == AST_ARRAY_ACCESS && el->left &&
+            isPascalStringType(el->left->var_type)) {
+            elemType = TYPE_UNICODE_STRING;
+            break;
+        }
         if (el->var_type != TYPE_VOID && el->var_type != TYPE_UNKNOWN) {
             elemType = el->var_type;
             if (out_type_node) {

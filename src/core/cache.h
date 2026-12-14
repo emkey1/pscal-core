@@ -23,8 +23,9 @@ void saveBytecodeToCacheWithDependencies(const char* source_path,
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk);
 bool loadBytecodeFromFile(const char* file_path, BytecodeChunk* chunk);
 // As saveBytecodeToFile(), onto an open stream at its current position (no
-// META section, so no local paths); the container's offsets are relative to
-// where it starts. Returns false if a write failed.
+// META section, so no local paths), plus each module's file name without its
+// directories (a FILE section) for a bundle's run-time errors; the container's
+// offsets are relative to where it starts. Returns false if a write failed.
 bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk* chunk);
 // As loadBytecodeFromFile(), from a container already in memory (the bytes
 // are copied). `label` names it in the messages printed on failure.
