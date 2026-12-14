@@ -7135,6 +7135,53 @@ static void addOrdinalToResultSetUtil(Value* resultVal, long long ordinal) {
     s->set_size++;
 }
 
+// Union, difference and intersection keep, for ordinals in [0, 1024) (every
+// set of Char, Byte or a small enumeration), a bit per ordinal of what the
+// result already holds and of what B holds, instead of scanning the result
+// for every element: a set of 100 characters took 5,000 comparisons a union.
+// Other ordinals take the scan, as before. The result's order is unchanged.
+#define SET_BITS_RANGE 1024
+typedef struct { uint64_t w[SET_BITS_RANGE / 64]; } SetBitsUtil;
+
+static inline bool setBitsFitsUtil(long long o) { return o >= 0 && o < SET_BITS_RANGE; }
+static inline bool setBitsHasUtil(const SetBitsUtil* b, long long o) { return (b->w[o >> 6] >> (o & 63)) & 1u; }
+static inline void setBitsPutUtil(SetBitsUtil* b, long long o) { b->w[o >> 6] |= (uint64_t)1 << (o & 63); }
+
+// True, with *bits holding s, when every element of s is in range.
+static bool setBitsFromSetUtil(const SetObj* s, SetBitsUtil* bits) {
+    memset(bits, 0, sizeof(*bits));
+    if (!s || !s->set_values) return true;
+    for (int i = 0; i < s->set_size; i++) {
+        long long o = s->set_values[i];
+        if (!setBitsFitsUtil(o)) return false;
+        setBitsPutUtil(bits, o);
+    }
+    return true;
+}
+
+// addOrdinalToResultSetUtil, with `seen` standing for the result's elements
+// in range.
+static void addOrdinalSeenUtil(Value* result, SetBitsUtil* seen, long long ordinal) {
+    if (setBitsFitsUtil(ordinal)) {
+        if (setBitsHasUtil(seen, ordinal)) return;
+        setBitsPutUtil(seen, ordinal);
+        SetObj* r = PSCAL_VALUE_PTR(*result, SetObj);
+        if (r->set_size >= r->capacity) {
+            int new_capacity = (r->capacity == 0) ? 8 : r->capacity * 2;
+            long long* new_values = realloc(r->set_values, sizeof(long long) * new_capacity);
+            if (!new_values) {
+                fprintf(stderr, "FATAL: realloc failed in addOrdinalSeenUtil\n");
+                EXIT_FAILURE_HANDLER();
+            }
+            r->set_values = new_values;
+            r->capacity = new_capacity;
+        }
+        r->set_values[r->set_size++] = ordinal;
+        return;
+    }
+    addOrdinalToResultSetUtil(result, ordinal);
+}
+
 // --- Set operations exported via utils.h ---
 Value setUnion(Value setA, Value setB) {
     if (setA.type != TYPE_SET || setB.type != TYPE_SET) {
@@ -7156,14 +7203,16 @@ Value setUnion(Value setA, Value setB) {
         r->capacity = estimated_capacity;
     }
 
+    SetBitsUtil seen;
+    memset(&seen, 0, sizeof(seen));
     if (a && a->set_values) {
         for (int i = 0; i < a->set_size; i++) {
-            addOrdinalToResultSetUtil(&result, a->set_values[i]);
+            addOrdinalSeenUtil(&result, &seen, a->set_values[i]);
         }
     }
     if (b && b->set_values) {
         for (int i = 0; i < b->set_size; i++) {
-            addOrdinalToResultSetUtil(&result, b->set_values[i]);
+            addOrdinalSeenUtil(&result, &seen, b->set_values[i]);
         }
     }
 
@@ -7187,10 +7236,17 @@ Value setDifference(Value setA, Value setB) {
         r->capacity = estimated_capacity;
     }
 
+    SetBitsUtil seen, in_b;
+    memset(&seen, 0, sizeof(seen));
+    bool b_bits = setBitsFromSetUtil(PSCAL_VALUE_PTR(setB, SetObj), &in_b);
     if (a && a->set_values) {
         for (int i = 0; i < a->set_size; i++) {
-            if (!setContainsOrdinalUtil(&setB, a->set_values[i])) {
-                addOrdinalToResultSetUtil(&result, a->set_values[i]);
+            long long o = a->set_values[i];
+            // With all of B in range, an ordinal out of range is not in B.
+            bool contained = b_bits ? (setBitsFitsUtil(o) && setBitsHasUtil(&in_b, o))
+                                    : setContainsOrdinalUtil(&setB, o);
+            if (!contained) {
+                addOrdinalSeenUtil(&result, &seen, o);
             }
         }
     }
@@ -7217,10 +7273,17 @@ Value setIntersection(Value setA, Value setB) {
         r->capacity = estimated_capacity;
     }
 
+    SetBitsUtil seen, in_b;
+    memset(&seen, 0, sizeof(seen));
+    bool b_bits = setBitsFromSetUtil(PSCAL_VALUE_PTR(setB, SetObj), &in_b);
     if (a && a->set_values) {
         for (int i = 0; i < a->set_size; i++) {
-            if (setContainsOrdinalUtil(&setB, a->set_values[i])) {
-                addOrdinalToResultSetUtil(&result, a->set_values[i]);
+            long long o = a->set_values[i];
+            // With all of B in range, an ordinal out of range is not in B.
+            bool contained = b_bits ? (setBitsFitsUtil(o) && setBitsHasUtil(&in_b, o))
+                                    : setContainsOrdinalUtil(&setB, o);
+            if (contained) {
+                addOrdinalSeenUtil(&result, &seen, o);
             }
         }
     }
