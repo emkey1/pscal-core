@@ -13303,6 +13303,351 @@ static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
     return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
 
+// LOAD_ELEMENT_VALUE with its dimension count read: the whole case, so
+// translated code runs it without a return to the VM.
+static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
+    do {
+
+        Value operand = pop(vm);
+
+        // See GET_ELEMENT_ADDRESS: such an address is not a Value.
+        if (VALUE_TYPE(operand) == TYPE_POINTER && vmPointerTargetIsNotValue(&operand)) {
+            runtimeError(vm, "VM Error: Cannot index through a character, byte or opaque address.");
+            freeValue(&operand);
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        if (dimension_count == 1 && VALUE_TYPE(operand) == TYPE_POINTER) {
+            Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
+            if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
+                Value index_val = pop(vm);
+                if (!isIntlikeType(VALUE_TYPE(index_val))) {
+                    runtimeError(vm, "VM Error: String index must be an integer.");
+                    freeValue(&index_val);
+                    freeValue(&operand);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+                long long pscal_index = VAL_INT(index_val);
+                freeValue(&index_val);
+
+                size_t len = AS_STRING(*base_val) ? strlen(AS_STRING(*base_val)) : 0;
+                size_t char_offset = 0;
+                bool wants_length = false;
+                if (!vmResolveStringIndex(vm,
+                                          pscal_index,
+                                          len,
+                                          &char_offset,
+                                          true,
+                                          &wants_length)) {
+                    freeValue(&operand);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+
+                if (!frontendIsZeroBasedStrings() && wants_length) {
+                    /* Pascal's s[0] is the length byte, a Char. */
+                    push(vm, frontendIsPascal() ? makeChar((int)(len & 0xFF)) : makeInt((long long)len));
+                    freeValue(&operand);
+                    break;
+                }
+
+                char ch = AS_STRING(*base_val) ? AS_STRING(*base_val)[char_offset] : '\0';
+                push(vm, makeChar(ch));
+                freeValue(&operand);
+                break;
+            }
+        }
+
+        // Up to 8 dimensions index from the stack: this ran a malloc/free
+        // pair on every element access.
+        int indices_inline[8];
+        int* indices = dimension_count <= 8 ? indices_inline
+                                            : malloc(sizeof(int) * dimension_count);
+        if (!indices) {
+            runtimeError(vm, "VM Error: Malloc failed for array indices.");
+            freeValue(&operand);
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        for (int i = 0; i < dimension_count; i++) {
+            Value index_val = pop(vm);
+            if (!vmIndexValueToInt(vm, &index_val, &indices[dimension_count - 1 - i])) {
+                if (indices != indices_inline) free(indices);
+                freeValue(&index_val);
+                freeValue(&operand);
+                return INTERPRET_RUNTIME_ERROR;
+            }
+            VM_FREE_TEMP(&index_val);
+        }
+
+        Value* array_val_ptr = NULL;
+        Value shared_snapshot = makeNil();
+        // Initialised lazily, only on the pointer-to-array-type path
+        // that actually uses it: an eager init callocs an ArrayObj on
+        // every element access and only that path ever frees it.
+        Value temp_wrapper;
+        memset(&temp_wrapper, 0, sizeof(temp_wrapper));
+        bool using_wrapper = false;
+        bool using_snapshot = false;
+
+        if (VALUE_TYPE(operand) == TYPE_POINTER) {
+            Value* candidate = (Value*)AS_POINTER(operand);
+            /* A byte view (p := @Bytes[k] for a pointer to an array
+             * of bytes) points at a raw byte, not at a Value. */
+            bool raw_target = vmPointerToRawByte(&operand);
+            if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
+                runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
+                                           : "VM Error: Array access through a nil pointer.");
+                if (indices != indices_inline) free(indices);
+                freeValue(&operand);
+                return INTERPRET_RUNTIME_ERROR;
+            }
+            if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
+                // Checking ARRAY_IS_DYNAMIC(*candidate) here first,
+                // before any lock, would itself race a concurrent
+                // SetLength publish (dynamic_array_fresh_publish_race
+                // follow-up, pscal-core builtin.c's
+                // resizeDynamicArrayValue) -- it dereferences
+                // candidate's live bits pointer the same way the
+                // element read below does. copyDynamicArraySnapshotValue()
+                // takes the whole-struct copy, the is_dynamic check,
+                // and the conditional retain all under one critical
+                // section, so call it unconditionally and only
+                // branch on dynamic-vs-static from the now-safe
+                // local copy.
+                shared_snapshot = copyDynamicArraySnapshotValue(candidate);
+                if (ARRAY_IS_DYNAMIC(shared_snapshot)) {
+                    array_val_ptr = &shared_snapshot;
+                    using_snapshot = true;
+                } else {
+                    array_val_ptr = candidate;
+                }
+            } else if (PTR_BASE_TYPE_NODE(operand) && PTR_BASE_TYPE_NODE(operand)->type == AST_ARRAY_TYPE) {
+                vmInitArrayIndexWrapper(&temp_wrapper);
+                AST* arrayType = PTR_BASE_TYPE_NODE(operand);
+                int dims = arrayType->child_count;
+                {
+                    // SET_VALUE_TYPE resets .bits to a nil-pointer
+                    // placeholder (VM 2.0 Phase 4i checkpoint 3b), but
+                    // temp_wrapper already has a real ArrayObj* from
+                    // vmInitArrayIndexWrapper's pscalArrayEnsureObj
+                    // call just above -- capture it first and re-tag with
+                    // the wrapper that's actually there, same
+                    // "re-tag after retype" fix checkpoint 2 needed
+                    // for TYPE_THREAD.
+                    ArrayObj *reset_a = PSCAL_VALUE_PTR(temp_wrapper, ArrayObj);
+                    SET_VALUE_TYPE(&temp_wrapper, TYPE_ARRAY);
+                    pscalValueSetHeapPtrBits(&temp_wrapper, reset_a);
+                }
+                ARRAY_DIMENSIONS(temp_wrapper) = dims;
+                ARRAY_ELEMENT_TYPE(temp_wrapper) = vmResolveArrayElementType(arrayType);
+                ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
+                if (ARRAY_IS_PACKED(temp_wrapper)) {
+                    AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
+                } else {
+                    AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
+                }
+                ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
+                ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
+                if (!ARRAY_LOWER_BOUNDS(temp_wrapper) || !ARRAY_UPPER_BOUNDS(temp_wrapper)) {
+                    runtimeError(vm, "VM Error: Malloc failed for temporary array wrapper bounds.");
+                    vmFreeArrayIndexWrapper(&temp_wrapper);
+                    if (indices != indices_inline) free(indices);
+                    freeValue(&operand);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+                for (int i = 0; i < dims; i++) {
+                    int lb = 0, ub = -1;
+                    AST* sub = arrayType->children[i];
+                    if (sub && !vmResolveArraySubrangeBounds(vm, sub, &lb, &ub)) {
+                        vmFreeArrayIndexWrapper(&temp_wrapper);
+                        if (indices != indices_inline) free(indices);
+                        freeValue(&operand);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                    ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
+                    ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
+                }
+                if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
+                    vmFreeArrayIndexWrapper(&temp_wrapper);
+                    freeValue(&operand);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+                array_val_ptr = &temp_wrapper;
+                using_wrapper = true;
+            } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
+                       vmPointerViewType(candidate) != TYPE_UNKNOWN &&
+                       (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
+                       !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
+                /* p[i] for a pointer cast to a wider type over bytes:
+                 * the i-th such value from p. */
+                Value stepped;
+                bool ok = vmViewPointerIndex(vm, candidate, indices[0], &stepped);
+                if (indices != indices_inline) free(indices);
+                freeValue(&operand);
+                if (!ok) return INTERPRET_RUNTIME_ERROR;
+                Value viewed;
+                ok = vmLoadPointerView(vm, &stepped, vmPointerViewType(&stepped), &viewed);
+                freeValue(&stepped);
+                if (!ok) return INTERPRET_RUNTIME_ERROR;
+                push(vm, viewed);
+                break;
+            } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
+                /* p[i] for a PChar into a string: its character, or
+                 * the #0 after the last one. */
+                PointerObj* cpo = PSCAL_VALUE_PTR(*candidate, PointerObj);
+                const char* buf = cpo->retained_string->buffer;
+                long long len = buf ? (long long)strlen(buf) : 0;
+                long long pos = vmPCharPosition(cpo) + indices[0];
+                if (indices != indices_inline) free(indices);
+                freeValue(&operand);
+                if (pos < 0 || pos > len) {
+                    runtimeError(vm, "Runtime Error: PChar index reaches position %lld, outside its string (%lld characters and the #0 after them).",
+                                 pos, len);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+                push(vm, makeChar(pos < len ? (unsigned char)buf[pos] : 0));
+                break;
+            } else if (!raw_target && VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
+                ArrayObj* owner = NULL;
+                void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
+                if (indices != indices_inline) free(indices);
+                if (!target) {
+                    freeValue(&operand);
+                    return INTERPRET_RUNTIME_ERROR;
+                }
+                push(vm, owner->is_packed ? makeByte(*(const uint8_t*)target)
+                                          : makeCopyOfValue((const Value*)target));
+                freeValue(&operand);
+                break;
+            } else {
+                runtimeError(vm, "VM Error: Pointer does not point to an array for element access.");
+                if (indices != indices_inline) free(indices);
+                freeValue(&operand);
+                return INTERPRET_RUNTIME_ERROR;
+            }
+        } else if (VALUE_TYPE(operand) == TYPE_ARRAY) {
+            array_val_ptr = &operand;
+        } else if (frontendIsAether() && dimension_count == 1 &&
+                   (isPascalStringType(VALUE_TYPE(operand)) || isPascalCharType(VALUE_TYPE(operand)))) {
+            long long text_index = indices[0];
+            if (indices != indices_inline) free(indices);
+            bool pushed = vmPushTextCharacter(vm, &operand, text_index);
+            freeValue(&operand);
+            if (!pushed) return INTERPRET_RUNTIME_ERROR;
+            break;
+        } else {
+            if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
+            else runtimeError(vm, "Cannot index this value: it is not an array.");
+            if (indices != indices_inline) free(indices);
+            freeValue(&operand);
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        // A dynamic array's true dimensionality (e.g. 2 for
+        // SetLength(g, 6, 6)) can exceed dimension_count here: the
+        // parser always splits `g[i][j]`/`g[i,j]` into one index per
+        // opcode, since it cannot know at compile time whether the
+        // runtime value will be jagged (each level dimensions==1) or
+        // a single flat multi-dim value. When fewer indices were
+        // supplied than the array actually has, treat them as
+        // selecting a sub-array rather than a final scalar --
+        // computeFlatOffset()/calculateArrayTotalSize() below assume
+        // dimension_count == array->dimensions and would otherwise
+        // read indices[] past its allocated length.
+        if (dimension_count < (uint8_t)ARRAY_DIMENSIONS(*array_val_ptr)) {
+            Value sliceVal;
+            bool slice_oob = false;
+            bool slice_ok = makeDynamicArraySliceValue(array_val_ptr, dimension_count, indices, &sliceVal, &slice_oob);
+            if (indices != indices_inline) free(indices);
+            if (!slice_ok) {
+                vmReportArrayElementOutOfBounds(vm);
+                if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
+                if (using_wrapper) {
+                    vmFreeArrayIndexWrapper(&temp_wrapper);
+                }
+                if (using_snapshot) {
+                    freeValue(&shared_snapshot);
+                }
+                if (vmPascalTakeUnwound(vm)) break;
+                return INTERPRET_RUNTIME_ERROR;
+            }
+            push(vm, sliceVal);
+            freeValue(&operand);
+            if (using_wrapper) {
+                vmFreeArrayIndexWrapper(&temp_wrapper);
+            }
+            if (using_snapshot) {
+                freeValue(&shared_snapshot);
+            }
+            break;
+        }
+
+        /* Bounds-check before computeFlatOffset(), which would otherwise
+         * print a location-less line and exit. Note this site's operand
+         * cleanup is conditional, unlike the other call site's. */
+        if (!vmCheckArrayIndexBounds(vm, array_val_ptr, indices)) {
+            if (indices != indices_inline) free(indices);
+            if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
+            if (using_wrapper) {
+                vmFreeArrayIndexWrapper(&temp_wrapper);
+            }
+            if (using_snapshot) {
+                freeValue(&shared_snapshot);
+            }
+            if (vmPascalTakeUnwound(vm)) break;
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        int offset = computeFlatOffset(array_val_ptr, indices);
+        if (indices != indices_inline) free(indices);
+
+        int total_size = calculateArrayTotalSize(array_val_ptr);
+        if (offset < 0 || offset >= total_size) {
+            vmReportArrayElementOutOfBounds(vm);
+            if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
+            if (using_wrapper) {
+                vmFreeArrayIndexWrapper(&temp_wrapper);
+            }
+            if (using_snapshot) {
+                freeValue(&shared_snapshot);
+            }
+            if (vmPascalTakeUnwound(vm)) break;
+            return INTERPRET_RUNTIME_ERROR;
+        }
+
+        if (ARRAY_IS_PACKED(*array_val_ptr)) {
+            if (!AS_ARRAY_RAW(*array_val_ptr)) {
+                runtimeError(vm, "VM Error: Packed array storage missing.");
+                freeValue(&operand);
+                if (using_wrapper) {
+                    vmFreeArrayIndexWrapper(&temp_wrapper);
+                }
+                if (using_snapshot) {
+                    freeValue(&shared_snapshot);
+                }
+                return INTERPRET_RUNTIME_ERROR;
+            }
+            push(vm, makeByte(AS_ARRAY_RAW(*array_val_ptr)[offset]));
+        } else {
+            push(vm, copyValueForStack(&AS_ARRAY(*array_val_ptr)[offset]));
+        }
+
+        freeValue(&operand);
+        if (using_wrapper) {
+            vmFreeArrayIndexWrapper(&temp_wrapper);
+        }
+        if (using_snapshot) {
+            freeValue(&shared_snapshot);
+        }
+
+    } while (0);
+    return INTERPRET_OK;
+}
+
+InterpretResult pscalNativeLoadElementValue(VM* vm, uint8_t dimension_count) {
+    return vmLoadElementValueOp(vm, dimension_count);
+}
+
 // CALL_BUILTIN_PROC after its operands are read, the Inc/Dec shortcut aside:
 // shared by the dispatch loop and translated programs (vm_native.inc).
 // INTERPRET_OK with *halted_out set when the builtin ended the program.
@@ -16822,339 +17167,7 @@ comparison_error_label:
             }
             case LOAD_ELEMENT_VALUE: {
                 uint8_t dimension_count = READ_BYTE();
-
-                Value operand = pop(vm);
-
-                // See GET_ELEMENT_ADDRESS: such an address is not a Value.
-                if (VALUE_TYPE(operand) == TYPE_POINTER && vmPointerTargetIsNotValue(&operand)) {
-                    runtimeError(vm, "VM Error: Cannot index through a character, byte or opaque address.");
-                    freeValue(&operand);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                if (dimension_count == 1 && VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* base_val = vmPointerToRawByte(&operand) ? NULL : (Value*)AS_POINTER(operand);
-                    if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
-                        Value index_val = pop(vm);
-                        if (!isIntlikeType(VALUE_TYPE(index_val))) {
-                            runtimeError(vm, "VM Error: String index must be an integer.");
-                            freeValue(&index_val);
-                            freeValue(&operand);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        long long pscal_index = VAL_INT(index_val);
-                        freeValue(&index_val);
-
-                        size_t len = AS_STRING(*base_val) ? strlen(AS_STRING(*base_val)) : 0;
-                        size_t char_offset = 0;
-                        bool wants_length = false;
-                        if (!vmResolveStringIndex(vm,
-                                                  pscal_index,
-                                                  len,
-                                                  &char_offset,
-                                                  true,
-                                                  &wants_length)) {
-                            freeValue(&operand);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-
-                        if (!frontendIsZeroBasedStrings() && wants_length) {
-                            /* Pascal's s[0] is the length byte, a Char. */
-                            push(vm, frontendIsPascal() ? makeChar((int)(len & 0xFF)) : makeInt((long long)len));
-                            freeValue(&operand);
-                            break;
-                        }
-
-                        char ch = AS_STRING(*base_val) ? AS_STRING(*base_val)[char_offset] : '\0';
-                        push(vm, makeChar(ch));
-                        freeValue(&operand);
-                        break;
-                    }
-                }
-
-                // Up to 8 dimensions index from the stack: this ran a malloc/free
-                // pair on every element access.
-                int indices_inline[8];
-                int* indices = dimension_count <= 8 ? indices_inline
-                                                    : malloc(sizeof(int) * dimension_count);
-                if (!indices) {
-                    runtimeError(vm, "VM Error: Malloc failed for array indices.");
-                    freeValue(&operand);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                for (int i = 0; i < dimension_count; i++) {
-                    Value index_val = pop(vm);
-                    if (!vmIndexValueToInt(vm, &index_val, &indices[dimension_count - 1 - i])) {
-                        if (indices != indices_inline) free(indices);
-                        freeValue(&index_val);
-                        freeValue(&operand);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    VM_FREE_TEMP(&index_val);
-                }
-
-                Value* array_val_ptr = NULL;
-                Value shared_snapshot = makeNil();
-                // Initialised lazily, only on the pointer-to-array-type path
-                // that actually uses it: an eager init callocs an ArrayObj on
-                // every element access and only that path ever frees it.
-                Value temp_wrapper;
-                memset(&temp_wrapper, 0, sizeof(temp_wrapper));
-                bool using_wrapper = false;
-                bool using_snapshot = false;
-
-                if (VALUE_TYPE(operand) == TYPE_POINTER) {
-                    Value* candidate = (Value*)AS_POINTER(operand);
-                    /* A byte view (p := @Bytes[k] for a pointer to an array
-                     * of bytes) points at a raw byte, not at a Value. */
-                    bool raw_target = vmPointerToRawByte(&operand);
-                    if (!candidate || (!raw_target && vmValueIsDisposed(candidate))) {
-                        runtimeError(vm, candidate ? "VM Error: Array access through a dangling pointer (its target was disposed)."
-                                                   : "VM Error: Array access through a nil pointer.");
-                        if (indices != indices_inline) free(indices);
-                        freeValue(&operand);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    if (!raw_target && VALUE_TYPE(*candidate) == TYPE_ARRAY) {
-                        // Checking ARRAY_IS_DYNAMIC(*candidate) here first,
-                        // before any lock, would itself race a concurrent
-                        // SetLength publish (dynamic_array_fresh_publish_race
-                        // follow-up, pscal-core builtin.c's
-                        // resizeDynamicArrayValue) -- it dereferences
-                        // candidate's live bits pointer the same way the
-                        // element read below does. copyDynamicArraySnapshotValue()
-                        // takes the whole-struct copy, the is_dynamic check,
-                        // and the conditional retain all under one critical
-                        // section, so call it unconditionally and only
-                        // branch on dynamic-vs-static from the now-safe
-                        // local copy.
-                        shared_snapshot = copyDynamicArraySnapshotValue(candidate);
-                        if (ARRAY_IS_DYNAMIC(shared_snapshot)) {
-                            array_val_ptr = &shared_snapshot;
-                            using_snapshot = true;
-                        } else {
-                            array_val_ptr = candidate;
-                        }
-                    } else if (PTR_BASE_TYPE_NODE(operand) && PTR_BASE_TYPE_NODE(operand)->type == AST_ARRAY_TYPE) {
-                        vmInitArrayIndexWrapper(&temp_wrapper);
-                        AST* arrayType = PTR_BASE_TYPE_NODE(operand);
-                        int dims = arrayType->child_count;
-                        {
-                            // SET_VALUE_TYPE resets .bits to a nil-pointer
-                            // placeholder (VM 2.0 Phase 4i checkpoint 3b), but
-                            // temp_wrapper already has a real ArrayObj* from
-                            // vmInitArrayIndexWrapper's pscalArrayEnsureObj
-                            // call just above -- capture it first and re-tag with
-                            // the wrapper that's actually there, same
-                            // "re-tag after retype" fix checkpoint 2 needed
-                            // for TYPE_THREAD.
-                            ArrayObj *reset_a = PSCAL_VALUE_PTR(temp_wrapper, ArrayObj);
-                            SET_VALUE_TYPE(&temp_wrapper, TYPE_ARRAY);
-                            pscalValueSetHeapPtrBits(&temp_wrapper, reset_a);
-                        }
-                        ARRAY_DIMENSIONS(temp_wrapper) = dims;
-                        ARRAY_ELEMENT_TYPE(temp_wrapper) = vmResolveArrayElementType(arrayType);
-                        ARRAY_IS_PACKED(temp_wrapper) = isPackedByteElementType(ARRAY_ELEMENT_TYPE(temp_wrapper));
-                        if (ARRAY_IS_PACKED(temp_wrapper)) {
-                            AS_ARRAY_RAW(temp_wrapper) = (uint8_t*)AS_POINTER(operand);
-                        } else {
-                            AS_ARRAY(temp_wrapper) = (Value*)AS_POINTER(operand);
-                        }
-                        ARRAY_LOWER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
-                        ARRAY_UPPER_BOUNDS(temp_wrapper) = malloc(sizeof(int) * dims);
-                        if (!ARRAY_LOWER_BOUNDS(temp_wrapper) || !ARRAY_UPPER_BOUNDS(temp_wrapper)) {
-                            runtimeError(vm, "VM Error: Malloc failed for temporary array wrapper bounds.");
-                            vmFreeArrayIndexWrapper(&temp_wrapper);
-                            if (indices != indices_inline) free(indices);
-                            freeValue(&operand);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        for (int i = 0; i < dims; i++) {
-                            int lb = 0, ub = -1;
-                            AST* sub = arrayType->children[i];
-                            if (sub && !vmResolveArraySubrangeBounds(vm, sub, &lb, &ub)) {
-                                vmFreeArrayIndexWrapper(&temp_wrapper);
-                                if (indices != indices_inline) free(indices);
-                                freeValue(&operand);
-                                return INTERPRET_RUNTIME_ERROR;
-                            }
-                            ARRAY_LOWER_BOUNDS(temp_wrapper)[i] = lb;
-                            ARRAY_UPPER_BOUNDS(temp_wrapper)[i] = ub;
-                        }
-                        if (!vmPointerArrayViewFits(vm, &operand, &temp_wrapper)) {
-                            vmFreeArrayIndexWrapper(&temp_wrapper);
-                            freeValue(&operand);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        array_val_ptr = &temp_wrapper;
-                        using_wrapper = true;
-                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
-                               vmPointerViewType(candidate) != TYPE_UNKNOWN &&
-                               (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
-                               !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
-                        /* p[i] for a pointer cast to a wider type over bytes:
-                         * the i-th such value from p. */
-                        Value stepped;
-                        bool ok = vmViewPointerIndex(vm, candidate, indices[0], &stepped);
-                        if (indices != indices_inline) free(indices);
-                        freeValue(&operand);
-                        if (!ok) return INTERPRET_RUNTIME_ERROR;
-                        Value viewed;
-                        ok = vmLoadPointerView(vm, &stepped, vmPointerViewType(&stepped), &viewed);
-                        freeValue(&stepped);
-                        if (!ok) return INTERPRET_RUNTIME_ERROR;
-                        push(vm, viewed);
-                        break;
-                    } else if (!raw_target && dimension_count == 1 && !frontendIsAether() && vmIsStringBytePointer(candidate)) {
-                        /* p[i] for a PChar into a string: its character, or
-                         * the #0 after the last one. */
-                        PointerObj* cpo = PSCAL_VALUE_PTR(*candidate, PointerObj);
-                        const char* buf = cpo->retained_string->buffer;
-                        long long len = buf ? (long long)strlen(buf) : 0;
-                        long long pos = vmPCharPosition(cpo) + indices[0];
-                        if (indices != indices_inline) free(indices);
-                        freeValue(&operand);
-                        if (pos < 0 || pos > len) {
-                            runtimeError(vm, "Runtime Error: PChar index reaches position %lld, outside its string (%lld characters and the #0 after them).",
-                                         pos, len);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        push(vm, makeChar(pos < len ? (unsigned char)buf[pos] : 0));
-                        break;
-                    } else if (!raw_target && VALUE_TYPE(*candidate) == TYPE_POINTER && dimension_count == 1 && !frontendIsAether()) {
-                        ArrayObj* owner = NULL;
-                        void* target = vmPointerIndexTarget(vm, candidate, indices[0], &owner);
-                        if (indices != indices_inline) free(indices);
-                        if (!target) {
-                            freeValue(&operand);
-                            return INTERPRET_RUNTIME_ERROR;
-                        }
-                        push(vm, owner->is_packed ? makeByte(*(const uint8_t*)target)
-                                                  : makeCopyOfValue((const Value*)target));
-                        freeValue(&operand);
-                        break;
-                    } else {
-                        runtimeError(vm, "VM Error: Pointer does not point to an array for element access.");
-                        if (indices != indices_inline) free(indices);
-                        freeValue(&operand);
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                } else if (VALUE_TYPE(operand) == TYPE_ARRAY) {
-                    array_val_ptr = &operand;
-                } else if (frontendIsAether() && dimension_count == 1 &&
-                           (isPascalStringType(VALUE_TYPE(operand)) || isPascalCharType(VALUE_TYPE(operand)))) {
-                    long long text_index = indices[0];
-                    if (indices != indices_inline) free(indices);
-                    bool pushed = vmPushTextCharacter(vm, &operand, text_index);
-                    freeValue(&operand);
-                    if (!pushed) return INTERPRET_RUNTIME_ERROR;
-                    break;
-                } else {
-                    if (frontendIsAether()) runtimeError(vm, "[AETH-RUNTIME-INDEX-NOT-ARRAY] cannot index this value: it is not an array. hint: indexing a 1-D array two-dimensionally (dp[i][j]) does this -- a `let dp: Int[]` is flat, so use a single index dp[i * width + j], or build an array of arrays.");
-                    else runtimeError(vm, "Cannot index this value: it is not an array.");
-                    if (indices != indices_inline) free(indices);
-                    freeValue(&operand);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                // A dynamic array's true dimensionality (e.g. 2 for
-                // SetLength(g, 6, 6)) can exceed dimension_count here: the
-                // parser always splits `g[i][j]`/`g[i,j]` into one index per
-                // opcode, since it cannot know at compile time whether the
-                // runtime value will be jagged (each level dimensions==1) or
-                // a single flat multi-dim value. When fewer indices were
-                // supplied than the array actually has, treat them as
-                // selecting a sub-array rather than a final scalar --
-                // computeFlatOffset()/calculateArrayTotalSize() below assume
-                // dimension_count == array->dimensions and would otherwise
-                // read indices[] past its allocated length.
-                if (dimension_count < (uint8_t)ARRAY_DIMENSIONS(*array_val_ptr)) {
-                    Value sliceVal;
-                    bool slice_oob = false;
-                    bool slice_ok = makeDynamicArraySliceValue(array_val_ptr, dimension_count, indices, &sliceVal, &slice_oob);
-                    if (indices != indices_inline) free(indices);
-                    if (!slice_ok) {
-                        vmReportArrayElementOutOfBounds(vm);
-                        if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
-                        if (using_wrapper) {
-                            vmFreeArrayIndexWrapper(&temp_wrapper);
-                        }
-                        if (using_snapshot) {
-                            freeValue(&shared_snapshot);
-                        }
-                        if (vmPascalTakeUnwound(vm)) break;
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    push(vm, sliceVal);
-                    freeValue(&operand);
-                    if (using_wrapper) {
-                        vmFreeArrayIndexWrapper(&temp_wrapper);
-                    }
-                    if (using_snapshot) {
-                        freeValue(&shared_snapshot);
-                    }
-                    break;
-                }
-
-                /* Bounds-check before computeFlatOffset(), which would otherwise
-                 * print a location-less line and exit. Note this site's operand
-                 * cleanup is conditional, unlike the other call site's. */
-                if (!vmCheckArrayIndexBounds(vm, array_val_ptr, indices)) {
-                    if (indices != indices_inline) free(indices);
-                    if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
-                    if (using_wrapper) {
-                        vmFreeArrayIndexWrapper(&temp_wrapper);
-                    }
-                    if (using_snapshot) {
-                        freeValue(&shared_snapshot);
-                    }
-                    if (vmPascalTakeUnwound(vm)) break;
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                int offset = computeFlatOffset(array_val_ptr, indices);
-                if (indices != indices_inline) free(indices);
-
-                int total_size = calculateArrayTotalSize(array_val_ptr);
-                if (offset < 0 || offset >= total_size) {
-                    vmReportArrayElementOutOfBounds(vm);
-                    if (VALUE_TYPE(operand) == TYPE_POINTER) freeValue(&operand);
-                    if (using_wrapper) {
-                        vmFreeArrayIndexWrapper(&temp_wrapper);
-                    }
-                    if (using_snapshot) {
-                        freeValue(&shared_snapshot);
-                    }
-                    if (vmPascalTakeUnwound(vm)) break;
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                if (ARRAY_IS_PACKED(*array_val_ptr)) {
-                    if (!AS_ARRAY_RAW(*array_val_ptr)) {
-                        runtimeError(vm, "VM Error: Packed array storage missing.");
-                        freeValue(&operand);
-                        if (using_wrapper) {
-                            vmFreeArrayIndexWrapper(&temp_wrapper);
-                        }
-                        if (using_snapshot) {
-                            freeValue(&shared_snapshot);
-                        }
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    push(vm, makeByte(AS_ARRAY_RAW(*array_val_ptr)[offset]));
-                } else {
-                    push(vm, copyValueForStack(&AS_ARRAY(*array_val_ptr)[offset]));
-                }
-
-                freeValue(&operand);
-                if (using_wrapper) {
-                    vmFreeArrayIndexWrapper(&temp_wrapper);
-                }
-                if (using_snapshot) {
-                    freeValue(&shared_snapshot);
-                }
-
+                if (vmLoadElementValueOp(vm, dimension_count) != INTERPRET_OK) return INTERPRET_RUNTIME_ERROR;
                 VM_NEXT_OPT();
                 break;
             }
