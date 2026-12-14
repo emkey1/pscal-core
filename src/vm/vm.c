@@ -1177,6 +1177,21 @@ static Value* resolveRecordForField(VM* vm, Value* base_val_ptr) {
     return record_struct_ptr;
 }
 
+// The length vmResolveStringIndex is given for raw_index: the string is
+// measured only as far as the index needs when it holds that many
+// characters (the bounds check then passes, as with the whole length), and
+// to its end otherwise or for s[0]. A loop over s[i] measured the whole
+// string on every access.
+static inline size_t vmStringLenForIndex(VM* vm, const char* str, long long raw_index) {
+    bool zero_based = vm ? vm->zeroBasedIndexing : frontendIsZeroBasedStrings();
+    long long need = zero_based ? raw_index + 1 : raw_index;
+    if (need >= 1 && need <= INT_MAX) {
+        size_t n = strnlen(str, (size_t)need);
+        if (n == (size_t)need) return n;
+    }
+    return strlen(str);
+}
+
 static bool vmResolveStringIndex(VM* vm, long long raw_index, size_t len, size_t* out_offset,
                                  bool allow_length_query, bool* out_length_query);
 
@@ -1749,8 +1764,8 @@ static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
 static bool vmPushStringCharAddress(VM* vm, Value* string_val, long long raw_index, bool allow_length_query) {
     aetherTextCell(string_val);
     const char* str = AS_STRING(*string_val) ? AS_STRING(*string_val) : "";
-    size_t byte_len = strlen(str);
     bool unicode = VALUE_TYPE(*string_val) == TYPE_UNICODE_STRING;
+    size_t byte_len = unicode ? strlen(str) : vmStringLenForIndex(vm, str, raw_index);
     size_t len = unicode ? utf8CodepointCount(str, byte_len) : byte_len;
     size_t char_offset = 0;
     bool wants_length = false;
@@ -13389,7 +13404,7 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                 long long pscal_index = VAL_INT(index_val);
                 freeValue(&index_val);
 
-                size_t len = AS_STRING(*base_val) ? strlen(AS_STRING(*base_val)) : 0;
+                size_t len = AS_STRING(*base_val) ? vmStringLenForIndex(vm, AS_STRING(*base_val), pscal_index) : 0;
                 size_t char_offset = 0;
                 bool wants_length = false;
                 if (!vmResolveStringIndex(vm,
@@ -17723,7 +17738,7 @@ comparison_error_label:
                      char result_char;
                      if (VALUE_TYPE(base_val) == TYPE_STRING) {
                      const char* str = AS_STRING(base_val) ? AS_STRING(base_val) : "";
-                     size_t len = strlen(str);
+                     size_t len = vmStringLenForIndex(vm, str, pscal_index);
                      size_t char_offset = 0;
                      bool wants_length = false;
                      if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal(), &wants_length)) {

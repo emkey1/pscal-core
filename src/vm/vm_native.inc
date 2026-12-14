@@ -308,11 +308,14 @@ bool pscalNativeLogicOp(uint8_t op, const Value* a, const Value* b, Value* out) 
 // A byte string's character index, where the VM's would succeed without
 // asking for the length (s[0] in Pascal): the offset, or -1 (the VM then
 // runs it, and reports what is wrong).
-static long pscalNativeCharOffset(VM* vm, const Value* idx, size_t len) {
+static long pscalNativeCharOffset(VM* vm, const Value* idx, const char* str) {
     if (!isIntlikeType(VALUE_TYPE(*idx))) return -1;
     long long i = VAL_INT(*idx);
-    if (vm->zeroBasedIndexing) return (i >= 0 && (size_t)i < len) ? (long)i : -1;
-    return (i >= 1 && (size_t)i <= len) ? (long)(i - 1) : -1;
+    long long off = vm->zeroBasedIndexing ? i : i - 1;
+    if (off < 0 || off > INT_MAX) return -1;
+    // In range when the string holds more than off characters: measured
+    // only that far, not to its end (a scan over s[i] was quadratic).
+    return strnlen(str, (size_t)off + 1) > (size_t)off ? (long)off : -1;
 }
 
 // GET_CHAR_FROM_STRING on a byte string: the character in place of the two
@@ -321,7 +324,7 @@ bool pscalNativeCharFromString(VM* vm) {
     Value* base = &vm->stackTop[-2];
     if (VALUE_TYPE(*base) != TYPE_STRING) return false;
     const char* str = AS_STRING(*base) ? AS_STRING(*base) : "";
-    long off = pscalNativeCharOffset(vm, &vm->stackTop[-1], strlen(str));
+    long off = pscalNativeCharOffset(vm, &vm->stackTop[-1], str);
     if (off < 0) return false;
     Value ch = makeChar(str[off]);
     freeValue(base);
@@ -340,7 +343,7 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
     Value* str_val = &slots[s_slot];
     if (VALUE_TYPE(*str_val) != TYPE_STRING || !AS_STRING(*str_val)) return false;
     if (vmPasExceptionPending(vm)) return false;
-    long off = pscalNativeCharOffset(vm, &slots[i_slot], strlen(AS_STRING(*str_val)));
+    long off = pscalNativeCharOffset(vm, &slots[i_slot], AS_STRING(*str_val));
     if (off < 0) return false;
     valueEnsureUnique(str_val);
     aetherTextCell(str_val);
