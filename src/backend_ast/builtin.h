@@ -243,6 +243,8 @@ Value vmBuiltinPascalSysErrorMessage(struct VM_s* vm, int arg_count, Value* args
 Value vmBuiltinPascalViewPointer(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFloatToStrF(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalShift(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalQArith(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalRange(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalIfThen(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFmtSettings(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPCharToString(struct VM_s* vm, int arg_count, Value* args);

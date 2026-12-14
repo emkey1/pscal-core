@@ -472,6 +472,10 @@ typedef struct VM_s {
      * element address may be the one just past a one-dimensional array's
      * last element, as Free Pascal allows (never read through). */
     bool pascal_addr_one_past;
+    /* A builtin turned a runtime error into a Pascal exception for an open
+     * try (vmPascalRaiseRuntime): the builtin call unwinds once its
+     * arguments are gone. */
+    bool pas_unwind_after_builtin;
 
     // -O0 (gPscalOptDisabled when initVM ran): run without the hot-path
     // caches (resolved types, field indexes, pointer-copy shortcuts), as the
@@ -632,5 +636,13 @@ bool vmPascalTryEnter(struct VM_s* vm);
 void vmPascalTryLeave(struct VM_s* vm);
 bool vmPascalUnwindToTry(struct VM_s* vm);
 int vmPascalOpenTryCount(struct VM_s* vm);
+/* A runtime error Free Pascal raises as an exception (ERangeError,
+ * EIntOverflow, EDivByZero): with a try open, sets the pending exception's
+ * class and message and returns true, after unwinding to the try, or, from a
+ * builtin, leaving that to the builtin call. False with none open: the
+ * caller reports the error as before. */
+bool vmPascalRaiseRuntime(struct VM_s* vm, const char* className, const char* message, bool fromBuiltin);
+/* Takes the flag vmPascalRaiseRuntime leaves on an opcode's unwind. */
+bool vmPascalTakeUnwound(struct VM_s* vm);
 
 #endif // PSCAL_VM_H

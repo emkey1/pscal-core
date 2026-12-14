@@ -3601,6 +3601,8 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_shift", vmBuiltinPascalShift},
     {"ifthen", vmBuiltinPascalIfThen},
     {"__pas_fmt_settings", vmBuiltinPascalFmtSettings},
+    {"__pas_qarith", vmBuiltinPascalQArith},
+    {"__pas_range", vmBuiltinPascalRange},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3798,6 +3800,8 @@ static const struct {
     {"strdispose", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strinsert", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"strdelete", LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
+    {"__pas_qarith", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_range", LANG_BIT(FRONTEND_KIND_PASCAL)},
 };
 #define LANGUAGE_ONLY_BUILTIN_COUNT (sizeof(languageOnlyBuiltins) / sizeof(languageOnlyBuiltins[0]))
 static int g_language_only_ids[LANGUAGE_ONLY_BUILTIN_COUNT];
@@ -4742,14 +4746,14 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
         long long cur = AS_INTEGER(arg);
         if (VALUE_TYPE(arg) == TYPE_UINT64) {
             if ((unsigned long long)cur == ULLONG_MAX) {
-                runtimeError(vm, "Succ integer overflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ integer overflow.");
                 return makeVoid();
             }
             return pscalIntResultLike1(arg, (long long)((unsigned long long)cur + 1ULL));
         }
         long long next;
         if (__builtin_add_overflow(cur, 1LL, &next)) {
-            runtimeError(vm, "Succ integer overflow.");
+            if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ integer overflow.");
             return makeVoid();
         }
         return pscalIntResultLike1(arg, next);
@@ -4757,7 +4761,7 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
     switch(VALUE_TYPE(arg)) {
         case TYPE_CHAR:
             if (AS_CHAR(arg) >= PASCAL_CHAR_MAX) {
-                runtimeError(vm, "Succ char overflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ char overflow.");
                 return makeVoid();
             }
             return makeChar(AS_CHAR(arg) + 1);
@@ -4769,7 +4773,7 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
         case TYPE_ENUM: {
             int ordinal = AS_ENUM(arg).ordinal;
             if (ENUM_META(arg) && ordinal + 1 >= ENUM_META(arg)->member_count) {
-                runtimeError(vm, "Succ enum overflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ enum overflow.");
                 return makeVoid();
             }
             Value result = makeEnum(AS_ENUM(arg).enum_name, ordinal + 1);
@@ -5519,6 +5523,97 @@ Value vmBuiltinPascalIfThen(VM *vm, int arg_count, Value *args) {
         return wide ? makeInt64(AS_INTEGER(*pick)) : makeInt(AS_INTEGER(*pick));
     }
     runtimeError(vm, "IfThen: the values must be numbers or strings.");
+    return makeInt(0);
+}
+
+/* __pas_qarith(a, b, op): +, - or * (op 0, 1, 2) of two integers under
+ * {$Q+}. PSCAL, like Free Pascal on a 64-bit target, works out integer
+ * arithmetic in 64 bits, so only an Int64 or QWord result can overflow; that
+ * is an EIntOverflow instead of wrapping. A result too wide for the variable
+ * it goes into is {$R+}'s business (__pas_range). */
+Value vmBuiltinPascalQArith(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 3 || !IS_INTLIKE(args[2])) {
+        runtimeError(vm, "__pas_qarith expects 3 arguments.");
+        return makeInt(0);
+    }
+    int op = (int)AS_INTEGER(args[2]);
+    Value a = args[0], b = args[1];
+    if (!isIntegerFamilyType(VALUE_TYPE(a)) || !isIntegerFamilyType(VALUE_TYPE(b))) {
+        /* Not two integers after all (the compiler judged by declared types). */
+        long double x = asLd(a), y = asLd(b);
+        long double r = op == 0 ? x + y : op == 1 ? x - y : x * y;
+        return makeReal((double)r);
+    }
+    bool unsigned_op = VALUE_TYPE(a) == TYPE_UINT64 || VALUE_TYPE(b) == TYPE_UINT64;
+    bool overflow;
+    Value result = makeInt(0);
+    if (unsigned_op) {
+        __int128 x = VALUE_TYPE(a) == TYPE_UINT64 ? (__int128)(unsigned long long)AS_INTEGER(a) : (__int128)asI64(a);
+        __int128 y = VALUE_TYPE(b) == TYPE_UINT64 ? (__int128)(unsigned long long)AS_INTEGER(b) : (__int128)asI64(b);
+        __int128 r = op == 0 ? x + y : op == 1 ? x - y : x * y;
+        overflow = r < 0 || r > (__int128)ULLONG_MAX;
+        if (!overflow) result = makeUInt64((unsigned long long)r);
+    } else {
+        long long x = asI64(a), y = asI64(b), r = 0;
+        overflow = op == 0 ? __builtin_add_overflow(x, y, &r)
+                 : op == 1 ? __builtin_sub_overflow(x, y, &r)
+                           : __builtin_mul_overflow(x, y, &r);
+        if (!overflow) result = pscalIntResultLike2(a, b, r);
+    }
+    if (overflow) {
+        if (!vmPascalRaiseRuntime(vm, "EIntOverflow", "Arithmetic overflow", true)) {
+            runtimeError(vm, "Runtime Error: Arithmetic overflow (EIntOverflow): the result is outside %s's range.",
+                         unsigned_op ? "QWord" : "Int64");
+        }
+        return makeInt(0);
+    }
+    return result;
+}
+
+/* __pas_range(v, lo, hi, kind) under {$R+}: v, about to be stored into an
+ * ordinal variable or passed for an ordinal parameter, must be in its type.
+ * kind 0: lo..hi; 1: a QWord (no negative value); 2: an Int64 (no QWord
+ * above High(Int64)). Returns v; outside, an ERangeError. */
+Value vmBuiltinPascalRange(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 4 || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2]) || !IS_INTLIKE(args[3])) {
+        runtimeError(vm, "__pas_range expects 4 arguments.");
+        return makeInt(0);
+    }
+    Value v = args[0];
+    if (!isIntlikeType(VALUE_TYPE(v)) || VALUE_TYPE(v) == TYPE_ENUM) {
+        return makeCopyOfValue(&v);
+    }
+    long long lo = AS_INTEGER(args[1]), hi = AS_INTEGER(args[2]);
+    int kind = (int)AS_INTEGER(args[3]);
+    bool is_uint64 = VALUE_TYPE(v) == TYPE_UINT64;
+    long long n = asI64(v);
+    bool ok;
+    if (kind == 1) {
+        ok = is_uint64 || n >= 0;
+    } else if (kind == 2) {
+        ok = !is_uint64 || n >= 0;
+    } else {
+        ok = !(is_uint64 && n < 0) && n >= lo && n <= hi;
+    }
+    if (ok) {
+        return makeCopyOfValue(&v);
+    }
+    if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) {
+        if (kind == 0) {
+            if (is_uint64) {
+                runtimeError(vm, "Runtime Error: Range check error (ERangeError): %llu is outside %lld..%lld.",
+                             (unsigned long long)n, lo, hi);
+            } else {
+                runtimeError(vm, "Runtime Error: Range check error (ERangeError): %lld is outside %lld..%lld.",
+                             n, lo, hi);
+            }
+        } else if (kind == 1) {
+            runtimeError(vm, "Runtime Error: Range check error (ERangeError): %lld is outside QWord's range.", n);
+        } else {
+            runtimeError(vm, "Runtime Error: Range check error (ERangeError): %llu is outside Int64's range.",
+                         (unsigned long long)n);
+        }
+    }
     return makeInt(0);
 }
 
@@ -7178,14 +7273,14 @@ Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
         long long cur = AS_INTEGER(arg);
         if (VALUE_TYPE(arg) == TYPE_UINT64) {
             if ((unsigned long long)cur == 0ULL) {
-                runtimeError(vm, "Pred integer overflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred integer overflow.");
                 return makeVoid();
             }
             return pscalIntResultLike1(arg, (long long)((unsigned long long)cur - 1ULL));
         }
         long long prev;
         if (__builtin_sub_overflow(cur, 1LL, &prev)) {
-            runtimeError(vm, "Pred integer overflow.");
+            if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred integer overflow.");
             return makeVoid();
         }
         return pscalIntResultLike1(arg, prev);
@@ -7193,13 +7288,13 @@ Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
     switch (VALUE_TYPE(arg)) {
         case TYPE_CHAR:
             if (AS_CHAR(arg) <= 0) {
-                runtimeError(vm, "Pred char underflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred char underflow.");
                 return makeVoid();
             }
             return makeChar(AS_CHAR(arg) - 1);
         case TYPE_WIDECHAR:
             if (AS_INTEGER(arg) <= 0) {
-                runtimeError(vm, "Pred char underflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred char underflow.");
                 return makeVoid();
             }
             if (AS_INTEGER(arg) - 1 <= PASCAL_CHAR_MAX) {
@@ -7208,14 +7303,14 @@ Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
             return makeWideChar((int)(AS_INTEGER(arg) - 1));
         case TYPE_BOOLEAN:
             if (VAL_INT(arg) == 0) {
-                runtimeError(vm, "Pred boolean underflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred boolean underflow.");
                 return makeVoid();
             }
             return makeBoolean(0);
         case TYPE_ENUM: {
             int ordinal = AS_ENUM(arg).ordinal;
             if (ordinal <= 0) {
-                runtimeError(vm, "Pred enum underflow.");
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred enum underflow.");
                 return makeVoid();
             }
             Value result = makeEnum(AS_ENUM(arg).enum_name, ordinal - 1);
@@ -18143,6 +18238,8 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_shift", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("IfThen", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_fmt_settings", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_qarith", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_range", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

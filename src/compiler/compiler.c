@@ -7903,6 +7903,131 @@ static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int ar
     writeBytecodeChunk(chunk, (uint8_t)argc, line);
 }
 
+/* ---- Free Pascal's {$R+} and {$Q+} ----
+ * The parser marks each node with the switches in force where it was written
+ * (AST.pas_checks). Under {$R+} a value stored into an ordinal variable, or
+ * passed for an ordinal parameter, goes through __pas_range first, which
+ * raises ERangeError when it is outside the type. Under {$Q+} an integer +,
+ * - or * that can overflow goes through __pas_qarith, which raises
+ * EIntOverflow. PSCAL works out integer arithmetic in 64 bits as Free Pascal
+ * does on a 64-bit target, so only Int64 and QWord arithmetic can overflow;
+ * a LongInt sum too large for a LongInt is a range error when stored. */
+static bool pascalRangeChecked(AST* node) {
+    return frontendIsPascal() && node && (node->pas_checks & PSCAL_LEXER_CHECK_RANGE);
+}
+
+static bool pascalOverflowChecked(AST* node) {
+    return frontendIsPascal() && node && (node->pas_checks & PSCAL_LEXER_CHECK_OVERFLOW);
+}
+
+/* The range of an ordinal variable or parameter of this type: kind 0 is
+ * lo..hi, 1 a QWord, 2 an Int64. False for a type with nothing to check (a
+ * Char, Boolean, enumeration, real...). */
+static bool pascalStoreRange(AST* type_def, VarType vt, long long* lo, long long* hi, int* kind) {
+    *kind = 0;
+    AST* actual = resolveTypeAlias(type_def);
+    if (actual) {
+        VarType pvt = TYPE_VOID;
+        if (pascalOrdinalParamRange(actual, &pvt, lo, hi)) return true;
+        if (actual->var_type != TYPE_VOID && actual->var_type != TYPE_UNKNOWN) vt = actual->var_type;
+    }
+    switch (vt) {
+        case TYPE_BYTE: case TYPE_UINT8:  *lo = 0; *hi = UINT8_MAX; return true;
+        case TYPE_WORD: case TYPE_UINT16: *lo = 0; *hi = UINT16_MAX; return true;
+        case TYPE_INT8:   *lo = INT8_MIN;  *hi = INT8_MAX;  return true;
+        case TYPE_INT16:  *lo = INT16_MIN; *hi = INT16_MAX; return true;
+        case TYPE_INT32:  *lo = INT32_MIN; *hi = INT32_MAX; return true;
+        case TYPE_UINT32: *lo = 0; *hi = UINT32_MAX; return true;
+        case TYPE_UINT64: *kind = 1; *lo = 0; *hi = 0; return true;
+        case TYPE_INT64:  *kind = 2; *lo = 0; *hi = 0; return true;
+        default: return false;
+    }
+}
+
+static bool pascalIsUnsignedOrdinal(VarType t) {
+    return t == TYPE_UINT64 || t == TYPE_UINT32 || t == TYPE_UINT16 || t == TYPE_WORD ||
+           t == TYPE_UINT8 || t == TYPE_BYTE;
+}
+
+/* Whether a store of `value` into the range needs the check: not for a
+ * constant inside it, nor for a plain read of a variable whose own type is
+ * inside it. */
+static bool pascalStoreNeedsRangeCheck(AST* value, long long lo, long long hi, int kind) {
+    if (!value) return false;
+    AST* vdef = resolveTypeAlias(value->type_def);
+    VarType vt = (vdef && vdef->var_type != TYPE_VOID && vdef->var_type != TYPE_UNKNOWN)
+                 ? vdef->var_type : value->var_type;
+    if (vt == TYPE_CHAR || vt == TYPE_BOOLEAN || vt == TYPE_ENUM || isRealType(vt) ||
+        vt == TYPE_STRING || vt == TYPE_POINTER) {
+        return false;
+    }
+    if (kind == 2) return vt == TYPE_UINT64 || vt == TYPE_UNKNOWN || vt == TYPE_VOID;
+    if (kind == 1) return !pascalIsUnsignedOrdinal(vt);
+    Value c = evaluateCompileTimeValue(value);
+    if (isIntlikeType(VALUE_TYPE(c)) && VALUE_TYPE(c) != TYPE_BOOLEAN) {
+        long long n = VAL_INT(c);
+        bool fits = VALUE_TYPE(c) != TYPE_UINT64 && n >= lo && n <= hi;
+        freeValue(&c);
+        return !fits;
+    }
+    freeValue(&c);
+    bool plain_read = value->type == AST_VARIABLE || value->type == AST_FIELD_ACCESS ||
+                      value->type == AST_ARRAY_ACCESS || value->type == AST_DEREFERENCE ||
+                      (value->type == AST_PROCEDURE_CALL &&
+                       /* A builtin's declared result can be narrower than
+                        * what it gives (Trunc and Round give an Int64). */
+                       !(value->token && value->token->value && isBuiltin(value->token->value)));
+    if (plain_read) {
+        long long vlo = 0, vhi = 0;
+        int vkind = 0;
+        if (pascalStoreRange(value->type_def, value->var_type, &vlo, &vhi, &vkind) &&
+            vkind == 0 && vlo >= lo && vhi <= hi) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* {$R+}: the value on top of the stack is about to go into a variable or
+ * parameter of this type. */
+static void emitPascalRangeCheck(AST* type_def, VarType vt, AST* value, BytecodeChunk* chunk, int line) {
+    long long lo = 0, hi = 0;
+    int kind = 0;
+    if (!pascalStoreRange(type_def, vt, &lo, &hi, &kind)) return;
+    if (!pascalStoreNeedsRangeCheck(value, lo, hi, kind)) return;
+    emitConstant(chunk, addIntConstant(chunk, lo), line);
+    emitConstant(chunk, addIntConstant(chunk, hi), line);
+    emitConstant(chunk, addIntConstant(chunk, kind), line);
+    emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+}
+
+static bool pascalIs64BitInt(AST* node) {
+    if (!node) return false;
+    AST* d = resolveTypeAlias(node->type_def);
+    VarType t = (d && d->var_type != TYPE_VOID && d->var_type != TYPE_UNKNOWN) ? d->var_type : node->var_type;
+    return t == TYPE_INT64 || t == TYPE_UINT64;
+}
+
+static bool pascalIsIntOperand(AST* node) {
+    if (!node) return false;
+    AST* d = resolveTypeAlias(node->type_def);
+    VarType t = (d && d->var_type != TYPE_VOID && d->var_type != TYPE_UNKNOWN) ? d->var_type : node->var_type;
+    return isIntegerFamilyType(t);
+}
+
+/* {$Q+}: whether an integer +, - or * of these operands can overflow (only
+ * in 64 bits, see above). */
+static bool pascalNeedsOverflowCheck(AST* op_node, AST* left, AST* right) {
+    if (!pascalOverflowChecked(op_node)) return false;
+    if (!pascalIsIntOperand(left) || !pascalIsIntOperand(right)) return false;
+    return pascalIs64BitInt(op_node) || pascalIs64BitInt(left) || pascalIs64BitInt(right);
+}
+
+static void emitPascalQArith(BytecodeChunk* chunk, int op, int line) {
+    emitConstant(chunk, addIntConstant(chunk, op), line);
+    emitPascalCastBuiltin(chunk, "__pas_qarith", 3, line);
+}
+
 /* A pointer type whose target is Char: PChar, PAnsiChar, a program's ^Char. */
 static bool pascalIsCharPointerType(AST* t) {
     t = resolveTypeAlias(t);
@@ -8180,6 +8305,10 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
         }
     }
     if (!is_const) emitPascalValueAggregate(param_type_hint, node, chunk, current_line_approx);
+    if (param_type_hint && pascalRangeChecked(node)) {
+        emitPascalRangeCheck(param_type_hint, param_type_hint->var_type, node, chunk,
+                             getLine(node) > 0 ? getLine(node) : current_line_approx);
+    }
     VarType narrowed = pascalNarrowedArgType(param_type_hint, node);
     if (narrowed != TYPE_VOID) {
         int line = getLine(node) > 0 ? getLine(node) : current_line_approx;
@@ -11285,6 +11414,70 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line) {
     writeBytecodeChunk(chunk, (uint8_t)HOST_FN_PRINTF, line);
 }
 
+/* Inc(x[, n]) / Dec(x[, n]) of an integer variable under {$R+} or {$Q+}:
+ * x := x + n with the checks an assignment has, x's address taken once. */
+static bool compileIncDecChecked(AST* node, BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !node || !node->token || !node->token->value || node->left ||
+        (node->child_count != 1 && node->child_count != 2) ||
+        !(node->pas_checks & (PSCAL_LEXER_CHECK_OVERFLOW | PSCAL_LEXER_CHECK_RANGE))) {
+        return false;
+    }
+    const char* name = node->token->value;
+    bool is_inc = strcasecmp(name, "inc") == 0;
+    if ((!is_inc && strcasecmp(name, "dec") != 0) || !isBuiltin(name)) {
+        return false;
+    }
+    AST* arg = node->children[0];
+    bool is_char = arg && arg->var_type == TYPE_CHAR && (node->pas_checks & PSCAL_LEXER_CHECK_RANGE);
+    if (!arg || !(is_char || pascalIsIntOperand(arg)) || findReadOnlyLoopControlTarget(arg)) {
+        return false;
+    }
+    AST* delta = node->child_count == 2 ? node->children[1] : NULL;
+    if (delta && !pascalIsIntOperand(delta)) {
+        return false;
+    }
+    if (is_char) {
+        /* A Char: its ordinal moved, then checked against 0..255. */
+        compileLValue(arg, chunk, line);
+        writeBytecodeChunk(chunk, DUP, line);
+        writeBytecodeChunk(chunk, GET_INDIRECT, line);
+        emitPascalCastBuiltin(chunk, "ord", 1, line);
+        if (delta) compileRValue(delta, chunk, getLine(delta));
+        else emitConstant(chunk, addIntConstant(chunk, 1), line);
+        writeBytecodeChunk(chunk, is_inc ? ADD : SUBTRACT, line);
+        emitConstant(chunk, addIntConstant(chunk, 0), line);
+        emitConstant(chunk, addIntConstant(chunk, 255), line);
+        emitConstant(chunk, addIntConstant(chunk, 0), line);
+        emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+        emitPascalCastBuiltin(chunk, "chr", 1, line);
+        writeBytecodeChunk(chunk, SET_INDIRECT, line);
+        return true;
+    }
+    compileLValue(arg, chunk, line);
+    writeBytecodeChunk(chunk, DUP, line);
+    writeBytecodeChunk(chunk, GET_INDIRECT, line);
+    if (delta) {
+        compileRValue(delta, chunk, getLine(delta));
+    } else {
+        emitConstant(chunk, addIntConstant(chunk, 1), line);
+    }
+    bool q = (node->pas_checks & PSCAL_LEXER_CHECK_OVERFLOW) && pascalIs64BitInt(arg);
+    if (q) emitPascalQArith(chunk, is_inc ? 0 : 1, line);
+    else writeBytecodeChunk(chunk, is_inc ? ADD : SUBTRACT, line);
+    if (node->pas_checks & PSCAL_LEXER_CHECK_RANGE) {
+        long long lo = 0, hi = 0;
+        int kind = 0;
+        if (pascalStoreRange(arg->type_def, arg->var_type, &lo, &hi, &kind) && kind != 2) {
+            emitConstant(chunk, addIntConstant(chunk, lo), line);
+            emitConstant(chunk, addIntConstant(chunk, hi), line);
+            emitConstant(chunk, addIntConstant(chunk, kind), line);
+            emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+        }
+    }
+    writeBytecodeChunk(chunk, SET_INDIRECT, line);
+    return true;
+}
+
 // Inc(x) / Dec(x) where x is an Integer or Int64 local of the routine being
 // compiled: INC_LOCAL / DEC_LOCAL instead of the address and a CALL_BUILTIN_PROC
 // to the inc/dec builtin. For those two types the opcode and the builtin do the
@@ -11308,7 +11501,8 @@ static bool compileIncDecLocalDirect(AST* node, BytecodeChunk* chunk, int line) 
         (arg->var_type != TYPE_INT32 && arg->var_type != TYPE_INT64)) {
         return false;
     }
-    if (pscalLexerOverflowChecksSeen() || !isBuiltin(name) || findReadOnlyLoopControlTarget(arg)) {
+    if ((node->pas_checks & (PSCAL_LEXER_CHECK_OVERFLOW | PSCAL_LEXER_CHECK_RANGE)) ||
+        !isBuiltin(name) || findReadOnlyLoopControlTarget(arg)) {
         return false;
     }
     // A routine of the program's own named Inc or Dec is called instead.
@@ -11946,6 +12140,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         compiler_had_error = true;
                         break;
                 }
+                if (pascalRangeChecked(node)) {
+                    emitPascalRangeCheck(lvalue->type_def, lvalue->var_type, node, chunk, line);
+                }
                 if (cell_lvalue) {
                     for (int i = 0; i < lvalue_len; i++) {
                         writeBytecodeChunk(chunk, lvalue_code[i], line);
@@ -11965,6 +12162,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                      * wants B's elements, or A would hold a pointer. */
                     if (lvalue->var_type == TYPE_ARRAY && shouldDereferenceByRefArrayArgument(rvalue)) {
                         writeBytecodeChunk(chunk, GET_INDIRECT, line);
+                    }
+                    if (pascalRangeChecked(node)) {
+                        emitPascalRangeCheck(lvalue->type_def, lvalue->var_type, rvalue, chunk, line);
                     }
                     /* Pascal PChar conversions: p := 'text' / p := s points p
                      * at the characters; s := p takes them up to the #0. */
@@ -12240,6 +12440,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             break;
         }
         case AST_PROCEDURE_CALL: {
+            if (compileIncDecChecked(node, chunk, line)) {
+                break;
+            }
             if (compileIncDecLocalDirect(node, chunk, line)) {
                 break;
             }
@@ -14346,9 +14549,18 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
                 if (node_token) { // node_token is the operator
                     switch (node_token->type) {
-                        case TOKEN_PLUS:          writeBytecodeChunk(chunk, ADD, line); break;
-                        case TOKEN_MINUS:         writeBytecodeChunk(chunk, SUBTRACT, line); break;
-                        case TOKEN_MUL:           writeBytecodeChunk(chunk, MULTIPLY, line); break;
+                        case TOKEN_PLUS:
+                            if (pascalNeedsOverflowCheck(node, node->left, node->right)) emitPascalQArith(chunk, 0, line);
+                            else writeBytecodeChunk(chunk, ADD, line);
+                            break;
+                        case TOKEN_MINUS:
+                            if (pascalNeedsOverflowCheck(node, node->left, node->right)) emitPascalQArith(chunk, 1, line);
+                            else writeBytecodeChunk(chunk, SUBTRACT, line);
+                            break;
+                        case TOKEN_MUL:
+                            if (pascalNeedsOverflowCheck(node, node->left, node->right)) emitPascalQArith(chunk, 2, line);
+                            else writeBytecodeChunk(chunk, MULTIPLY, line);
+                            break;
                         case TOKEN_SLASH:         writeBytecodeChunk(chunk, DIVIDE, line); break;
                         case TOKEN_INT_DIV:
                             writeBytecodeChunk(chunk, INT_DIV, line);
@@ -15453,6 +15665,14 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
                     emitConstant(chunk, addNilConstant(chunk), line);
                 } else if (type == BUILTIN_TYPE_FUNCTION) {
+                    /* {$R+}: Chr's argument must be a Char's ordinal. */
+                    if (call_arg_count == 1 && pascalRangeChecked(node) && strcasecmp(functionName, "chr") == 0 &&
+                        pascalStoreNeedsRangeCheck(node->children[0], 0, 255, 0)) {
+                        emitConstant(chunk, addIntConstant(chunk, 0), line);
+                        emitConstant(chunk, addIntConstant(chunk, 255), line);
+                        emitConstant(chunk, addIntConstant(chunk, 0), line);
+                        emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+                    }
                     int nameIndex = ensureBuiltinStringConstants(chunk, functionName, NULL);
                     writeBytecodeChunk(chunk, CALL_BUILTIN, line);
                     emitShort(chunk, (uint16_t)nameIndex, line);

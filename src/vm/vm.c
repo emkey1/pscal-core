@@ -6952,6 +6952,9 @@ static void vmReportArrayElementOutOfBounds(VM* vm) {
                      "help: see ARR-003 in the Aether guide");
         return;
     }
+    if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
+        return;
+    }
     runtimeError(vm, "VM Error: Array element index out of bounds.");
 }
 
@@ -7029,7 +7032,7 @@ static bool vmCheckArrayIndexBounds(VM* vm, Value* array_val_ptr, int* indices) 
                          "built rather than one already stored.\n"
                          "help: see ARR-003 in the Aether guide",
                          idx, i + 1, a->dimensions, lo, hi);
-        } else {
+        } else if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
             runtimeError(vm, "Index %d out of bounds [%d..%d] in dimension %d.",
                          idx, lo, hi, i + 1);
         }
@@ -10035,6 +10038,7 @@ void vmResetExecutionState(VM* vm) {
     vm->runtime_error_raised = false;
     vm->suspend_unwind_requested = false;
     vm->pascal_addr_one_past = false;
+    vm->pas_unwind_after_builtin = false;
     vm->current_builtin_name = NULL;
     vm->trace_executed = 0;
     freeValue(&vm->threadMyself);
@@ -10703,6 +10707,58 @@ bool vmPascalUnwindToTry(VM* vm) {
     }
     push(vm, makeBoolean(false));
     vm->ip = rec.ip;
+    return true;
+}
+
+static Value* vmPascalExceptionGlobal(VM* vm, const char* name) {
+    BytecodeChunk* c = vm ? vm->chunk : NULL;
+    if (!c || !c->global_slot_names || !c->global_slots) return NULL;
+    for (int i = 0; i < c->global_slot_count; i++) {
+        if (c->global_slot_names[i] && strcmp(c->global_slot_names[i], name) == 0) {
+            Symbol* sym = c->global_slots[i].symbol;
+            return sym ? sym->value : NULL;
+        }
+    }
+    return NULL;
+}
+
+static PSCAL_THREAD_LOCAL bool sVmPascalUnwound = false;
+
+bool vmPascalTakeUnwound(VM* vm) {
+    (void)vm;
+    bool unwound = sVmPascalUnwound;
+    sVmPascalUnwound = false;
+    return unwound;
+}
+
+bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bool fromBuiltin) {
+    if (!vm || !frontendIsPascal() || vmPascalOpenTryCount(vm) <= 0) {
+        return false;
+    }
+    Value* pending = vmPascalExceptionGlobal(vm, "__pas_exc_pending");
+    Value* text = vmPascalExceptionGlobal(vm, "__pas_exc_message");
+    Value* klass = vmPascalExceptionGlobal(vm, "__pas_exc_class");
+    if (!pending || !text) {
+        return false;
+    }
+    pthread_mutex_lock(&globals_mutex);
+    freeValue(text);
+    *text = makeString(message ? message : "");
+    if (klass) {
+        freeValue(klass);
+        *klass = makeString(className ? className : "Exception");
+    }
+    freeValue(pending);
+    *pending = makeBoolean(true);
+    pthread_mutex_unlock(&globals_mutex);
+    if (fromBuiltin) {
+        vm->pas_unwind_after_builtin = true;
+        return true;
+    }
+    if (!vmPascalUnwindToTry(vm)) {
+        return false;
+    }
+    sVmPascalUnwound = true;
     return true;
 }
 
@@ -14458,6 +14514,10 @@ dispatch_switch:
                     int32_t ia = (int32_t)VAL_INT(a_val);
                     int32_t ib = (int32_t)VAL_INT(b_val);
                     if (ib == 0) {
+                        if (vmPascalRaiseRuntime(vm, "EDivByZero", "Division by zero", false)) {
+                            freeValue(&a_val); freeValue(&b_val);
+                            break;
+                        }
                         runtimeError(vm, "Runtime Error: Integer division by zero.");
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -14471,6 +14531,10 @@ dispatch_switch:
                     long long ia = AS_INTEGER(a_val);
                     long long ib = AS_INTEGER(b_val);
                     if (ib == 0) {
+                        if (vmPascalRaiseRuntime(vm, "EDivByZero", "Division by zero", false)) {
+                            freeValue(&a_val); freeValue(&b_val);
+                            break;
+                        }
                         runtimeError(vm, "Runtime Error: Integer division by zero.");
                         freeValue(&a_val); freeValue(&b_val);
                         return INTERPRET_RUNTIME_ERROR;
@@ -14516,6 +14580,10 @@ dispatch_switch:
                     int32_t ia = (int32_t)VAL_INT(a_val);
                     int32_t ib = (int32_t)VAL_INT(b_val);
                     if (ib == 0) {
+                        if (vmPascalRaiseRuntime(vm, "EDivByZero", "Division by zero", false)) {
+                            freeValue(&a_val); freeValue(&b_val);
+                            break;
+                        }
                         runtimeError(vm, "Runtime Error: Modulo by zero.");
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -14529,6 +14597,10 @@ dispatch_switch:
                     long long ia = AS_INTEGER(a_val);
                     long long ib = AS_INTEGER(b_val);
                     if (ib == 0) {
+                        if (vmPascalRaiseRuntime(vm, "EDivByZero", "Division by zero", false)) {
+                            freeValue(&a_val); freeValue(&b_val);
+                            break;
+                        }
                         runtimeError(vm, "Runtime Error: Modulo by zero.");
                         freeValue(&a_val); freeValue(&b_val);
                         return INTERPRET_RUNTIME_ERROR;
@@ -15737,6 +15809,7 @@ comparison_error_label:
                         if (using_snapshot) {
                             freeValue(&shared_snapshot);
                         }
+                        if (vmPascalTakeUnwound(vm)) break;
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     push(vm, makePointer(slice, OWNED_POINTER_SENTINEL));
@@ -15778,6 +15851,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -15794,6 +15868,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -16068,6 +16143,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -16407,6 +16483,7 @@ comparison_error_label:
                         if (using_snapshot) {
                             freeValue(&shared_snapshot);
                         }
+                        if (vmPascalTakeUnwound(vm)) break;
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     push(vm, sliceVal);
@@ -16432,6 +16509,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -16448,6 +16526,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -16634,6 +16713,7 @@ comparison_error_label:
                     if (using_snapshot) {
                         freeValue(&shared_snapshot);
                     }
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -18068,6 +18148,14 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 freeValue(&result);
+                if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
+                    vm->pas_unwind_after_builtin = false;
+                    if (!vmPascalUnwindToTry(vm)) {
+                        runtimeError(vm, "Unhandled exception.");
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                    break;
+                }
 
                 if (vm->exit_requested) {
                     bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
@@ -18220,6 +18308,14 @@ comparison_error_label:
                         push(vm, result);
                     } else {
                         freeValue(&result);
+                    }
+                    if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
+                        vm->pas_unwind_after_builtin = false;
+                        if (!vmPascalUnwindToTry(vm)) {
+                            runtimeError(vm, "Unhandled exception.");
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
+                        break;
                     }
                 } else {
                     runtimeError(vm, "VM Error: Unimplemented or unknown built-in '%s' called.", builtin_name_original_case);

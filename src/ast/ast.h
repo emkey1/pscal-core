@@ -37,6 +37,10 @@ typedef struct AST {
     // 0 (compiler.c, pascalRebaseOpenArrayParams), so a second compile of it
     // (an inline routine's, another tab's) does not rebase them again.
     bool open_arrays_rebased;
+    // Pascal: the {$Q}/{$R} switches where the parser made this node
+    // (PSCAL_LEXER_CHECK_* in lexer/lexer.h). Arithmetic, assignments and
+    // calls read them; nodes made after the parse have none.
+    unsigned char pas_checks;
 } AST;
 
 AST *newASTNode(ASTNodeType type, Token *token);

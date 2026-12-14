@@ -14,6 +14,27 @@ static PSCAL_THREAD_LOCAL bool sLexerOverflowChecks = false;
 // pscalLexerOverflowChecksSeen.
 static PSCAL_THREAD_LOCAL bool sLexerOverflowChecksSeen = false;
 
+/* The current lexer's {$Q}/{$R} switches (Lexer.pas_checks), copied as each
+ * token is read so nodes made by the parser can take them; only while a
+ * Pascal front end is parsing. */
+static PSCAL_THREAD_LOCAL unsigned char sLexerCurChecks = 0;
+static PSCAL_THREAD_LOCAL bool sLexerNodeChecksActive = false;
+
+unsigned char pscalLexerNodeChecks(void) {
+    return sLexerNodeChecksActive ? sLexerCurChecks : 0;
+}
+
+void pscalLexerSetNodeChecksActive(bool active) {
+    sLexerNodeChecksActive = active;
+    sLexerCurChecks = 0;
+}
+
+static void lexerSetCheck(Lexer *lexer, unsigned char bit, bool on) {
+    if (on) lexer->pas_checks |= bit;
+    else lexer->pas_checks &= (unsigned char)~bit;
+    sLexerCurChecks = lexer->pas_checks;
+}
+
 bool pscalLexerTakeOverflowChecks(void) {
     bool on = sLexerOverflowChecks;
     sLexerOverflowChecks = false;
@@ -209,7 +230,21 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
         } else if (strncmp(sw, "overflowchecks", 14) == 0 && (sw[14] == ' ' || sw[14] == '\t')) {
             const char *arg = sw + 14;
             while (*arg == ' ' || *arg == '\t') arg++;
-            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') sLexerOverflowChecks = sLexerOverflowChecksSeen = true;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') {
+                sLexerOverflowChecksSeen = true;
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_OVERFLOW, true);
+            } else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') {
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_OVERFLOW, false);
+            }
+        } else if (strncmp(sw, "rangechecks", 11) == 0 && (sw[11] == ' ' || sw[11] == '\t')) {
+            const char *arg = sw + 11;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') {
+                sLexerOverflowChecksSeen = true;
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_RANGE, true);
+            } else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') {
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_RANGE, false);
+            }
         } else if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
             const char *arg = sw + 10;
             while (*arg == ' ' || *arg == '\t') arg++;
@@ -222,9 +257,11 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
                     lexer->assertions_enabled = (q[1] == '+');
                 }
-                if (q[0] == 'q' && q[1] == '+' &&
+                if ((q[0] == 'q' || q[0] == 'r') && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
-                    sLexerOverflowChecks = sLexerOverflowChecksSeen = true;
+                    if (q[1] == '+') sLexerOverflowChecksSeen = true;
+                    lexerSetCheck(lexer, q[0] == 'q' ? PSCAL_LEXER_CHECK_OVERFLOW : PSCAL_LEXER_CHECK_RANGE,
+                                  q[1] == '+');
                 }
                 if (q[0] == 'h' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
@@ -630,6 +667,7 @@ Token *stringLiteral(Lexer *lexer) {
 }
 
 Token *getNextToken(Lexer *lexer) {
+    sLexerCurChecks = lexer->pas_checks;
     int start_line = lexer->line;
     int start_column = lexer->column;
 #ifdef DEBUG

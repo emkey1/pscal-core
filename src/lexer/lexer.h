@@ -21,12 +21,26 @@ typedef struct {
     /* Free Pascal's {$MINFPCONSTPREC 64}: a real literal is at least a Double
      * even when a Single holds it exactly. */
     bool min_fp_const_double;
+    /* Free Pascal's {$Q+} / {$OVERFLOWCHECKS ON} and {$R+} / {$RANGECHECKS
+     * ON} where the lexer is now: PSCAL_LEXER_CHECK_* bits. A switch holds
+     * from where it is written to the next one or the end of the file. */
+    unsigned char pas_checks;
 } Lexer;
 
-/* Set when a Pascal source turns on {$Q+} / {$OVERFLOWCHECKS ON} anywhere;
- * the compiler reads and clears it (integer overflow is then an error for
- * the whole program instead of wrapping). Per thread: iOS tabs compile at
- * once. */
+#define PSCAL_LEXER_CHECK_OVERFLOW 0x1
+#define PSCAL_LEXER_CHECK_RANGE    0x2
+
+/* The PSCAL_LEXER_CHECK_* bits a node made now takes (AST.pas_checks): the
+ * switches where the Pascal parser's lexer last read a token, or 0 outside a
+ * Pascal parse. Per thread. */
+unsigned char pscalLexerNodeChecks(void);
+/* A Pascal front end turns this on for its parse and off after it, so nodes
+ * the later passes make carry no checks. */
+void pscalLexerSetNodeChecksActive(bool active);
+
+/* No longer set: {$Q+} once made every overflow in the program an error.
+ * The switches now hold by region (Lexer.pas_checks, AST.pas_checks). Kept
+ * for callers; always false. */
 bool pscalLexerTakeOverflowChecks(void);
 /* True once any source of this compile turned overflow checks on, whether or
  * not the compiler has taken the flag yet; cleared only by the reset, which a
