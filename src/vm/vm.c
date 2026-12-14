@@ -3353,7 +3353,17 @@ static inline bool vmStackHolds(const VM* vm, const Value* p) {
 // The cell `target` is the value of, if a closure frame on this VM's call
 // stack holds one: a closure that captures an upvalue of a closed closure
 // shares its cell (and keeps it alive) instead of pointing into it.
+typedef struct VmBoxedLocal {
+    Value* slot;
+    ClosureCell* cell;
+} VmBoxedLocal;
+
 static ClosureCell* vmFindCaptureCell(VM* vm, const Value* target) {
+    for (int b = vm->boxedLocalCount - 1; b >= 0; --b) {
+        if (&vm->boxedLocals[b].cell->value == target) {
+            return vm->boxedLocals[b].cell;
+        }
+    }
     for (int fi = vm->frameCount - 1; fi >= 0; --fi) {
         ClosureEnvPayload* env = vm->frames[fi].closureEnv;
         if (!env || !env->cells) {
@@ -3601,7 +3611,7 @@ static void vmRegisterCaptureHolders(VM* vm, ClosureEnvPayload* env, const VmCap
 
 // The flag only says to look: the posted envs are read under the lock.
 static inline bool vmCapturesToClose(VM* vm) {
-    return vm->openCaptureCount > 0 ||
+    return vm->openCaptureCount > 0 || vm->boxedLocalCount > 0 ||
            atomic_load_explicit(&vm->foreignCapturePending, memory_order_relaxed);
 }
 
@@ -3625,7 +3635,21 @@ static void vmCloseCaptures(VM* vm, Value* base) {
     }
     vmCloseCapturesLocked(vm, base);
     if (lock) pthread_mutex_unlock(&vm->foreignCaptureLock);
+    // The returning frames' boxed locals: the closures that captured them
+    // keep their own references.
+    int kept = 0;
+    for (int b = 0; b < vm->boxedLocalCount; b++) {
+        VmBoxedLocal entry = vm->boxedLocals[b];
+        if (entry.slot >= base) {
+            *entry.slot = makeNil();
+            closureCellRelease(entry.cell);
+        } else {
+            vm->boxedLocals[kept++] = entry;
+        }
+    }
+    vm->boxedLocalCount = kept;
 }
+
 
 static void vmCloseCapturesLocked(VM* vm, Value* base) {
     if (vm->openCaptureCount == 0 || vm->openCaptureHigh < base) {
@@ -3779,6 +3803,10 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
             uint8_t slot_index = proc_symbol->upvalues[i].index;
             if (parent_frame->slots && slot_index < parent_frame->slotCount) {
                 slot_ptr = parent_frame->slots + slot_index;
+                if (proc_symbol->upvalues[i].is_ref && VALUE_TYPE(*slot_ptr) == TYPE_POINTER &&
+                    AS_POINTER(*slot_ptr)) {
+                    slot_ptr = (Value*)AS_POINTER(*slot_ptr);  // a boxed local's cell
+                }
             }
         } else if (parent_frame->upvalues) {
             uint8_t up_index = proc_symbol->upvalues[i].index;
@@ -8625,6 +8653,34 @@ int vmHostCreateTaskEntry(VM* vm, Value fnVal, int argc, const Value* argv, uint
     return id;
 }
 
+// HOST_FN_BOX_LOCAL: moves the local whose slot address is on the stack into
+// a cell and leaves the cell's address in the slot.
+static Value vmHostBoxLocal(VM* vm) {
+    Value addr = pop(vm);
+    Value* slot = (VALUE_TYPE(addr) == TYPE_POINTER) ? (Value*)AS_POINTER(addr) : NULL;
+    freeValue(&addr);
+    if (!slot || !vmStackHolds(vm, slot)) {
+        runtimeError(vm, "VM Error: BOX_LOCAL expects the address of a local.");
+        return makeNil();
+    }
+    if (vm->boxedLocalCount == vm->boxedLocalCapacity) {
+        int cap = vm->boxedLocalCapacity ? vm->boxedLocalCapacity * 2 : 16;
+        VmBoxedLocal* grown = (VmBoxedLocal*)realloc(vm->boxedLocals, (size_t)cap * sizeof(VmBoxedLocal));
+        if (!grown) {
+            fprintf(stderr, "Fatal VM Error: Out of memory boxing a local.\n");
+            EXIT_FAILURE_HANDLER();
+        }
+        vm->boxedLocals = grown;
+        vm->boxedLocalCapacity = cap;
+    }
+    ClosureCell* cell = closureCellCreate(*slot);  // moves the value
+    *slot = makePointer(&cell->value, NULL);
+    vm->boxedLocals[vm->boxedLocalCount].slot = slot;
+    vm->boxedLocals[vm->boxedLocalCount].cell = cell;
+    vm->boxedLocalCount++;
+    return makeNil();
+}
+
 static Value vmHostCreateClosure(VM* vm) {
     Value entryVal = pop(vm);
     if (!IS_INTLIKE(entryVal)) {
@@ -10251,6 +10307,9 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->openCaptureCount = 0;
     vm->openCaptureCapacity = 0;
     vm->openCaptureHigh = NULL;
+    vm->boxedLocals = NULL;
+    vm->boxedLocalCount = 0;
+    vm->boxedLocalCapacity = 0;
     pthread_mutex_init(&vm->foreignCaptureLock, NULL);
     vm->foreignCaptures = NULL;
     vm->foreignCaptureCount = 0;
@@ -10348,6 +10407,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     registerHostFunction(vm, HOST_FN_SHELL_LOOP_IS_READY, vmHostShellLoopIsReadyHost);
     registerHostFunction(vm, HOST_FN_SHELL_SCOPE_IS_READY, vmHostShellScopeIsReadyHost);
     registerHostFunction(vm, HOST_FN_CREATE_CLOSURE, vmHostCreateClosure);
+    registerHostFunction(vm, HOST_FN_BOX_LOCAL, vmHostBoxLocal);
     registerHostFunction(vm, HOST_FN_BOX_INTERFACE, vmHostBoxInterface);
     registerHostFunction(vm, HOST_FN_INTERFACE_LOOKUP, vmHostInterfaceLookup);
     registerHostFunction(vm, HOST_FN_INTERFACE_IS, vmHostInterfaceIs);
@@ -10452,6 +10512,9 @@ void freeVM(VM* vm) {
     free(vm->openCaptures);
     vm->openCaptures = NULL;
     vm->openCaptureCapacity = 0;
+    free(vm->boxedLocals);
+    vm->boxedLocals = NULL;
+    vm->boxedLocalCapacity = 0;
     // Workers are joined by now; whatever they posted after this VM's last
     // close points at storage that is gone.
     for (int i = 0; i < vm->foreignCaptureCount; ++i) {
@@ -10502,7 +10565,12 @@ static bool vmBindCallUpvalues(VM* vm, CallFrame* frame, const CallFrame* parent
         uint8_t index = proc_symbol->upvalues[i].index;
         if (proc_symbol->upvalues[i].isLocal) {
             if (index < parent_slots) {
-                frame->upvalues[i] = parent_frame->slots + index;
+                Value* slot = parent_frame->slots + index;
+                // A boxed local (is_ref): bind the cell its slot points at.
+                if (proc_symbol->upvalues[i].is_ref && VALUE_TYPE(*slot) == TYPE_POINTER && AS_POINTER(*slot)) {
+                    slot = (Value*)AS_POINTER(*slot);
+                }
+                frame->upvalues[i] = slot;
                 continue;
             }
         } else if (parent_frame->upvalues && index < parent_frame->upvalue_count) {
