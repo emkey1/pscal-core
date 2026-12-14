@@ -250,6 +250,25 @@ int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc) {
     return stored ? 0 : 1;
 }
 
+// SET_INDIRECT at pc (pointer below the value) for a plain pointer: the VM's
+// store through it. 0 when done, 1 after an error, 2 (nothing done) for any
+// other pointer.
+int pscalNativeSetIndirect(VM* vm, uint32_t pc) {
+    if (vm->stackTop - vm->stack < 2) return 2;
+    Value* p = &vm->stackTop[-2];
+    Value* target = pscalNativePlainTarget(p);
+    if (!target || vmPointerArrayViewType(p)) return 2;
+    vm->lastInstruction = vm->chunk->code + pc;
+    vm->ip = vm->chunk->code + pc + 1;
+    Value v = pop(vm);
+    Value ptr = pop(vm);
+    bool stored = true;
+    if (!vmPasExceptionPending(vm)) stored = vmStoreThroughAddress(vm, target, PTR_BASE_TYPE_NODE(ptr), &v);
+    freeValue(&v);
+    freeValue(&ptr);
+    return stored ? 0 : 1;
+}
+
 // GET_INDIRECT on a plain pointer: its target's copy in the pointer's place.
 bool pscalNativeGetIndirect(VM* vm) {
     Value* target = pscalNativePlainTarget(&vm->stackTop[-1]);
@@ -398,6 +417,21 @@ Value pscalNativeCopyCell(Value* cell) {
 // CONSTANT/CONSTANT16's copy of constant idx.
 Value pscalNativeConstCopy(VM* vm, uint16_t idx) {
     return copyValueForStackUnlocked(&vm->chunk->constants[idx]);
+}
+
+// CONSTANT idx; LOAD_ELEMENT_VALUE_CONST flat with an array constant: the
+// element's copy, without copying the whole array first.
+bool pscalNativeConstElem(VM* vm, uint16_t idx, uint32_t flat) {
+    const Value* c = &vm->chunk->constants[idx];
+    if (VALUE_TYPE(*c) != TYPE_ARRAY || (long long)flat >= (long long)calculateArrayTotalSize(c)) return false;
+    if (ARRAY_IS_PACKED(*c)) {
+        if (!AS_ARRAY_RAW(*c)) return false;
+        push(vm, makeByte(AS_ARRAY_RAW(*c)[flat]));
+    } else {
+        if (!AS_ARRAY(*c)) return false;
+        push(vm, copyValueForStackUnlocked(&AS_ARRAY(*c)[flat]));
+    }
+    return true;
 }
 
 // <v> GET_LOCAL_ADDRESS s; SWAP; SET_INDIRECT at pc, for a value the
@@ -1187,6 +1221,13 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                 fprintf(f, "    ROOM(%d); *SP++ = K[%d];\n", pc, idx);
                 return;
             }
+            int clen = op == CONSTANT ? 2 : 3;
+            if (idx < chunk->constants_count && VALUE_TYPE(chunk->constants[idx]) == TYPE_ARRAY &&
+                pc + clen + 4 < n && code[pc + clen] == LOAD_ELEMENT_VALUE_CONST) {
+                const uint8_t* q = code + pc + clen + 1;
+                uint32_t k = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+                fprintf(f, "    ROOM(%d); if (pscalNativeConstElem(vm, %d, %uu)) goto L%d;\n", pc, idx, k, pc + clen + 5);
+            }
             // Any other constant (a set, a string): CONSTANT's copy.
             if (idx < chunk->constants_count) {
                 fprintf(f, "    ROOM(%d); *SP++ = pscalNativeConstCopy(vm, %d);\n", pc, idx);
@@ -1342,6 +1383,9 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             return;
         case GET_INDIRECT:
             fprintf(f, "    if (!pscalNativeGetIndirect(vm)) STEP(%d);\n", pc);
+            return;
+        case SET_INDIRECT:
+            fprintf(f, "    { int r_ = pscalNativeSetIndirect(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) STEP(%d); }\n", pc, pc);
             return;
         case GET_CHAR_FROM_STRING:
             fprintf(f, "    if (!pscalNativeCharFromString(vm)) STEP(%d);\n", pc);
