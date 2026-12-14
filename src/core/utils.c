@@ -4602,6 +4602,7 @@ ClosureCell* closureCellCreate(Value value) {
     }
     atomic_init(&cell->refcount, 1);
     cell->value = value;
+    cell->origin = NULL;
     return cell;
 }
 

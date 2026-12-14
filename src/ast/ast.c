@@ -1964,7 +1964,14 @@ static AST* pascalFollowTypeRef(AST* t) {
 
 /* The parameterless function method `name` of an interface or record type
  * (its bases, its `inherit`ed record), or NULL. */
+static AST* pascalFindMethodInTypeEx(AST* t, const char* name, int depth, bool anyParams);
 static AST* pascalFindMethodInType(AST* t, const char* name, int depth) {
+    return pascalFindMethodInTypeEx(t, name, depth, false);
+}
+
+/* The function method `name` (parameterless only unless anyParams) of an
+ * interface or record type, its bases and `inherit`ed records, or NULL. */
+static AST* pascalFindMethodInTypeEx(AST* t, const char* name, int depth, bool anyParams) {
     t = pascalFollowTypeRef(t);
     if (!t || depth > 16) return NULL;
     if (t->type != AST_RECORD_TYPE && t->var_type != TYPE_INTERFACE) return NULL;
@@ -1980,18 +1987,46 @@ static AST* pascalFindMethodInType(AST* t, const char* name, int depth) {
             continue;
         }
         if (c->type == AST_FUNCTION_DECL && strcasecmp(c->token->value, name) == 0) {
-            return pascalDeclHasNoParams(c) ? c : NULL;
+            return (anyParams || pascalDeclHasNoParams(c)) ? c : NULL;
         }
     }
     AST* base = t->extra;
     if (base && base->type == AST_LIST) {
         for (int i = 0; i < base->child_count; i++) {
-            AST* found = pascalFindMethodInType(base->children[i], name, depth + 1);
+            AST* found = pascalFindMethodInTypeEx(base->children[i], name, depth + 1, anyParams);
             if (found) return found;
         }
         return NULL;
     }
-    return base ? pascalFindMethodInType(base, name, depth + 1) : NULL;
+    return base ? pascalFindMethodInTypeEx(base, name, depth + 1, anyParams) : NULL;
+}
+
+/* 1 when interface type t (or a base) declares a method `name`, 0 when it
+ * declares none, -1 when t is not a known, filled-in interface. */
+static int pascalInterfaceDeclares(AST* t, const char* name, int depth) {
+    t = pascalFollowTypeRef(t);
+    if (!t || depth > 16 || t->var_type != TYPE_INTERFACE || t->type == AST_RECORD_TYPE) return -1;
+    bool any = false;
+    for (int i = 0; i < t->child_count; i++) {
+        AST* c = t->children[i];
+        if (!c) continue;
+        any = true;
+        if ((c->type == AST_FUNCTION_DECL || c->type == AST_PROCEDURE_DECL) &&
+            c->token && c->token->value && strcasecmp(c->token->value, name) == 0) return 1;
+    }
+    AST* base = t->extra;
+    if (base && base->type == AST_LIST) {
+        for (int i = 0; i < base->child_count; i++) {
+            int r = pascalInterfaceDeclares(base->children[i], name, depth + 1);
+            if (r == 1) return 1;
+            if (r == 0) any = true;
+        }
+    } else if (base) {
+        int r = pascalInterfaceDeclares(base, name, depth + 1);
+        if (r == 1) return 1;
+        if (r == 0) any = true;
+    }
+    return any ? 0 : -1;
 }
 
 static AST* pascalFindParameterlessMethod(AST* receiver, const char* name) {
@@ -2002,7 +2037,12 @@ static AST* pascalFindParameterlessMethod(AST* receiver, const char* name) {
 
 /* The procedure type of a parameterless function variable, or NULL. */
 static AST* pascalParameterlessFnVarType(AST *expr) {
-    if (!expr || expr->type != AST_VARIABLE || expr->child_count > 0) {
+    if (!expr || (expr->type != AST_VARIABLE && expr->type != AST_FIELD_ACCESS) ||
+        expr->child_count > 0) {
+        return NULL;
+    }
+    /* r.get for a field holding a routine: called as r.get() is */
+    if (expr->type == AST_FIELD_ACCESS && (!expr->left || !expr->token)) {
         return NULL;
     }
     AST *t = resolveTypeAlias(expr->type_def);
@@ -2055,6 +2095,30 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
          if(node->children && node->children[i]) {
               annotateTypes(node->children[i], childScopeNode, globalProgramNode);
          }
+    }
+
+    /* Where a value is wanted, a parameterless function variable or field
+     * is called, as in Free Pascal: `while it.hasNext do`, `writeln(f)`,
+     * `not done`. */
+    if (frontendIsPascal()) {
+        switch (node->type) {
+            case AST_IF:
+            case AST_WHILE:
+            case AST_UNARY_OP:
+                pascalAutoCallProcVar(node->left);
+                break;
+            case AST_REPEAT:
+                pascalAutoCallProcVar(node->right);
+                break;
+            case AST_WRITE:
+            case AST_WRITELN:
+                for (int i = 0; i < node->child_count; ++i) {
+                    pascalAutoCallProcVar(node->children[i]);
+                }
+                break;
+            default:
+                break;
+        }
     }
 
     if (frontendIsPascal() && node->type == AST_PROCEDURE_CALL)
@@ -2382,7 +2446,9 @@ resolved_field: ;
                     bool leftProc = pascalIsProcValueExpr(node->left);
                     bool rightProc = pascalIsProcValueExpr(node->right);
                     bool nilSide = node->left->type == AST_NIL || node->right->type == AST_NIL;
-                    if (!nilSide && !(leftProc && rightProc)) {
+                    bool equality = node->token &&
+                        (node->token->type == TOKEN_EQUAL || node->token->type == TOKEN_NOT_EQUAL);
+                    if (!nilSide && !(equality && leftProc && rightProc)) {
                         pascalAutoCallProcVar(node->left);
                         pascalAutoCallProcVar(node->right);
                     }
@@ -2539,6 +2605,44 @@ resolved_field: ;
                     node->var_type = ret ? ret->var_type : TYPE_VOID;
                     node->type_def = calleeType->right;
                     break;
+                }
+                /* box.Add(1) on a record or interface: the method's result
+                 * type, so box.Add(1).Add(2) and box.Add(1).Total resolve. */
+                if (frontendIsPascal() && node->token && node->token->value && node->left &&
+                    (node->left->var_type == TYPE_RECORD || node->left->var_type == TYPE_INTERFACE) &&
+                    (node->var_type == TYPE_VOID || node->var_type == TYPE_UNKNOWN)) {
+                    AST *m = pascalFindMethodInTypeEx(node->left->type_def, node->token->value, 0, true);
+                    if (m && m->right) {
+                        AST *ret = pascalFollowTypeRef(m->right);
+                        node->var_type = ret ? ret->var_type : m->right->var_type;
+                        node->type_def = m->right;
+                        break;
+                    }
+                    if (!m && pascal_semantic_pass_active && node->left->var_type == TYPE_INTERFACE &&
+                        pascalInterfaceDeclares(node->left->type_def, node->token->value, 0) == 0) {
+                        fprintf(stderr, "L%d: Compiler error: the interface has no method '%s'.\n",
+                                phLine(node), node->token->value);
+                        pascal_semantic_error_count++;
+                    }
+                }
+                /* f2(0) through a procedure variable is of the routine's
+                 * result type, so f2(0)(1) and f2(0) + 1 resolve. */
+                if (frontendIsPascal() && node->token && node->token->value && !node->left) {
+                    AST *vdecl = findStaticDeclarationInASTWithRef(node->token->value, childScopeNode, node, globalProgramNode);
+                    AST *vt = NULL;
+                    if (vdecl && vdecl->type == AST_VAR_DECL) {
+                        vt = vdecl->right;
+                    } else if (!vdecl && !procSymbol) {
+                        Symbol *gs = lookupGlobalSymbol(node->token->value);
+                        if (gs) vt = gs->type_def;
+                    }
+                    vt = vt ? resolveTypeAlias(vt) : NULL;
+                    if (vt && vt->type == AST_PROC_PTR_TYPE && vt->right) {
+                        AST *ret = resolveTypeAlias(vt->right);
+                        node->var_type = ret ? ret->var_type : vt->right->var_type;
+                        node->type_def = vt->right;
+                        break;
+                    }
                 }
                 if (procSymbol) {
                     node->var_type = procSymbol->type;
@@ -2832,6 +2936,11 @@ resolved_field: ;
                         node->type = AST_PROCEDURE_CALL;
                         node->type_def = method->right;
                         node->var_type = res ? res->var_type : method->var_type;
+                    } else if (pascal_semantic_pass_active && node->left->var_type == TYPE_INTERFACE &&
+                               pascalInterfaceDeclares(node->left->type_def, node->token->value, 0) == 0) {
+                        fprintf(stderr, "L%d: Compiler error: the interface has no method '%s'.\n",
+                                phLine(node), node->token->value);
+                        pascal_semantic_error_count++;
                     }
                 }
                 field_found_annotate:;
@@ -3018,9 +3127,18 @@ resolved_field: ;
                             }
                             AST* rhsType = resolveTypeAlias(rhs->type_def);
                             if (!rhsType && rhs->type == AST_VARIABLE && rhs->token && rhs->token->value) {
-                                Symbol* rhsSym = lookupSymbol(rhs->token->value);
-                                if (rhsSym && rhsSym->type_def) {
-                                    rhsType = resolveTypeAlias(rhsSym->type_def);
+                                /* Not lookupSymbol, which ends the program: inside a
+                                 * routine literal a sibling local (`r.st := b`) is
+                                 * found only in the enclosing declarations. */
+                                AST* rdecl = findStaticDeclarationInASTWithRef(rhs->token->value, childScopeNode,
+                                                                               rhs, globalProgramNode);
+                                if (rdecl && rdecl->type == AST_VAR_DECL && rdecl->right) {
+                                    rhsType = resolveTypeAlias(rdecl->right);
+                                } else {
+                                    Symbol* rhsSym = lookupGlobalSymbol(rhs->token->value);
+                                    if (rhsSym && rhsSym->type_def) {
+                                        rhsType = resolveTypeAlias(rhsSym->type_def);
+                                    }
                                 }
                             }
 

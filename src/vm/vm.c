@@ -3372,7 +3372,8 @@ static ClosureCell* vmFindCaptureCell(VM* vm, const Value* target) {
 // whose stack holds `target`, when this VM reached it through a slot of a
 // closure it runs that is still open (that VM has not closed it, so the
 // frame is live). NULL otherwise.
-static VM* vmForeignCaptureHolder(VM* vm, const Value* target) {
+static VM* vmForeignCaptureHolder(VM* vm, const Value* target, ClosureEnvPayload** src_env,
+                                  uint16_t* src_index) {
     if (!vm->spawnerVm) {
         return NULL;
     }
@@ -3385,6 +3386,10 @@ static VM* vmForeignCaptureHolder(VM* vm, const Value* target) {
         for (uint16_t i = 0; i < env->slot_count && !open; ++i) {
             open = (!env->cells || !env->cells[i]) &&
                    __atomic_load_n(&env->slots[i], __ATOMIC_ACQUIRE) == target;
+            if (open) {
+                *src_env = env;
+                *src_index = i;
+            }
         }
     }
     if (!open) {
@@ -3401,8 +3406,17 @@ static VM* vmForeignCaptureHolder(VM* vm, const Value* target) {
 
 // The VMs whose stacks a closure env being built points into.
 typedef struct {
+    uint16_t slot;              // slot of the env being built
+    ClosureEnvPayload* src;     // the running closure's env it was reached through
+    uint16_t src_index;
+    VM* holder;                 // the VM whose stack it points into
+} VmForeignBinding;
+
+typedef struct {
     VM* vms[8];
     int count;
+    VmForeignBinding foreign[16];
+    int foreign_count;
 } VmCaptureHolders;
 
 static void vmNoteCaptureHolder(VmCaptureHolders* holders, VM* holder) {
@@ -3436,7 +3450,32 @@ static void vmBindCapturedSlot(VM* vm, ClosureEnvPayload* env, uint16_t index, V
         closureEnvBindCell(env, index, cell);
         return;
     }
-    vmNoteCaptureHolder(holders, vmForeignCaptureHolder(vm, target));
+    ClosureEnvPayload* src = NULL;
+    uint16_t src_index = 0;
+    VM* holder = vmForeignCaptureHolder(vm, target, &src, &src_index);
+    if (!holder) {
+        /* The pointer was read from a closure this VM runs before the
+         * thread owning that stack closed the slot: that closure now holds
+         * the cell the slot moved into. */
+        for (int fi = vm->frameCount - 1; fi >= 0 && !holder; --fi) {
+            ClosureEnvPayload* fenv = vm->frames[fi].closureEnv;
+            for (uint16_t i = 0; fenv && fenv->cells && i < fenv->slot_count; ++i) {
+                ClosureCell* c = fenv->cells[i];
+                if (c && c->origin == target) {
+                    closureEnvBindCell(env, index, c);
+                    return;
+                }
+            }
+        }
+    }
+    vmNoteCaptureHolder(holders, holder);
+    if (holder && holders->foreign_count < (int)(sizeof(holders->foreign) / sizeof(holders->foreign[0]))) {
+        VmForeignBinding* b = &holders->foreign[holders->foreign_count++];
+        b->slot = index;
+        b->src = src;
+        b->src_index = src_index;
+        b->holder = holder;
+    }
 }
 
 static Value* vmOpenCaptureHigh(const VM* vm, const ClosureEnvPayload* env) {
@@ -3498,14 +3537,12 @@ static void vmRegisterOpenCapture(VM* vm, ClosureEnvPayload* env) {
 
 // Hands `env` to `holder`, another thread's VM whose stack it points into,
 // to be closed with that VM's own captures.
-static void vmPostForeignCapture(VM* holder, ClosureEnvPayload* env) {
-    pthread_mutex_lock(&holder->foreignCaptureLock);
+static void vmPostForeignCaptureLocked(VM* holder, ClosureEnvPayload* env) {
     if (holder->foreignCaptureCount == holder->foreignCaptureCapacity) {
         int cap = holder->foreignCaptureCapacity ? holder->foreignCaptureCapacity * 2 : 8;
         ClosureEnvPayload** grown = (ClosureEnvPayload**)realloc(holder->foreignCaptures,
                                                                  (size_t)cap * sizeof(ClosureEnvPayload*));
         if (!grown) {
-            pthread_mutex_unlock(&holder->foreignCaptureLock);
             fprintf(stderr, "Fatal VM Error: Out of memory tracking closure captures.\n");
             EXIT_FAILURE_HANDLER();
         }
@@ -3515,18 +3552,16 @@ static void vmPostForeignCapture(VM* holder, ClosureEnvPayload* env) {
     retainClosureEnv(env);
     holder->foreignCaptures[holder->foreignCaptureCount++] = env;
     atomic_store_explicit(&holder->foreignCapturePending, true, memory_order_relaxed);
-    pthread_mutex_unlock(&holder->foreignCaptureLock);
 }
 
-static void vmAdoptForeignCaptures(VM* vm) {
-    pthread_mutex_lock(&vm->foreignCaptureLock);
+// The caller holds vm->foreignCaptureLock.
+static void vmAdoptForeignCapturesLocked(VM* vm) {
     ClosureEnvPayload** posted = vm->foreignCaptures;
     int count = vm->foreignCaptureCount;
     vm->foreignCaptures = NULL;
     vm->foreignCaptureCount = 0;
     vm->foreignCaptureCapacity = 0;
     atomic_store_explicit(&vm->foreignCapturePending, false, memory_order_relaxed);
-    pthread_mutex_unlock(&vm->foreignCaptureLock);
     for (int i = 0; i < count; ++i) {
         vmRegisterOpenCapture(vm, posted[i]);
         releaseClosureEnv(posted[i]);
@@ -3534,13 +3569,33 @@ static void vmAdoptForeignCaptures(VM* vm) {
     free(posted);
 }
 
+// A slot of another thread's stack, reached through a closure this VM runs,
+// is handed to that thread's VM to close. Its VM closes under its
+// foreignCaptureLock (vmCloseCaptures), so under the same lock this either
+// finds the slot already closed (the closure it came through has the cell
+// now: share it) or posts the env before the close, which then takes it.
+// Checked and posted apart, a close in between left the env pointing into
+// a released frame (a grandchild closure's write went astray).
 static void vmRegisterCaptureHolders(VM* vm, ClosureEnvPayload* env, const VmCaptureHolders* holders) {
     for (int i = 0; i < holders->count; ++i) {
-        if (holders->vms[i] == vm) {
+        VM* holder = holders->vms[i];
+        if (holder == vm) {
             vmRegisterOpenCapture(vm, env);
-        } else {
-            vmPostForeignCapture(holders->vms[i], env);
+            continue;
         }
+        pthread_mutex_lock(&holder->foreignCaptureLock);
+        for (int b = 0; b < holders->foreign_count; ++b) {
+            const VmForeignBinding* fb = &holders->foreign[b];
+            if (fb->holder != holder || !fb->src) continue;
+            ClosureCell* cell = fb->src->cells ? fb->src->cells[fb->src_index] : NULL;
+            if (cell && (!env->cells || !env->cells[fb->slot])) {
+                closureEnvBindCell(env, fb->slot, cell);
+            }
+        }
+        if (vmOpenCaptureHigh(holder, env)) {
+            vmPostForeignCaptureLocked(holder, env);
+        }
+        pthread_mutex_unlock(&holder->foreignCaptureLock);
     }
 }
 
@@ -3557,10 +3612,22 @@ typedef struct {
 
 // Closes every registered capture of a stack slot at or above `base`, which
 // is about to be released.
+static void vmCloseCapturesLocked(VM* vm, Value* base);
+
 static void vmCloseCaptures(VM* vm, Value* base) {
+    // Workers post envs that point into this stack under this lock
+    // (vmRegisterCaptureHolders): hold it while closing, so a post is
+    // either taken by this close or sees its result.
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&vm->foreignCaptureLock);
     if (atomic_load_explicit(&vm->foreignCapturePending, memory_order_relaxed)) {
-        vmAdoptForeignCaptures(vm);
+        vmAdoptForeignCapturesLocked(vm);
     }
+    vmCloseCapturesLocked(vm, base);
+    if (lock) pthread_mutex_unlock(&vm->foreignCaptureLock);
+}
+
+static void vmCloseCapturesLocked(VM* vm, Value* base) {
     if (vm->openCaptureCount == 0 || vm->openCaptureHigh < base) {
         return;
     }
@@ -3612,6 +3679,7 @@ static void vmCloseCaptures(VM* vm, Value* base) {
                 // closures reads through env->slots, and in between it would
                 // read nil.
                 cell = closureCellCreate(*slot);
+                cell->origin = slot;
                 closed[closed_count].slot = slot;
                 closed[closed_count].cell = cell;
                 closed_count++;
@@ -3701,7 +3769,7 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
     // registered like any other so that they survive the parent's return.
     ClosureEnvPayload* env = createClosureEnv((uint16_t)proc_symbol->upvalue_count, TYPE_CLOSURE);
     env->symbol = proc_symbol;
-    VmCaptureHolders holders = {{NULL}, 0};
+    VmCaptureHolders holders = {{NULL}, 0, {{0}}, 0};
 
     for (int i = 0; i < proc_symbol->upvalue_count; ++i) {
         Value* slot_ptr = NULL;
@@ -8602,7 +8670,7 @@ static Value vmHostCreateClosure(VM* vm) {
 
     ClosureEnvPayload* env = createClosureEnv((uint16_t)capture_count, TYPE_CLOSURE);
     env->symbol = proc_symbol;
-    VmCaptureHolders holders = {{NULL}, 0};
+    VmCaptureHolders holders = {{NULL}, 0, {{0}}, 0};
 
     for (int i = capture_count - 1; i >= 0; --i) {
         Value captured = pop(vm);
