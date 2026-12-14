@@ -499,7 +499,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             return;
         }
         case CALL_USER_PROC:
-            fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN() || !T[t_]) goto dispatch; goto *T[t_]; }\n", pc);
+            fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN()) goto dispatch; goto dispatch_go; }\n", pc);
             return;
         case GET_GSLOT: {
             // An inline scalar global, copied as GET_GSLOT copies it.
@@ -633,7 +633,26 @@ static bool vmNativeIsPlainStep(BytecodeChunk* chunk, const BytecodeChunk* fcp, 
     return plain;
 }
 
-bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
+// Marks where each routine starts, for one C function per routine.
+static void vmNativeMarkRoutines(HashTable* table, const bool* start, bool* seg, int n, int depth) {
+    if (!table || depth > 32) return;
+    for (int i = 0; i < HASHTABLE_SIZE; ++i) {
+        for (Symbol* entry = table->buckets[i]; entry; entry = entry->next) {
+            Symbol* r = resolveSymbolAlias(entry);
+            if (r && r->is_defined && r->bytecode_address >= 0 && r->bytecode_address < n && start[r->bytecode_address]) {
+                seg[r->bytecode_address] = true;
+            }
+            if (entry->type_def && entry->type_def->symbol_table) {
+                vmNativeMarkRoutines((HashTable*)entry->type_def->symbol_table, start, seg, n, depth + 1);
+            }
+        }
+    }
+}
+
+// Writes the C into `nfiles` files, to be compiled at the same time: each
+// gets the shared definitions and some of the routines' functions, the
+// first also the tables and pscal_native_main.
+static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE** files, int nfiles) {
     int n = chunk->count;
     uint8_t* code = chunk->code;
     bool exc = chunk->global_pas_exc_pending_slot >= 0;
@@ -644,7 +663,8 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     fc.code = malloc((size_t)n);
     memcpy(fc.code, code, (size_t)n);
     fc.code_is_mapped = false;
-    vmFuseChunk(&fc);
+    int* fused_run = calloc((size_t)n + 1, sizeof(int));
+    vmFuseChunkRuns(&fc, fused_run);
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) start[pc] = true;
     vmNativeReachable(chunk, procedures, start, live);
     int live_count = 0, all_count = 0;
@@ -652,15 +672,66 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     bool* plain = calloc((size_t)n + 1, 1);
     for (int pc = 0; pc < n; pc++) if (live[pc] && plain) plain[pc] = vmNativeIsPlainStep(chunk, &fc, start, exc, pc);
 
+    // Where each routine starts (one C function each, below).
+    bool* seg = calloc((size_t)n + 1, 1);
+    seg[0] = true;
+    vmNativeMarkRoutines(procedures, start, seg, n, 0);
+    for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
+        if (live[pc] && code[pc] == CALL_USER_PROC) {
+            int t = vmNativeCallTarget(chunk, procedures, pc);
+            if (t >= 0 && t < n && start[t]) seg[t] = true;
+        }
+    }
+    // Entries: the pcs control can reach other than by the C's own
+    // fall-through and gotos -- a routine's start, a jump's target, the pc
+    // after a call (where a return lands), and where each stretch the VM runs
+    // ends. Only these go in the dispatch table: every label in it is a place
+    // the compiler must assume control can arrive from anywhere, and with
+    // every instruction there a large program took seconds to compile. The
+    // VM runs on from any other pc to the next entry (LIVE).
+    bool* entry = calloc((size_t)n + 1, 1);
+    for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
+        if (seg[pc]) entry[pc] = true;
+        if (!live[pc]) continue;
+        uint8_t op = code[pc];
+        int len = getInstructionLength(chunk, pc);
+        const char* spec = kNativeOperandSpec[op];
+        int at = pc + 1;
+        for (const char* c = spec ? spec : ""; *c; c++) {
+            int size = (*c == 'K' || *c == 'w' || *c == 'c') ? 2 : (*c == 'W' || *c == 'j' || *c == 'f') ? 4 : 1;
+            if (at + size > pc + len) break;
+            int t = -1;
+            if (*c == 'j') t = pc + len + vmNativeRel32(code + at);
+            if (*c == 'W') t = (int)(((uint32_t)code[at] << 24) | ((uint32_t)code[at + 1] << 16) | ((uint32_t)code[at + 2] << 8) | code[at + 3]);
+            if (t >= 0 && t < n) entry[t] = true;
+            at += size;
+        }
+        if (op < OPCODE_COUNT && strncmp(kOpcodeNames[op], "CALL", 4) == 0 && pc + len < n) entry[pc + len] = true;
+        if (fused_run && fused_run[pc] > 0 && pc + fused_run[pc] < n) entry[pc + fused_run[pc]] = true;
+        int end = pc + len;
+        while (end < n && live[end] && !vmNativeIsGainful(code[end], fc.code[end])) end += getInstructionLength(chunk, end);
+        if (end < n) entry[end] = true;
+    }
+    bool all_entries = getenv("PSCAL_NATIVE_ALL_ENTRIES") != NULL;  // debugging
+    for (int pc = 0; pc < n; pc++) entry[pc] = (entry[pc] || all_entries) && live[pc];
+
+    // The definitions every file shares, then each routine, each into a
+    // buffer of its own.
+    char* pre = NULL;
+    size_t pre_sz = 0;
+    FILE* f = open_memstream(&pre, &pre_sz);
+    if (!f) return false;
     fprintf(f, "// Generated by PSCAL_EMIT_C (prototype). %d bytes of bytecode.\n", n);
     fprintf(f, "#include \"core/utils.h\"\n#include \"vm/vm_native.h\"\n#include \"compiler/bytecode.h\"\n#include \"backend_ast/runtime_signal_flags.h\"\n\n");
-    fprintf(f, "const char* const pscal_native_build_id = \"%s\";\n", vmNativeBuildId());
-    fprintf(f, "const uint64_t pscal_native_program_hash = %lluULL;\n\n", (unsigned long long)vmNativeProgramHash(chunk));
+    fprintf(f, "#define PSCAL_NATIVE_SEG __attribute__((visibility(\"hidden\")))\n");
+    // A very large routine: gcc's -O2 time on one function grows faster than
+    // its size (4 s for one of 4,000 lines, 1.6 s at -O1).
+    fprintf(f, "#if defined(__GNUC__) && !defined(__clang__)\n#define PSCAL_NATIVE_BIG __attribute__((optimize(\"O1\")))\n#else\n#define PSCAL_NATIVE_BIG\n#endif\n");
     fprintf(f, "// %d of %d instructions reachable and translated; the rest run in the VM.\n", live_count, all_count);
     fprintf(f, "static const unsigned char LIVE[%d] = {", n / 8 + 1);
     for (int i = 0; i <= n / 8; i++) {
         unsigned byte = 0;
-        for (int b = 0; b < 8; b++) if (i * 8 + b < n && live[i * 8 + b]) byte |= 1u << b;
+        for (int b = 0; b < 8; b++) if (i * 8 + b < n && entry[i * 8 + b]) byte |= 1u << b;
         fprintf(f, "%s%s%u", i ? "," : "", i % 32 ? "" : "\n    ", byte);
     }
     fprintf(f, "};\n");
@@ -683,80 +754,196 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     // backward jumps and at dispatch; a hit runs the instruction in the VM,
     // which then acts on it exactly as the VM would.
     fprintf(f, "#define ATTN() __builtin_expect(pscalRuntimeSignalAttention() || vm->abort_requested || vm->exit_requested || vm->runtime_error_raised || (vm->threadOwner && (vm->threadOwner->abort_requested || vm->threadOwner->exit_requested)) || (vm->owningThread && atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)), 0)\n\n");
-    fprintf(f, "InterpretResult pscal_native_main(VM* vm) {\n");
-    fprintf(f, "    static void* const T[%d] = {\n", n);
-    for (int pc = 0; pc < n; pc++) if (live[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc, pc);
-    fprintf(f, "    };\n");
-    fprintf(f, "    if (vm->chunk->count != %d) { fprintf(stderr, \"native: bytecode does not match\\n\"); return INTERPRET_RUNTIME_ERROR; }\n", n);
-    fprintf(f, "    Value* K = vm->chunk->constants;\n    (void)K;\n");
-    fprintf(f, "    Value* slots = vm->frames[vm->frameCount - 1].slots;\n    (void)slots;\n");
-    fprintf(f, "    goto dispatch_go;\n");
-    fprintf(f, "dispatch:\n");
-    fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
-    fprintf(f, "    if (ATTN()) ATTEND();\n");
-    fprintf(f, "dispatch_go:\n");
-    fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
-    fprintf(f, "    slots = vm->frames[vm->frameCount - 1].slots;\n");
-    fprintf(f, "    { ptrdiff_t pc_ = vm->ip - vm->chunk->code;\n");
-    fprintf(f, "      if (pc_ < 0 || pc_ >= %d) { fprintf(stderr, \"native: no instruction at %%ld\\n\", (long)pc_); return INTERPRET_RUNTIME_ERROR; }\n"
-               "      if (!T[pc_]) { int r_ = pscalNativeRunVm(vm, LIVE); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; }\n", n);
-    fprintf(f, "      goto *T[pc_]; }\n");
-
+    // One C function per routine: a compiler's time grows faster than a
+    // function's size, and the whole program as one function took seconds.
+    // A function runs while the pc stays inside it; leaving it (a call, a
+    // return, a jump elsewhere) goes back to pscal_native_main, which finds
+    // the function that holds the new pc.
+    int nseg = 0;
+    for (int pc = 0; pc < n; pc++) nseg += seg[pc];
+    int* seg_lo = malloc(sizeof(int) * (size_t)(nseg + 1));
+    bool* seg_has = calloc((size_t)nseg + 1, 1);
+    bool* used = calloc((size_t)n + 1, 1);
+    for (int pc = 0, k = 0; pc < n; pc++) if (seg[pc]) seg_lo[k++] = pc;
+    seg_lo[nseg] = n;
+    fprintf(f, "#define NATIVE_CONT ((InterpretResult)-1)\n");
+    char** seg_text = calloc((size_t)nseg + 1, sizeof(char*));
+    size_t* seg_size = calloc((size_t)nseg + 1, sizeof(size_t));
+    FILE* pre_f = f;
+    for (int k = 0; k < nseg; k++) {
+        int lo = seg_lo[k], hi = seg_lo[k + 1];
+        for (int pc = lo; pc < hi; pc++) if (live[pc]) seg_has[k] = true;
+        if (!seg_has[k]) continue;
+        f = open_memstream(&seg_text[k], &seg_size[k]);
+        if (!f) { f = pre_f; seg_has[k] = false; continue; }
+        fprintf(f, "\nPSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm) {\n", lo);
+        fprintf(f, "    static void* const T[%d] = {\n", hi - lo);
+        for (int pc = lo; pc < hi; pc++) if (entry[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc - lo, pc);
+        fprintf(f, "    };\n");
+        fprintf(f, "    Value* K = vm->chunk->constants;\n    (void)K;\n");
+        fprintf(f, "    Value* slots = NULL;\n    (void)slots;\n");
+        fprintf(f, "    goto dispatch_go;\n");
+        fprintf(f, "dispatch:\n");
+        fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
+        fprintf(f, "    if (ATTN()) ATTEND();\n");
+        fprintf(f, "dispatch_go:\n");
+        fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
+        fprintf(f, "    slots = vm->frames[vm->frameCount - 1].slots;\n");
+        fprintf(f, "    { ptrdiff_t pc_ = vm->ip - vm->chunk->code - %d;\n", lo);
+        fprintf(f, "      if (pc_ < 0 || pc_ >= %d) return NATIVE_CONT;\n"
+                   "      if (!T[pc_]) { int r_ = pscalNativeRunVm(vm, LIVE); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch_go; }\n", hi - lo);
+        fprintf(f, "      goto *T[pc_]; }\n");
+        // The instructions, through a memstream so the jumps out of this
+        // function can be found and given a label here.
+        FILE* body = f;
+        char* bbuf = NULL;
+        size_t bsz = 0;
+        FILE* bm = open_memstream(&bbuf, &bsz);
+        if (bm) f = bm;
     bool prev_live = false;
-    for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
-        int len = getInstructionLength(chunk, pc);
-        uint8_t op = code[pc];
-        int next = pc + len;
-        if (!live[pc]) {
-            // Never reached by falling through (reachability follows it),
-            // but keep the C honest if it were.
-            if (prev_live) fprintf(f, "    vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", pc);
-            prev_live = false;
-            continue;
-        }
-        prev_live = true;
-        fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
-        // Where the VM takes over (no fast path, or one whose test fails),
-        // it runs on to the next instruction where translated code gains
-        // (vmNativeIsGainful): one call, not one per instruction, and loads,
-        // stores and record work run as fast in the VM.
-        int end = pc + len;
-        while (end < n && live[end] && !vmNativeIsGainful(code[end], fc.code[end])) end += getInstructionLength(chunk, end);
-        if (plain[pc]) {
-            fprintf(f, "    RUN(%d, %d);\n", pc, end);
-        } else {
-            char* buf = NULL;
-            size_t sz = 0;
-            FILE* m = open_memstream(&buf, &sz);
-            if (m) {
-                vmNativeEmitInstr(m, chunk, &fc, start, exc, pc);
-                fclose(m);
+        for (int pc = lo; pc < hi; pc += getInstructionLength(chunk, pc)) {
+            int len = getInstructionLength(chunk, pc);
+            uint8_t op = code[pc];
+            int next = pc + len;
+            if (!live[pc]) {
+                // Never reached by falling through (reachability follows it),
+                // but keep the C honest if it were.
+                if (prev_live) fprintf(f, "    vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", pc);
+                prev_live = false;
+                continue;
             }
-            if (!m || !buf) {
-                vmNativeEmitInstr(f, chunk, &fc, start, exc, pc);
+            prev_live = true;
+            fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
+            // Where the VM takes over (no fast path, or one whose test fails),
+            // it runs on to the next instruction where translated code gains
+            // (vmNativeIsGainful): one call, not one per instruction, and loads,
+            // stores and record work run as fast in the VM.
+            int end = pc + len;
+            while (end < n && live[end] && !vmNativeIsGainful(code[end], fc.code[end])) end += getInstructionLength(chunk, end);
+            if (plain[pc]) {
+                fprintf(f, "    RUN(%d, %d);\n", pc, end);
             } else {
-                char step[32], run[48];
-                snprintf(step, sizeof(step), "STEP(%d)", pc);
-                snprintf(run, sizeof(run), "RUN(%d, %d)", pc, end);
-                size_t sl = strlen(step);
-                for (const char* q = buf; *q;) {
-                    if (strncmp(q, step, sl) == 0) {
-                        fputs(run, f);
-                        q += sl;
-                    } else {
-                        fputc(*q++, f);
+                char* buf = NULL;
+                size_t sz = 0;
+                FILE* m = open_memstream(&buf, &sz);
+                if (m) {
+                    vmNativeEmitInstr(m, chunk, &fc, start, exc, pc);
+                    fclose(m);
+                }
+                if (!m || !buf) {
+                    vmNativeEmitInstr(f, chunk, &fc, start, exc, pc);
+                } else {
+                    char step[32], run[48];
+                    snprintf(step, sizeof(step), "STEP(%d)", pc);
+                    snprintf(run, sizeof(run), "RUN(%d, %d)", pc, end);
+                    size_t sl = strlen(step);
+                    for (const char* q = buf; *q;) {
+                        if (strncmp(q, step, sl) == 0) {
+                            fputs(run, f);
+                            q += sl;
+                        } else {
+                            fputc(*q++, f);
+                        }
                     }
                 }
+                free(buf);
             }
-            free(buf);
+        }
+        fprintf(f, "    vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", hi);
+        if (bm) {
+            fclose(bm);
+            f = body;
+            if (bbuf) {
+                fputs(bbuf, f);
+                // Targets outside this function: set the pc and leave.
+                memset(used, 0, (size_t)n + 1);
+                for (const char* q = bbuf; (q = strstr(q, "goto L")) != NULL;) {
+                    q += 6;
+                    long t = strtol(q, NULL, 10);
+                    if (t >= 0 && t < n && (t < lo || t >= hi || !live[t])) used[t] = true;
+                }
+                for (int t = 0; t < n; t++) {
+                    if (used[t]) fprintf(f, "L%d: vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", t, t);
+                }
+            }
+            free(bbuf);
+        }
+        fprintf(f, "}\n");
+        fclose(f);
+        f = pre_f;
+    }
+    fclose(pre_f);
+    // Largest routine first, each to the file with the least so far.
+    int* seg_file = calloc((size_t)nseg + 1, sizeof(int));
+    size_t* load = calloc((size_t)nfiles, sizeof(size_t));
+    for (;;) {
+        int best = -1;
+        for (int k = 0; k < nseg; k++) {
+            if (seg_has[k] && seg_file[k] == 0 && (best < 0 || seg_size[k] > seg_size[best])) best = k;
+        }
+        if (best < 0) break;
+        int fi = 0;
+        for (int i = 1; i < nfiles; i++) if (load[i] < load[fi]) fi = i;
+        seg_file[best] = fi + 1;
+        load[fi] += seg_size[best];
+    }
+    for (int i = 0; i < nfiles; i++) {
+        fputs(pre ? pre : "", files[i]);
+        for (int k = 0; k < nseg; k++) {
+            if (!seg_has[k] || seg_file[k] != i + 1 || !seg_text[k]) continue;
+            int lines = 0;
+            for (const char* q = seg_text[k]; *q; q++) lines += *q == '\n';
+            if (lines > 2500) fputs("\nPSCAL_NATIVE_BIG", files[i]);
+            fputs(seg_text[k], files[i]);
         }
     }
-    fprintf(f, "    return INTERPRET_OK;\n}\n");
+    f = files[0];
+    fprintf(f, "\nconst char* const pscal_native_build_id = \"%s\";\n", vmNativeBuildId());
+    fprintf(f, "const uint64_t pscal_native_program_hash = %lluULL;\n", (unsigned long long)vmNativeProgramHash(chunk));
+    for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm);\n", seg_lo[k]);
+    fprintf(f, "\nstatic const int SEGLO[%d] = {", nseg);
+    for (int k = 0; k < nseg; k++) fprintf(f, "%s%s%d", k ? "," : "", k % 16 ? "" : "\n    ", seg_lo[k]);
+    fprintf(f, "};\nstatic InterpretResult (*const SEGFN[%d])(VM*) = {", nseg);
+    for (int k = 0; k < nseg; k++) {
+        if (seg_has[k]) fprintf(f, "%s%sseg_%d", k ? "," : "", k % 8 ? "" : "\n    ", seg_lo[k]);
+        else fprintf(f, "%s%s0", k ? "," : "", k % 8 ? "" : "\n    ");
+    }
+    fprintf(f, "};\n\n");
+    fprintf(f, "InterpretResult pscal_native_main(VM* vm) {\n");
+    fprintf(f, "    if (vm->chunk->count != %d) { fprintf(stderr, \"native: bytecode does not match\\n\"); return INTERPRET_RUNTIME_ERROR; }\n", n);
+    fprintf(f, "    for (;;) {\n");
+    fprintf(f, "        if (vm->frameCount == 0) return INTERPRET_OK;\n");
+    fprintf(f, "        ptrdiff_t pc_ = vm->ip - vm->chunk->code;\n");
+    fprintf(f, "        if (pc_ < 0 || pc_ >= %d) { fprintf(stderr, \"native: no instruction at %%ld\\n\", (long)pc_); return INTERPRET_RUNTIME_ERROR; }\n", n);
+    fprintf(f, "        int lo = 0, hi = %d;\n", nseg - 1);
+    fprintf(f, "        while (lo < hi) { int mid = (lo + hi + 1) / 2; if (SEGLO[mid] <= pc_) lo = mid; else hi = mid - 1; }\n");
+    fprintf(f, "        if (!SEGFN[lo]) { int r_ = pscalNativeRunVm(vm, LIVE); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; continue; }\n");
+    fprintf(f, "        InterpretResult r = SEGFN[lo](vm);\n");
+    fprintf(f, "        if (r != NATIVE_CONT) return r;\n");
+    fprintf(f, "    }\n}\n");
+    for (int k = 0; k < nseg; k++) free(seg_text[k]);
+    free(seg_text);
+    free(seg_size);
+    free(seg_file);
+    free(load);
+    free(pre);
+    free(seg);
+    free(entry);
+    free(fused_run);
+    free(seg_lo);
+    free(seg_has);
+    free(used);
     free(start);
     free(live);
     free(plain);
     free(fc.code);
-    return !ferror(f);
+    bool ok = true;
+    for (int i = 0; i < nfiles; i++) if (ferror(files[i])) ok = false;
+    return ok;
+}
+
+bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
+    return vmNativeEmitParts(chunk, procedures, &f, 1);
 }
 
 // The flags the generated C is compiled with: the include directories and
@@ -822,40 +1009,78 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
         fprintf(stderr, "%s: this build has no compile flags for translated programs%s.\n", what, tail);
         return false;
     }
-    char src[PATH_MAX + 64], tmp[PATH_MAX + 64];
-    snprintf(src, sizeof(src), "%s/p%016llx.%d.c", dir, hash, (int)getpid());
+    // The C in several files, compiled at the same time: one per core, up
+    // to 8 ($PSCAL_NATIVE_JOBS to choose).
+    int jobs = 1;
+    const char* jenv = getenv("PSCAL_NATIVE_JOBS");
+    if (jenv && *jenv) {
+        jobs = atoi(jenv);
+    } else {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        jobs = cpus > 0 ? (int)cpus : 1;
+    }
+    if (jobs < 1) jobs = 1;
+    if (jobs > 8) jobs = 8;
+    char tmp[PATH_MAX + 64];
     snprintf(tmp, sizeof(tmp), "%s/p%016llx.%d.so", dir, hash, (int)getpid());
-    FILE* f = fopen(src, "w");
-    bool ok = f && vmNativeEmitC(chunk, procedures, f);
-    if (f && fclose(f) != 0) ok = false;
+    char (*src)[PATH_MAX + 64] = calloc((size_t)jobs, sizeof(*src));
+    FILE** files = calloc((size_t)jobs, sizeof(FILE*));
+    bool ok = src && files;
+    for (int i = 0; ok && i < jobs; i++) {
+        snprintf(src[i], sizeof(src[i]), "%s/p%016llx.%d.%d.c", dir, hash, (int)getpid(), i);
+        files[i] = fopen(src[i], "w");
+        if (!files[i]) ok = false;
+    }
+    ok = ok && vmNativeEmitParts(chunk, procedures, files, jobs);
+    for (int i = 0; files && i < jobs; i++) if (files[i] && fclose(files[i]) != 0) ok = false;
+    free(files);
     if (!ok) {
-        fprintf(stderr, "%s: cannot write %s%s.\n", what, src, tail);
+        fprintf(stderr, "%s: cannot write %s%s.\n", what, src ? src[0] : dir, tail);
+        for (int i = 0; src && i < jobs; i++) unlink(src[i]);
+        free(src);
         free(flags);
-        unlink(src);
         return false;
     }
     const char* cc = getenv("PSCAL_CC");
     if (!cc || !*cc) cc = getenv("CC");
     if (!cc || !*cc) cc = "cc";
-    size_t cmdlen = strlen(cc) + strlen(flags) + strlen(src) + strlen(tmp) + 256;
-    char* cmd = malloc(cmdlen);
-    if (!cmd) {
-        free(flags);
-        unlink(src);
-        return false;
-    }
 #if defined(__APPLE__)
     const char* shared = "-dynamiclib -undefined dynamic_lookup";
 #else
     const char* shared = "-shared";
 #endif
-    snprintf(cmd, cmdlen, "%s -O2 -std=gnu11 -fPIC %s -w %s -o '%s' '%s'%s", cc, shared, flags, tmp, src,
-             verbose ? "" : " 2>/dev/null");
+    // sh: each file compiled in the background, then all waited for, then
+    // linked if every one succeeded.
+    const char* quiet = verbose ? "" : " 2>/dev/null";
+    size_t cmdlen = (size_t)jobs * (strlen(cc) + strlen(flags) + 3 * (PATH_MAX + 64) + 96) + strlen(cc) + strlen(tmp) + 256;
+    char* cmd = malloc(cmdlen);
+    if (!cmd) {
+        for (int i = 0; i < jobs; i++) unlink(src[i]);
+        free(src);
+        free(flags);
+        return false;
+    }
+    size_t at = 0;
+    for (int i = 0; i < jobs; i++) {
+        at += (size_t)snprintf(cmd + at, cmdlen - at, "%s -O2 -std=gnu11 -fPIC -w %s -c '%s' -o '%s.o'%s & p%d=$!; ",
+                               cc, flags, src[i], src[i], quiet, i);
+    }
+    for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, "wait $p%d; r%d=$?; ", i, i);
+    for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, "[ $r%d = 0 ] && ", i);
+    at += (size_t)snprintf(cmd + at, cmdlen - at, "%s %s -o '%s'", cc, shared, tmp);
+    for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, " '%s.o'", src[i]);
+    snprintf(cmd + at, cmdlen - at, "%s", quiet);
     free(flags);
     if (verbose) fprintf(stderr, "%s: %s\n", what, cmd);
     int rc = system(cmd);
     free(cmd);
-    if (!verbose) unlink(src);
+    for (int i = 0; i < jobs; i++) {
+        char obj[PATH_MAX + 80];
+        snprintf(obj, sizeof(obj), "%s.o", src[i]);
+        unlink(obj);
+        if (!verbose) unlink(src[i]);
+    }
+    free(src);
     if (rc != 0) {
         fprintf(stderr, "%s: the C compiler failed (%s)%s.\n", what, cc, tail);
         unlink(tmp);

@@ -12395,7 +12395,9 @@ static int vmFieldElemRun(const uint8_t* code, int pc, int n) {
     return 0;
 }
 
-static void vmFuseChunk(BytecodeChunk* chunk) {
+// `run_out` (may be NULL; chunk->count entries) gets each fused run's
+// length at its first byte: translated programs need where a run ends.
+static void vmFuseChunkRuns(BytecodeChunk* chunk, int* run_out) {
     if (!chunk || !chunk->code || chunk->count <= 0 || chunk->code_is_mapped) return;
     uint8_t* code = chunk->code;
     const int n = chunk->count;
@@ -12537,11 +12539,16 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
         }
         if (run > 0) {
             code[pc] = fused;
+            if (run_out) run_out[pc] = run;
             pc += run;
         } else {
             pc += len;
         }
     }
+}
+
+static void vmFuseChunk(BytecodeChunk* chunk) {
+    vmFuseChunkRuns(chunk, NULL);
 }
 
 // The run's two operands, read as GET_LOCAL a and X would push them: false
