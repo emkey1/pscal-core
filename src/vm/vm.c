@@ -13303,6 +13303,161 @@ static __attribute__((noinline)) int vmFusedStoreLocal(VM* vm, bool dup_form) {
     return stored ? VM_FUSED_NEXT : VM_FUSED_ERROR;
 }
 
+// CALL_BUILTIN_PROC after its operands are read, the Inc/Dec shortcut aside:
+// shared by the dispatch loop and translated programs (vm_native.inc).
+// INTERPRET_OK with *halted_out set when the builtin ended the program.
+static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t name_const_idx,
+                                           uint8_t arg_count, bool* halted_out) {
+    *halted_out = false;
+
+    if (vm->stackTop - vm->stack < arg_count) {
+        runtimeError(vm, "VM Error: Stack underflow for built-in arguments.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    const char* encoded_name = NULL;
+    if (name_const_idx < vm->chunk->constants_count) {
+        Value* name_val = &vm->chunk->constants[name_const_idx];
+        if (VALUE_TYPE(*name_val) == TYPE_STRING && AS_STRING(*name_val)) {
+            encoded_name = AS_STRING(*name_val);
+        }
+    }
+
+    Value* args = vm->stackTop - arg_count;
+    for (int i = 0; i < arg_count; i++) {
+        if (__builtin_expect(VALUE_TYPE(args[i]) == TYPE_WIDECHAR, 0)) vmAetherWideCharArgToText(&args[i]);
+    }
+    const char* builtin_name = getVmBuiltinNameById((int)builtin_id);
+    VmBuiltinFn handler = getVmBuiltinHandlerById((int)builtin_id);
+    const char* canonical_name = builtin_name;
+    int resolved_id = -1;
+    int effective_id = (int)builtin_id;
+    VmBuiltinMapping mapping;
+    bool have_mapping = false;
+
+    /* The registry id baked into the bytecode is only trusted when
+     * it agrees with the builtin name compiled alongside it; a
+     * mismatch means the bytecode was produced against a different
+     * registry layout (stale cache, older binary), and dispatching
+     * by that id would run the WRONG builtin. The name is the
+     * stable contract — re-resolve by it. */
+    bool id_name_mismatch = handler && builtin_name &&
+                            encoded_name && *encoded_name &&
+                            strcmp(builtin_name, encoded_name) != 0 &&
+                            strcasecmp(builtin_name, encoded_name) != 0;
+    if ((!handler || !canonical_name || id_name_mismatch) &&
+        encoded_name && *encoded_name) {
+        have_mapping = getVmBuiltinMapping(encoded_name, &mapping, &resolved_id);
+        if (id_name_mismatch && !have_mapping) {
+            /* Name unknown to this binary: the id cannot be right
+             * either (it names something else), so fail loudly
+             * rather than silently running a different builtin. */
+            handler = NULL;
+            canonical_name = encoded_name;
+        }
+    } else if (!handler && canonical_name) {
+        have_mapping = getVmBuiltinMapping(canonical_name, &mapping, &resolved_id);
+    }
+
+    if (have_mapping) {
+        handler = mapping.handler;
+        canonical_name = mapping.name;
+        if (resolved_id >= 0) {
+            effective_id = resolved_id;
+        }
+    }
+
+    const char* effective_name = canonical_name;
+    if (!effective_name && encoded_name && *encoded_name) {
+        effective_name = encoded_name;
+    }
+
+    if (!handler) {
+        if (effective_name && *effective_name) {
+            runtimeError(vm, "VM Error: Unimplemented or unknown built-in '%s' (id %u) called.",
+                         effective_name, builtin_id);
+        } else {
+            runtimeError(vm, "VM Error: Unknown built-in id %u called.", builtin_id);
+        }
+        vm->stackTop -= arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            freeValue(&args[i]);
+        }
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    if (gVmBuiltinProfileEnabled && effective_id >= 0 && effective_id <= UINT16_MAX) {
+        gVmBuiltinCallCounts[effective_id]++;
+    }
+
+    bool needs_lock = vmBuiltinNeedsGlobalLockCached(effective_id, effective_name);
+    if (needs_lock) pthread_mutex_lock(&globals_mutex);
+
+    const char* context_name = encoded_name && *encoded_name ? encoded_name : effective_name;
+    if (!context_name) {
+        context_name = builtin_name;
+    }
+    const char* previous_builtin_name = vm->current_builtin_name;
+    vm->current_builtin_name = context_name;
+
+    Value result;
+    bool fx_replayed = false;
+    EffectMask fx_mask = FX_PURE;
+    InterpretResult fx_status = vmApplyFxPolicy(vm, effective_id, effective_name, arg_count, args,
+                                                &result, &fx_replayed, &fx_mask);
+    if (fx_status != INTERPRET_OK) {
+        if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+        vm->current_builtin_name = previous_builtin_name;
+        vm->stackTop -= arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            freeValue(&args[i]);
+        }
+        return fx_status;
+    }
+    if (!fx_replayed) {
+        result = handler(vm, arg_count, args);
+        if (fx_mask != FX_PURE && pscalFxRecordActive()) {
+            pscalFxRecordCall(effective_name, arg_count, args, &result);
+        }
+    }
+
+    if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+    vm->current_builtin_name = previous_builtin_name;
+
+    vm->stackTop -= arg_count;
+    for (int i = 0; i < arg_count; i++) {
+        freeValue(&args[i]);
+    }
+
+    if (vm->abort_requested) {
+        freeValue(&result);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    freeValue(&result);
+    if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
+        vm->pas_unwind_after_builtin = false;
+        if (!vmPascalUnwindToTry(vm)) {
+            runtimeError(vm, "Unhandled exception.");
+            return INTERPRET_RUNTIME_ERROR;
+        }
+        return INTERPRET_OK;
+    }
+
+    if (vm->exit_requested) {
+        bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
+        bool halted = false;
+        InterpretResult res = returnFromCall(vm, &halted);
+        if (res != INTERPRET_OK) return res;
+        if (halted) {
+            vm->exit_requested = false;
+            vm->suspend_unwind_requested = false;
+            { *halted_out = true; return INTERPRET_OK; }
+        }
+        vm->exit_requested = suspend_unwind;
+    }
+    return INTERPRET_OK;
+}
+
 // CALL_BUILTIN after its operands are read: shared by the dispatch loop and
 // translated programs (vm_native.inc). INTERPRET_OK with *halted_out set
 // when the builtin ended the program.
@@ -13596,6 +13751,43 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
 
     *target_out = target_address;
     return true;
+}
+
+// INIT_LOCAL_POINTER: the local becomes a nil pointer typed from the named
+// type (shared with translated programs).
+static void vmInitLocalPointer(VM* vm, uint8_t slot, uint16_t type_name_idx) {
+    AST* type_def = NULL;
+    Value type_name_val = vm->chunk->constants[type_name_idx];
+    if (VALUE_TYPE(type_name_val) == TYPE_STRING && AS_STRING(type_name_val) && AS_STRING(type_name_val)[0] != '\0') {
+        // Prefer a named type if available (e.g., pointer to record type)
+        AST* looked = vmLookupType(AS_STRING(type_name_val));
+        if (looked) {
+            type_def = looked;
+        } else {
+            // A builtin base type (`^integer`): one shared node per name.
+            type_def = vmBuiltinPointerBaseNode(AS_STRING(type_name_val));
+        }
+    }
+    CallFrame* frame = &vm->frames[vm->frameCount - 1];
+    Value* target_slot = &frame->slots[slot];
+    freeValue(target_slot);
+    // Initialize pointer with a sensible base_type_node. If type_def is a pointer type
+    // use its right child; for basic types, use the type_def directly.
+    Value ptr = makeValueForType(TYPE_POINTER, NULL, NULL);
+    if (type_def) {
+        AST* resolved = type_def;
+        if (resolved->type == AST_TYPE_REFERENCE && resolved->right) {
+            resolved = resolved->right;
+        }
+        if (resolved->type == AST_POINTER_TYPE && resolved->right) {
+            PTR_BASE_TYPE_NODE(ptr) = resolved->right;
+        } else if (resolved->type == AST_VARIABLE || resolved->type == AST_TYPE_IDENTIFIER) {
+            PTR_BASE_TYPE_NODE(ptr) = resolved;
+        } else {
+            PTR_BASE_TYPE_NODE(ptr) = resolved;
+        }
+    }
+    *target_slot = ptr;
 }
 
 static void vmNativeLoad(BytecodeChunk* chunk);
@@ -18298,38 +18490,7 @@ comparison_error_label:
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
-                AST* type_def = NULL;
-                Value type_name_val = vm->chunk->constants[type_name_idx];
-                if (VALUE_TYPE(type_name_val) == TYPE_STRING && AS_STRING(type_name_val) && AS_STRING(type_name_val)[0] != '\0') {
-                    // Prefer a named type if available (e.g., pointer to record type)
-                    AST* looked = vmLookupType(AS_STRING(type_name_val));
-                    if (looked) {
-                        type_def = looked;
-                    } else {
-                        // A builtin base type (`^integer`): one shared node per name.
-                        type_def = vmBuiltinPointerBaseNode(AS_STRING(type_name_val));
-                    }
-                }
-                CallFrame* frame = &vm->frames[vm->frameCount - 1];
-                Value* target_slot = &frame->slots[slot];
-                freeValue(target_slot);
-                // Initialize pointer with a sensible base_type_node. If type_def is a pointer type
-                // use its right child; for basic types, use the type_def directly.
-                Value ptr = makeValueForType(TYPE_POINTER, NULL, NULL);
-                if (type_def) {
-                    AST* resolved = type_def;
-                    if (resolved->type == AST_TYPE_REFERENCE && resolved->right) {
-                        resolved = resolved->right;
-                    }
-                    if (resolved->type == AST_POINTER_TYPE && resolved->right) {
-                        PTR_BASE_TYPE_NODE(ptr) = resolved->right;
-                    } else if (resolved->type == AST_VARIABLE || resolved->type == AST_TYPE_IDENTIFIER) {
-                        PTR_BASE_TYPE_NODE(ptr) = resolved;
-                    } else {
-                        PTR_BASE_TYPE_NODE(ptr) = resolved;
-                    }
-                }
-                *target_slot = ptr;
+                vmInitLocalPointer(vm, slot, type_name_idx);
                 break;
             }
             case INIT_LOCAL_STRING: {
@@ -18460,133 +18621,11 @@ comparison_error_label:
                         break;
                     }
                 }
-                const char* builtin_name = getVmBuiltinNameById((int)builtin_id);
-                VmBuiltinFn handler = getVmBuiltinHandlerById((int)builtin_id);
-                const char* canonical_name = builtin_name;
-                int resolved_id = -1;
-                int effective_id = (int)builtin_id;
-                VmBuiltinMapping mapping;
-                bool have_mapping = false;
-
-                /* The registry id baked into the bytecode is only trusted when
-                 * it agrees with the builtin name compiled alongside it; a
-                 * mismatch means the bytecode was produced against a different
-                 * registry layout (stale cache, older binary), and dispatching
-                 * by that id would run the WRONG builtin. The name is the
-                 * stable contract — re-resolve by it. */
-                bool id_name_mismatch = handler && builtin_name &&
-                                        encoded_name && *encoded_name &&
-                                        strcmp(builtin_name, encoded_name) != 0 &&
-                                        strcasecmp(builtin_name, encoded_name) != 0;
-                if ((!handler || !canonical_name || id_name_mismatch) &&
-                    encoded_name && *encoded_name) {
-                    have_mapping = getVmBuiltinMapping(encoded_name, &mapping, &resolved_id);
-                    if (id_name_mismatch && !have_mapping) {
-                        /* Name unknown to this binary: the id cannot be right
-                         * either (it names something else), so fail loudly
-                         * rather than silently running a different builtin. */
-                        handler = NULL;
-                        canonical_name = encoded_name;
-                    }
-                } else if (!handler && canonical_name) {
-                    have_mapping = getVmBuiltinMapping(canonical_name, &mapping, &resolved_id);
-                }
-
-                if (have_mapping) {
-                    handler = mapping.handler;
-                    canonical_name = mapping.name;
-                    if (resolved_id >= 0) {
-                        effective_id = resolved_id;
-                    }
-                }
-
-                const char* effective_name = canonical_name;
-                if (!effective_name && encoded_name && *encoded_name) {
-                    effective_name = encoded_name;
-                }
-
-                if (!handler) {
-                    if (effective_name && *effective_name) {
-                        runtimeError(vm, "VM Error: Unimplemented or unknown built-in '%s' (id %u) called.",
-                                     effective_name, builtin_id);
-                    } else {
-                        runtimeError(vm, "VM Error: Unknown built-in id %u called.", builtin_id);
-                    }
-                    vm->stackTop -= arg_count;
-                    for (int i = 0; i < arg_count; i++) {
-                        freeValue(&args[i]);
-                    }
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-
-                if (gVmBuiltinProfileEnabled && effective_id >= 0 && effective_id <= UINT16_MAX) {
-                    gVmBuiltinCallCounts[effective_id]++;
-                }
-
-                bool needs_lock = vmBuiltinNeedsGlobalLockCached(effective_id, effective_name);
-                if (needs_lock) pthread_mutex_lock(&globals_mutex);
-
-                const char* context_name = encoded_name && *encoded_name ? encoded_name : effective_name;
-                if (!context_name) {
-                    context_name = builtin_name;
-                }
-                const char* previous_builtin_name = vm->current_builtin_name;
-                vm->current_builtin_name = context_name;
-
-                Value result;
-                bool fx_replayed = false;
-                EffectMask fx_mask = FX_PURE;
-                InterpretResult fx_status = vmApplyFxPolicy(vm, effective_id, effective_name, arg_count, args,
-                                                            &result, &fx_replayed, &fx_mask);
-                if (fx_status != INTERPRET_OK) {
-                    if (needs_lock) pthread_mutex_unlock(&globals_mutex);
-                    vm->current_builtin_name = previous_builtin_name;
-                    vm->stackTop -= arg_count;
-                    for (int i = 0; i < arg_count; i++) {
-                        freeValue(&args[i]);
-                    }
-                    return fx_status;
-                }
-                if (!fx_replayed) {
-                    result = handler(vm, arg_count, args);
-                    if (fx_mask != FX_PURE && pscalFxRecordActive()) {
-                        pscalFxRecordCall(effective_name, arg_count, args, &result);
-                    }
-                }
-
-                if (needs_lock) pthread_mutex_unlock(&globals_mutex);
-                vm->current_builtin_name = previous_builtin_name;
-
-                vm->stackTop -= arg_count;
-                for (int i = 0; i < arg_count; i++) {
-                    freeValue(&args[i]);
-                }
-
-                if (vm->abort_requested) {
-                    freeValue(&result);
-                    return INTERPRET_RUNTIME_ERROR;
-                }
-                freeValue(&result);
-                if (__builtin_expect(vm->pas_unwind_after_builtin, 0)) {
-                    vm->pas_unwind_after_builtin = false;
-                    if (!vmPascalUnwindToTry(vm)) {
-                        runtimeError(vm, "Unhandled exception.");
-                        return INTERPRET_RUNTIME_ERROR;
-                    }
-                    break;
-                }
-
-                if (vm->exit_requested) {
-                    bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
-                    bool halted = false;
-                    InterpretResult res = returnFromCall(vm, &halted);
-                    if (res != INTERPRET_OK) return res;
-                    if (halted) {
-                        vm->exit_requested = false;
-                        vm->suspend_unwind_requested = false;
-                        return INTERPRET_OK;
-                    }
-                    vm->exit_requested = suspend_unwind;
+                {
+                    bool builtin_halted = false;
+                    InterpretResult br = vmCallBuiltinProcOp(vm, builtin_id, name_const_idx, arg_count, &builtin_halted);
+                    if (br != INTERPRET_OK) return br;
+                    if (builtin_halted) return INTERPRET_OK;
                 }
                 break;
             }
