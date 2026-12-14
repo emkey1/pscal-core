@@ -74,6 +74,7 @@ bool pscalNativeToOrdinal(VM* vm);
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc);
 int pscalNativeSetIndirect(VM* vm, uint32_t pc);
+int pscalNativeCallHost(VM* vm, uint32_t pc);
 bool pscalNativeConstElem(VM* vm, uint16_t idx, uint32_t flat);
 int pscalNativeStoreGlobalAddr(VM* vm, int g, uint32_t pc);
 bool pscalNativeIntOpV(uint8_t op, Value a, Value b, Value* out);

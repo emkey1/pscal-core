@@ -658,6 +658,24 @@ int pscalNativeCallBuiltinProc(VM* vm, uint32_t pc) {
     return halted ? 2 : 0;
 }
 
+// CALL_HOST at pc: the VM's case (exsh's commands and expansions are host
+// functions). 0 when done, 1 after an error, 3 (nothing done) for an id
+// the VM must report.
+int pscalNativeCallHost(VM* vm, uint32_t pc) {
+    uint8_t* at = vm->chunk->code + pc;
+    HostFunctionID id = (HostFunctionID)at[1];
+    if (id >= HOST_FN_COUNT || vm->host_functions[id] == NULL) return 3;
+    vm->lastInstruction = at;
+    vm->ip = at + 2;
+    Value result = vm->host_functions[id](vm);
+    if (vm->abort_requested) {
+        freeValue(&result);
+        return 1;
+    }
+    push(vm, result);
+    return 0;
+}
+
 // Code the translated program does not have: run the VM (the step compile,
 // unfused) until control reaches an instruction it has. 0 to go on at
 // vm->ip, 1 after an error, 2 when the program ended.
@@ -921,7 +939,7 @@ static bool vmNativeIsGainful(uint8_t op, uint8_t fused_op) {
     switch (op) {
         case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
-        case JUMP: case JUMP_IF_FALSE: case CALL_USER_PROC: case CALL_BUILTIN: case CALL_BUILTIN_PROC:
+        case JUMP: case JUMP_IF_FALSE: case CALL_USER_PROC: case CALL_BUILTIN: case CALL_BUILTIN_PROC: case CALL_HOST:
         case RETURN: case EXIT: case INC_LOCAL: case DEC_LOCAL: case NEGATE:
         case AND: case OR: case XOR: case SHL: case SHR: case NOT: case GET_CHAR_FROM_STRING: case IN: case LOAD_ELEMENT_VALUE: case GET_FIELD_ADDRESS: case GET_GSLOT_ADDRESS:
             return true;
@@ -1318,6 +1336,12 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             // exception) or needs attention; the frame's slots reread.
             fprintf(f, "    { int r_ = pscalNativeCallBuiltin(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK;\n"
                        "      if (vm->frameCount == 0 || vm->ip != vm->chunk->code + %d || ATTN()) goto dispatch; slots = vm->frames[vm->frameCount - 1].slots; }\n", pc, pc + 4);
+            return;
+        case CALL_HOST:
+            // Back at the next instruction unless the host function moved ip
+            // or needs attention; the frame's slots reread.
+            fprintf(f, "    { int r_ = pscalNativeCallHost(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 3) STEP(%d);\n"
+                       "      if (vm->frameCount == 0 || vm->ip != vm->chunk->code + %d || ATTN()) goto dispatch; slots = vm->frames[vm->frameCount - 1].slots; }\n", pc, pc, pc + 2);
             return;
         case CALL_BUILTIN_PROC:
             // Back at the next instruction unless the builtin moved ip (an
