@@ -1097,6 +1097,10 @@ static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, 
     fprintf(f, "goto L%d; }\n", end);
 }
 
+// The fuser's run lengths while a program's C is written (fused_run[pc]:
+// the instructions a fused op at pc covers, 0 where none starts).
+static PSCAL_THREAD_LOCAL const int* sNativeFusedRun = NULL;
+
 // One instruction's C, without its label: a fast path, or STEP.
 static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start,
                               bool exc, int pc) {
@@ -1108,7 +1112,17 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
     int next = pc + len;
     (void)n; (void)start; (void)exc; (void)next; (void)len; (void)fc;
     if (fc.code[pc] != op && fc.code[pc] >= PSCAL_FIRST_FUSED_OPCODE && fc.code[pc] <= PSCAL_LAST_FUSED_OPCODE) {
-        fprintf(f, "    FUSED(%d, %d); /* %s */\n", pc, fc.code[pc], kOpcodeNames[fc.code[pc]]);
+        int fend = sNativeFusedRun && sNativeFusedRun[pc] > 0 ? pc + sNativeFusedRun[pc] : -1;
+        if (fend > pc && fend < n) {
+            // Where the fused run ends as it usually does, straight on to
+            // the C there instead of through the dispatch table.
+            fprintf(f, "    { vm->ip = vm->chunk->code + %d; int f_ = pscalNativeFused(vm, %d); /* %s */\n"
+                       "      if (f_ == 1) { if (vm->ip == vm->chunk->code + %d) goto L%d; goto dispatch_go; }\n"
+                       "      if (f_ == 2) goto dispatch; if (f_ == 3) return INTERPRET_RUNTIME_ERROR; }\n",
+                    pc + 1, fc.code[pc], kOpcodeNames[fc.code[pc]], fend, fend);
+        } else {
+            fprintf(f, "    FUSED(%d, %d); /* %s */\n", pc, fc.code[pc], kOpcodeNames[fc.code[pc]]);
+        }
     }
     switch (op) {
         case CONST_0:
@@ -1423,6 +1437,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     fc.code_is_mapped = false;
     int* fused_run = calloc((size_t)n + 1, sizeof(int));
     vmFuseChunkRuns(&fc, fused_run);
+    sNativeFusedRun = fused_run;
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) start[pc] = true;
     vmNativeReachable(chunk, procedures, start, live);
     int live_count = 0, all_count = 0;
@@ -1710,6 +1725,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(seg);
     free(entry);
     free(jt);
+    sNativeFusedRun = NULL;
     free(fused_run);
     free(seg_lo);
     free(seg_has);
