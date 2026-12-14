@@ -975,12 +975,11 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         if (end < n) entry[end] = true;
     }
     bool all_entries = getenv("PSCAL_NATIVE_ALL_ENTRIES") != NULL;  // debugging
-    // Level 2 (PSCAL_NATIVE_LEVEL=2) is opt-in: on the 12-program set it
-    // gained 7% on recursion, nothing elsewhere, and cost 34-68% more compile
-    // time (2026-12-14). It is the base for typed code, where values in C
-    // locals pay.
+    // Level 2 is on unless PSCAL_NATIVE_LEVEL=1. On the 12-program set it
+    // gained 7% on recursion and lost nothing (2026-12-14); its 34-68% more
+    // compile time is paid once, the result being cached.
     const char* lvl = getenv("PSCAL_NATIVE_LEVEL");
-    bool level2 = lvl && atoi(lvl) >= 2;
+    bool level2 = !(lvl && atoi(lvl) == 1);
     for (int pc = 0; pc < n; pc++) entry[pc] = (entry[pc] || all_entries) && live[pc];
 
     // The definitions every file shares, then each routine, each into a
