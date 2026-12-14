@@ -97,7 +97,7 @@ static inline bool isIntegerFamilyType(VarType t) {
     }
 }
 
-static inline bool isIntlikeType(VarType t) {
+static inline __attribute__((always_inline)) bool isIntlikeType(VarType t) {
     if (isIntegerFamilyType(t)) {
         return true;
     }
