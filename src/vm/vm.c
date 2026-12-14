@@ -13266,6 +13266,19 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
                                                              sizeof(FieldIndexHint));
                 chunk->field_hint_count = chunk->field_hints ? chunk->constants_count : 0;
             }
+            if (!chunk->builtin_resolved_ids && chunk->constants_capacity > 0) {
+                // A loaded chunk (cache, bytecode file, bundle) comes without
+                // the per-site builtin ids a compile allocates. All start
+                // unresolved (-2), as a compile's do: each call site resolves
+                // its name on its first call, never here. Optional: without
+                // it every builtin call looks its name up, about a third of
+                // spectral-norm's time.
+                _Atomic int* ids = (_Atomic int*)malloc(sizeof(*ids) * (size_t)chunk->constants_capacity);
+                if (ids) {
+                    for (int i = 0; i < chunk->constants_capacity; ++i) atomic_init(&ids[i], -2);
+                    chunk->builtin_resolved_ids = ids;
+                }
+            }
             bool caches_ok = (chunk->cache_count == 0) || (chunk->caches != NULL);
             // Superinstructions: not under -O0, nor while opcodes are counted
             // or traced one by one.
