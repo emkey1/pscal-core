@@ -26,6 +26,7 @@ typedef struct PscalBundle {
     size_t source_size;
     int frontend_kind;     /* FrontendKind of the frontend that wrote it */
     char *exe_path;        /* the executable it was read from */
+    char *source_name;     /* the source's file name, no directory, or NULL */
 } PscalBundle;
 
 /* 1: the running executable carries a program, now in *out (release it with

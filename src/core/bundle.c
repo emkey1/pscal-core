@@ -5,16 +5,18 @@
  *   [ the frontend executable, byte for byte ]
  *   [ PSB3 container: the program's bytecode, pre-link, no META section ]
  *   [ the program's text (exsh only), optional ]
+ *   [ the source's file name, no directory, optional ]
  *   [ trailer, 64 bytes, little-endian ]
  *       u64 chunk_offset     from the start of the file
  *       u64 chunk_length
  *       u64 source_offset    0 with source_length 0 when there is none
  *       u64 source_length
- *       u64 payload_hash     FNV-1a 64 over the chunk bytes, then the text
+ *       u64 payload_hash     FNV-1a 64 over the chunk bytes, the text, the name
  *       u32 frontend_kind    FrontendKind of the writer
  *       u32 trailer_version  PSCAL_BUNDLE_TRAILER_VERSION
  *       u32 trailer_size     64
- *       u32 reserved         0
+ *       u32 name_length      the file name's, right after the text (or the chunk);
+ *                            0 in bundles from before 2026-12-14
  *       u8  magic[8]         "PSCALBDL", the file's last bytes
  *
  * The executable is the one that wrote the bundle, so its VM always matches
@@ -44,12 +46,14 @@
 #define PSCAL_BUNDLE_MAGIC "PSCALBDL"
 #define PSCAL_BUNDLE_TRAILER_SIZE 64u
 #define PSCAL_BUNDLE_TRAILER_VERSION 1u
+#define PSCAL_BUNDLE_NAME_MAX 4096u
 
 void pscalBundleFree(PscalBundle *bundle) {
     if (!bundle) return;
     free(bundle->chunk_data);
     free(bundle->source);
     free(bundle->exe_path);
+    free(bundle->source_name);
     memset(bundle, 0, sizeof(*bundle));
 }
 
@@ -209,6 +213,8 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
     uint64_t src_off = getU64(t + 16), src_len = getU64(t + 24);
     uint64_t want_hash = getU64(t + 32);
     uint32_t kind = getU32(t + 40), version = getU32(t + 44), tsize = getU32(t + 48);
+    uint32_t name_len = getU32(t + 52);
+    uint64_t name_off = src_len > 0 ? src_off + src_len : chunk_off + chunk_len;
     uint64_t payload_end = (uint64_t)st.st_size - PSCAL_BUNDLE_TRAILER_SIZE;
     if (version != PSCAL_BUNDLE_TRAILER_VERSION || tsize != PSCAL_BUNDLE_TRAILER_SIZE) {
         why = "its trailer is from another version of the bundle format";
@@ -216,6 +222,8 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
                (src_len > 0 && (src_off < chunk_off + chunk_len || src_off > payload_end ||
                                 src_len > payload_end - src_off)) ||
                chunk_len > (uint64_t)SIZE_MAX - 1 || src_len > (uint64_t)SIZE_MAX - 1) {
+        why = "its trailer points outside the file";
+    } else if (name_len > PSCAL_BUNDLE_NAME_MAX || name_off > payload_end || name_len > payload_end - name_off) {
         why = "its trailer points outside the file";
     } else if (!frontendKindIsValid((int)kind) || kind == FRONTEND_KIND_UNKNOWN) {
         why = "its trailer names no frontend this build knows";
@@ -230,16 +238,20 @@ int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
     if (!why) {
         out->chunk_data = (uint8_t *)malloc((size_t)chunk_len);
         out->source = src_len > 0 ? (char *)malloc((size_t)src_len + 1) : NULL;
-        if (!out->chunk_data || (src_len > 0 && !out->source)) {
+        out->source_name = name_len > 0 ? (char *)calloc(1, (size_t)name_len + 1) : NULL;
+        if (!out->chunk_data || (src_len > 0 && !out->source) || (name_len > 0 && !out->source_name)) {
             why = "out of memory";
         } else if (!readExact(fd, out->chunk_data, (size_t)chunk_len, (off_t)chunk_off) ||
-                   (src_len > 0 && !readExact(fd, out->source, (size_t)src_len, (off_t)src_off))) {
+                   (src_len > 0 && !readExact(fd, out->source, (size_t)src_len, (off_t)src_off)) ||
+                   (name_len > 0 && !readExact(fd, out->source_name, name_len, (off_t)name_off))) {
             why = "it could not be read in full";
         } else {
             uint64_t hash = FNV1A64_OFFSET_BASIS;
             fnvUpdate(&hash, out->chunk_data, (size_t)chunk_len);
             if (src_len > 0) fnvUpdate(&hash, (const uint8_t *)out->source, (size_t)src_len);
-            if (hash != want_hash) why = "its program does not match the trailer's hash (damaged or altered)";
+            if (name_len > 0) fnvUpdate(&hash, (const uint8_t *)out->source_name, name_len);
+            if (name_len > 0 && memchr(out->source_name, '\0', name_len)) why = "its file name holds a NUL";
+            if (!why && hash != want_hash) why = "its program does not match the trailer's hash (damaged or altered)";
         }
     }
     close(fd);
@@ -345,9 +357,16 @@ bool pscalBundleWrite(const char *out_path, const char *source_path,
     }
     uint64_t hash = FNV1A64_OFFSET_BASIS;
     uint64_t src_len = (source && source_size > 0) ? (uint64_t)source_size : 0;
+    /* The source's file name, for the "file:line:" of a run-time error. Only the
+     * name: the directories are the writer's machine's, nothing the user has. */
+    const char *name = source_path ? strrchr(source_path, '/') : NULL;
+    name = name ? name + 1 : (source_path ? source_path : "");
+    size_t name_len = strlen(name);
+    if (name_len > PSCAL_BUNDLE_NAME_MAX) name_len = 0;
+    if (!why && name_len > 0 && fwrite(name, 1, name_len, out) != name_len) why = "writing the file name failed";
     if (!why) {
         if (fflush(out) != 0 ||
-            !hashFileRange(out, base, (uint64_t)(chunk_end - base) + src_len, &hash) ||
+            !hashFileRange(out, base, (uint64_t)(chunk_end - base) + src_len + name_len, &hash) ||
             fseeko(out, 0, SEEK_END) != 0) {
             why = "re-reading the output failed";
         }
@@ -363,6 +382,7 @@ bool pscalBundleWrite(const char *out_path, const char *source_path,
         putU32(t + 40, (uint32_t)chunk->frontend_kind);
         putU32(t + 44, PSCAL_BUNDLE_TRAILER_VERSION);
         putU32(t + 48, PSCAL_BUNDLE_TRAILER_SIZE);
+        putU32(t + 52, (uint32_t)name_len);
         memcpy(t + 56, PSCAL_BUNDLE_MAGIC, 8);
         if (fwrite(t, 1, sizeof(t), out) != sizeof(t)) why = "writing the trailer failed";
     }
