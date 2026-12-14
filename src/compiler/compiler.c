@@ -14844,6 +14844,30 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             AST *lt_node = node->left ? resolveTypeAlias(node->left->type_def) : NULL;
                             VarType lt = lt_node ? lt_node->var_type : (node->left ? node->left->var_type : TYPE_UNKNOWN);
                             if (!isIntegerFamilyType(lt) && node->left) lt = node->left->var_type;
+                            /* Free Pascal on a 64-bit CPU computes +, -, *, div,
+                             * mod and unary minus in Int64 when both operands
+                             * are narrower, so (i + j) shr 1 shifts 64 bits
+                             * even when i and j are Longints. */
+                            if (frontendIsPascal() && node->left && lt != TYPE_INT64 && lt != TYPE_UINT64) {
+                                AST *ln = node->left;
+                                TokenType lop = ln->token ? ln->token->type : TOKEN_UNKNOWN;
+                                bool widened = false;
+                                if (ln->type == AST_BINARY_OP &&
+                                    (lop == TOKEN_PLUS || lop == TOKEN_MINUS || lop == TOKEN_MUL ||
+                                     lop == TOKEN_INT_DIV || lop == TOKEN_MOD)) {
+                                    widened = true;
+                                } else if (ln->type == AST_UNARY_OP && lop == TOKEN_MINUS) {
+                                    widened = true;
+                                }
+                                if (widened) {
+                                    AST *a = ln->left ? resolveTypeAlias(ln->left->type_def) : NULL;
+                                    AST *b = ln->right ? resolveTypeAlias(ln->right->type_def) : NULL;
+                                    VarType at = a ? a->var_type : (ln->left ? ln->left->var_type : TYPE_UNKNOWN);
+                                    VarType bt = b ? b->var_type : (ln->right ? ln->right->var_type : TYPE_UNKNOWN);
+                                    if (at == TYPE_UINT64 || bt == TYPE_UINT64) lt = TYPE_UINT64;
+                                    else if (isIntegerFamilyType(lt) && lt != TYPE_BOOLEAN) lt = TYPE_INT64;
+                                }
+                            }
                             /* Free Pascal folds a shift of two constants (1 shl 62)
                              * in 64 bits; only a variable operand narrows it. */
                             bool both_const = false;
@@ -14854,12 +14878,19 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                                 freeValue(&cl);
                                 freeValue(&cr);
                             }
-                            if (frontendIsPascal() && !both_const && isIntegerFamilyType(lt) && lt != TYPE_BOOLEAN) {
+                            if (frontendIsPascal() && lt != TYPE_BOOLEAN &&
+                                (both_const || isIntegerFamilyType(lt) || lt == TYPE_UNKNOWN || lt == TYPE_VOID)) {
                                 /* A Byte or Word shifts as a Cardinal, a ShortInt
-                                 * or SmallInt as a Longint. */
+                                 * or SmallInt as a Longint; two constants, or an
+                                 * operand of no known width, in 64 bits (a
+                                 * logical shift still: -16 shr 2 is
+                                 * 4611686018427387900, as in Free Pascal). */
                                 VarType shift_t = lt;
-                                if (lt == TYPE_BYTE || lt == TYPE_UINT8 || lt == TYPE_WORD || lt == TYPE_UINT16) shift_t = TYPE_UINT32;
-                                else if (lt == TYPE_INT8 || lt == TYPE_INT16) shift_t = TYPE_INT32;
+                                if (both_const || !isIntegerFamilyType(lt)) {
+                                    shift_t = (lt == TYPE_UINT64) ? TYPE_UINT64 : TYPE_INT64;
+                                }
+                                if (shift_t == TYPE_BYTE || shift_t == TYPE_UINT8 || shift_t == TYPE_WORD || shift_t == TYPE_UINT16) shift_t = TYPE_UINT32;
+                                else if (shift_t == TYPE_INT8 || shift_t == TYPE_INT16) shift_t = TYPE_INT32;
                                 long long kind = (long long)shift_t + (node_token->type == TOKEN_SHR ? 256 : 0);
                                 emitConstant(chunk, addIntConstant(chunk, kind), line);
                                 emitPascalCastBuiltin(chunk, "__pas_shift", 3, line);

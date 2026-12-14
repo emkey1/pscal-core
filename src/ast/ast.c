@@ -2076,6 +2076,61 @@ static void pascalAutoCallProcVar(AST *expr) {
     expr->var_type = result ? result->var_type : t->right->var_type;
 }
 
+
+/* Pascal: a call through a routine variable (p('a'), Ops[i](x), r.cb(1)) that
+ * leaves trailing arguments off gets copies of the procedure type's default
+ * values, as a call to a declared routine does in the parser. */
+static AST *pascalCallProcType(AST *call, AST *scope, AST *globalProgramNode) {
+    if (call->left && !call->token && call->left->type_def) {
+        return resolveTypeAlias(call->left->type_def);
+    }
+    if (!call->token || !call->token->value) return NULL;
+    if (call->left) {
+        if (call->left->var_type != TYPE_RECORD || !call->left->type_def) return NULL;
+        AST *rec = resolveTypeAlias(call->left->type_def);
+        if (!rec || rec->type != AST_RECORD_TYPE) return NULL;
+        for (int i = 0; i < rec->child_count; i++) {
+            AST *f = rec->children[i];
+            if (!f || f->type != AST_VAR_DECL) continue;
+            for (int k = 0; k < f->child_count; k++) {
+                AST *n = f->children[k];
+                if (n && n->token && n->token->value && strcasecmp(n->token->value, call->token->value) == 0) {
+                    return f->right ? resolveTypeAlias(f->right) : NULL;
+                }
+            }
+        }
+        return NULL;
+    }
+    if (resolveProcedureSymbolInScope(call->token->value, call, globalProgramNode)) return NULL;
+    AST *vdecl = findStaticDeclarationInASTWithRef(call->token->value, scope, call, globalProgramNode);
+    AST *vt = NULL;
+    if (vdecl && vdecl->type == AST_VAR_DECL) {
+        vt = vdecl->right;
+    } else if (!vdecl) {
+        Symbol *gs = lookupGlobalSymbol(call->token->value);
+        if (gs) vt = gs->type_def;
+    }
+    return vt ? resolveTypeAlias(vt) : NULL;
+}
+
+static void pascalApplyProcTypeDefaults(AST *call, AST *scope, AST *globalProgramNode) {
+    if (!call || call->type != AST_PROCEDURE_CALL) return;
+    AST *pt = pascalCallProcType(call, scope, globalProgramNode);
+    if (!pt || pt->type != AST_PROC_PTR_TYPE || pt->child_count < 1) return;
+    AST *params = pt->children[0];
+    if (!params || call->child_count >= params->child_count) return;
+    for (int i = call->child_count; i < params->child_count; i++) {
+        AST *param = params->children[i];
+        if (!param || param->type != AST_VAR_DECL || !param->left) return;
+    }
+    for (int i = call->child_count; i < params->child_count; i++) {
+        AST *arg = copyAST(params->children[i]->left);
+        if (!arg) return;
+        addChild(call, arg);
+        annotateTypes(arg, scope, globalProgramNode);
+    }
+}
+
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     if (!node) return;
 
@@ -2596,6 +2651,7 @@ resolved_field: ;
                 }
                 break;
             case AST_PROCEDURE_CALL: {
+                 if (frontendIsPascal()) pascalApplyProcTypeDefaults(node, childScopeNode, globalProgramNode);
                  Symbol *procSymbol = node->token ? resolveProcedureSymbolInScope(node->token->value, node, globalProgramNode) : NULL;
                 AST *calleeType = (!node->token && node->left && node->left->type_def)
                                       ? resolveTypeAlias(node->left->type_def) : NULL;
