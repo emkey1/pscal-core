@@ -483,6 +483,229 @@ static bool vmNativeIsGainful(uint8_t op, uint8_t fused_op) {
     }
 }
 
+// A binary operator's fast paths on operands *A and *B (C expressions that
+// are Value pointers), the result left in *A: `pop` then drops B, `fail` runs
+// when no fast path applies ("STEP" for STEP(pc)).
+static void vmNativeEmitBinary(FILE* f, uint8_t op, const char* A, const char* B, const char* pop, const char* fail, int pc) {
+    const char* cmp = vmNativeCmpOp(op);
+    fprintf(f, "    { Value* a_ = %s; Value* b_ = %s; Value o_;\n", A, B);
+    if (cmp) {
+        fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = makeBoolean(VAL_INT(*a_) %s VAL_INT(*b_)); *a_ = o_; %s }\n", cmp, pop);
+    } else if (op == ADD) {
+        fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultNarrow((long long)VAL_INT(*a_) + VAL_INT(*b_)); *a_ = o_; %s }\n", pop);
+    } else if (op == SUBTRACT || op == MULTIPLY) {
+        fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultLike2(*a_, *b_, (long long)VAL_INT(*a_) %c VAL_INT(*b_)); *a_ = o_; %s }\n", op == SUBTRACT ? '-' : '*', pop);
+    } else {
+        fprintf(f, "      if (0) {}\n");
+    }
+    // Two Doubles: vmFusedRealOp's Double case, inline.
+    // A Single beside a Double (fpc makes a literal such as 0.0 a
+    // Single): the VM's numeric comparison and BINARY_OP's real case
+    // take both as doubles, and the arithmetic's result is a Double.
+    // Two Singles compare the same way; their arithmetic (a Single)
+    // is left to pscalNativeIntOp.
+    if (cmp) {
+        fprintf(f, "      else if (DF_T(VALUE_TYPE(*a_)) && DF_T(VALUE_TYPE(*b_))) { o_ = makeBoolean(VAL_REAL64(*a_) %s VAL_REAL64(*b_)); *a_ = o_; %s }\n", cmp, pop);
+    } else if (op == ADD || op == SUBTRACT || op == MULTIPLY) {
+        fprintf(f, "      else if (DF2(VALUE_TYPE(*a_), VALUE_TYPE(*b_))) { double r_ = VAL_REAL64(*a_) %c VAL_REAL64(*b_); a_->type = TYPE_DOUBLE; a_->bits = pscalBoxDouble(r_); %s }\n",
+                op == ADD ? '+' : op == SUBTRACT ? '-' : '*', pop);
+    } else if (op == DIVIDE) {
+        fprintf(f, "      else if (DF2(VALUE_TYPE(*a_), VALUE_TYPE(*b_)) && VAL_REAL64(*b_) != 0.0) { double r_ = VAL_REAL64(*a_) / VAL_REAL64(*b_); a_->type = TYPE_DOUBLE; a_->bits = pscalBoxDouble(r_); %s }\n", pop);
+    }
+    fprintf(f, "      else if (INLINE_T(VALUE_TYPE(*a_)) && INLINE_T(VALUE_TYPE(*b_)) && pscalNativeIntOp(%d, a_, b_, &o_)) { *a_ = o_; %s }\n", op, pop);
+    if (strcmp(fail, "STEP") == 0) fprintf(f, "      else STEP(%d); }\n", pc);
+    else fprintf(f, "      else %s }\n", fail);
+}
+
+// Level 2: a straight run of simple instructions with its operand stack in C
+// locals (v0, v1, ...) instead of the VM's stack. A jump target or routine
+// start begins a run, and no run holds one past its start; the other places
+// control can enter (where a call returns, where a VM stretch ends) reach
+// the ordinary C of the instruction there. Each
+// instruction keeps its fast path; where one fails, the locals so far go to
+// the VM's stack and control goes on at that instruction's ordinary C, which
+// follows (L<pc>, or M<pc> for the first). 0 when there is no such run worth
+// it at pc; else the pc after it.
+static void vmNativeFlush(FILE* f, int d) {
+    for (int i = 0; i < d; i++) fprintf(f, "SP[%d] = v%d; ", i, i);
+    if (d) fprintf(f, "SP += %d; ", d);
+}
+
+static int vmNativeFastRunEnd(BytecodeChunk* chunk, const bool* jt, const bool* live, bool exc, int pc, int hi, int* maxd_out) {
+    uint8_t* code = chunk->code;
+    int d = 0, maxd = 0, consumers = 0, at = pc;
+    while (at < hi && live[at] && (at == pc || !jt[at])) {
+        uint8_t op = code[at];
+        int len = getInstructionLength(chunk, at);
+        bool ok = true, stop = false;
+        switch (op) {
+            case CONST_0: case CONST_1: case CONST_TRUE: case CONST_FALSE: case PUSH_IMMEDIATE_INT8:
+                d++;
+                break;
+            case CONSTANT: case CONSTANT16: {
+                int idx = op == CONSTANT ? code[at + 1] : ((code[at + 1] << 8) | code[at + 2]);
+                ok = idx < chunk->constants_count && vmNativeIsScalarConst(&chunk->constants[idx]);
+                if (ok) d++;
+                break;
+            }
+            case GET_LOCAL:
+                d++;
+                break;
+            case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
+            case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
+                ok = d >= 2;
+                if (ok) { d--; consumers++; }
+                break;
+            case NEGATE:
+                ok = d >= 1;
+                break;
+            case SET_LOCAL:
+                ok = d >= 1 && !exc;
+                if (ok) { d--; consumers++; }
+                break;
+            case JUMP_IF_FALSE: {
+                int target = at + len + vmNativeRel32(code + at + 1);
+                ok = d >= 1 && target >= 0 && target < chunk->count && live[target];
+                if (ok) { consumers++; stop = true; }
+                break;
+            }
+            case JUMP: {
+                int target = at + len + vmNativeRel32(code + at + 1);
+                ok = target >= 0 && target < chunk->count && live[target];
+                stop = true;
+                break;
+            }
+            // No stack effect. An error from INC/DEC is reported with the
+            // stack as the VM has it, so only with nothing in locals.
+            case INC_LOCAL: case DEC_LOCAL:
+                ok = d == 0;
+                break;
+            case RESET_LOCAL:
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok) break;
+        if (d > maxd) maxd = d;
+        at += len;
+        if (stop) break;
+    }
+    if (consumers == 0 || at == pc) return 0;
+    *maxd_out = maxd;
+    return at;
+}
+
+static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, int maxd) {
+    uint8_t* code = chunk->code;
+    fprintf(f, "L%d: /* level 2: %d..%d */\n", pc, pc, end);
+    fprintf(f, "    if (__builtin_expect((size_t)(SP - vm->stack) + %d >= vm->stackCommittedValues, 0)) goto M%d;\n", maxd, pc);
+    fprintf(f, "    {");
+    for (int i = 0; i < maxd; i++) fprintf(f, " Value v%d;", i);
+    fprintf(f, "\n");
+    int d = 0;
+    char fail[512];
+    for (int at = pc; at < end; at += getInstructionLength(chunk, at)) {
+        uint8_t op = code[at];
+        int len = getInstructionLength(chunk, at);
+        // Where this instruction's fast path fails: the stack as it was
+        // before it, then its ordinary C.
+        {
+            char* q = fail;
+            size_t room = sizeof(fail);
+            int w = snprintf(q, room, "{ ");
+            q += w; room -= (size_t)w;
+            for (int i = 0; i < d && room > 32; i++) { w = snprintf(q, room, "SP[%d] = v%d; ", i, i); q += w; room -= (size_t)w; }
+            if (d) { w = snprintf(q, room, "SP += %d; ", d); q += w; room -= (size_t)w; }
+            snprintf(q, room, "goto %c%d; }", at == pc ? 'M' : 'L', at);
+        }
+        switch (op) {
+            case CONST_0: case CONST_1:
+                fprintf(f, "      v%d = makeInt(%d);\n", d++, op == CONST_1);
+                break;
+            case CONST_TRUE: case CONST_FALSE:
+                fprintf(f, "      v%d = makeBoolean(%d);\n", d++, op == CONST_TRUE);
+                break;
+            case PUSH_IMMEDIATE_INT8: {
+                uint8_t raw = code[at + 1];
+                long long imm = (raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL);
+                fprintf(f, "      v%d = makeInt(%lldLL);\n", d++, imm);
+                break;
+            }
+            case CONSTANT: case CONSTANT16: {
+                int idx = op == CONSTANT ? code[at + 1] : ((code[at + 1] << 8) | code[at + 2]);
+                fprintf(f, "      v%d = K[%d];\n", d++, idx);
+                break;
+            }
+            case GET_LOCAL:
+                fprintf(f, "      v%d = slots[%d]; if (!INLINE_T(VALUE_TYPE(v%d))) %s\n", d, code[at + 1], d, fail);
+                d++;
+                break;
+            case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
+            case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL: {
+                char A[16], B[16];
+                snprintf(A, sizeof(A), "&v%d", d - 2);
+                snprintf(B, sizeof(B), "&v%d", d - 1);
+                vmNativeEmitBinary(f, op, A, B, "", fail, at);
+                d--;
+                break;
+            }
+            case NEGATE:
+                fprintf(f, "      if (VALUE_TYPE(v%d) == TYPE_INT32 && VAL_INT(v%d) != INT32_MIN) v%d = pscalIntResultLike1(v%d, -(long long)VAL_INT(v%d));\n", d - 1, d - 1, d - 1, d - 1, d - 1);
+                fprintf(f, "      else if (VALUE_TYPE(v%d) == TYPE_DOUBLE) v%d.bits = pscalBoxDouble(-VAL_REAL64(v%d));\n      else %s\n", d - 1, d - 1, d - 1, fail);
+                break;
+            case SET_LOCAL: {
+                int sl = code[at + 1], t = d - 1;
+                // SET_LOCAL's inline cases, as its ordinary C has them.
+                fprintf(f, "      { VarType st_ = VALUE_TYPE(v%d);\n", t);
+                fprintf(f, "        if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && st_ != TYPE_CURRENCY && INLINE_T(st_)) slots[%d].bits = v%d.bits;\n", sl, sl, t);
+                fprintf(f, "        else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_) && !pscalCellLocksNeeded()) slots[%d] = v%d;\n", sl, sl, t);
+                fprintf(f, "        else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_FLOAT) slots[%d].bits = pscalBoxDouble(VAL_REAL64(v%d));\n", sl, sl, t);
+                fprintf(f, "        else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_INT32) slots[%d].bits = pscalBoxDouble((double)VAL_INT(v%d));\n", sl, sl, t);
+                fprintf(f, "        else %s }\n", fail);
+                d--;
+                break;
+            }
+            case JUMP_IF_FALSE: {
+                int target = at + len + vmNativeRel32(code + at + 1);
+                int t = d - 1;
+                fprintf(f, "      if (VALUE_TYPE(v%d) != TYPE_BOOLEAN) %s\n", t, fail);
+                fprintf(f, "      ");
+                vmNativeFlush(f, t);
+                fprintf(f, "\n");
+                if (target <= at) {
+                    fprintf(f, "      if (!AS_BOOLEAN(v%d)) { if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); } goto L%d; }\n", t, target, target);
+                } else {
+                    fprintf(f, "      if (!AS_BOOLEAN(v%d)) goto L%d;\n", t, target);
+                }
+                d = 0;
+                break;
+            }
+            case JUMP: {
+                int target = at + len + vmNativeRel32(code + at + 1);
+                fprintf(f, "      ");
+                vmNativeFlush(f, d);
+                fprintf(f, "\n");
+                if (target <= at) fprintf(f, "      if (ATTN()) { vm->ip = vm->chunk->code + %d; ATTEND(); }\n", target);
+                fprintf(f, "      goto L%d;\n", target);
+                d = 0;
+                break;
+            }
+            case INC_LOCAL: case DEC_LOCAL:
+                fprintf(f, "      if (!pscalNativeAdjustLocal(vm, %d, %d)) return INTERPRET_RUNTIME_ERROR;\n", code[at + 1], op == INC_LOCAL ? 1 : -1);
+                break;
+            case RESET_LOCAL:
+                fprintf(f, "      if (INLINE_T(VALUE_TYPE(slots[%d]))) slots[%d] = makeNil(); else %s\n", code[at + 1], code[at + 1], fail);
+                break;
+            default:
+                break;
+        }
+    }
+    fprintf(f, "      ");
+    vmNativeFlush(f, d);
+    fprintf(f, "goto L%d; }\n", end);
+}
+
 // One instruction's C, without its label: a fast path, or STEP.
 static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk* fcp, const bool* start,
                               bool exc, int pc) {
@@ -533,7 +756,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             int s = code[pc + 1];
             fprintf(f, "    { VarType st_ = VALUE_TYPE(SP[-1]);\n");
             fprintf(f, "      if (VALUE_TYPE(slots[%d]) == st_ && st_ != TYPE_VOID && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d].bits = SP[-1].bits; SP--; }\n"
-                       "      else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_)) { slots[%d] = SP[-1]; SP--; }\n"
+                       "      else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && st_ != TYPE_VOID && st_ != TYPE_NIL && st_ != TYPE_CURRENCY && INLINE_T(st_) && !pscalCellLocksNeeded()) { slots[%d] = SP[-1]; SP--; }\n"
                        // A Double local taking a Single or an Integer: SET_LOCAL's real
                        // case, which re-boxes the value as a double.
                        "      else if (VALUE_TYPE(slots[%d]) == TYPE_DOUBLE && st_ == TYPE_FLOAT) { slots[%d].bits = pscalBoxDouble(VAL_REAL64(SP[-1])); SP--; }\n"
@@ -646,36 +869,9 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
         case LESS_EQUAL:
         case INT_DIV:
         case MOD:
-        case DIVIDE: {
-            const char* cmp = vmNativeCmpOp(op);
-            fprintf(f, "    { Value* a_ = &SP[-2]; Value* b_ = &SP[-1]; Value o_;\n");
-            if (cmp) {
-                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = makeBoolean(VAL_INT(*a_) %s VAL_INT(*b_)); *a_ = o_; SP--; }\n", cmp);
-            } else if (op == ADD) {
-                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultNarrow((long long)VAL_INT(*a_) + VAL_INT(*b_)); *a_ = o_; SP--; }\n");
-            } else if (op == SUBTRACT || op == MULTIPLY) {
-                fprintf(f, "      if (VALUE_TYPE(*a_) == TYPE_INT32 && VALUE_TYPE(*b_) == TYPE_INT32) { o_ = pscalIntResultLike2(*a_, *b_, (long long)VAL_INT(*a_) %c VAL_INT(*b_)); *a_ = o_; SP--; }\n", op == SUBTRACT ? '-' : '*');
-            } else {
-                fprintf(f, "      if (0) {}\n");
-            }
-            // Two Doubles: vmFusedRealOp's Double case, inline.
-            // A Single beside a Double (fpc makes a literal such as 0.0 a
-            // Single): the VM's numeric comparison and BINARY_OP's real case
-            // take both as doubles, and the arithmetic's result is a Double.
-            // Two Singles compare the same way; their arithmetic (a Single)
-            // is left to pscalNativeIntOp.
-            if (cmp) {
-                fprintf(f, "      else if (DF_T(VALUE_TYPE(*a_)) && DF_T(VALUE_TYPE(*b_))) { o_ = makeBoolean(VAL_REAL64(*a_) %s VAL_REAL64(*b_)); *a_ = o_; SP--; }\n", cmp);
-            } else if (op == ADD || op == SUBTRACT || op == MULTIPLY) {
-                fprintf(f, "      else if (DF2(VALUE_TYPE(*a_), VALUE_TYPE(*b_))) { double r_ = VAL_REAL64(*a_) %c VAL_REAL64(*b_); a_->type = TYPE_DOUBLE; a_->bits = pscalBoxDouble(r_); SP--; }\n",
-                        op == ADD ? '+' : op == SUBTRACT ? '-' : '*');
-            } else if (op == DIVIDE) {
-                fprintf(f, "      else if (DF2(VALUE_TYPE(*a_), VALUE_TYPE(*b_)) && VAL_REAL64(*b_) != 0.0) { double r_ = VAL_REAL64(*a_) / VAL_REAL64(*b_); a_->type = TYPE_DOUBLE; a_->bits = pscalBoxDouble(r_); SP--; }\n");
-            }
-            fprintf(f, "      else if (INLINE_T(VALUE_TYPE(*a_)) && INLINE_T(VALUE_TYPE(*b_)) && pscalNativeIntOp(%d, a_, b_, &o_)) { *a_ = o_; SP--; }\n", op);
-            fprintf(f, "      else STEP(%d); }\n", pc);
+        case DIVIDE:
+            vmNativeEmitBinary(f, op, "&SP[-2]", "&SP[-1]", "SP--;", "STEP", pc);
             return;
-        }
         default:
             break;
     }
@@ -754,8 +950,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     // every instruction there a large program took seconds to compile. The
     // VM runs on from any other pc to the next entry (LIVE).
     bool* entry = calloc((size_t)n + 1, 1);
+    // Jump targets and routine starts: where a level-2 run starts afresh.
+    bool* jt = calloc((size_t)n + 1, 1);
     for (int pc = 0; pc < n; pc += getInstructionLength(chunk, pc)) {
-        if (seg[pc]) entry[pc] = true;
+        if (seg[pc]) entry[pc] = jt[pc] = true;
         if (!live[pc]) continue;
         uint8_t op = code[pc];
         int len = getInstructionLength(chunk, pc);
@@ -767,7 +965,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             int t = -1;
             if (*c == 'j') t = pc + len + vmNativeRel32(code + at);
             if (*c == 'W') t = (int)(((uint32_t)code[at] << 24) | ((uint32_t)code[at + 1] << 16) | ((uint32_t)code[at + 2] << 8) | code[at + 3]);
-            if (t >= 0 && t < n) entry[t] = true;
+            if (t >= 0 && t < n) entry[t] = jt[t] = true;
             at += size;
         }
         if (op < OPCODE_COUNT && strncmp(kOpcodeNames[op], "CALL", 4) == 0 && pc + len < n) entry[pc + len] = true;
@@ -777,6 +975,12 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         if (end < n) entry[end] = true;
     }
     bool all_entries = getenv("PSCAL_NATIVE_ALL_ENTRIES") != NULL;  // debugging
+    // Level 2 (PSCAL_NATIVE_LEVEL=2) is opt-in: on the 12-program set it
+    // gained 7% on recursion, nothing elsewhere, and cost 34-68% more compile
+    // time (2026-12-14). It is the base for typed code, where values in C
+    // locals pay.
+    const char* lvl = getenv("PSCAL_NATIVE_LEVEL");
+    bool level2 = lvl && atoi(lvl) >= 2;
     for (int pc = 0; pc < n; pc++) entry[pc] = (entry[pc] || all_entries) && live[pc];
 
     // The definitions every file shares, then each routine, each into a
@@ -867,6 +1071,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         FILE* bm = open_memstream(&bbuf, &bsz);
         if (bm) f = bm;
     bool prev_live = false;
+        int fast_end = lo;
         for (int pc = lo; pc < hi; pc += getInstructionLength(chunk, pc)) {
             int len = getInstructionLength(chunk, pc);
             uint8_t op = code[pc];
@@ -879,7 +1084,19 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                 continue;
             }
             prev_live = true;
-            fprintf(f, "L%d: /* %s */\n", pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
+            // A level-2 run from here: its C first, then the ordinary C of
+            // its instructions, which its failures go to.
+            char mlabel = 'L';
+            if (level2 && pc >= fast_end) {
+                int maxd = 0;
+                int e = vmNativeFastRunEnd(chunk, jt, live, exc, pc, hi, &maxd);
+                if (e > 0) {
+                    vmNativeEmitFastRun(f, chunk, pc, e, maxd);
+                    fast_end = e;
+                    mlabel = 'M';
+                }
+            }
+            fprintf(f, "%c%d: /* %s */\n", mlabel, pc, op < OPCODE_COUNT ? kOpcodeNames[op] : "?");
             // Where the VM takes over (no fast path, or one whose test fails),
             // it runs on to the next instruction where translated code gains
             // (vmNativeIsGainful): one call, not one per instruction, and loads,
@@ -995,6 +1212,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(pre);
     free(seg);
     free(entry);
+    free(jt);
     free(fused_run);
     free(seg_lo);
     free(seg_has);

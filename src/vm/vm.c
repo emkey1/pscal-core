@@ -2676,7 +2676,7 @@ static inline Value vmMakeDoubleValue(double d) {
 }
 
 // True for the types whose whole payload lives in Value.bits (no heap data).
-static inline bool vmTypeIsInlineScalar(VarType type) {
+static inline __attribute__((always_inline)) bool vmTypeIsInlineScalar(VarType type) {
     switch (type) {
         case TYPE_VOID:
         case TYPE_INT32:
@@ -2775,11 +2775,18 @@ static void replaceValueCell(Value* target, Value replacement, AST* preserved_ba
 // existed because this value is set/cleared at exception-handling
 // boundaries where a torn read would be a real correctness bug, not merely
 // a benign race on a pointer.
-static bool vmPasExceptionPending(VM* vm) {
+static bool vmPasExceptionPendingSlow(VM* vm);
+
+// Every local store asks this: the program without Pascal exceptions answers
+// inline, without a call.
+static inline __attribute__((always_inline)) bool vmPasExceptionPending(VM* vm) {
     if (!vm || !vm->chunk || vm->chunk->global_pas_exc_pending_slot < 0) {
         return false;
     }
+    return vmPasExceptionPendingSlow(vm);
+}
 
+static __attribute__((noinline)) bool vmPasExceptionPendingSlow(VM* vm) {
     bool pending = false;
     // No other thread to tear the read while the process has one.
     bool lock = pscalCellLocksNeeded();
@@ -10559,7 +10566,9 @@ static InterpretResult returnFromCall(VM* vm, bool* halted) {
         // variable; otherwise the raw Real escapes to the caller (e.g. an
         // Int-declared mean prints "24.000000").
         VarType declared_ret = currentFrame->function_symbol->type;
-        if (isRealType(declared_ret) && isIntlikeType(VALUE_TYPE(safeReturnValue))) {
+        // A result already of the declared type needs none of these.
+        if (declared_ret == VALUE_TYPE(safeReturnValue)) {
+        } else if (isRealType(declared_ret) && isIntlikeType(VALUE_TYPE(safeReturnValue))) {
             long double tmp = asLd(safeReturnValue);
             setTypeValue(&safeReturnValue, declared_ret);
             SET_REAL_VALUE(&safeReturnValue, tmp);
@@ -10582,7 +10591,7 @@ static InterpretResult returnFromCall(VM* vm, bool* halted) {
         vmCloseCaptures(vm, currentFrame->slots);
     }
     for (Value* slot = currentFrame->slots; slot < vm->stackTop; slot++) {
-        freeValue(slot);
+        VM_FREE_TEMP(slot);
     }
 
     vm->ip = currentFrame->return_address;
@@ -13538,6 +13547,9 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
         for (int i = 0; i < declared_arity; i++) {
             AST* param_ast = proc_symbol->type_def->children[i];
             Value* arg_val = frame->slots + i;
+            // The argument already of the parameter's type: none of the
+            // conversions below applies.
+            if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
             if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
                 long double tmp = asLd(*arg_val);
                 setTypeValue(arg_val, param_ast->var_type);
@@ -17723,6 +17735,17 @@ comparison_error_label:
                         VM_NEXT_SIMPLE();
                         break;
                     }
+                    // A local not yet set (nil: a function's result, a
+                    // local reset before its first store) taking an inline
+                    // scalar: the value as it is, which the copy and cell
+                    // replacement below come to. Not while cell locks are
+                    // needed, which the replacement takes.
+                    if (VALUE_TYPE(*target_slot) == TYPE_NIL && st != TYPE_VOID && st != TYPE_NIL &&
+                        st != TYPE_CURRENCY && vmTypeIsInlineScalar(st) && !pscalCellLocksNeeded()) {
+                        *target_slot = value_from_stack;
+                        VM_NEXT_SIMPLE();
+                        break;
+                    }
                 }
 
                 // --- START CORRECTED LOGIC ---
@@ -18629,6 +18652,9 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
+                        // The argument already of the parameter's type: none of the
+                        // conversions below applies.
+                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
@@ -18746,6 +18772,9 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
+                        // The argument already of the parameter's type: none of the
+                        // conversions below applies.
+                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
@@ -18909,6 +18938,9 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = method_symbol->type_def->children[i + 1];
                         Value* arg_val = frame->slots + 1 + i;
+                        // The argument already of the parameter's type: none of the
+                        // conversions below applies.
+                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
@@ -19024,6 +19056,9 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
+                        // The argument already of the parameter's type: none of the
+                        // conversions below applies.
+                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
                         if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
                             long double tmp = asLd(*arg_val);
                             setTypeValue(arg_val, param_ast->var_type);
