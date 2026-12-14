@@ -12107,7 +12107,8 @@ static inline bool vmNextOpIndexesCell(VM* vm, bool opcode_profile_enabled) {
     if (vm->opt_disabled || opcode_profile_enabled || vm->trace_head_instructions > 0) return false;
     if (vm->ip >= vm->chunk->code + vm->chunk->count) return false;
     uint8_t next = vm->ip[0];
-    return next == LOAD_ELEMENT_VALUE || next == GET_ELEMENT_ADDRESS || next == GET_INDIRECT;
+    return next == LOAD_ELEMENT_VALUE || next == GET_ELEMENT_ADDRESS || next == GET_INDIRECT ||
+           next == LOAD_ELEMENT_VALUE_CONST || next == GET_ELEMENT_ADDRESS_CONST;
 }
 
 static inline Value vmBorrowedCellAddress(VM* vm, Value* cell) {
