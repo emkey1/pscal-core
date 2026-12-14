@@ -230,6 +230,26 @@ static Value* pscalNativePlainTarget(const Value* p) {
     return target;
 }
 
+// <v> GET_LOCAL p; SWAP; SET_INDIRECT at pc (p^ := v, p a var parameter or
+// pointer local): for a plain pointer, SET_INDIRECT's own store through it,
+// without copying the pointer to the stack. 0 when done, 1 after an error,
+// 2 (nothing done) for any other pointer.
+int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc) {
+    Value* p = &vm->frames[vm->frameCount - 1].slots[slot];
+    Value* target = pscalNativePlainTarget(p);
+    if (!target || vmPointerArrayViewType(p) || vm->stackTop <= vm->stack) return 2;
+    vm->lastInstruction = vm->chunk->code + pc + 3;
+    vm->ip = vm->chunk->code + pc + 4;
+    Value v = pop(vm);
+    if (vmPasExceptionPending(vm)) {
+        freeValue(&v);
+        return 0;
+    }
+    bool stored = vmStoreThroughAddress(vm, target, PTR_BASE_TYPE_NODE(*p), &v);
+    freeValue(&v);
+    return stored ? 0 : 1;
+}
+
 // GET_INDIRECT on a plain pointer: its target's copy in the pointer's place.
 bool pscalNativeGetIndirect(VM* vm) {
     Value* target = pscalNativePlainTarget(&vm->stackTop[-1]);
@@ -1170,6 +1190,9 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
         case GET_LOCAL: {
             int s = code[pc + 1];
             uint8_t nop = next < n ? code[next] : 0;
+            if (!exc && pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) {
+                fprintf(f, "    { int r_ = pscalNativeStoreThroughLocal(vm, %d, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 0) goto L%d; }\n", s, pc, pc + 4);
+            }
             if (nop == LOAD_FIELD_VALUE_BY_NAME || nop == LOAD_FIELD_VALUE_BY_NAME16) {
                 int after = next + getInstructionLength(chunk, next);
                 fprintf(f, "    ROOM(%d); if (pscalNativeLocalPtrField(vm, %d, %d)) goto L%d;\n", pc, s, next, after);
