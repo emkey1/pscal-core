@@ -15934,6 +15934,15 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     compiler_had_error = true;
                     break;
                 }
+                if (target == TYPE_CURRENCY) {
+                    /* Currency(2.5) is a Currency, so Round(Currency(2.5)) rounds as one. */
+                    if (from != TYPE_CURRENCY) {
+                        if (!isIntegerFamilyType(from) && !isRealType(from)) emitPascalCastBuiltin(chunk, "ord", 1, line);
+                        emitConstant(chunk, addIntConstant(chunk, (long long)TYPE_CURRENCY), line);
+                        emitPascalCastBuiltin(chunk, "__pascal_to_ordinal", 2, line);
+                    }
+                    break;
+                }
                 if (isRealType(target)) {
                     if (!isRealType(from)) {
                         if (!isIntegerFamilyType(from)) emitPascalCastBuiltin(chunk, "ord", 1, line);

@@ -7330,6 +7330,13 @@ Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
  * compiler calls it for an argument passed to a Byte, Word or similar
  * parameter (pascalNarrowedArgType). */
 Value vmBuiltinPascalToOrdinal(VM* vm, int arg_count, Value* args) {
+    /* Currency(x): a number becomes a Currency, rounded to four places as a
+     * store into a Currency variable rounds it. */
+    if (arg_count == 2 && IS_INTLIKE(args[1]) && AS_INTEGER(args[1]) == TYPE_CURRENCY) {
+        if (VALUE_TYPE(args[0]) == TYPE_CURRENCY) return args[0];
+        if (isRealType(VALUE_TYPE(args[0]))) return makeCurrencyRaw(pscalCurrencyRawFromReal(AS_REAL(args[0])));
+        if (IS_INTLIKE(args[0])) return makeCurrencyRaw((int64_t)AS_INTEGER(args[0]) * 10000);
+    }
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
         runtimeError(vm, "__pascal_to_ordinal expects (integer, type).");
         return makeInt(0);
