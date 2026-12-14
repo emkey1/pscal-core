@@ -71,6 +71,7 @@ InterpretResult pscalNativeLoadElementValue(VM* vm, uint8_t dimension_count);
 InterpretResult pscalNativeGetFieldAddress(VM* vm, uint8_t field_name_idx);
 Value* pscalNativeGlobalCell(VM* vm, int g);
 bool pscalNativeToOrdinal(VM* vm);
+bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreGlobalAddr(VM* vm, int g, uint32_t pc);
 bool pscalNativeIntOpV(uint8_t op, Value a, Value b, Value* out);
 int pscalNativeStoreLocalAddr(VM* vm, uint8_t slot, uint32_t pc);

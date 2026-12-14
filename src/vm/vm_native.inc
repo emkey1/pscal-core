@@ -396,6 +396,17 @@ int pscalNativeStoreLocalAddr(VM* vm, uint8_t slot, uint32_t pc) {
     return stored ? 0 : 1;
 }
 
+// The CALL_BUILTIN_PROC at call_pc, when it is Inc or Dec with one
+// argument, done on local slot: the VM's shortcut on the same storage. False,
+// with nothing changed, for anything else.
+bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc) {
+    const uint8_t* at = vm->chunk->code + call_pc;
+    if (vm->opt_disabled || gVmBuiltinProfileEnabled || at[5] != 1) return false;
+    int kind = vmIncDecBuiltinKind(vm, (uint16_t)((at[1] << 8) | at[2]), (uint16_t)((at[3] << 8) | at[4]));
+    if (!kind) return false;
+    return vmIncDecValueFast(&vm->frames[vm->frameCount - 1].slots[slot], NULL, kind < 0);
+}
+
 // __pascal_to_ordinal on two integers at the top of the stack: its result
 // in their place.
 bool pscalNativeToOrdinal(VM* vm) {
@@ -1272,6 +1283,11 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             // Before a builtin procedure (New, Dispose, Inc of a non-Integer)
             // the VM makes the same plain pointer, its in-place Inc/Dec aside,
             // which the builtin's own Inc/Dec shortcut matches.
+            // Inc(x) / Dec(x) on a local: done on the slot, as the VM's
+            // shortcut does it through the address, without making one.
+            if (!exc && pc + 7 < n && code[pc + 2] == CALL_BUILTIN_PROC && code[pc + 7] == 1) {
+                fprintf(f, "    if (pscalNativeIncDecLocal(vm, %d, %d)) goto L%d;\n", s, pc + 2, pc + 8);
+            }
             if (pc + 2 < n && (code[pc + 2] == CALL_USER_PROC || code[pc + 2] == CALL_BUILTIN_PROC)) {
                 fprintf(f, "    ROOM(%d); *SP++ = makePointer(&slots[%d], NULL);\n", pc, s);
                 return;
