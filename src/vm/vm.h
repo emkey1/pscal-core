@@ -405,6 +405,8 @@ typedef struct VM_s {
     bool ended_by_interrupt;  // Ctrl-C (SIGINT) ended the run; outlives the unwind, which clears abort_requested
     const char* current_builtin_name; // Tracks the name of the builtin currently executing (for diagnostics)
     Value threadMyself;       // Per-VM receiver context for Pascal record methods
+    Value pasExc[3];          // Per-VM Pascal exception state: __pas_exc_pending, _message, _class
+                              // (a raise in one thread must not be seen or overwritten by another)
     int pas_try_depth;        // Pascal try blocks open on this VM; see vmBuiltinPascalRaiseCheck
     struct PasTryRecord* pas_try_stack; // one resume point per open try (vmPascalTryEnter)
     int pas_try_capacity;

@@ -2777,36 +2777,31 @@ static void replaceValueCell(Value* target, Value replacement, AST* preserved_ba
     freeValue(&old_value);
 }
 
-// VM 2.0 Phase 2b (plan §5.7): resolves "__pas_exc_pending" via its
-// reserved slot (chunk->global_pas_exc_pending_slot, set by the link step)
-// instead of a name-hash lookup. Still locks globals_mutex around the read
-// of sym->value's *contents* (unlike GET_GSLOT's unlocked fast path) --
-// this mirrors the pre-2b implementation's own locking choice, which
-// existed because this value is set/cleared at exception-handling
-// boundaries where a torn read would be a real correctness bug, not merely
-// a benign race on a pointer.
-static bool vmPasExceptionPendingSlow(VM* vm);
+// The Pascal exception state (__pas_exc_pending, __pas_exc_message,
+// __pas_exc_class) is each VM's own, like `myself`: the slots are only
+// recognised here and diverted to vm->pasExc, so a raise in one thread is
+// never taken, overwritten or skipped by another thread's try.
+static void vmPasExcReset(VM* vm) {
+    for (int k = 0; k < 3; k++) freeValue(&vm->pasExc[k]);
+    vm->pasExc[0] = makeBoolean(false);
+    vm->pasExc[1] = makeString("");
+    vm->pasExc[2] = makeString("");
+}
 
-// Every local store asks this: the program without Pascal exceptions answers
-// inline, without a call.
+static inline Value* vmPasExcCell(VM* vm, int slot) {
+    BytecodeChunk* c = vm->chunk;
+    if (slot == c->global_pas_exc_pending_slot) return &vm->pasExc[0];
+    if (slot == c->global_pas_exc_message_slot) return &vm->pasExc[1];
+    if (slot == c->global_pas_exc_class_slot) return &vm->pasExc[2];
+    return NULL;
+}
+
+// Every local store asks this; it is a plain read of this VM's own flag.
 static inline __attribute__((always_inline)) bool vmPasExceptionPending(VM* vm) {
     if (!vm || !vm->chunk || vm->chunk->global_pas_exc_pending_slot < 0) {
         return false;
     }
-    return vmPasExceptionPendingSlow(vm);
-}
-
-static __attribute__((noinline)) bool vmPasExceptionPendingSlow(VM* vm) {
-    bool pending = false;
-    // No other thread to tear the read while the process has one.
-    bool lock = pscalCellLocksNeeded();
-    if (lock) pthread_mutex_lock(&globals_mutex);
-    Symbol* sym = vm->chunk->global_slots[vm->chunk->global_pas_exc_pending_slot].symbol;
-    if (sym && sym->value && IS_BOOLEAN(*sym->value)) {
-        pending = AS_BOOLEAN(*sym->value);
-    }
-    if (lock) pthread_mutex_unlock(&globals_mutex);
-    return pending;
+    return IS_BOOLEAN(vm->pasExc[0]) && AS_BOOLEAN(vm->pasExc[0]);
 }
 
 static Value vmLoadThreadMyselfCopy(VM* vm) {
@@ -3612,8 +3607,11 @@ static void vmCloseCaptures(VM* vm, Value* base) {
                     closed = grown;
                 }
                 // The frame is going away: move the value rather than copy it.
+                // The slot is cleared only once every env sharing it points
+                // at the cell (below): a worker thread running one of these
+                // closures reads through env->slots, and in between it would
+                // read nil.
                 cell = closureCellCreate(*slot);
-                *slot = makeNil();
                 closed[closed_count].slot = slot;
                 closed[closed_count].cell = cell;
                 closed_count++;
@@ -3634,6 +3632,7 @@ static void vmCloseCaptures(VM* vm, Value* base) {
     vm->openCaptureCount = kept;
     vm->openCaptureHigh = high;
     for (int c = 0; c < closed_count; ++c) {
+        *closed[c].slot = makeNil();  // moved into the cell above
         closureCellRelease(closed[c].cell);
     }
     free(closed);
@@ -8613,16 +8612,14 @@ static Value vmHostCreateClosure(VM* vm) {
             runtimeError(vm, "VM Error: Expected pointer for captured closure variable.");
             return makeNil();
         }
+        // Captures are by reference, also for a closure stored past its
+        // routine: while the frame lives the closure and the routine (and
+        // any other closure over the same variable) share it, and when the
+        // frame returns vmCloseCaptures moves it into a cell they all keep.
+        // (A copy taken here made `fns[1] := @Next` count separately from
+        // the routine and from `fns[2] := @Next`.)
         Value* target = (Value*)AS_POINTER(captured);
-        if (proc_symbol->closure_escapes) {
-            // The compiler saw this closure stored past the routine: it
-            // takes a copy of each variable as it is now.
-            ClosureCell* cell = closureCellCreate(makeCopyOfValue(target));
-            closureEnvBindCell(env, (uint16_t)i, cell);
-            closureCellRelease(cell);
-        } else {
-            vmBindCapturedSlot(vm, env, (uint16_t)i, target, &holders);
-        }
+        vmBindCapturedSlot(vm, env, (uint16_t)i, target, &holders);
         freeValue(&captured);
     }
 
@@ -8891,6 +8888,25 @@ static bool buildRuntimeInterfaceVTable(const char* className,
         if (!sym) {
             snprintf(qualified, sizeof(qualified), "%s.%s", className, method_name);
             sym = lookupProcedure(qualified);
+        }
+        // A method the record takes from the record it `inherit`s (and that
+        // one's base, and so on).
+        AST* rec = sym ? NULL : vmLookupType(className);
+        for (int depth = 0; !sym && rec && depth < 16; depth++) {
+            if (rec->type == AST_TYPE_REFERENCE && rec->right) {
+                rec = rec->right;
+            }
+            AST* parent = (rec && rec->type == AST_RECORD_TYPE) ? rec->extra : NULL;
+            if (!parent || parent->type != AST_TYPE_REFERENCE || !parent->token || !parent->token->value) {
+                break;
+            }
+            char parent_lower[MAX_SYMBOL_LENGTH];
+            strncpy(parent_lower, parent->token->value, sizeof(parent_lower) - 1);
+            parent_lower[sizeof(parent_lower) - 1] = '\0';
+            toLowerString(parent_lower);
+            snprintf(qualified, sizeof(qualified), "%s.%s", parent_lower, method_lower);
+            sym = lookupProcedure(qualified);
+            rec = vmLookupType(parent->token->value);
         }
         if (!sym) {
             free(methods);
@@ -10075,6 +10091,7 @@ void vmResetExecutionState(VM* vm) {
     vm->trace_executed = 0;
     freeValue(&vm->threadMyself);
     vm->threadMyself = makeNil();
+    vmPasExcReset(vm);
     vm->pas_try_depth = 0;
     atomic_store(&vm->pas_unhandled_in_thread, false);
 
@@ -10199,6 +10216,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->suspend_unwind_requested = false;
     vm->current_builtin_name = NULL;
     vm->threadMyself = makeNil();
+    for (int k = 0; k < 3; k++) vm->pasExc[k] = makeNil();
+    vmPasExcReset(vm);
     vm->pas_try_depth = 0;
     vm->pas_try_stack = NULL;
     vm->pas_try_capacity = 0;
@@ -10284,6 +10303,7 @@ void freeVM(VM* vm) {
     vmReleaseExecutionResources(vm);
     freeValue(&vm->threadMyself);
     vm->threadMyself = makeNil();
+    for (int k = 0; k < 3; k++) { freeValue(&vm->pasExc[k]); vm->pasExc[k] = makeNil(); }
     vm->pas_try_depth = 0;
     free(vm->pas_try_stack);
     vm->pas_try_stack = NULL;
@@ -10746,14 +10766,11 @@ bool vmPascalUnwindToTry(VM* vm) {
 
 static Value* vmPascalExceptionGlobal(VM* vm, const char* name) {
     BytecodeChunk* c = vm ? vm->chunk : NULL;
-    if (!c || !c->global_slot_names || !c->global_slots) return NULL;
-    for (int i = 0; i < c->global_slot_count; i++) {
-        if (c->global_slot_names[i] && strcmp(c->global_slot_names[i], name) == 0) {
-            Symbol* sym = c->global_slots[i].symbol;
-            return sym ? sym->value : NULL;
-        }
-    }
-    return NULL;
+    if (!c) return NULL;
+    int slot = strcmp(name, "__pas_exc_pending") == 0 ? c->global_pas_exc_pending_slot
+             : strcmp(name, "__pas_exc_message") == 0 ? c->global_pas_exc_message_slot
+             : strcmp(name, "__pas_exc_class") == 0 ? c->global_pas_exc_class_slot : -1;
+    return slot >= 0 ? vmPasExcCell(vm, slot) : NULL;
 }
 
 static PSCAL_THREAD_LOCAL bool sVmPascalUnwound = false;
@@ -10775,7 +10792,6 @@ bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bo
     if (!pending || !text) {
         return false;
     }
-    pthread_mutex_lock(&globals_mutex);
     freeValue(text);
     *text = makeString(message ? message : "");
     if (klass) {
@@ -10784,7 +10800,6 @@ bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bo
     }
     freeValue(pending);
     *pending = makeBoolean(true);
-    pthread_mutex_unlock(&globals_mutex);
     if (fromBuiltin) {
         vm->pas_unwind_after_builtin = true;
         return true;
@@ -12973,7 +12988,8 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
     if (global) {
         uint16_t gslot = (uint16_t)((b[1] << 8) | b[2]);
         if (gslot >= (uint16_t)vm->chunk->global_slot_count ||
-            (vm->chunk->global_myself_slot >= 0 && (int)gslot == vm->chunk->global_myself_slot)) {
+            (vm->chunk->global_myself_slot >= 0 && (int)gslot == vm->chunk->global_myself_slot) ||
+            vmPasExcCell(vm, (int)gslot)) {
             return VM_FUSED_UNFUSED;
         }
         Symbol* sym = vm->chunk->global_slots[gslot].symbol;
@@ -14330,6 +14346,8 @@ dispatch_switch:
                 Value* global_cell;
                 if (vm->chunk->global_myself_slot >= 0 && (int)slot == vm->chunk->global_myself_slot) {
                     global_cell = &vm->threadMyself;
+                } else if ((global_cell = vmPasExcCell(vm, (int)slot)) != NULL) {
+                    /* this VM's own exception state */
                 } else {
                     Symbol* sym = vm->chunk->global_slots[slot].symbol;
                     if (!sym || !sym->value) {
@@ -17218,6 +17236,13 @@ comparison_error_label:
                     push(vm, vmLoadThreadMyselfCopy(vm));
                     break;
                 }
+                {
+                    Value* exc_cell = vmPasExcCell(vm, (int)slot);
+                    if (exc_cell) {
+                        push(vm, copyValueForStack(exc_cell));
+                        break;
+                    }
+                }
 
                 Symbol* sym = vm->chunk->global_slots[slot].symbol;
                 if (!sym || !sym->value) {
@@ -17267,9 +17292,8 @@ comparison_error_label:
                 }
 
                 bool is_myself = (vm->chunk->global_myself_slot >= 0 && (int)slot == vm->chunk->global_myself_slot);
-                bool is_pas_exc_global =
-                    (vm->chunk->global_pas_exc_pending_slot >= 0 && (int)slot == vm->chunk->global_pas_exc_pending_slot) ||
-                    (vm->chunk->global_pas_exc_message_slot >= 0 && (int)slot == vm->chunk->global_pas_exc_message_slot);
+                Value* exc_cell = vmPasExcCell(vm, (int)slot);
+                bool is_pas_exc_global = exc_cell != NULL;
 
                 if (vmPasExceptionPending(vm) && !is_pas_exc_global && !is_myself) {
                     Value skipped_value = pop(vm);
@@ -17279,6 +17303,14 @@ comparison_error_label:
                 if (is_myself) {
                     Value value_from_stack = pop(vm);
                     vmStoreThreadMyself(vm, value_from_stack);
+                    break;
+                }
+                if (exc_cell) {
+                    Value value_from_stack = pop(vm);
+                    Value owned = makeCopyOfValue(&value_from_stack);
+                    freeValue(&value_from_stack);
+                    freeValue(exc_cell);
+                    *exc_cell = owned;
                     break;
                 }
 

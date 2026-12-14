@@ -2075,6 +2075,25 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
     return true;
 }
 
+// A function with no parameters whose result is a procedure value: its bare
+// name in a procedure-variable context is a call, not a reference.
+static bool pascalRoutineReturnsProcValue(Symbol *psym) {
+    AST *fdecl = psym ? psym->type_def : NULL;
+    if (!fdecl || fdecl->type != AST_FUNCTION_DECL) {
+        return false;
+    }
+    for (int pi = 0; pi < fdecl->child_count; pi++) {
+        if (fdecl->children[pi] && fdecl->children[pi]->type == AST_VAR_DECL) {
+            return false;
+        }
+    }
+    AST *fres = fdecl->right;
+    if (fres && fres->type == AST_TYPE_REFERENCE && fres->right) {
+        fres = fres->right;
+    }
+    return fres && fres->type == AST_PROC_PTR_TYPE;
+}
+
 static bool procedureSymbolNeedsClosureLiteral(Symbol *psym) {
     if (!psym) {
         return false;
@@ -5134,6 +5153,15 @@ static bool recordTypeHasVTable(AST* recordType) {
                 }
             }
             sym = sym->next;
+        }
+    }
+    // A record that `inherit`s one with virtual methods has them too, even
+    // when it declares none of its own.
+    AST* parent = recordType->extra;
+    if (parent && parent->type == AST_TYPE_REFERENCE && parent->token && parent->token->value) {
+        AST* looked = lookupType(parent->token->value);
+        if (looked && looked != recordType) {
+            return recordTypeHasVTable(looked);
         }
     }
     return false;
@@ -12469,6 +12497,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             }
             if (treat_as_literal) {
                 Symbol *closure_sym = resolveProcedureSymbolInScope(node->token->value, node, gCurrentProgramRoot);
+                // A parameterless function whose result is itself a
+                // procedure value is called (`f := MakeFn`), as in Free
+                // Pascal; `@MakeFn` takes its address.
+                if (pascalRoutineReturnsProcValue(closure_sym)) {
+                    closure_sym = NULL;
+                }
                 if (closure_sym) {
                     if (!emitClosureLiteral(closure_sym, chunk, line)) {
                         break;
@@ -14889,6 +14923,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             }
             if (treat_as_literal) {
                 Symbol *closure_sym = resolveProcedureSymbolInScope(node->token->value, node, gCurrentProgramRoot);
+                // A parameterless function whose result is itself a
+                // procedure value is called (`f := MakeFn`), as in Free
+                // Pascal; `@MakeFn` takes its address.
+                if (pascalRoutineReturnsProcValue(closure_sym)) {
+                    closure_sym = NULL;
+                }
                 if (closure_sym) {
                     if (!emitProcedureReferenceLiteral(closure_sym, chunk, line, node)) {
                         emitConstant(chunk, addNilConstant(chunk), line);

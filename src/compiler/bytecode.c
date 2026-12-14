@@ -99,6 +99,7 @@ void initBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     chunk->global_myself_slot = -1;
     chunk->global_pas_exc_pending_slot = -1;
     chunk->global_pas_exc_message_slot = -1;
+    chunk->global_pas_exc_class_slot = -1;
     chunk->globals_linked = false;
     chunk->prepared_for_execution = false;
     chunk->code_is_mapped = false;

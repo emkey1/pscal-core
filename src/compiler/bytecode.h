@@ -237,6 +237,7 @@ typedef struct {
                                     // vmNameIsMyself() string check but without the strcasecmp.
     int global_pas_exc_pending_slot;  // Slot for "__pas_exc_pending", or -1; see vmPasExceptionPending()
     int global_pas_exc_message_slot;  // Slot for "__pas_exc_message", or -1
+    int global_pas_exc_class_slot;    // Slot for "__pas_exc_class", or -1
     bool globals_linked;           // One-time guard: has the link step already run for this chunk?
 
     atomic_bool prepared_for_execution; // One-time-init guard for `caches` allocation (and, in PSCAL_VM_CODE_PROTECT
