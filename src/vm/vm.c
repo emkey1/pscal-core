@@ -7775,7 +7775,17 @@ void runtimeError(VM* vm, const char* format, ...) {
     }
 
 #ifdef SDL
-    if (sdlIsGraphicsActive()) {
+    /* A worker thread's error must not touch the window. On macOS AppKit
+     * throws when a window is ordered out off the main thread, and the throw
+     * aborts the process (InteractiveMandelbrot_native with an index past its
+     * thread arrays, 2026-12-14); the main thread may also be drawing to it.
+     * The window goes when the program ends, on the main thread. iOS hops
+     * to the main queue inside cleanupSdlWindowResources. */
+    bool sdlCleanupHere = true;
+#if defined(__APPLE__) && !defined(PSCAL_TARGET_IOS)
+    sdlCleanupHere = (pthread_main_np() != 0);
+#endif
+    if (sdlCleanupHere && sdlIsGraphicsActive()) {
         cleanupSdlWindowResources();
     }
 #endif
