@@ -2387,6 +2387,19 @@ static bool vprocResourceContainsLocked(VProc *vp, int host_fd) {
     return false;
 }
 
+/* A socket keeps its host number, which the shims take when no slot of the task has it. */
+static bool vprocResourceIsSocketLocked(VProc *vp, int host_fd) {
+    if (!vp || host_fd < 0) {
+        return false;
+    }
+    for (size_t i = 0; i < vp->resource_count; ++i) {
+        if (vp->resources[i].host_fd == host_fd) {
+            return vp->resources[i].kind == VPROC_RESOURCE_SOCKET;
+        }
+    }
+    return false;
+}
+
 static bool vprocOwnsHostFdLocked(VProc *vp, int host_fd) {
     if (!vp || host_fd < 0) {
         return false;
@@ -6652,14 +6665,15 @@ static int vprocAllocSlot(VProc *vp) {
             start += capacity;
         }
     }
+    /* A number a socket of the task holds is not free: the socket answers to it. */
     for (int idx = start; idx < capacity; ++idx) {
-        if (vp->entries[idx].kind == VPROC_FD_NONE) {
+        if (vp->entries[idx].kind == VPROC_FD_NONE && !vprocResourceIsSocketLocked(vp, idx)) {
             vp->next_fd = (idx + 1) % capacity;
             return idx;
         }
     }
     for (int idx = 0; idx < start; ++idx) {
-        if (vp->entries[idx].kind == VPROC_FD_NONE) {
+        if (vp->entries[idx].kind == VPROC_FD_NONE && !vprocResourceIsSocketLocked(vp, idx)) {
             vp->next_fd = (idx + 1) % capacity;
             return idx;
         }
@@ -6669,10 +6683,17 @@ static int vprocAllocSlot(VProc *vp) {
         errno = EMFILE;
         return -1;
     }
-    if (!vprocEnsureFdCapacityLocked(vp, old_cap + 1)) {
+    int idx = (int)old_cap;
+    while (vprocResourceIsSocketLocked(vp, idx)) {
+        idx++;
+    }
+    if (open_files != RLIM_INFINITY && (rlim_t)idx >= open_files) {
+        errno = EMFILE;
         return -1;
     }
-    int idx = (int)old_cap;
+    if (!vprocEnsureFdCapacityLocked(vp, (size_t)idx + 1)) {
+        return -1;
+    }
     vp->next_fd = (idx + 1) % (int)vp->capacity;
     return idx;
 }
@@ -8994,10 +9015,39 @@ int vprocHostPipe(int pipefd[2]) {
 #endif
 }
 
+#if defined(PSCAL_TARGET_IOS)
+/* A new socket keeps its host number. If a slot of the task already has that number, the
+ * slot would answer for it, so the socket moves above every slot; vprocAllocSlot then
+ * skips the numbers sockets hold, and the two never name each other. */
+static int vprocHostSocketClearOfSlots(VProc *vp, int fd) {
+    if (!vp || fd < 0) {
+        return fd;
+    }
+    pthread_mutex_lock(&vp->mu);
+    bool taken = (size_t)fd < vp->capacity && vp->entries[fd].kind != VPROC_FD_NONE;
+    int floor = vp->capacity > (size_t)INT_MAX ? INT_MAX : (int)vp->capacity;
+    pthread_mutex_unlock(&vp->mu);
+    if (!taken) {
+        return fd;
+    }
+    int moved = fcntl(fd, F_DUPFD, floor);
+    if (moved < 0) {
+        return fd;
+    }
+    int fd_flags = fcntl(fd, F_GETFD);
+    if (fd_flags >= 0) {
+        (void)fcntl(moved, F_SETFD, fd_flags);
+    }
+    vprocHostCloseRaw(fd);
+    return moved;
+}
+#endif
+
 int vprocHostSocket(int domain, int type, int protocol) {
 #if defined(PSCAL_TARGET_IOS)
     int fd = vprocHostSocketRaw(domain, type, protocol);
     VProc *vp = vprocForThread();
+    fd = vprocHostSocketClearOfSlots(vp, fd);
     if (vp && fd >= 0) {
         vprocResourceTrack(vp, fd, VPROC_RESOURCE_SOCKET);
     }
@@ -9011,6 +9061,7 @@ int vprocHostAccept(int fd, struct sockaddr *addr, socklen_t *addrlen) {
 #if defined(PSCAL_TARGET_IOS)
     int res = vprocHostAcceptRaw(fd, addr, addrlen);
     VProc *vp = vprocForThread();
+    res = vprocHostSocketClearOfSlots(vp, res);
     if (vp && res >= 0) {
         vprocResourceTrack(vp, res, VPROC_RESOURCE_SOCKET);
     }
