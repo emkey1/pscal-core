@@ -84,6 +84,11 @@ bool pscalNativeSetLocalRecord(VM* vm, uint8_t slot);
 bool pscalNativeTypeDefault(VM* vm, uint8_t type, uint16_t type_name_idx);
 bool pscalNativeAdjustLocal(VM* vm, uint8_t slot, int delta);
 long pscalNativeCallUserProc(VM* vm, uint32_t pc);
+// Where this thread entered pscal_native_main (its C stack's top for the
+// translated code), or NULL. A translated routine calls another directly
+// while less than PSCAL_NATIVE_STACK_BUDGET bytes below it are in use.
+// _Thread_local, not PSCAL_THREAD_LOCAL (that is iOS-only).
+extern _Thread_local char* pscal_native_stack_base;
 int pscalNativeReturn(VM* vm);
 int pscalNativeAttend(VM* vm);
 int pscalNativeCallBuiltin(VM* vm, uint32_t pc);

@@ -593,6 +593,8 @@ bool pscalNativeTypeDefault(VM* vm, uint8_t type, uint16_t type_name_idx) {
     return true;
 }
 
+_Thread_local char* pscal_native_stack_base = NULL;
+
 // CALL_USER_PROC at pc: the routine's address, or -1 after an error.
 long pscalNativeCallUserProc(VM* vm, uint32_t pc) {
     if (!vmEnsureFrameCapacity(vm)) {
@@ -876,6 +878,20 @@ static const char* vmNativeCmpOp(uint8_t op) {
 
 // The code offset a CALL_USER_PROC at pc calls, or -1 (looked up as the
 // disassembler does; the VM's own lookup may find more).
+static Symbol* vmNativeCallSymbol(BytecodeChunk* chunk, HashTable* procedures, int pc) {
+    if (!procedures) return NULL;
+    uint16_t k = (uint16_t)((chunk->code[pc + 1] << 8) | chunk->code[pc + 2]);
+    if (k >= chunk->constants_count || VALUE_TYPE(chunk->constants[k]) != TYPE_STRING) return NULL;
+    const char* name = AS_STRING(chunk->constants[k]);
+    if (!name || !*name) return NULL;
+    char lower[MAX_SYMBOL_LENGTH + 1];
+    strncpy(lower, name, MAX_SYMBOL_LENGTH);
+    lower[MAX_SYMBOL_LENGTH] = '\0';
+    toLowerString(lower);
+    Symbol* sym = resolveSymbolAlias(hashTableLookup(procedures, lower));
+    return (sym && sym->is_defined) ? sym : NULL;
+}
+
 static int vmNativeCallTarget(BytecodeChunk* chunk, HashTable* procedures, int pc) {
     if (!procedures) return -1;
     uint16_t k = (uint16_t)((chunk->code[pc + 1] << 8) | chunk->code[pc + 2]);
@@ -1186,6 +1202,12 @@ static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, 
 // The fuser's run lengths while a program's C is written (fused_run[pc]:
 // the instructions a fused op at pc covers, 0 where none starts).
 static PSCAL_THREAD_LOCAL const int* sNativeFusedRun = NULL;
+// For a CALL_USER_PROC's pc, the start of the translated routine it calls
+// directly (its seg_ function), or -1.
+static PSCAL_THREAD_LOCAL const int* sNativeDirect = NULL;
+// The routine each such call names, as the translator resolved it (its
+// locals and parameter types for the inline frame), or NULL.
+static PSCAL_THREAD_LOCAL Symbol* const* sNativeDirectSym = NULL;
 
 // The Pascal exception globals live in each VM (vm->pasExc), not in their
 // symbols: the VM's global instructions divert them, so they stay there.
@@ -1305,9 +1327,60 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                        "      else if (!pscalNativeSetLocalRecord(vm, %d)) STEP(%d); }\n", s, s, s, s, s, s, s, s, s, pc);
             return;
         }
-        case CALL_USER_PROC:
+        case CALL_USER_PROC: {
+            // A translated routine: called directly, and where it returns to
+            // the instruction after the call, on at that label. Anything else
+            // it leaves the VM in (an exception, a call the VM made, the end)
+            // goes through the dispatch as before; all of the state is in the
+            // VM's frames, so the C stack's nesting carries none.
+            int dt = sNativeDirect ? sNativeDirect[pc] : -1;
+            if (dt >= 0) {
+                // The frame filled here once this site has called the routine
+                // through the VM's path (which checked its arity and cached its
+                // symbol in ps_): what vmCallUserProcAt does when every argument
+                // already has its parameter's type, the routine has no upvalues
+                // and there is room. Anything else takes the VM's path.
+                Symbol* ds = sNativeDirectSym ? sNativeDirectSym[pc] : NULL;
+                int arity = code[pc + 3];
+                bool inl = ds && ds->upvalue_count == 0 && ds->type_def && ds->type_def->child_count >= arity &&
+                           getenv("PSCAL_NATIVE_NO_INLINE_FRAME") == NULL;
+                for (int i = 0; inl && i < arity; i++) {
+                    AST* pa = ds->type_def->children[i];
+                    if (!pa || (int)pa->var_type <= 0) inl = false;
+                }
+                fprintf(f, "    { long t_;\n");
+                if (inl) {
+                    int L = ds->locals_count;
+                    fprintf(f, "      static Symbol* ps_ = NULL;\n");
+                    fprintf(f, "      if (ps_ && (size_t)vm->frameCount < vm->frameCapacity && (size_t)(SP - vm->stack) + %d < vm->stackCommittedValues", L);
+                    for (int i = 0; i < arity; i++) fprintf(f, " && VALUE_TYPE(SP[%d]) == %d", i - arity, (int)ds->type_def->children[i]->var_type);
+                    fprintf(f, ") {\n"
+                               "        vm->lastInstruction = vm->chunk->code + %d;\n"
+                               "        CallFrame* fr_ = &vm->frames[vm->frameCount++];\n"
+                               "        fr_->return_address = vm->chunk->code + %d; fr_->slots = SP - %d; fr_->function_symbol = ps_;\n"
+                               "        fr_->locals_count = %d; fr_->upvalue_count = 0; fr_->upvalues = NULL; fr_->owns_upvalues = false;\n"
+                               "        fr_->closureEnv = NULL; fr_->discard_result_on_return = false; fr_->vtable = NULL;\n",
+                            pc, pc + 4, arity, L);
+                    for (int i = 0; i < L; i++) fprintf(f, "        *SP++ = makeNil();\n");
+                    fprintf(f, "        fr_->slotCount = %d; vm->ip = vm->chunk->code + %d; t_ = %d;\n"
+                               "      } else {\n"
+                               "        t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR;\n"
+                               "        if (t_ == %d) { Symbol* s_ = vm->frames[vm->frameCount - 1].function_symbol;\n"
+                               "          if (s_ && s_->locals_count == %d && s_->upvalue_count == 0) ps_ = s_; }\n"
+                               "      }\n",
+                            arity + L, dt, dt, pc, dt, L);
+                } else {
+                    fprintf(f, "      t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR;\n", pc);
+                }
+                fprintf(f, "      if (t_ == %d && !ATTN() && !NATIVE_DEEP()) { InterpretResult c_ = seg_%d(vm, vm->frameCount); if (c_ != NATIVE_CONT) return c_;\n"
+                           "        if (vm->frameCount > 0 && vm->ip == vm->chunk->code + %d) { slots = vm->frames[vm->frameCount - 1].slots; goto L%d; } goto dispatch_go; }\n"
+                           "      slots = vm->frames[vm->frameCount - 1].slots; if (ATTN()) goto dispatch; goto dispatch_go; }\n",
+                        dt, dt, pc + 4, pc + 4);
+                return;
+            }
             fprintf(f, "    { long t_ = pscalNativeCallUserProc(vm, %d); if (t_ < 0) return INTERPRET_RUNTIME_ERROR; slots = vm->frames[vm->frameCount - 1].slots; if (ATTN()) goto dispatch; goto dispatch_go; }\n", pc);
             return;
+        }
         case GET_GSLOT: {
             // An inline scalar global, copied as GET_GSLOT copies it.
             // Myself and TextAttr (first read sets it) stay in the VM.
@@ -1351,6 +1424,20 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
             return;
         case RETURN:
         case EXIT:
+            // pscalNativeReturn's common case in place (a caller to return to,
+            // nothing captured or owned, a result already of the declared type,
+            // only inline scalars below it), and then, for a directly called
+            // routine, straight back to the C that called it.
+            if (getenv("PSCAL_NATIVE_NO_INLINE_FRAME") == NULL) {
+                fprintf(f, "    if (vm->frameCount > 1 && vm->openCaptureCount == 0 && vm->boxedLocalCount == 0 && !atomic_load_explicit(&vm->foreignCapturePending, memory_order_relaxed)) {\n"
+                           "      CallFrame* fr_ = &vm->frames[vm->frameCount - 1]; Symbol* fs_ = fr_->function_symbol;\n"
+                           "      if (fs_ && !fr_->closureEnv && !fr_->owns_upvalues && !fr_->discard_result_on_return && SP > fr_->slots) {\n"
+                           "        int has_ = fs_->type != TYPE_VOID; Value* end_ = has_ ? SP - 1 : SP;\n"
+                           "        if (!has_ || VALUE_TYPE(*end_) == fs_->type) {\n"
+                           "          Value* sl_ = fr_->slots; while (sl_ < end_ && INLINE_T(VALUE_TYPE(*sl_))) sl_++;\n"
+                           "          if (sl_ == end_) { Value r_ = has_ ? *end_ : makeVoid(); vm->ip = fr_->return_address; SP = fr_->slots; fr_->slotCount = 0; vm->frameCount--;\n"
+                           "            if (has_) *SP++ = r_; if (vm->frameCount < depth_) return NATIVE_CONT; goto dispatch; } } } }\n");
+            }
             fprintf(f, "    { int r_ = pscalNativeReturn(vm); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; goto dispatch; }\n");
             return;
         case INC_LOCAL:
@@ -1665,17 +1752,52 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     bool* used = calloc((size_t)n + 1, 1);
     for (int pc = 0, k = 0; pc < n; pc++) if (seg[pc]) seg_lo[k++] = pc;
     seg_lo[nseg] = n;
+    for (int k = 0; k < nseg; k++) {
+        for (int pc = seg_lo[k]; pc < seg_lo[k + 1]; pc++) if (live[pc]) { seg_has[k] = true; break; }
+    }
     fprintf(f, "#define NATIVE_CONT ((InterpretResult)-1)\n");
+    // Direct calls (CALL_USER_PROC to a translated routine whose return lands
+    // on a label of the caller's own function), and every function declared
+    // up front for them. NATIVE_DEEP: the C stack this thread's translated
+    // code uses is past its budget, so the call goes through
+    // pscal_native_main instead (deep recursion, small thread stacks).
+    int* direct = malloc(sizeof(int) * ((size_t)n + 1));
+    Symbol** direct_sym = calloc((size_t)n + 1, sizeof(Symbol*));
+    {
+        int* seg_of = malloc(sizeof(int) * ((size_t)n + 1));
+        for (int k = 0; k < nseg; k++) for (int pc = seg_lo[k]; pc < seg_lo[k + 1]; pc++) seg_of[pc] = k;
+        bool no_direct = getenv("PSCAL_NATIVE_NO_DIRECT") != NULL;  // A/B and debugging
+        for (int pc = 0; pc < n; pc++) {
+            direct[pc] = -1;
+            if (no_direct || !start[pc] || !live[pc] || code[pc] != CALL_USER_PROC || pc + 4 >= n) continue;
+            int tg = vmNativeCallTarget(chunk, procedures, pc);
+            if (tg < 0 || tg >= n || !seg[tg] || !seg_has[seg_of[tg]]) continue;
+            if (!live[pc + 4] || !entry[pc + 4] || seg_of[pc + 4] != seg_of[pc]) continue;
+            direct[pc] = tg;
+            direct_sym[pc] = vmNativeCallSymbol(chunk, procedures, pc);
+        }
+        free(seg_of);
+    }
+    sNativeDirect = direct;
+    sNativeDirectSym = direct_sym;
+    fprintf(f, "#define PSCAL_NATIVE_STACK_BUDGET 131072u\n");
+    fprintf(f, "#define NATIVE_DEEP() ((size_t)(pscal_native_stack_base - (char*)__builtin_frame_address(0)) > PSCAL_NATIVE_STACK_BUDGET)\n");
+    for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_);\n", seg_lo[k]);
     char** seg_text = calloc((size_t)nseg + 1, sizeof(char*));
     size_t* seg_size = calloc((size_t)nseg + 1, sizeof(size_t));
     FILE* pre_f = f;
     for (int k = 0; k < nseg; k++) {
         int lo = seg_lo[k], hi = seg_lo[k + 1];
-        for (int pc = lo; pc < hi; pc++) if (live[pc]) seg_has[k] = true;
         if (!seg_has[k]) continue;
         f = open_memstream(&seg_text[k], &seg_size[k]);
         if (!f) { f = pre_f; seg_has[k] = false; continue; }
-        fprintf(f, "\nPSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm) {\n", lo);
+        // depth_: for a direct call, the frame count with the callee's frame
+        // pushed; once fewer frames remain (its return, or an exception
+        // unwinding past it) this invocation returns to the C that called it.
+        // pscal_native_main passes 0. Without it a routine calling itself
+        // went on running its caller's code in the callee's C frame, and the
+        // C stack only grew.
+        fprintf(f, "\nPSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_) {\n", lo);
         fprintf(f, "    static void* const T[%d] = {\n", hi - lo);
         for (int pc = lo; pc < hi; pc++) if (entry[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc - lo, pc);
         fprintf(f, "    };\n");
@@ -1687,6 +1809,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         fprintf(f, "    if (ATTN()) ATTEND();\n");
         fprintf(f, "dispatch_go:\n");
         fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
+        fprintf(f, "    if (vm->frameCount < depth_) return NATIVE_CONT;\n");
         fprintf(f, "    slots = vm->frames[vm->frameCount - 1].slots;\n");
         fprintf(f, "    { ptrdiff_t pc_ = vm->ip - vm->chunk->code - %d;\n", lo);
         fprintf(f, "      if (pc_ < 0 || pc_ >= %d) return NATIVE_CONT;\n"
@@ -1812,16 +1935,23 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     f = files[0];
     fprintf(f, "\nconst char* const pscal_native_build_id = \"%s\";\n", vmNativeBuildId());
     fprintf(f, "const uint64_t pscal_native_program_hash = %lluULL;\n", (unsigned long long)vmNativeProgramHash(chunk));
-    for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm);\n", seg_lo[k]);
     fprintf(f, "\nstatic const int SEGLO[%d] = {", nseg);
     for (int k = 0; k < nseg; k++) fprintf(f, "%s%s%d", k ? "," : "", k % 16 ? "" : "\n    ", seg_lo[k]);
-    fprintf(f, "};\nstatic InterpretResult (*const SEGFN[%d])(VM*) = {", nseg);
+    fprintf(f, "};\nstatic InterpretResult (*const SEGFN[%d])(VM*, int) = {", nseg);
     for (int k = 0; k < nseg; k++) {
         if (seg_has[k]) fprintf(f, "%s%sseg_%d", k ? "," : "", k % 8 ? "" : "\n    ", seg_lo[k]);
         else fprintf(f, "%s%s0", k ? "," : "", k % 8 ? "" : "\n    ");
     }
     fprintf(f, "};\n\n");
-    fprintf(f, "InterpretResult pscal_native_main(VM* vm) {\n");
+    fprintf(f, "static InterpretResult pscal_native_run(VM* vm);\n");
+    // The thread's stack top for NATIVE_DEEP, kept by an outer entry.
+    fprintf(f, "InterpretResult pscal_native_main(VM* vm) {\n"
+               "    char* saved_ = pscal_native_stack_base;\n"
+               "    if (!saved_) pscal_native_stack_base = (char*)__builtin_frame_address(0);\n"
+               "    InterpretResult r = pscal_native_run(vm);\n"
+               "    pscal_native_stack_base = saved_;\n"
+               "    return r;\n}\n\n");
+    fprintf(f, "static InterpretResult pscal_native_run(VM* vm) {\n");
     fprintf(f, "    if (vm->chunk->count != %d) { fprintf(stderr, \"native: bytecode does not match\\n\"); return INTERPRET_RUNTIME_ERROR; }\n", n);
     fprintf(f, "    for (;;) {\n");
     fprintf(f, "        if (vm->frameCount == 0) return INTERPRET_OK;\n");
@@ -1830,7 +1960,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     fprintf(f, "        int lo = 0, hi = %d;\n", nseg - 1);
     fprintf(f, "        while (lo < hi) { int mid = (lo + hi + 1) / 2; if (SEGLO[mid] <= pc_) lo = mid; else hi = mid - 1; }\n");
     fprintf(f, "        if (!SEGFN[lo]) { int r_ = pscalNativeRunVm(vm, LIVE); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; continue; }\n");
-    fprintf(f, "        InterpretResult r = SEGFN[lo](vm);\n");
+    fprintf(f, "        InterpretResult r = SEGFN[lo](vm, 0);\n");
     fprintf(f, "        if (r != NATIVE_CONT) return r;\n");
     fprintf(f, "    }\n}\n");
     for (int k = 0; k < nseg; k++) free(seg_text[k]);
@@ -1844,6 +1974,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(jt);
     sNativeFusedRun = NULL;
     free(fused_run);
+    sNativeDirect = NULL;
+    free(direct);
+    sNativeDirectSym = NULL;
+    free(direct_sym);
     free(seg_lo);
     free(seg_has);
     free(used);
