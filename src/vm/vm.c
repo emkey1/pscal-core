@@ -11514,7 +11514,9 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         }
 
         if (declaredType == TYPE_FILE && sym && sym->value) {
-            if (file_element_type != TYPE_VOID && file_element_type != TYPE_UNKNOWN) {
+            if (file_element_type == TYPE_UNKNOWN) {
+                FILE_ELEMENT_TYPE(*sym->value) = TYPE_UNKNOWN;   /* an untyped file */
+            } else if (file_element_type != TYPE_VOID) {
                 FILE_ELEMENT_TYPE(*sym->value) = file_element_type;
                 long long bytes = 0;
                 if (vmSizeForVarType(file_element_type, &bytes) && bytes > 0 && bytes <= INT_MAX) {
@@ -18740,7 +18742,9 @@ comparison_error_label:
                 Value* target_slot = &frame->slots[slot];
                 freeValue(target_slot);
                 Value file_val = makeValueForType(TYPE_FILE, NULL, NULL);
-                if (element_type != TYPE_VOID && element_type != TYPE_UNKNOWN) {
+                if (element_type == TYPE_UNKNOWN) {
+                    FILE_ELEMENT_TYPE(file_val) = TYPE_UNKNOWN;   /* an untyped file */
+                } else if (element_type != TYPE_VOID) {
                     FILE_ELEMENT_TYPE(file_val) = element_type;
                     FILE_ELEMENT_TYPE_DEF(file_val) = element_type_def;
                     long long bytes = 0;
