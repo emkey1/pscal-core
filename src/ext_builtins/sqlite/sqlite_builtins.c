@@ -2,6 +2,7 @@
 #include "backend_ast/builtin.h"
 #include "ext_builtins/registry.h"
 #include "common/path_virtualization.h"
+#include "vm/vm.h"
 
 #include <sqlite3.h>
 
@@ -111,6 +112,7 @@ static Value vmSqliteOpen(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "SqliteOpen expects exactly 1 argument.");
         return makeInt(-1);
     }
+    if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (!isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "SqliteOpen argument must be a string path.");
         return makeInt(-1);
@@ -195,6 +197,18 @@ static Value vmSqliteClose(struct VM_s *vm, int arg_count, Value *args) {
     return makeInt(rc);
 }
 
+
+/* A SQL error from SqliteExec or SqlitePrepare: in a Pascal try body an
+ * exception the handler catches (E.Message is the text below); elsewhere it
+ * stops the program, as before. */
+static void sqliteReportSqlError(struct VM_s *vm, const char *what, int rc, const char *msg) {
+    char text[1024];
+    snprintf(text, sizeof(text), "%s failed (%d): %s", what, rc, msg ? msg : "unknown");
+    if (!vmPascalRaiseRuntime(vm, "Exception", text, true)) {
+        runtimeError(vm, "%s", text);
+    }
+}
+
 /* sqlite_exec and sqlite_prepare stop the program on a SQL error (a syntax
  * error, a missing table). Aether's try_sqlite_exec / try_sqlite_prepare
  * (the prelude fns over aether_try_sqlite_exec / aether_try_sqlite_prepare)
@@ -207,6 +221,7 @@ static Value sqliteExecCommon(struct VM_s *vm, int arg_count, Value *args, bool 
         runtimeError(vm, "SqliteExec expects (db_handle:int, sql:string).");
         return makeInt(-1);
     }
+    if (arg_count > 1) pscalCharArgToString(&args[1]);
     if (!IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
         runtimeError(vm, "SqliteExec argument types are (int, string).");
         return makeInt(-1);
@@ -233,7 +248,7 @@ static Value sqliteExecCommon(struct VM_s *vm, int arg_count, Value *args, bool 
     char *err_msg = NULL;
     int rc = sqlite3_exec(db, sql, NULL, NULL, &err_msg);
     if (rc != SQLITE_OK && !checked) {
-        runtimeError(vm, "SqliteExec failed (%d): %s", rc, err_msg ? err_msg : "unknown");
+        sqliteReportSqlError(vm, "SqliteExec", rc, err_msg);
     }
     if (err_msg) {
         sqlite3_free(err_msg);
@@ -255,6 +270,7 @@ static Value sqlitePrepareCommon(struct VM_s *vm, int arg_count, Value *args, bo
         runtimeError(vm, "SqlitePrepare expects (db_handle:int, sql:string).");
         return makeInt(-1);
     }
+    if (arg_count > 1) pscalCharArgToString(&args[1]);
     if (!IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
         runtimeError(vm, "SqlitePrepare argument types are (int, string).");
         return makeInt(-1);
@@ -287,7 +303,7 @@ static Value sqlitePrepareCommon(struct VM_s *vm, int arg_count, Value *args, bo
         }
     } else if (!checked) {
         /* Also text with no statement in it (rc 0, no stmt). */
-        runtimeError(vm, "SqlitePrepare failed (%d): %s", rc, sqlite3_errmsg(db));
+        sqliteReportSqlError(vm, "SqlitePrepare", rc, sqlite3_errmsg(db));
     }
     pthread_mutex_unlock(&sqliteHandleMutex);
 
@@ -551,6 +567,7 @@ static Value vmSqliteBindText(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "SqliteBindText index must be integer.");
         return makeInt(-1);
     }
+    if (arg_count > 2) pscalCharArgToString(&args[2]);
     if (!isPascalStringType(VALUE_TYPE(args[2]))) {
         runtimeError(vm, "SqliteBindText value must be string.");
         return makeInt(-1);

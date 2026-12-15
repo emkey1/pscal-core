@@ -1164,6 +1164,16 @@ static const char* phIntTypeName(AST* recv) {
 }
 
 static int phIntSize(AST* recv) {
+    /* An integer literal has fpc's smallest type that holds it
+     * (255.ToHexString is 'FF', a Byte's). */
+    if (recv->type == AST_NUMBER && recv->token && recv->token->type == TOKEN_INTEGER_CONST &&
+        recv->token->value) {
+        long long v = strtoll(recv->token->value, NULL, 10);
+        if (v >= -128 && v <= 255) return 1;
+        if (v >= -32768 && v <= 65535) return 2;
+        if (v >= -2147483648LL && v <= 4294967295LL) return 4;
+        return 8;
+    }
     switch (recv->var_type) {
         case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: return 1;
         case TYPE_INT16: case TYPE_UINT16: case TYPE_WORD: return 2;
@@ -2337,6 +2347,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                     if (clsType) {
                         AST* ptrNode = newASTNode(AST_POINTER_TYPE, NULL);
                         if (ptrNode) {
+                            setTypeAST(ptrNode, TYPE_POINTER);
                             setRight(ptrNode, clsType);
                             node->type_def = ptrNode;
                         }
@@ -2405,6 +2416,9 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                         } else if (declNode->type == AST_FUNCTION_DECL) {
                             if (declNode->right) node->var_type = declNode->right->var_type;
                             else node->var_type = TYPE_VOID;
+                            /* A parameterless call by bare name (`First^.v`):
+                             * its value has the result type. */
+                            node->type_def = declNode->right;
                         } else {
                             node->var_type = TYPE_VOID;
                         }
@@ -2433,7 +2447,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                                         if (!f || f->type != AST_VAR_DECL) continue;
                                         for (int j = 0; j < f->child_count; j++) {
                                             AST* v = f->children[j];
-                                            if (v && v->token && strcmp(v->token->value, varName) == 0) {
+                                            if (v && v->token && strcasecmp(v->token->value, varName) == 0) {
                                                 node->var_type = f->var_type;
                                                 node->type_def = f->right;
                                                 goto resolved_field;
@@ -2568,6 +2582,14 @@ resolved_field: ;
                                 leftType == TYPE_UINT64 || rightType == TYPE_UINT64;
                     node->var_type = (leftType == rightType && wide) ? leftType
                                    : (wide ? TYPE_INT64 : TYPE_INTEGER);
+                }
+                else if (frontendIsPascal() && (leftType == TYPE_SET || rightType == TYPE_SET) &&
+                         (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_MUL)) {
+                    /* `Weekend + [Mon]` as an argument: a set (untyped, a
+                     * set parameter refused it). */
+                    node->var_type = TYPE_SET;
+                    AST* setSide = leftType == TYPE_SET ? node->left : node->right;
+                    if (!node->type_def && setSide && setSide->type_def) node->type_def = setSide->type_def;
                 }
                 else {
                     node->var_type = TYPE_VOID;
@@ -2737,6 +2759,13 @@ resolved_field: ;
                              isPascalStringType(node->children[0]->var_type) &&
                              strcasecmp(node->token->value, "upcase") == 0) {
                              node->var_type = TYPE_STRING;
+                         }
+                         /* Copy of a dynamic array is an array of its type. */
+                         if (frontendIsPascal() && node->child_count >= 1 && node->children[0] &&
+                             node->children[0]->var_type == TYPE_ARRAY &&
+                             strcasecmp(node->token->value, "copy") == 0) {
+                             node->var_type = TYPE_ARRAY;
+                             node->type_def = node->children[0]->type_def;
                          }
                           if (node->var_type == TYPE_VOID && isBuiltin(node->token->value)) {
                               // Known built-in procedure
@@ -3524,6 +3553,8 @@ VarType getBuiltinReturnType(const char* name) {
     /* Threading helpers (new API) */
     if (strcasecmp(name, "createthread") == 0) return TYPE_THREAD;
     if (strcasecmp(name, "waitforthread") == 0) return TYPE_INTEGER;
+    if (strcasecmp(name, "threadsetname") == 0) return TYPE_BOOLEAN;
+    if (strcasecmp(name, "threadlookup") == 0) return TYPE_INTEGER;
 
     /* HTTP session helpers */
     if (strcasecmp(name, "httpsession") == 0) return TYPE_INTEGER;

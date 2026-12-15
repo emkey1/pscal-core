@@ -2,6 +2,7 @@
 #include "backend_ast/builtin.h"
 #include "third_party/yyjson/yyjson.h"
 #include "common/path_virtualization.h"
+#include "common/frontend_kind.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -328,6 +329,7 @@ static const char *jsonFindSuggestedArrayField(yyjson_val *val) {
 }
 
 static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "YyjsonRead expects a single string argument.");
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -335,6 +337,11 @@ static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
     const char *json = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
     yyjson_read_err err;
     yyjson_doc *doc = yyjson_read_opts((char *)json, strlen(json), 0, NULL, &err);
+    if (!doc && !frontendIsAether()) {
+        /* Pascal, CLike and Rea test the handle: -1 when the text is not
+         * JSON (the VM manual's YyjsonRead row). Aether's toon_parse stops. */
+        return makeInt(YYJSON_UNUSED_HANDLE);
+    }
     if (!doc) {
         /* The hint is its own line, as every other coded stop prints it (a
          * same-line "hint:" also stayed in the message under --diagnostics-json),
@@ -357,6 +364,7 @@ static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
 }
 
 static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "YyjsonReadFile expects a single string argument.");
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -365,6 +373,10 @@ static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args
     char host_path[PATH_MAX];
     yyjson_read_err err;
     yyjson_doc *doc = yyjson_read_file(pscalPathVirtualized_hostPath(path, host_path), 0, NULL, &err);
+    if (!doc && !frontendIsAether()) {
+        /* As YyjsonRead: -1 for a file that cannot be read or is not JSON. */
+        return makeInt(YYJSON_UNUSED_HANDLE);
+    }
     if (!doc) {
         runtimeError(vm, "YyjsonReadFile failed at position %zu: %s", err.pos, err.msg ? err.msg : "unknown error");
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -384,6 +396,7 @@ static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args
  * accessor degrade instead of stopping the program. */
 static Value vmBuiltinAetherTryToonReadFile(struct VM_s *vm, int arg_count, Value *args) {
     pscalAetherSetLastIoOk(false);
+    if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "try_toon_parse_file expects a single Text path.");
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -493,6 +506,7 @@ static yyjson_val *jsonResolveKeyPath(yyjson_val *val, const char *key) {
 }
 
 static Value vmBuiltinYyjsonGetKey(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count > 1) pscalCharArgToString(&args[1]);
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
         runtimeError(vm, "[AETH-RUNTIME-TOON-KEY-ARGS] toon_key expects (node: ToonNode, key: Text).\nhint: pass a node from toon_root/toon_at/toon_key, not a ToonDoc -- use toon_root(doc) first.");
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -583,6 +597,7 @@ cleanup:
 }
 
 static Value vmBuiltinYyjsonHasKey(struct VM_s *vm, int arg_count, Value *args) {
+    if (arg_count > 1) pscalCharArgToString(&args[1]);
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
         runtimeError(vm, "YyjsonHasKey expects (value_handle:int, key:string).");
         return makeInt(0);
@@ -929,6 +944,7 @@ static Value jsonGetOrFallback(JsonGetOrKind kind, Value fallback) {
  * resolved in place, so no value handle is allocated. */
 static Value jsonGetOrCommon(struct VM_s *vm, int arg_count, Value *args,
                              JsonGetOrKind kind, const char *name) {
+    if (arg_count > 1) pscalCharArgToString(&args[1]);
     if (arg_count != 3 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
         runtimeError(vm, "%s expects (node: ToonNode, key: Text, fallback).", name);
         return arg_count >= 3 ? jsonGetOrFallback(kind, args[2]) : jsonGetOrFallback(kind, makeInt(0));

@@ -2544,7 +2544,9 @@ static bool vmCurrencyArith(VM* vm, int op, const Value* a, const Value* b, Valu
         double x = VALUE_TYPE(*a) == TYPE_CURRENCY ? (double)(int64_t)a->bits / 10000.0 : (double)AS_REAL(*a);
         double y = VALUE_TYPE(*b) == TYPE_CURRENCY ? (double)(int64_t)b->bits / 10000.0 : (double)AS_REAL(*b);
         if (y == 0.0) {
-            runtimeError(vm, "Runtime Error: Division by zero.");
+            if (!vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) {
+                runtimeError(vm, "Runtime Error: Division by zero.");
+            }
             return false;
         }
         *out = makeDouble(x / y);
@@ -11844,6 +11846,18 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         return false;
     }
 
+    /* Pascal: a static array of Char assigned to a string stands for the
+     * text it holds (s := chars). */
+    if (frontendIsPascal() && VALUE_TYPE(*value_to_set) == TYPE_ARRAY &&
+        isPascalStringType(VALUE_TYPE(*target_lvalue_ptr))) {
+        char *text = pascalCharArrayText(value_to_set);
+        if (text) {
+            freeValue(value_to_set);
+            *value_to_set = makeString(text);
+            free(text);
+        }
+    }
+
     if (declaredTypeNode == OWNED_POINTER_SENTINEL) {
         // GET_ELEMENT_ADDRESS's row of a multi-dimensional
         // array (`m[1] := row`): a view whose storage is m's
@@ -14716,6 +14730,15 @@ native_step_resume:;
                 if (IS_STRING(*final_a) || \
                     (IS_CHAR(*final_a) && \
                      (IS_STRING(*final_b) || IS_CHAR(*final_b) || concat_text_any))) { \
+                    /* A PSCAL string cannot hold #0 (its text ends \
+                     * there): 'a' + #0 + 'b' was silently 'ab'. */ \
+                    if (frontendIsPascal() && \
+                        ((IS_CHAR(*final_a) && AS_CHAR(*final_a) == 0) || \
+                         (IS_CHAR(*final_b) && AS_CHAR(*final_b) == 0))) { \
+                        runtimeError(vm, "Runtime Error: a string cannot hold #0 in PSCAL (the text would end there); use an array of Char or a byte array for data with zero bytes."); \
+                        freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                        return INTERPRET_RUNTIME_ERROR; \
+                    } \
                     char a_buffer[5] = {0}; \
                     char b_buffer[5] = {0}; \
                     char* coerced_b = NULL; \
@@ -14951,6 +14974,7 @@ native_step_resume:;
              current_instruction_code == MULTIPLY || current_instruction_code == DIVIDE)) { \
             if (!vmCurrencyArith(vm, current_instruction_code, &a_val_popped, &b_val_popped, &result_val)) { \
                 freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                if (vmPascalTakeUnwound(vm)) break; \
                 return INTERPRET_RUNTIME_ERROR; \
             } \
             op_is_handled = true; \
@@ -14971,6 +14995,12 @@ native_step_resume:;
                     float fb = VALUE_TYPE(b_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(b_val_popped) \
                                                                        : (float)asI64(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0f) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
@@ -14991,6 +15021,12 @@ native_step_resume:;
                     double da = VAL_REAL64(a_val_popped); \
                     double db = VAL_REAL64(b_val_popped); \
                     if (current_instruction_code == DIVIDE && db == 0.0) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
@@ -15010,6 +15046,12 @@ native_step_resume:;
                     long double fa = asLd(a_val_popped); \
                     long double fb = asLd(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0L) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
@@ -16148,12 +16190,22 @@ dispatch_switch:
                     }
                     comparison_succeeded = true;
                 }
-                // Closure and NIL comparison
-                else if ((VALUE_TYPE(a_val) == TYPE_CLOSURE || VALUE_TYPE(a_val) == TYPE_NIL) &&
-                         (VALUE_TYPE(b_val) == TYPE_CLOSURE || VALUE_TYPE(b_val) == TYPE_NIL)) {
+                // Closure and NIL comparison; a closure against a plain routine
+                // value (its address, as @Routine gives) is equal only when it
+                // captures nothing and starts at that address.
+                else if ((VALUE_TYPE(a_val) == TYPE_CLOSURE || VALUE_TYPE(a_val) == TYPE_NIL ||
+                          (VALUE_TYPE(b_val) == TYPE_CLOSURE && IS_INTLIKE(a_val))) &&
+                         (VALUE_TYPE(b_val) == TYPE_CLOSURE || VALUE_TYPE(b_val) == TYPE_NIL ||
+                          (VALUE_TYPE(a_val) == TYPE_CLOSURE && IS_INTLIKE(b_val)))) {
                     bool closures_equal = false;
                     if (VALUE_TYPE(a_val) == TYPE_NIL && VALUE_TYPE(b_val) == TYPE_NIL) {
                         closures_equal = true;
+                    } else if (VALUE_TYPE(a_val) == TYPE_CLOSURE && IS_INTLIKE(b_val)) {
+                        closures_equal = !AS_CLOSURE(a_val).env &&
+                                         (long long)AS_CLOSURE(a_val).entry_offset == AS_INTEGER(b_val);
+                    } else if (VALUE_TYPE(b_val) == TYPE_CLOSURE && IS_INTLIKE(a_val)) {
+                        closures_equal = !AS_CLOSURE(b_val).env &&
+                                         (long long)AS_CLOSURE(b_val).entry_offset == AS_INTEGER(a_val);
                     } else if (VALUE_TYPE(a_val) == TYPE_CLOSURE && VALUE_TYPE(b_val) == TYPE_CLOSURE) {
                         closures_equal = (AS_CLOSURE(a_val).entry_offset == AS_CLOSURE(b_val).entry_offset) &&
                                          (AS_CLOSURE(a_val).symbol == AS_CLOSURE(b_val).symbol) &&
@@ -17600,6 +17652,15 @@ comparison_error_label:
                     }
 
                     if (VALUE_TYPE(value_to_set) == TYPE_CHAR) {
+                        /* s[i] := #0 would end a PSCAL string there (a PChar
+                         * walking a buffer may still write its #0). */
+                        if (AS_CHAR(value_to_set) == 0 && frontendIsPascal() &&
+                            char_po && char_po->retained_string) {
+                            runtimeError(vm, "Runtime Error: a string cannot hold #0 in PSCAL (the text would end there); use an array of Char or a byte array for data with zero bytes.");
+                            freeValue(&value_to_set);
+                            freeValue(&pointer_to_lvalue);
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
                         *char_target_addr = AS_CHAR(value_to_set);
                     } else if (VALUE_TYPE(value_to_set) == TYPE_WIDECHAR ||
                                isIntegerFamilyType(VALUE_TYPE(value_to_set))) {

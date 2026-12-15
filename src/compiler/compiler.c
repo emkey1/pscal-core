@@ -102,6 +102,7 @@ static InterfaceBoxingResult maybeAutoBoxInterfaceForType(AST* interfaceType,
                                                           bool strictRecord);
 static const char* getSerializablePointerBaseTypeName(AST* type_node);
 static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const char* fieldName);
+static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const char* fieldName);
 static bool closureLiteralEscapesCurrentRoutine(AST *expr_node);
 static void markClosureLiteralEscapes(Symbol *psym);
 static PSCAL_THREAD_LOCAL BytecodeChunk* tracked_vtable_chunk = NULL;
@@ -1183,6 +1184,7 @@ static PSCAL_THREAD_LOCAL bool compiling_global_var_init = false;
 static PSCAL_THREAD_LOCAL int global_init_new_depth = 0;
 
 static PSCAL_THREAD_LOCAL bool compiler_defined_myself_global = false;
+static PSCAL_THREAD_LOCAL bool compiler_defined_recv_tmp_global = false;
 static PSCAL_THREAD_LOCAL int compiler_myself_global_name_idx = -1;
 
 typedef struct {
@@ -1437,6 +1439,65 @@ static void ensureMyselfGlobalDefined(BytecodeChunk* chunk, int line) {
     int pointer_type_name_idx = addStringConstant(chunk, "");
     emitConstantIndex16(chunk, pointer_type_name_idx, line);
     compiler_defined_myself_global = true;
+}
+
+/* Pascal: `myself` is a global the caller sets to the receiver, so a call to
+ * another record's method left it pointing there, and the caller's later
+ * `myself^.f` read the wrong record ("Field 'v' not found"). Inside a routine
+ * the caller's value is kept in a scratch local over the call. */
+static int beginMyselfSave(BytecodeChunk* chunk, int line) {
+    if (!frontendIsPascal() || !current_function_compiler) return -1;
+    int slot = current_function_compiler->local_count;
+    addLocal(current_function_compiler, "__myself_save", line, false);
+    if (current_function_compiler->local_count <= slot) return -1;
+    int myself_idx = ensureMyselfGlobalNameIndex(chunk);
+    noteLocalSlotUse(current_function_compiler, slot);
+    writeBytecodeChunk(chunk, RESET_LOCAL, line);
+    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
+    noteLocalSlotUse(current_function_compiler, slot);
+    writeBytecodeChunk(chunk, SET_LOCAL, line);
+    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    return slot;
+}
+
+static void endMyselfSave(BytecodeChunk* chunk, int slot, int line) {
+    if (slot < 0 || !current_function_compiler) return;
+    int myself_idx = ensureMyselfGlobalNameIndex(chunk);
+    noteLocalSlotUse(current_function_compiler, slot);
+    writeBytecodeChunk(chunk, GET_LOCAL, line);
+    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, myself_idx, line);
+}
+
+/* Whether the program calls a method on a record a call returns
+ * (`Mk(5).Total`): a record-typed call that is another call's receiver. */
+static bool astHasRecordCallReceiver(AST* n, int depth) {
+    if (!n || depth > 4000) return false;
+    if (n->type == AST_PROCEDURE_CALL) {
+        AST* r = n->left ? n->left : (n->child_count > 0 ? n->children[0] : NULL);
+        if (r && r->type == AST_PROCEDURE_CALL && r->var_type == TYPE_RECORD) return true;
+    }
+    if (astHasRecordCallReceiver(n->left, depth + 1) || astHasRecordCallReceiver(n->right, depth + 1) ||
+        astHasRecordCallReceiver(n->extra, depth + 1)) return true;
+    for (int i = 0; i < n->child_count; i++) {
+        if (astHasRecordCallReceiver(n->children[i], depth + 1)) return true;
+    }
+    return false;
+}
+
+static void ensureRecvTmpGlobalDefined(BytecodeChunk* chunk, AST* root, int line) {
+    /* The main program's scratch for a record a call returns when it is a
+     * method's receiver (see compileLValue); only programs that need it get
+     * it, so other programs' bytecode is unchanged. */
+    if (compiler_defined_recv_tmp_global || !frontendIsPascal()) return;
+    if (!astHasRecordCallReceiver(root, 0)) return;
+    int nameIdx = addStringConstant(chunk, "__recv_tmp");
+    emitConstant(chunk, addNilConstant(chunk), line);
+    emitGlobalNameIdx(chunk, DEFINE_GLOBAL_SLOT, DEFINE_GLOBAL_SLOT, nameIdx, line);
+    writeBytecodeChunk(chunk, (uint8_t)TYPE_RECORD, line);
+    emitConstantIndex16(chunk, addStringConstant(chunk, ""), line);
+    compiler_defined_recv_tmp_global = true;
 }
 
 // Determine if a variable declaration node resides in the true global scope.
@@ -4996,6 +5057,10 @@ static AST* getRecordTypeFromExpr(AST* expr) {
     }
     if (expr->type == AST_DEREFERENCE) {
         AST* ptr_type = resolveTypeAlias(expr->left->type_def);
+        /* F()^.x: the pointer is a call's result. */
+        if (!ptr_type && expr->left->type == AST_PROCEDURE_CALL) {
+            ptr_type = resolveTypeAlias(argumentDeclaredType(expr->left));
+        }
         if (ptr_type && ptr_type->type == AST_POINTER_TYPE) {
             return resolveTypeAlias(ptr_type->right);
         }
@@ -5116,6 +5181,9 @@ static bool firstChildIsReceiver(AST* callNode, AST* callReceiver) {
     AST* first = callNode->children[0];
     if (!first) return false;
     if (first == callReceiver) return true;
+    /* Pascal never repeats the receiver among the arguments, so an argument
+     * spelled like it is a real argument (`a.Mul(a)`). */
+    if (frontendIsPascal()) return false;
     if (first->type == AST_VARIABLE && callReceiver->type == AST_VARIABLE &&
         first->token && first->token->value &&
         callReceiver->token && callReceiver->token->value &&
@@ -5251,6 +5319,27 @@ static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const c
         writeBytecodeChunk(chunk, (uint8_t)fieldOffset, line);
     } else {
         writeBytecodeChunk(chunk, LOAD_FIELD_VALUE16, line);
+        emitShort(chunk, (uint16_t)fieldOffset, line);
+    }
+    return true;
+}
+
+// The address of the receiver's field `fieldName`, for a bare field name used
+// as a target inside a method (assignment, var argument, indexing).
+static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const char* fieldName) {
+    if (!chunk || !fieldName || !current_class_record_type) return false;
+    AST* recordType = resolveTypeAlias(current_class_record_type);
+    if (!recordType || recordType->type != AST_RECORD_TYPE) return false;
+    int fieldOffset = getRecordFieldOffset(recordType, fieldName);
+    if (fieldOffset < 0) return false;
+    if (recordTypeHasVTable(recordType)) fieldOffset++;
+    int myself_idx = ensureMyselfGlobalNameIndex(chunk);
+    emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
+    if (fieldOffset <= UINT8_MAX) {
+        writeBytecodeChunk(chunk, GET_FIELD_OFFSET, line);
+        writeBytecodeChunk(chunk, (uint8_t)fieldOffset, line);
+    } else {
+        writeBytecodeChunk(chunk, GET_FIELD_OFFSET16, line);
         emitShort(chunk, (uint16_t)fieldOffset, line);
     }
     return true;
@@ -7355,11 +7444,12 @@ Value evaluateCompileTimeValue(AST* node) {
                             if (typeDef->type == AST_TYPE_REFERENCE) typeDef = typeDef->right;
 
                             if (typeDef->type == AST_ENUM_TYPE) {
-                                if (strcasecmp(funcName, "low") == 0) {
-                                    return makeEnum(typeName, 0);
-                                } else { // high
-                                    return makeEnum(typeName, typeDef->child_count > 0 ? typeDef->child_count - 1 : 0);
-                                }
+                                /* With its type, as a member constant has, so
+                                 * Succ(High(T)) knows it is the last. */
+                                Value ev = makeEnum(typeName, strcasecmp(funcName, "low") == 0 ? 0
+                                                    : (typeDef->child_count > 0 ? typeDef->child_count - 1 : 0));
+                                ENUM_TYPE_DEF(ev) = typeDef;
+                                return ev;
                             }
                             /* Low/High of a subrange type (T = 3..6): its bounds. */
                             {
@@ -8867,6 +8957,10 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         writeBytecodeChunk(chunk, GET_UPVALUE_ADDRESS, line);
                     }
                     writeBytecodeChunk(chunk, (uint8_t)upvalue_slot, line);
+                } else if (frontendIsPascal() && emitImplicitMyselfFieldAddress(chunk, line, varName)) {
+                    /* A bare field name inside a method is the receiver's
+                     * field, as when it is read (the field wins over a
+                     * global of the same name). */
                 } else {
                     const char* slotName = topLevelBlockSlotName(varName, node);
                     if (!globalVariableExists(slotName) && !lookupGlobalSymbol(slotName)) {
@@ -9070,6 +9164,41 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             break;
         }
         default:
+            /* A record a call gives back, as a method's receiver
+             * (`Mk(5).Total`, `s.Add(2).Add(3)`): the method takes the
+             * receiver's address, so the value is held in a scratch local
+             * (or, in the main program, a hidden global) and that address
+             * is used. */
+            if (node->type == AST_PROCEDURE_CALL && node->var_type == TYPE_RECORD) {
+                if (current_function_compiler) {
+                    int slot = current_function_compiler->local_count;
+                    addLocal(current_function_compiler, "__recv_tmp", line, false);
+                    if (current_function_compiler->local_count > slot) {
+                        noteLocalSlotUse(current_function_compiler, slot);
+                        writeBytecodeChunk(chunk, RESET_LOCAL, line);
+                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        compileRValue(node, chunk, line);
+                        noteLocalSlotUse(current_function_compiler, slot);
+                        writeBytecodeChunk(chunk, SET_LOCAL, line);
+                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        noteLocalSlotUse(current_function_compiler, slot);
+                        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
+                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        break;
+                    }
+                } else {
+                    int nameIdx = addStringConstant(chunk, "__recv_tmp");
+                    if (!compiler_defined_recv_tmp_global) {
+                        fprintf(stderr, "L%d: Compiler error: internal: no receiver temporary in this scope.\n", line);
+                        compiler_had_error = true;
+                        break;
+                    }
+                    compileRValue(node, chunk, line);
+                    emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, nameIdx, line);
+                    emitGlobalNameIdx(chunk, GET_GSLOT_ADDRESS, GET_GSLOT_ADDRESS, nameIdx, line);
+                    break;
+                }
+            }
             fprintf(stderr, "L%d: Compiler error: Invalid expression cannot be used as a variable reference (L-Value).\n",
                     line);
             compiler_had_error = true;
@@ -9624,6 +9753,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     current_function_compiler = NULL;
     resetNestedCallCaptures();
     compiler_defined_myself_global = false;
+    compiler_defined_recv_tmp_global = false;
     compiler_myself_global_name_idx = -1;
     postpone_global_initializers = false;
     if (deferred_global_initializers) {
@@ -9636,6 +9766,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     resetTopLevelBlockScopes();
 
     ensureMyselfGlobalDefined(outputChunk, rootNode ? getLine(rootNode) : 0);
+    ensureRecvTmpGlobalDefined(outputChunk, rootNode, rootNode ? getLine(rootNode) : 0);
 
     current_procedure_table = procedure_table;
 
@@ -11157,6 +11288,29 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
         pascalBoxEscapingLocals(&fc, blockNode, fc.local_count, return_value_slot);
     }
 
+    /* A by-value open array parameter (`a: array of T`, neither var nor const)
+     * is the routine's own copy, also when the caller passed a dynamic array. */
+    if (frontendIsPascal()) {
+        for (int i = 0; i < func_decl_node->child_count; i++) {
+            AST* param = func_decl_node->children[i];
+            if (!param || param->type != AST_VAR_DECL || param->by_ref || param->is_const_param) continue;
+            AST* ptype = param->right;
+            if (!ptype || ptype->type != AST_ARRAY_TYPE || ptype->child_count != 0) continue;
+            for (int j = 0; j < param->child_count; j++) {
+                AST* v = param->children[j];
+                if (!v || !v->token || !v->token->value) continue;
+                int slot = resolveLocal(&fc, v->token->value);
+                if (slot < 0 || slot > UINT8_MAX || fc.locals[slot].boxed) continue;
+                noteLocalSlotUse(&fc, slot);
+                writeBytecodeChunk(chunk, GET_LOCAL, line);
+                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                emitPascalCastBuiltin(chunk, "__pas_open_array_value", 1, line);
+                writeBytecodeChunk(chunk, SET_LOCAL, line);
+                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+            }
+        }
+    }
+
     // Step 4: Compile the function body.
     LabelTableState routine_labels;
     initLabelTable(&routine_labels);
@@ -12427,7 +12581,21 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         writeBytecodeChunk(chunk, GET_INDIRECT, line);
                     }
                     if (pascalRangeChecked(node)) {
-                        emitPascalRangeCheck(lvalue->type_def, lvalue->var_type, rvalue, chunk, line);
+                        AST* checkType = lvalue->type_def;
+                        /* `F := x` inside function F stores the result, whose
+                         * type is the function's (a subrange is checked as
+                         * for `Result := x`). */
+                        if (!checkType && lvalue->type == AST_VARIABLE && lvalue->token &&
+                            lvalue->token->value && current_function_compiler &&
+                            current_function_compiler->returns_value &&
+                            current_function_compiler->name &&
+                            strcasecmp(lvalue->token->value, current_function_compiler->name) == 0 &&
+                            current_function_compiler->function_symbol &&
+                            current_function_compiler->function_symbol->type_def &&
+                            current_function_compiler->function_symbol->type_def->type == AST_FUNCTION_DECL) {
+                            checkType = current_function_compiler->function_symbol->type_def->right;
+                        }
+                        emitPascalRangeCheck(checkType, lvalue->var_type, rvalue, chunk, line);
                     }
                     /* Pascal PChar conversions: p := 'text' / p := s points p
                      * at the characters; s := p takes them up to the #0. */
@@ -12779,8 +12947,26 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 callee_lower[0] = '\0';
             }
 
+            // Unit.Routine names the unit's routine, even when the program
+            // has one of the same name.
+            if (callee_lower[0] != '\0' && node->left && node->left->type == AST_VARIABLE &&
+                node->left->token && node->left->token->value && !strchr(callee_lower, '.')) {
+                char unit_qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+                snprintf(unit_qualified, sizeof(unit_qualified), "%s.%s",
+                         node->left->token->value, callee_lower);
+                toLowerString(unit_qualified);
+                if (!lookupGlobalSymbol(node->left->token->value) &&
+                    !lookupLocalSymbol(node->left->token->value)) {
+                    proc_symbol_lookup = lookupProcedure(unit_qualified);
+                }
+            }
+            // r.Method(...) is the record's method even when a routine of the
+            // same name exists.
+            if (!proc_symbol_lookup && node->left && receiverMethodName[0] != '\0') {
+                proc_symbol_lookup = lookupProcedure(receiverMethodName);
+            }
             // First, try direct (unqualified) lookup
-            if (callee_lower[0] != '\0') {
+            if (!proc_symbol_lookup && callee_lower[0] != '\0') {
                 proc_symbol_lookup = lookupProcedure(callee_lower);
             }
 
@@ -13491,6 +13677,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     break;
                 }
 
+                int ifaceMyselfSaveSlot = beginMyselfSave(chunk, line);
                 AST* recv = interfaceReceiver;
                 compileRValue(recv, chunk, getLine(recv));
                 int slotConst = addIntConstant(chunk, method_slot);
@@ -13573,11 +13760,16 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 int total_args = node->child_count - interfaceArgStart;
                 if (total_args < 0) total_args = 0;
                 writeBytecodeChunk(chunk, (uint8_t)total_args, line);
+                endMyselfSave(chunk, ifaceMyselfSaveSlot, line);
                 break;
             }
 
             // (Argument compilation logic remains the same...)
-            if (usesReceiverGlobal && callReceiver) {
+            /* Pascal sets the receiver after the arguments (an argument may
+             * read the caller's own `myself`) and keeps the caller's value. */
+            bool deferReceiverSet = usesReceiverGlobal && callReceiver && frontendIsPascal() &&
+                                    proc_symbol && !callee_is_builtin;
+            if (usesReceiverGlobal && callReceiver && !deferReceiverSet) {
                 int myself_idx = ensureMyselfGlobalNameIndex(chunk);
                 AST* recv_node = callReceiver;
                 compileMethodReceiverReference(recv_node, chunk, line);
@@ -13603,6 +13795,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         (param_index == 0 && node->child_count - receiver_offset == 2 &&
                          (strcasecmp(calleeName, "getmem") == 0 || strcasecmp(calleeName, "allocmem") == 0)) ||
                         (param_index <= 1 && strcasecmp(calleeName, "settextbuf") == 0) ||
+                        /* Swap(var A, var B); Swap(X) with one argument is a function. */
+                        (param_index <= 1 && node->child_count - receiver_offset == 2 &&
+                         strcasecmp(calleeName, "swap") == 0) ||
                         (param_index == 0 && strncasecmp(calleeName, "interlocked", 11) == 0) ||
                         (param_index == 1 && (strcasecmp(calleeName, "fileread") == 0 ||
                                               strcasecmp(calleeName, "__pas_md5_into") == 0)) ||
@@ -13695,6 +13890,14 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             }
 
 
+            int myselfSaveSlot = -1;
+            if (deferReceiverSet) {
+                myselfSaveSlot = beginMyselfSave(chunk, line);
+                int myself_idx = ensureMyselfGlobalNameIndex(chunk);
+                compileMethodReceiverReference(callReceiver, chunk, line);
+                emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, myself_idx, line);
+            }
+
             if (callee_is_builtin) {
                 if (strcasecmp(calleeName, "exit") == 0) {
                     if (node->child_count > 1) {
@@ -13778,6 +13981,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 if (proc_symbol->type != TYPE_VOID) {
                     writeBytecodeChunk(chunk, POP, line);
                 }
+                endMyselfSave(chunk, myselfSaveSlot, line);
             } else {
                 // Fallback: map known host-threading helpers by name
                 if (strcasecmp(calleeName, "createthread") == 0) {
@@ -14990,6 +15194,22 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 freeValue(&sz);
                 break;
             }
+            /* SizeOf(TSetType): the set type's size. */
+            if (pascalSizeOfTypeArgument(node, &sizeof_type_name)) {
+                char set_lower[MAX_SYMBOL_LENGTH];
+                strncpy(set_lower, sizeof_type_name, sizeof(set_lower) - 1);
+                set_lower[sizeof(set_lower) - 1] = '\0';
+                toLowerString(set_lower);
+                AST* set_td = lookupType(set_lower);
+                if (!set_td) set_td = lookupType(sizeof_type_name);
+                long long set_bytes = 0;
+                if (set_td && pascalSetTypeSize(set_td, &set_bytes)) {
+                    Value sz = makeInt64(set_bytes);
+                    emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
+                    freeValue(&sz);
+                    break;
+                }
+            }
             /* SizeOf of a set variable: its type's size (the runtime would
              * count the elements it holds). */
             if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
@@ -15013,7 +15233,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 isPascalStringType(node->children[0]->var_type)) {
                 AST* td = node->children[0]->type_def;
                 for (int hops = 0; td && hops < 16; hops++) {
-                    if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                    /* An alias such as TShort = string[5]: a reference
+                     * carries the type it names. */
+                    if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
                         td->var_type != TYPE_STRING && td->token && td->token->value) {
                         AST* looked = lookupType(td->token->value);
                         if (!looked || looked == td) break;
@@ -15026,7 +15250,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
                 long long bytes = (long long)sizeof(void*);
                 if (td && td->right && td->right->type == AST_NUMBER) {
-                    bytes = td->right->i_val + 1;
+                    Value cv = evaluateCompileTimeValue(td->right);
+                    bytes = (IS_INTLIKE(cv) ? AS_INTEGER(cv) : td->right->i_val) + 1;
+                    freeValue(&cv);
                 }
                 Value sz = makeInt64(bytes);
                 emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
@@ -15094,7 +15320,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 bool is_high = strcasecmp(node->token->value, "high") == 0;
                 AST* td = node->children[0]->type_def;
                 for (int hops = 0; td && hops < 16; hops++) {
-                    if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                    /* An alias such as TShort = string[5]: a reference
+                     * carries the type it names. */
+                    if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
                         td->var_type != TYPE_STRING && td->token && td->token->value) {
                         AST* looked = lookupType(td->token->value);
                         if (!looked || looked == td) break;
@@ -15298,7 +15528,19 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             func_name_lower[sizeof(func_name_lower) - 1] = '\0';
             toLowerString(func_name_lower);
 
-            func_symbol_lookup = lookupProcedure(func_name_lower);
+            // Unit.Routine names the unit's routine, even when the program
+            // has one of the same name.
+            if (node->left && node->left->type == AST_VARIABLE && node->left->token &&
+                node->left->token->value && !strchr(func_name_lower, '.') &&
+                !lookupGlobalSymbol(node->left->token->value) &&
+                !lookupLocalSymbol(node->left->token->value)) {
+                char unit_qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+                snprintf(unit_qualified, sizeof(unit_qualified), "%s.%s",
+                         node->left->token->value, func_name_lower);
+                toLowerString(unit_qualified);
+                func_symbol_lookup = lookupProcedure(unit_qualified);
+            }
+            if (!func_symbol_lookup) func_symbol_lookup = lookupProcedure(func_name_lower);
 
             if (!func_symbol_lookup && current_compilation_unit_name) {
                 char qualified_name_lower[MAX_SYMBOL_LENGTH * 2 + 2];
@@ -15494,6 +15736,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     break;
                 }
 
+                int ifaceMyselfSaveSlot = beginMyselfSave(chunk, line);
                 AST* recv = interfaceReceiver;
                 compileRValue(recv, chunk, getLine(recv));
                 int slotConst = addIntConstant(chunk, method_slot);
@@ -15532,6 +15775,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 int total_args = node->child_count - interfaceArgStart;
                 if (total_args < 0) total_args = 0;
                 writeBytecodeChunk(chunk, (uint8_t)total_args, line);
+                endMyselfSave(chunk, ifaceMyselfSaveSlot, line);
                 break;
             }
 
@@ -15764,7 +16008,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             int call_arg_count = getFormatOpenArrayExpandedArgCount(functionName, node, receiver_offset);
             if (call_arg_count < 0) call_arg_count = 0;
 
+            int exprMyselfSaveSlot = -1;
             if (usesReceiverGlobal && callReceiver) {
+                if (func_symbol) exprMyselfSaveSlot = beginMyselfSave(chunk, line);
                 int myself_idx = ensureMyselfGlobalNameIndex(chunk);
                 AST* recv_node = callReceiver;
                 compileMethodReceiverReference(recv_node, chunk, line);
@@ -15903,6 +16149,18 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
              * Boolean(1), Byte(300), Double(3). The argument is on the stack.
              * A real does not cast to an ordinal type (Trunc and Round do
              * that), as in Free Pascal. */
+            /* Byte, Word, Char and the like are also built-ins, which skip
+             * the cast below: a real still does not cast to one. */
+            if (!func_symbol && frontendIsPascal() && isBuiltin(functionName) && call_arg_count == 1 &&
+                pascalCastTargetType(functionName) != TYPE_VOID &&
+                !isRealType(pascalCastTargetType(functionName)) &&
+                receiver_offset < node->child_count && node->children[receiver_offset] &&
+                isRealType(node->children[receiver_offset]->var_type)) {
+                fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs an ordinal value, got %s. Use Trunc or Round to turn a real into an integer.\n",
+                        line, functionName, varTypeToString(node->children[receiver_offset]->var_type));
+                compiler_had_error = true;
+                break;
+            }
             if (!func_symbol && frontendIsPascal() && !isBuiltin(functionName) &&
                 pascalCastTargetType(functionName) != TYPE_VOID) {
                 VarType target = pascalCastTargetType(functionName);
@@ -15959,7 +16217,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         writeBytecodeChunk(chunk, NOT_EQUAL, line);
                     }
                 } else if (target == TYPE_CHAR || target == TYPE_WIDECHAR) {
-                    if (from != TYPE_CHAR && from != TYPE_WIDECHAR) {
+                    if (target == TYPE_WIDECHAR && from != TYPE_WIDECHAR) {
+                        /* WideChar(n): 16 bits, as Free Pascal's WideChar
+                         * (chr's second argument asks for that). */
+                        emitConstant(chunk, addIntConstant(chunk, 1), line);
+                        emitPascalCastBuiltin(chunk, "chr", 2, line);
+                    } else if (from != TYPE_CHAR && from != TYPE_WIDECHAR) {
                         emitPascalCastBuiltin(chunk, "chr", 1, line);
                     }
                 } else {
@@ -16052,6 +16315,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         emitShort(chunk, (uint16_t)nameIndex, line);
                         writeBytecodeChunk(chunk, (uint8_t)call_arg_count, line);
                     }
+                    endMyselfSave(chunk, exprMyselfSaveSlot, line);
                 } else {
                     // Fallback to indirect function pointer call: push callee address and perform indirect call
                     AST tmpVar; memset(&tmpVar, 0, sizeof(AST));

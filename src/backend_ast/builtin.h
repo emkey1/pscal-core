@@ -185,6 +185,7 @@ Value vmBuiltinFopen(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinFclose(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinFilesize(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinCopy(struct VM_s* vm, int arg_count, Value* args);
+char *pascalCharArrayText(const Value *v);
 // Pascal's standard routines, seen only by Pascal (see vmBuiltinHiddenFromFrontend).
 Value vmBuiltinPascalDelete(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalInsert(struct VM_s* vm, int arg_count, Value* args);
@@ -248,6 +249,7 @@ Value vmBuiltinPascalRange(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalRandSeed(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalMtRandom(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalMtRandomReal(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalOpenArrayValue(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalIfThen(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFmtSettings(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPCharToString(struct VM_s* vm, int arg_count, Value* args);
