@@ -461,6 +461,12 @@ bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc) {
     return vmIncDecValueFast(&vm->frames[vm->frameCount - 1].slots[slot], NULL, kind < 0);
 }
 
+// Whether builtin calls are being counted (--profile-builtins): typed
+// regions, which do some builtins inline, then leave them to the VM.
+bool pscalNativeBuiltinProfiling(void) {
+    return gVmBuiltinProfileEnabled;
+}
+
 // __pascal_to_ordinal on two integers at the top of the stack: its result
 // in their place.
 bool pscalNativeToOrdinal(VM* vm) {
@@ -1625,6 +1631,805 @@ static void vmNativeMarkRoutines(HashTable* table, const bool* start, bool* seg,
     }
 }
 
+// Level 3, first step: typed regions. Inside a routine, a stretch of
+// integer, real and boolean code -- loops included -- runs with its operand
+// stack and its locals in C variables of a fixed type (int64_t or double),
+// chosen from the routine's parameter types and what its stores store. Every
+// store to a local is also written to the VM's slot, so leaving the region
+// anywhere (a call, an instruction it does not cover, a check that fails)
+// needs nothing but the operand stack moved back to the VM's. Every value the
+// region takes from memory (a local's slot on first use, a global, the stack
+// where it is entered) has its type checked, so a wrong guess costs speed,
+// never a different result; an operation whose result the VM would type
+// differently (an Integer sum that overflows into an Int64, a zero divisor)
+// leaves the region and runs in the ordinary C.
+enum { TT_NONE = 0, TT_I32, TT_I64, TT_DBL, TT_BOOL, TT_CONFLICT = 0xFF };
+#define TT_MAXD 8
+#define TT_MAXL 64
+
+typedef struct {
+    bool set;
+    uint8_t rd;               // values on the region's own stack
+    uint8_t st[TT_MAXD];      // their types
+    uint64_t known;           // locals whose C variable holds the slot's value
+} TTState;
+
+typedef struct {
+    BytecodeChunk* chunk;
+    HashTable* procedures;
+    int lo, hi;
+    const bool* live;
+    const bool* start;
+    const bool* jt;
+    const bool* entry;
+    const uint8_t* gtype;     // per global slot, its declared type (TT_)
+    const int* fused_run;     // the VM's fused runs (sNativeFusedRun)
+    uint8_t ltype[TT_MAXL];
+    uint8_t prop[TT_MAXL];
+    bool probe;
+    bool* cand;               // per pc - lo
+    TTState* in;              // per pc - lo
+    uint64_t* livein;         // per pc - lo: locals read before written on
+    bool any;
+    bool has_builtin;
+    int min_size;             // a region without a loop needs this many instructions
+} TTCtx;
+
+static uint8_t ttFromVarType(VarType t) {
+    switch (t) {
+        case TYPE_INT32: return TT_I32;
+        case TYPE_INT64: return TT_I64;
+        case TYPE_DOUBLE: return TT_DBL;
+        case TYPE_BOOLEAN: return TT_BOOL;
+        default: return TT_NONE;
+    }
+}
+
+static const char* ttVarTypeName(uint8_t t) {
+    switch (t) {
+        case TT_I32: return "TYPE_INT32";
+        case TT_I64: return "TYPE_INT64";
+        case TT_DBL: return "TYPE_DOUBLE";
+        default: return "TYPE_BOOLEAN";
+    }
+}
+
+static const char* ttSuffix(uint8_t t) {
+    switch (t) {
+        case TT_I32: return "I32";
+        case TT_I64: return "I64";
+        case TT_DBL: return "DBL";
+        default: return "BOOL";
+    }
+}
+
+static bool ttIsInt(uint8_t t) { return t == TT_I32 || t == TT_I64; }
+static bool ttIsNum(uint8_t t) { return ttIsInt(t) || t == TT_DBL; }
+
+static void ttPropose(TTCtx* c, int sl, uint8_t v) {
+    uint8_t p = c->prop[sl];
+    if (p == TT_CONFLICT || p == v) return;
+    if (p == TT_NONE) { c->prop[sl] = v; return; }
+    if ((p == TT_I32 && v == TT_DBL) || (p == TT_DBL && v == TT_I32)) { c->prop[sl] = TT_DBL; return; }
+    if ((p == TT_I32 && v == TT_I64) || (p == TT_I64 && v == TT_I32)) { c->prop[sl] = TT_I64; return; }
+    c->prop[sl] = TT_CONFLICT;
+}
+
+// A global the region may read or store: an inline scalar of a type it
+// handles, and not one the VM treats specially (Myself, the Pascal exception
+// globals, TextAttr).
+static bool ttGlobalOk(const TTCtx* c, int g) {
+    BytecodeChunk* chunk = c->chunk;
+    if (g < 0 || g >= chunk->global_slot_count || !c->gtype || !c->gtype[g]) return false;
+    if (g == chunk->global_myself_slot || vmNativeIsPasExcSlot(chunk, g)) return false;
+    const char* gname = chunk->global_slot_names ? chunk->global_slot_names[g] : NULL;
+    if (!gname) return false;
+    const char* dot = strrchr(gname, '.');
+    return strcasecmp(dot ? dot + 1 : gname, "textattr") != 0;
+}
+
+// A CALL_BUILTIN regions do in C: 1 for __pascal_to_ordinal, 2 for
+// __pas_shift, each with its last argument (a type, a shift's kind) a
+// constant pushed just before the call; 0 for anything else.
+static int ttBuiltinKind(const TTCtx* c, int pc, long long* k) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (code[pc] != CALL_BUILTIN || c->jt[pc]) return 0;
+    int ni = (code[pc + 1] << 8) | code[pc + 2];
+    if (ni >= ch->constants_count || VALUE_TYPE(ch->constants[ni]) != TYPE_STRING || !AS_STRING(ch->constants[ni])) return 0;
+    const char* name = AS_STRING(ch->constants[ni]);
+    int kind = strcmp(name, "__pascal_to_ordinal") == 0 ? 1 : strcmp(name, "__pas_shift") == 0 ? 2 : 0;
+    if (!kind || code[pc + 3] != (kind == 1 ? 2 : 3)) return 0;
+    if (pc >= 2 && c->start[pc - 2] && code[pc - 2] == PUSH_IMMEDIATE_INT8) {
+        uint8_t raw = code[pc - 1];
+        *k = (raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL);
+    } else if (pc >= 2 && c->start[pc - 2] && code[pc - 2] == CONSTANT && code[pc - 1] < ch->constants_count &&
+               VALUE_TYPE(ch->constants[code[pc - 1]]) == TYPE_INT32) {
+        *k = VAL_INT(ch->constants[code[pc - 1]]);
+    } else {
+        return 0;
+    }
+    if (kind == 1 && *k != TYPE_INT32 && *k != TYPE_INT64) return 0;
+    if (kind == 2 && (*k & 255) != TYPE_INT32 && (*k & 255) != TYPE_INT64) return 0;
+    return kind;
+}
+
+// Where an instruction can go, from its bytes alone: its length (a store
+// idiom's three instructions as one), a jump's target, whether it falls
+// through. False for an instruction regions never hold.
+static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    int n = ch->count;
+    uint8_t op = code[pc];
+    *len = getInstructionLength(ch, pc);
+    *tgt = -1;
+    *falls = true;
+    switch (op) {
+        case CONST_0: case CONST_1: case PUSH_IMMEDIATE_INT8: case CONST_TRUE: case CONST_FALSE:
+        case CONSTANT: case CONSTANT16: case GET_LOCAL: case SET_LOCAL: case GET_GSLOT:
+        case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
+        case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
+        case NEGATE: case NOT: case DUP: case POP: case RESET_LOCAL:
+            return true;
+        case GET_LOCAL_ADDRESS:
+            if (pc + 3 >= n || code[pc + 2] != SWAP || code[pc + 3] != SET_INDIRECT) return false;
+            if (c->jt[pc + 2] || c->jt[pc + 3] || c->entry[pc + 2] || c->entry[pc + 3]) return false;
+            *len = 4;
+            return true;
+        case GET_GSLOT_ADDRESS:
+            if (pc + 4 >= n || code[pc + 3] != SWAP || code[pc + 4] != SET_INDIRECT) return false;
+            if (c->jt[pc + 3] || c->jt[pc + 4] || c->entry[pc + 3] || c->entry[pc + 4]) return false;
+            *len = 5;
+            return true;
+        case CALL_BUILTIN: {
+            long long k;
+            return ttBuiltinKind(c, pc, &k) != 0;
+        }
+        case JUMP_IF_FALSE:
+        case JUMP: {
+            int t = pc + *len + vmNativeRel32(code + pc + 1);
+            if (t < 0 || t >= n || !c->live[t]) return false;
+            *tgt = t;
+            *falls = op == JUMP_IF_FALSE;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// The state after the instruction at pc, given the state before it. False
+// where the region cannot hold it with these types.
+static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    uint8_t op = code[pc];
+    int d = s->rd;
+    *o = *s;
+#define TT_PUSH(t) do { if (o->rd >= TT_MAXD) return false; o->st[o->rd++] = (uint8_t)(t); } while (0)
+    switch (op) {
+        case CONST_0: case CONST_1: case PUSH_IMMEDIATE_INT8:
+            TT_PUSH(TT_I32);
+            return true;
+        case CONST_TRUE: case CONST_FALSE:
+            TT_PUSH(TT_BOOL);
+            return true;
+        case CONSTANT: case CONSTANT16: {
+            int idx = op == CONSTANT ? code[pc + 1] : ((code[pc + 1] << 8) | code[pc + 2]);
+            if (idx >= ch->constants_count) return false;
+            uint8_t t = ttFromVarType(VALUE_TYPE(ch->constants[idx]));
+            if (!t) return false;
+            TT_PUSH(t);
+            return true;
+        }
+        case GET_LOCAL: {
+            int sl = code[pc + 1];
+            if (sl >= TT_MAXL || !c->ltype[sl]) return false;
+            TT_PUSH(c->ltype[sl]);
+            o->known |= 1ULL << sl;
+            return true;
+        }
+        case SET_LOCAL:
+        case GET_LOCAL_ADDRESS: {
+            int sl = code[pc + 1];
+            if (d < 1 || sl >= TT_MAXL) return false;
+            uint8_t v = s->st[d - 1], T = c->ltype[sl];
+            if (!T) {
+                if (!c->probe) return false;
+                ttPropose(c, sl, v);
+                o->rd--;
+                return true;
+            }
+            // SET_LOCAL converts an Integer for a Double slot; the
+            // address store is done here only for a value of the slot's type.
+            if (!(v == T || (op == SET_LOCAL && T == TT_DBL && v == TT_I32))) return false;
+            o->rd--;
+            o->known |= 1ULL << sl;
+            return true;
+        }
+        case GET_GSLOT: {
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            if (!ttGlobalOk(c, g)) return false;
+            TT_PUSH(c->gtype[g]);
+            return true;
+        }
+        case GET_GSLOT_ADDRESS: {
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            if (d < 1 || !ttGlobalOk(c, g) || s->st[d - 1] != c->gtype[g]) return false;
+            o->rd--;
+            return true;
+        }
+        case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD: {
+            if (d < 2) return false;
+            uint8_t a = s->st[d - 2], b = s->st[d - 1], r;
+            if (!ttIsNum(a) || !ttIsNum(b)) return false;
+            if (op == DIVIDE) r = TT_DBL;
+            else if (a == TT_DBL || b == TT_DBL) {
+                if (op == INT_DIV || op == MOD) return false;
+                r = TT_DBL;
+            } else r = (a == TT_I64 || b == TT_I64) ? TT_I64 : TT_I32;
+            o->rd--;
+            o->st[d - 2] = r;
+            return true;
+        }
+        case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
+            if (d < 2 || !ttIsNum(s->st[d - 2]) || !ttIsNum(s->st[d - 1])) return false;
+            o->rd--;
+            o->st[d - 2] = TT_BOOL;
+            return true;
+        case NEGATE:
+            return d >= 1 && (s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_DBL);
+        case NOT:
+            return d >= 1 && s->st[d - 1] == TT_BOOL;
+        case DUP:
+            if (d < 1) return false;
+            TT_PUSH(s->st[d - 1]);
+            return true;
+        case POP:
+            if (d < 1) return false;
+            o->rd--;
+            return true;
+        case JUMP_IF_FALSE:
+            if (d < 1 || s->st[d - 1] != TT_BOOL) return false;
+            o->rd--;
+            return true;
+        case JUMP:
+            return true;
+        case RESET_LOCAL: {
+            int sl = code[pc + 1];
+            if (sl < TT_MAXL) o->known &= ~(1ULL << sl);
+            return true;
+        }
+        case CALL_BUILTIN: {
+            long long k = 0;
+            int kind = ttBuiltinKind(c, pc, &k);
+            int nargs = kind == 1 ? 2 : 3;
+            if (!kind || d < nargs || s->st[d - 1] != TT_I32) return false;
+            for (int i = 2; i <= nargs; i++) if (!ttIsInt(s->st[d - i])) return false;
+            long long lt = kind == 1 ? k : (k & 255);
+            o->rd = (uint8_t)(d - nargs + 1);
+            o->st[d - nargs] = lt == TYPE_INT64 ? TT_I64 : TT_I32;
+            return true;
+        }
+        default:
+            return false;
+    }
+#undef TT_PUSH
+}
+
+// A region's start with no region instruction before it: nothing of its own
+// on the stack, except after a call to a routine whose result type it
+// handles, where that result is.
+static TTState ttHead(TTCtx* c, int pc) {
+    TTState h;
+    memset(&h, 0, sizeof(h));
+    h.set = true;
+    BytecodeChunk* ch = c->chunk;
+    if (pc >= 4 && pc - 4 >= c->lo && c->start[pc - 4] && c->live[pc - 4] && ch->code[pc - 4] == CALL_USER_PROC) {
+        Symbol* cs = vmNativeCallSymbol(ch, c->procedures, pc - 4);
+        uint8_t t = cs ? ttFromVarType(cs->type) : TT_NONE;
+        if (t) { h.rd = 1; h.st[0] = t; }
+    }
+    return h;
+}
+
+static void ttRun(TTCtx* c) {
+    int lo = c->lo, hi = c->hi, w = hi - lo;
+    bool* haspred = calloc((size_t)w + 1, 1);
+    for (int p = lo; p < hi; p++) {
+        int len, tgt;
+        bool falls;
+        c->cand[p - lo] = c->start[p] && c->live[p] && ttShape(c, p, &len, &tgt, &falls);
+    }
+    // Where the VM fuses a run of instructions, a region holds all of it or
+    // none: one cut in two runs both halves unfused, which cost nbody and
+    // fannkuch more than the region gained.
+    for (int p = lo; c->fused_run && p < hi; p++) {
+        if (!c->start[p] || c->fused_run[p] <= 0) continue;
+        int end = p + c->fused_run[p];
+        bool whole = true;
+        for (int q = p; q < end && q < hi && whole;) {
+            int len, tgt;
+            bool falls;
+            if (!c->live[q] || !ttShape(c, q, &len, &tgt, &falls)) whole = false;
+            else q += len;
+        }
+        if (!whole) for (int q = p; q < end && q < hi; q++) c->cand[q - lo] = false;
+    }
+    for (int round = 0; round < 10000; round++) {
+        memset(haspred, 0, (size_t)w + 1);
+        for (int p = lo; p < hi; p++) {
+            c->in[p - lo].set = false;
+            if (!c->cand[p - lo]) continue;
+            int len, tgt;
+            bool falls;
+            ttShape(c, p, &len, &tgt, &falls);
+            if (falls && p + len < hi) haspred[p + len - lo] = true;
+            if (tgt >= lo && tgt < hi) haspred[tgt - lo] = true;
+        }
+        for (int p = lo; p < hi; p++) if (c->cand[p - lo] && !haspred[p - lo]) c->in[p - lo] = ttHead(c, p);
+        bool removed = false, changed = true;
+        while (changed && !removed) {
+            changed = false;
+            for (int p = lo; p < hi && !removed; p++) {
+                if (!c->cand[p - lo] || !c->in[p - lo].set) continue;
+                TTState o;
+                if (!ttStep(c, p, &c->in[p - lo], &o)) { c->cand[p - lo] = false; removed = true; break; }
+                int len, tgt;
+                bool falls;
+                ttShape(c, p, &len, &tgt, &falls);
+                int succ[2] = { falls ? p + len : -1, tgt };
+                for (int k = 0; k < 2; k++) {
+                    int q = succ[k];
+                    if (q < lo || q >= hi || !c->cand[q - lo]) continue;
+                    TTState* iq = &c->in[q - lo];
+                    if (!iq->set) { *iq = o; iq->set = true; changed = true; continue; }
+                    if (iq->rd != o.rd || memcmp(iq->st, o.st, o.rd) != 0) { c->cand[q - lo] = false; removed = true; break; }
+                    uint64_t nk = iq->known & o.known;
+                    if (nk != iq->known) { iq->known = nk; changed = true; }
+                }
+            }
+        }
+        if (!removed) break;
+    }
+    free(haspred);
+    c->any = false;
+    for (int p = lo; p < hi; p++) {
+        c->cand[p - lo] = c->cand[p - lo] && c->in[p - lo].set;
+        c->any = c->any || c->cand[p - lo];
+    }
+}
+
+// The routine that starts at pc, by its symbol in the procedure tables.
+static Symbol* vmNativeRoutineAt(HashTable* table, int pc, int depth) {
+    if (!table || depth > 32) return NULL;
+    for (int i = 0; i < HASHTABLE_SIZE; ++i) {
+        for (Symbol* entry = table->buckets[i]; entry; entry = entry->next) {
+            Symbol* r = resolveSymbolAlias(entry);
+            if (r && r->is_defined && r->bytecode_address == pc) return r;
+            if (entry->type_def && entry->type_def->symbol_table) {
+                Symbol* s = vmNativeRoutineAt((HashTable*)entry->type_def->symbol_table, pc, depth + 1);
+                if (s) return s;
+            }
+        }
+    }
+    return NULL;
+}
+
+// After the regions are decided: a region (instructions joined by the
+// region's own edges) with no loop in it and only a few instructions goes
+// back to level 2, its entry and exit costing more than it saves; then which
+// locals each instruction may read before writing (what an entry loads).
+static void ttFinish(TTCtx* c) {
+    int lo = c->lo, hi = c->hi, w = hi - lo;
+    int* comp = malloc(sizeof(int) * ((size_t)w + 1));
+    for (int i = 0; i <= w; i++) comp[i] = i;
+#define TT_FIND(x) ({ int r_ = (x); while (comp[r_] != r_) r_ = comp[r_] = comp[comp[r_]]; r_; })
+    for (int p = lo; p < hi; p++) {
+        if (!c->cand[p - lo]) continue;
+        int len, tgt;
+        bool falls;
+        ttShape(c, p, &len, &tgt, &falls);
+        int succ[2] = { falls ? p + len : -1, tgt };
+        for (int k = 0; k < 2; k++) {
+            int q = succ[k];
+            if (q < lo || q >= hi || !c->cand[q - lo]) continue;
+            int a = TT_FIND(p - lo), b = TT_FIND(q - lo);
+            if (a != b) comp[a] = b;
+        }
+    }
+    int* size = calloc((size_t)w + 1, sizeof(int));
+    bool* loop = calloc((size_t)w + 1, 1);
+    for (int p = lo; p < hi; p++) {
+        if (!c->cand[p - lo]) continue;
+        int r = TT_FIND(p - lo);
+        size[r]++;
+        int len, tgt;
+        bool falls;
+        ttShape(c, p, &len, &tgt, &falls);
+        if (tgt >= lo && tgt <= p && c->cand[tgt - lo]) loop[r] = true;
+    }
+    c->any = false;
+    for (int p = lo; p < hi; p++) {
+        if (!c->cand[p - lo]) continue;
+        int r = TT_FIND(p - lo);
+        if (!loop[r] && size[r] < c->min_size) c->cand[p - lo] = false;
+        c->any = c->any || c->cand[p - lo];
+        if (c->cand[p - lo] && c->chunk->code[p] == CALL_BUILTIN) c->has_builtin = true;
+    }
+#undef TT_FIND
+    free(comp);
+    free(size);
+    free(loop);
+    // Liveness over the regions' edges; leaving a region needs no local
+    // (its slots are current).
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int p = hi - 1; p >= lo; p--) {
+            if (!c->cand[p - lo]) continue;
+            int len, tgt;
+            bool falls;
+            ttShape(c, p, &len, &tgt, &falls);
+            uint64_t out = 0;
+            int succ[2] = { falls ? p + len : -1, tgt };
+            for (int k = 0; k < 2; k++) {
+                int q = succ[k];
+                if (q >= lo && q < hi && c->cand[q - lo]) out |= c->livein[q - lo];
+            }
+            uint8_t op = c->chunk->code[p];
+            int sl = c->chunk->code[p + 1];
+            uint64_t bit = sl < TT_MAXL ? 1ULL << sl : 0;
+            uint64_t li = out;
+            if (op == SET_LOCAL || op == GET_LOCAL_ADDRESS || op == RESET_LOCAL) li &= ~bit;
+            if (op == GET_LOCAL) li |= bit;
+            if (li != c->livein[p - lo]) { c->livein[p - lo] = li; changed = true; }
+        }
+    }
+}
+
+// Decides the segment [lo, hi)'s regions: the locals' types (parameters'
+// from the routine's symbol, the rest from what is stored in them), then
+// which instructions are held with which state before each.
+static void ttAnalyzeSeg(TTCtx* c) {
+    memset(c->ltype, 0, sizeof(c->ltype));
+    Symbol* rs = c->lo > 0 ? vmNativeRoutineAt(c->procedures, c->lo, 0) : NULL;
+    if (rs && rs->type_def) {
+        for (int i = 0; i < rs->arity && i < TT_MAXL && i < rs->type_def->child_count; i++) {
+            AST* pa = rs->type_def->children[i];
+            if (pa && !pa->by_ref) c->ltype[i] = ttFromVarType(pa->var_type);
+        }
+    }
+    for (int pass = 0; pass < 4; pass++) {
+        memset(c->prop, 0, sizeof(c->prop));
+        c->probe = true;
+        ttRun(c);
+        bool more = false;
+        for (int s = 0; s < TT_MAXL; s++) {
+            if (!c->ltype[s] && c->prop[s] && c->prop[s] != TT_CONFLICT) { c->ltype[s] = c->prop[s]; more = true; }
+        }
+        if (!more) break;
+    }
+    c->probe = false;
+    ttRun(c);
+    if (c->any) ttFinish(c);
+}
+
+static void ttStackVar(char* b, size_t n, uint8_t t, int i) { snprintf(b, n, "%s%d", t == TT_DBL ? "td" : "ti", i); }
+static void ttLocalVar(char* b, size_t n, uint8_t t, int s) { snprintf(b, n, "%s%d", t == TT_DBL ? "ld" : "li", s); }
+
+// The region's stack moved to the VM's (as the VM would hold it).
+static void ttFlush(FILE* f, const TTState* s) {
+    for (int i = 0; i < s->rd; i++) {
+        char v[16];
+        ttStackVar(v, sizeof(v), s->st[i], i);
+        fprintf(f, "SP[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", i, ttVarTypeName(s->st[i]), ttSuffix(s->st[i]), v);
+    }
+    if (s->rd) fprintf(f, "SP += %d; ", s->rd);
+}
+
+// Where a check before the instruction at pc fails: its ordinary C, with
+// the stack as it was before it.
+static void ttFail(FILE* f, const TTState* s, int pc) {
+    fprintf(f, "{ ");
+    ttFlush(f, s);
+    fprintf(f, "goto G%d; }", pc);
+}
+
+// On to q with state o: inside the region straight to its typed C, anywhere
+// else through the stack's move to q's ordinary C. Backward, the loop-top
+// checks first.
+static void ttGoto(FILE* f, const TTCtx* c, const TTState* o, int from, int q) {
+    bool in = q >= c->lo && q < c->hi && c->cand[q - c->lo];
+    if (q <= from) {
+        fprintf(f, "if (ATTN()) { ");
+        ttFlush(f, o);
+        fprintf(f, "vm->ip = vm->chunk->code + %d; ATTEND(); } ", q);
+    }
+    if (in) { fprintf(f, "goto R%d;", q); return; }
+    fprintf(f, "{ ");
+    ttFlush(f, o);
+    fprintf(f, "goto L%d; }", q);
+}
+
+// Entry to the region at pc from outside it: room for its stack, the types
+// of what it takes from the VM's stack and slots checked, then its typed C.
+static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
+    const TTState* s = &c->in[pc - c->lo];
+    fprintf(f, "L%d: /* typed entry */\n", pc);
+    fprintf(f, "    if (__builtin_expect((size_t)(SP - vm->stack) + %d >= vm->stackCommittedValues, 0)) goto G%d;\n", TT_MAXD, pc);
+    if (c->has_builtin) fprintf(f, "    if (pscalNativeBuiltinProfiling()) goto G%d;\n", pc);
+    // Every local the region holds as known has its slot's type checked (its
+    // stores rely on it); only those it may read before writing are loaded.
+    uint64_t load = s->known & c->livein[pc - c->lo];
+    if (s->rd || s->known) {
+        fprintf(f, "    if (0");
+        for (int i = 0; i < s->rd; i++) fprintf(f, " || VALUE_TYPE(SP[%d]) != %s", i - s->rd, ttVarTypeName(s->st[i]));
+        for (int sl = 0; sl < TT_MAXL; sl++) {
+            if (s->known & (1ULL << sl)) fprintf(f, " || VALUE_TYPE(slots[%d]) != %s", sl, ttVarTypeName(c->ltype[sl]));
+        }
+        fprintf(f, ") goto G%d;\n    ", pc);
+        for (int i = 0; i < s->rd; i++) {
+            char v[16];
+            ttStackVar(v, sizeof(v), s->st[i], i);
+            fprintf(f, "%s = TT_UN_%s(SP[%d]); ", v, ttSuffix(s->st[i]), i - s->rd);
+        }
+        if (s->rd) fprintf(f, "SP -= %d; ", s->rd);
+        for (int sl = 0; sl < TT_MAXL; sl++) {
+            if (!(load & (1ULL << sl))) continue;
+            char v[16];
+            ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
+            fprintf(f, "%s = TT_UN_%s(slots[%d]); ", v, ttSuffix(c->ltype[sl]), sl);
+        }
+        fprintf(f, "\n");
+    }
+    fprintf(f, "    goto R%d;\n", pc);
+}
+
+static const char* ttCmp(uint8_t op) {
+    switch (op) {
+        case EQUAL: return "==";
+        case NOT_EQUAL: return "!=";
+        case GREATER: return ">";
+        case GREATER_EQUAL: return ">=";
+        case LESS: return "<";
+        default: return "<=";
+    }
+}
+
+static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    uint8_t op = code[pc];
+    const TTState* s = &c->in[pc - c->lo];
+    TTState o;
+    ttStep(c, pc, s, &o);
+    int len, tgt;
+    bool falls;
+    ttShape(c, pc, &len, &tgt, &falls);
+    int d = s->rd;
+    char A[16] = "", B[16] = "", R[16] = "", Lv[16] = "";
+    if (d >= 2) ttStackVar(A, sizeof(A), s->st[d - 2], d - 2);
+    if (d >= 1) ttStackVar(B, sizeof(B), s->st[d - 1], d - 1);
+    fprintf(f, "R%d: /* %s */\n    ", pc, kOpcodeNames[op]);
+    switch (op) {
+        case CONST_0: case CONST_1:
+            fprintf(f, "ti%d = %d;", d, op == CONST_1);
+            break;
+        case CONST_TRUE: case CONST_FALSE:
+            fprintf(f, "ti%d = %d;", d, op == CONST_TRUE);
+            break;
+        case PUSH_IMMEDIATE_INT8: {
+            uint8_t raw = code[pc + 1];
+            fprintf(f, "ti%d = %lldLL;", d, (raw <= 0x7F) ? (long long)raw : ((long long)raw - 0x100LL));
+            break;
+        }
+        case CONSTANT: case CONSTANT16: {
+            int idx = op == CONSTANT ? code[pc + 1] : ((code[pc + 1] << 8) | code[pc + 2]);
+            uint8_t t = o.st[d];
+            char v[16];
+            ttStackVar(v, sizeof(v), t, d);
+            fprintf(f, "%s = TT_UN_%s(K[%d]);", v, ttSuffix(t), idx);
+            break;
+        }
+        case GET_LOCAL: {
+            int sl = code[pc + 1];
+            uint8_t T = c->ltype[sl];
+            ttLocalVar(Lv, sizeof(Lv), T, sl);
+            ttStackVar(R, sizeof(R), T, d);
+            if (!(s->known & (1ULL << sl))) {
+                fprintf(f, "if (VALUE_TYPE(slots[%d]) != %s) ", sl, ttVarTypeName(T));
+                ttFail(f, s, pc);
+                fprintf(f, "\n    %s = TT_UN_%s(slots[%d]); ", Lv, ttSuffix(T), sl);
+            }
+            fprintf(f, "%s = %s;", R, Lv);
+            break;
+        }
+        case SET_LOCAL:
+        case GET_LOCAL_ADDRESS: {
+            int sl = code[pc + 1];
+            uint8_t T = c->ltype[sl], v = s->st[d - 1];
+            ttLocalVar(Lv, sizeof(Lv), T, sl);
+            char val[48];
+            if (T == TT_DBL && v == TT_I32) snprintf(val, sizeof(val), "(double)%s", B);
+            else snprintf(val, sizeof(val), "%s", B);
+            if (s->known & (1ULL << sl)) {
+                fprintf(f, "%s = %s; slots[%d].bits = TT_TG_%s(%s);", Lv, val, sl, ttSuffix(T), Lv);
+            } else {
+                fprintf(f, "if (VALUE_TYPE(slots[%d]) == %s) { %s = %s; slots[%d].bits = TT_TG_%s(%s); }\n",
+                        sl, ttVarTypeName(T), Lv, val, sl, ttSuffix(T), Lv);
+                if (op == SET_LOCAL && v == T) {
+                    // SET_LOCAL's store into a slot not yet set (nil): the value as it is.
+                    fprintf(f, "    else if (VALUE_TYPE(slots[%d]) == TYPE_NIL && !pscalCellLocksNeeded()) { %s = %s; slots[%d] = TT_BOX(%s, TT_TG_%s(%s)); }\n",
+                            sl, Lv, val, sl, ttVarTypeName(T), ttSuffix(T), Lv);
+                }
+                fprintf(f, "    else ");
+                ttFail(f, s, pc);
+            }
+            break;
+        }
+        case GET_GSLOT: {
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            uint8_t T = c->gtype[g];
+            ttStackVar(R, sizeof(R), T, d);
+            fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
+                       "      if (!c_ || VALUE_TYPE(*c_) != %s) ", g, ttVarTypeName(T));
+            ttFail(f, s, pc);
+            fprintf(f, "\n      %s = TT_UN_%s(*c_); }", R, ttSuffix(T));
+            break;
+        }
+        case GET_GSLOT_ADDRESS: {
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            uint8_t T = c->gtype[g];
+            fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
+                       "      if (!c_ || VALUE_TYPE(*c_) != %s || pscalCellLocksNeeded()) ", g, ttVarTypeName(T));
+            ttFail(f, s, pc);
+            fprintf(f, "\n      c_->bits = TT_TG_%s(%s); }", ttSuffix(T), B);
+            break;
+        }
+        case ADD: case SUBTRACT: case MULTIPLY: {
+            uint8_t a = s->st[d - 2], b = s->st[d - 1], r = o.st[d - 2];
+            char sym = op == ADD ? '+' : op == SUBTRACT ? '-' : '*';
+            ttStackVar(R, sizeof(R), r, d - 2);
+            if (r == TT_I32) {
+                fprintf(f, "{ int64_t r_ = %s %c %s; if (r_ < INT32_MIN || r_ > INT32_MAX) ", A, sym, B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = r_; }", R);
+            } else if (r == TT_I64) {
+                const char* bi = op == ADD ? "add" : op == SUBTRACT ? "sub" : "mul";
+                fprintf(f, "{ long long r_; if (__builtin_%s_overflow((long long)%s, (long long)%s, &r_)) ", bi, A, B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = r_; }", R);
+            } else if (a == TT_DBL && b == TT_DBL) {
+                fprintf(f, "%s = %s %c %s;", R, A, sym, B);
+            } else {
+                fprintf(f, "%s = (double)((long double)%s %c (long double)%s);", R, A, sym, B);
+            }
+            break;
+        }
+        case DIVIDE: {
+            uint8_t a = s->st[d - 2], b = s->st[d - 1];
+            ttStackVar(R, sizeof(R), TT_DBL, d - 2);
+            if (a == TT_DBL && b == TT_DBL) {
+                fprintf(f, "if (%s == 0.0) ", B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = %s / %s;", R, A, B);
+            } else {
+                fprintf(f, "if ((long double)%s == 0.0L) ", B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = (double)((long double)%s / (long double)%s);", R, A, B);
+            }
+            break;
+        }
+        case INT_DIV: case MOD: {
+            uint8_t r = o.st[d - 2];
+            ttStackVar(R, sizeof(R), r, d - 2);
+            const char* mn = r == TT_I32 ? "INT32_MIN" : "INT64_MIN";
+            if (op == INT_DIV) {
+                fprintf(f, "if (%s == 0 || (%s == %s && %s == -1)) ", B, A, mn, B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = %s / %s;", R, A, B);
+            } else if (r == TT_I32) {
+                fprintf(f, "if (%s == 0) ", B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = (%s == INT32_MIN && %s == -1) ? 0 : %s %% %s;", R, A, B, A, B);
+            } else {
+                fprintf(f, "if (%s == 0) ", B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = (%s == -1) ? 0 : %s %% %s;", R, B, A, B);
+            }
+            break;
+        }
+        case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL: {
+            uint8_t a = s->st[d - 2], b = s->st[d - 1];
+            ttStackVar(R, sizeof(R), TT_BOOL, d - 2);
+            // An Integer is exact as a double, so with a Double it compares
+            // as the VM's long double comparison does; an Int64 need not be.
+            if ((a == TT_DBL) != (b == TT_DBL) && (a == TT_I64 || b == TT_I64))
+                fprintf(f, "%s = (long double)%s %s (long double)%s;", R, A, ttCmp(op), B);
+            else
+                fprintf(f, "%s = %s %s %s;", R, A, ttCmp(op), B);
+            break;
+        }
+        case NEGATE:
+            if (s->st[d - 1] == TT_I32) {
+                fprintf(f, "if (%s == INT32_MIN) ", B);
+                ttFail(f, s, pc);
+                fprintf(f, " %s = -%s;", B, B);
+            } else {
+                fprintf(f, "%s = -%s;", B, B);
+            }
+            break;
+        case NOT:
+            fprintf(f, "%s = !%s;", B, B);
+            break;
+        case DUP: {
+            ttStackVar(R, sizeof(R), s->st[d - 1], d);
+            fprintf(f, "%s = %s;", R, B);
+            break;
+        }
+        case POP:
+            break;
+        case CALL_BUILTIN: {
+            long long k = 0;
+            int kind = ttBuiltinKind(c, pc, &k);
+            if (kind == 1) {
+                // __pascal_to_ordinal(x, T): x as a T (an Integer's wrap, as
+                // SET_INT_VALUE stores it).
+                ttStackVar(R, sizeof(R), o.st[d - 2], d - 2);
+                if (k == TYPE_INT32) fprintf(f, "%s = (int32_t)%s;", R, A);
+                else fprintf(f, "%s = %s;", R, A);
+            } else {
+                // __pas_shift(a, n, kind): fpc's shl and logical shr at the
+                // width of kind's type.
+                char X[16];
+                ttStackVar(X, sizeof(X), s->st[d - 3], d - 3);
+                ttStackVar(R, sizeof(R), o.st[d - 3], d - 3);
+                bool shr = (k & 256) != 0;
+                if ((k & 255) == TYPE_INT64)
+                    fprintf(f, "%s = (int64_t)((uint64_t)%s %s ((uint64_t)%s & 63u));", R, X, shr ? ">>" : "<<", A);
+                else
+                    fprintf(f, "%s = (int32_t)((uint32_t)%s %s ((uint64_t)%s & 31u));", R, X, shr ? ">>" : "<<", A);
+            }
+            break;
+        }
+        case RESET_LOCAL: {
+            // A local's slot back to nil, as RESET_LOCAL does for an inline scalar.
+            int sl = code[pc + 1];
+            if (sl < TT_MAXL && (s->known & (1ULL << sl))) {
+                fprintf(f, "slots[%d] = makeNil();", sl);
+            } else {
+                fprintf(f, "if (INLINE_T(VALUE_TYPE(slots[%d]))) slots[%d] = makeNil(); else ", sl, sl);
+                ttFail(f, s, pc);
+            }
+            break;
+        }
+        case JUMP_IF_FALSE:
+            fprintf(f, "if (!%s) { ", B);
+            ttGoto(f, c, &o, pc, tgt);
+            fprintf(f, " }");
+            break;
+        case JUMP:
+            ttGoto(f, c, &o, pc, tgt);
+            break;
+        default:
+            break;
+    }
+    fprintf(f, "\n");
+    if (falls) {
+        fprintf(f, "    ");
+        ttGoto(f, c, &o, pc, pc + len);
+        fprintf(f, "\n");
+    }
+}
+
+// Whether the typed region at pc needs an entry of its own: anywhere control
+// can come from outside the region (a dispatch entry, a jump target, after an
+// instruction the region does not hold).
+static bool ttNeedsStub(const TTCtx* c, int pc, int prev_reg_end) {
+    return c->entry[pc] || c->jt[pc] || prev_reg_end != pc;
+}
+
 // Writes the C into `nfiles` files, to be compiled at the same time: each
 // gets the shared definitions and some of the routines' functions, the
 // first also the tables and pscal_native_main.
@@ -1697,6 +2502,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     // compile time is paid once, the result being cached.
     const char* lvl = getenv("PSCAL_NATIVE_LEVEL");
     bool level2 = !(lvl && atoi(lvl) == 1);
+    // Typed regions (level 3's first step) unless PSCAL_NATIVE_LEVEL is 1 or
+    // 2. Not where Pascal exceptions are declared: the VM skips stores while
+    // one is pending, which the regions' stores do not test.
+    bool level3 = level2 && !(lvl && atoi(lvl) == 2) && !exc;
     for (int pc = 0; pc < n; pc++) entry[pc] = (entry[pc] || all_entries) && live[pc];
 
     // The definitions every file shares, then each routine, each into a
@@ -1729,6 +2538,13 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     fprintf(f, "#define DF_T(t) ((t) == TYPE_DOUBLE || (t) == TYPE_FLOAT)\n");
     fprintf(f, "#define DF2(ta, tb) (DF_T(ta) && DF_T(tb) && ((ta) == TYPE_DOUBLE || (tb) == TYPE_DOUBLE))\n");
     fprintf(f, "#define ROOM(PC) do { if (__builtin_expect((size_t)(SP - vm->stack) >= vm->stackCommittedValues, 0)) STEP(PC); } while (0)\n");
+    // Typed regions: a value's payload in and out of a C variable, and a
+    // whole Value as the VM's constructors make it.
+    fprintf(f, "#define TT_UN_I32(v) ((int64_t)pscalUntagInt32((v).bits))\n#define TT_UN_I64(v) ((int64_t)(v).bits)\n"
+               "#define TT_UN_DBL(v) pscalUnboxDouble((v).bits)\n#define TT_UN_BOOL(v) ((int64_t)pscalUntagBoolean((v).bits))\n"
+               "#define TT_TG_I32(x) pscalTagInt32((int32_t)(x))\n#define TT_TG_I64(x) ((uint64_t)(int64_t)(x))\n"
+               "#define TT_TG_DBL(x) pscalBoxDouble((double)(x))\n#define TT_TG_BOOL(x) pscalTagBoolean((x) != 0)\n"
+               "static inline Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n");
     {
         // The inline scalar types as a constant mask: a call per fast path
         // into the binary was a large part of their cost.
@@ -1780,6 +2596,16 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     }
     sNativeDirect = direct;
     sNativeDirectSym = direct_sym;
+    // Each global's declared type, from its DEFINE_GLOBAL_SLOT (typed regions).
+    uint8_t* gtype = calloc((size_t)chunk->global_slot_count + 1, 1);
+    for (int pc = 0; level3 && pc + 3 < n; pc += getInstructionLength(chunk, pc)) {
+        if (code[pc] != DEFINE_GLOBAL_SLOT) continue;
+        int g = (code[pc + 1] << 8) | code[pc + 2];
+        if (g >= chunk->global_slot_count) continue;
+        uint8_t t = ttFromVarType((VarType)code[pc + 3]);
+        gtype[g] = (gtype[g] == 0 || gtype[g] == t) && t ? t : TT_CONFLICT;
+    }
+    for (int g = 0; g < chunk->global_slot_count; g++) if (gtype[g] == TT_CONFLICT) gtype[g] = 0;
     fprintf(f, "#define PSCAL_NATIVE_STACK_BUDGET 131072u\n");
     fprintf(f, "#define NATIVE_DEEP() ((size_t)(pscal_native_stack_base - (char*)__builtin_frame_address(0)) > PSCAL_NATIVE_STACK_BUDGET)\n");
     for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_);\n", seg_lo[k]);
@@ -1797,12 +2623,27 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         // pscal_native_main passes 0. Without it a routine calling itself
         // went on running its caller's code in the callee's C frame, and the
         // C stack only grew.
+        TTCtx tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.chunk = chunk; tc.procedures = procedures; tc.lo = lo; tc.hi = hi;
+        tc.live = live; tc.start = start; tc.jt = jt; tc.entry = entry; tc.gtype = gtype; tc.fused_run = fused_run;
+        tc.min_size = getenv("PSCAL_NATIVE_TT_MIN") ? atoi(getenv("PSCAL_NATIVE_TT_MIN")) : 4;
+        tc.cand = calloc((size_t)(hi - lo) + 1, 1);
+        tc.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
+        tc.livein = calloc((size_t)(hi - lo) + 1, sizeof(uint64_t));
+        if (level3) ttAnalyzeSeg(&tc);
         fprintf(f, "\nPSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_) {\n", lo);
         fprintf(f, "    static void* const T[%d] = {\n", hi - lo);
         for (int pc = lo; pc < hi; pc++) if (entry[pc]) fprintf(f, "        [%d] = &&L%d,\n", pc - lo, pc);
         fprintf(f, "    };\n");
         fprintf(f, "    Value* K = vm->chunk->constants;\n    (void)K;\n");
         fprintf(f, "    Value* slots = NULL;\n    (void)slots;\n");
+        if (tc.any) {
+            fprintf(f, "    int64_t ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7; double td0, td1, td2, td3, td4, td5, td6, td7;\n");
+            for (int sl = 0; sl < TT_MAXL; sl++) {
+                if (tc.ltype[sl]) fprintf(f, "    %s %s%d;\n", tc.ltype[sl] == TT_DBL ? "double" : "int64_t", tc.ltype[sl] == TT_DBL ? "ld" : "li", sl);
+            }
+        }
         fprintf(f, "    goto dispatch_go;\n");
         fprintf(f, "dispatch:\n");
         fprintf(f, "    if (vm->frameCount == 0) return INTERPRET_OK;\n");
@@ -1824,10 +2665,13 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         if (bm) f = bm;
     bool prev_live = false;
         int fast_end = lo;
+        int tt_cover = lo, tt_prev_end = -1;
         for (int pc = lo; pc < hi; pc += getInstructionLength(chunk, pc)) {
             int len = getInstructionLength(chunk, pc);
             uint8_t op = code[pc];
             int next = pc + len;
+            bool treg = tc.cand[pc - lo];
+            if (!treg && pc >= tt_cover) tt_prev_end = -1;
             if (!live[pc]) {
                 // Never reached by falling through (reachability follows it),
                 // but keep the C honest if it were.
@@ -1839,6 +2683,24 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             // A level-2 run from here: its C first, then the ordinary C of
             // its instructions, which its failures go to.
             char mlabel = 'L';
+            if (treg) {
+                // A typed region holds this instruction: its entry (where one
+                // is needed), then its ordinary C as G<pc>, which the region's
+                // failed checks go to.
+                int tlen, ttgt;
+                bool tfalls;
+                ttShape(&tc, pc, &tlen, &ttgt, &tfalls);
+                if (ttNeedsStub(&tc, pc, tt_prev_end)) {
+                    ttEmitStub(f, &tc, pc);
+                    mlabel = 'G';
+                } else {
+                    fprintf(f, "L%d:\n", pc);
+                    mlabel = 'G';
+                }
+                tt_cover = pc + tlen;
+                tt_prev_end = tfalls ? pc + tlen : -1;
+                if (fast_end < pc + tlen) fast_end = pc + tlen;
+            }
             if (level2 && pc >= fast_end) {
                 int maxd = 0;
                 int e = vmNativeFastRunEnd(chunk, jt, live, exc, pc, hi, &maxd);
@@ -1885,6 +2747,13 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             }
         }
         fprintf(f, "    vm->ip = vm->chunk->code + %d; goto dispatch_go;\n", hi);
+        if (tc.any) {
+            fprintf(f, "    /* typed regions */\n");
+            for (int pc = lo; pc < hi; pc++) if (tc.cand[pc - lo]) ttEmitOp(f, &tc, pc);
+        }
+        free(tc.cand);
+        free(tc.in);
+        free(tc.livein);
         if (bm) {
             fclose(bm);
             f = body;
@@ -1978,6 +2847,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(direct);
     sNativeDirectSym = NULL;
     free(direct_sym);
+    free(gtype);
     free(seg_lo);
     free(seg_has);
     free(used);
