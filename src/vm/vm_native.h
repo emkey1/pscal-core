@@ -72,6 +72,8 @@ InterpretResult pscalNativeGetFieldAddress(VM* vm, uint8_t field_name_idx);
 Value* pscalNativeGlobalCell(VM* vm, int g);
 bool pscalNativeToOrdinal(VM* vm);
 bool pscalNativeBuiltinProfiling(void);
+Value* pscalNativeArrayCellFromPtr(Value* pv);
+bool pscalNativeElemStoreOk(struct AST* def, int t);
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc);
 int pscalNativeSetIndirect(VM* vm, uint32_t pc);
