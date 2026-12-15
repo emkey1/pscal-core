@@ -1427,22 +1427,28 @@ static bool phRewriteStatic(AST* node, AST* recv, const char* method, int nargs,
 /* Math's InRange and EnsureRange with a real argument: Free Pascal's
  * Double forms (the unit's own take Int64). */
 static void pascalRewriteRealOverload(AST* node) {
-    if (!node->token || !node->token->value || node->left || node->child_count != 3) return;
+    if (!node->token || !node->token->value || node->left) return;
     const char* n = node->token->value;
+    bool cmp = strcasecmp(n, "comparevalue") == 0;
+    if (cmp ? (node->child_count < 2 || node->child_count > 3) : node->child_count != 3) return;
     const char* to = strcasecmp(n, "ensurerange") == 0 ? "_EnsureRangeF"
-                   : strcasecmp(n, "inrange") == 0 ? "_InRangeF" : NULL;
+                   : strcasecmp(n, "inrange") == 0 ? "_InRangeF"
+                   : cmp ? "_CompareValueF" : NULL;
     if (!to) return;
     Symbol* sym = resolveProcedureSymbolInScope(n, node, NULL);
-    Symbol* mathSym = lookupProcedure(strcasecmp(n, "inrange") == 0 ? "math.inrange" : "math.ensurerange");
+    Symbol* mathSym = lookupProcedure(strcasecmp(n, "inrange") == 0 ? "math.inrange"
+                                      : cmp ? "math.comparevalue" : "math.ensurerange");
     if (mathSym) mathSym = resolveSymbolAlias(mathSym);
     if (!sym || !mathSym || resolveSymbolAlias(sym) != mathSym) return;
-    bool real = false;
-    for (int i = 0; i < 3; i++) {
+    /* CompareValue(A, B, Delta) exists only for reals. */
+    bool real = cmp && node->child_count == 3;
+    for (int i = 0; i < node->child_count; i++) {
         AST* a = node->children[i];
         if (a && isRealType(a->var_type)) real = true;
     }
     if (!real) return;
     phBecomeCall(node, to, NULL, 0, 0);
+    phApplyDefaults(node);
 }
 
 /* TypInfo's GetEnumName(TypeInfo(T), n) and GetEnumValue(TypeInfo(T), s)

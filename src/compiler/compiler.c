@@ -7329,6 +7329,25 @@ static bool foldConstantSetLiteral(AST* node, Value* out) {
 /* `and` / `or` work on bits when the node is not a truth value and its left
  * operand is an integer, and also, in Pascal, whenever the left operand is a
  * plain integer (not Boolean or Char) and the right one is not Boolean. */
+/* The width of a not/and/or/xor operand as Free Pascal sees it: the widest
+ * of its operands, so a QWord inside keeps the result 64 bits. */
+static VarType pasBitOpWidth(AST *n) {
+    if (!n) return TYPE_UNKNOWN;
+    AST *td = resolveTypeAlias(n->type_def);
+    VarType own = td ? td->var_type : n->var_type;
+    TokenType op = n->token ? n->token->type : TOKEN_UNKNOWN;
+    if (n->type == AST_UNARY_OP && op == TOKEN_NOT) {
+        VarType t = pasBitOpWidth(n->left);
+        return (t == TYPE_INT64 || t == TYPE_UINT64) ? t : own;
+    }
+    if (n->type == AST_BINARY_OP && (op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_XOR)) {
+        VarType a = pasBitOpWidth(n->left), b = pasBitOpWidth(n->right);
+        if (a == TYPE_UINT64 || b == TYPE_UINT64) return TYPE_UINT64;
+        if (a == TYPE_INT64 || b == TYPE_INT64) return TYPE_INT64;
+    }
+    return own;
+}
+
 static bool andOrIsBitwise(AST* node) {
     if (!node || !node->left) return false;
     VarType l = node->left->var_type;
@@ -15156,6 +15175,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             AST *lt_node = node->left ? resolveTypeAlias(node->left->type_def) : NULL;
                             VarType lt = lt_node ? lt_node->var_type : (node->left ? node->left->var_type : TYPE_UNKNOWN);
                             if (!isIntegerFamilyType(lt) && node->left) lt = node->left->var_type;
+                            /* not, and, or and xor keep their operands' width:
+                             * (not QWord(0)) shl 36 shifts 64 bits. */
+                            if (frontendIsPascal() && node->left && lt != TYPE_INT64 && lt != TYPE_UINT64) {
+                                VarType wt = pasBitOpWidth(node->left);
+                                if (wt == TYPE_INT64 || wt == TYPE_UINT64) lt = wt;
+                            }
                             /* Free Pascal on a 64-bit CPU computes +, -, *, div,
                              * mod and unary minus in Int64 when both operands
                              * are narrower, so (i + j) shr 1 shifts 64 bits
