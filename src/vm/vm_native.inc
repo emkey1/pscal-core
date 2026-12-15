@@ -3911,14 +3911,8 @@ bool vmNativeEmitC(BytecodeChunk* chunk, HashTable* procedures, FILE* f) {
     return vmNativeEmitParts(chunk, procedures, &f, 1);
 }
 
-// The flags the generated C is compiled with: the include directories and
-// definitions vm.c was built with, written by the build next to the binary's
-// generated headers (PSCAL_NATIVE_CFLAGS_FILE), or $PSCAL_NATIVE_CFLAGS.
-static char* vmNativeCompileFlags(void) {
-    const char* env = getenv("PSCAL_NATIVE_CFLAGS");
-    if (env && *env) return strdup(env);
-#ifdef PSCAL_NATIVE_CFLAGS_FILE
-    FILE* f = fopen(PSCAL_NATIVE_CFLAGS_FILE, "r");
+static char* vmNativeReadFlagsFile(const char* path) {
+    FILE* f = fopen(path, "r");
     if (!f) return NULL;
     char* buf = NULL;
     size_t cap = 0;
@@ -3930,9 +3924,26 @@ static char* vmNativeCompileFlags(void) {
     }
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
     return buf;
-#else
-    return NULL;
+}
+
+// The flags the generated C is compiled with: $PSCAL_NATIVE_CFLAGS; else the
+// include directories and definitions vm.c was built with, written by the
+// build next to its generated headers (PSCAL_NATIVE_CFLAGS_FILE); else, for an
+// installed copy whose build tree is gone, the install's own headers and
+// flags in <prefix>/lib/pscal-native (cmake/PscalNativeInstall.cmake).
+static char* vmNativeCompileFlags(void) {
+    const char* env = getenv("PSCAL_NATIVE_CFLAGS");
+    if (env && *env) return strdup(env);
+    char* flags = NULL;
+#ifdef PSCAL_NATIVE_CFLAGS_FILE
+    flags = vmNativeReadFlagsFile(PSCAL_NATIVE_CFLAGS_FILE);
 #endif
+    char dir[PATH_MAX], path[PATH_MAX + 16];
+    if (!flags && pscalLibDirBesideExecutable("pscal-native", dir, sizeof(dir))) {
+        snprintf(path, sizeof(path), "%s/cflags.txt", dir);
+        flags = vmNativeReadFlagsFile(path);
+    }
+    return flags;
 }
 
 static bool vmNativeCacheDir(char* out, size_t outlen) {
