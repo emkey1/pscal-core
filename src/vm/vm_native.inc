@@ -397,17 +397,21 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
 // (BINARY_OP), without a return to the VM. 0, 1 after its error, or 2 where
 // it raised a Pascal exception a try catches (a real division by zero):
 // the VM is at the handler then, not at the next instruction.
-int pscalNativeBinary(VM* vm, uint32_t pc) {
-    uint8_t op = vm->chunk->code[pc];
-    vm->lastInstruction = vm->chunk->code + pc;
-    vm->ip = vm->chunk->code + pc + 1;
+static InterpretResult vmNativeBinaryOp(VM* vm, uint8_t op) {
     switch (op) {
         case ADD:      BINARY_OP("+", ADD); break;
         case SUBTRACT: BINARY_OP("-", SUBTRACT); break;
         case MULTIPLY: BINARY_OP("*", MULTIPLY); break;
         case DIVIDE:   BINARY_OP("/", DIVIDE); break;
-        default:       return 1;
+        default:       return INTERPRET_RUNTIME_ERROR;
     }
+    return INTERPRET_OK;
+}
+int pscalNativeBinary(VM* vm, uint32_t pc) {
+    vm->lastInstruction = vm->chunk->code + pc;
+    vm->ip = vm->chunk->code + pc + 1;
+    // BINARY_OP returns the VM's own result after an error it reported.
+    if (vmNativeBinaryOp(vm, vm->chunk->code[pc]) != INTERPRET_OK) return 1;
     return vm->ip == vm->chunk->code + pc + 1 ? 0 : 2;
 }
 
