@@ -2579,6 +2579,14 @@ resolved_field: ;
                     node->var_type = (leftType == rightType && wide) ? leftType
                                    : (wide ? TYPE_INT64 : TYPE_INTEGER);
                 }
+                else if (frontendIsPascal() && (leftType == TYPE_SET || rightType == TYPE_SET) &&
+                         (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_MUL)) {
+                    /* `Weekend + [Mon]` as an argument: a set (untyped, a
+                     * set parameter refused it). */
+                    node->var_type = TYPE_SET;
+                    AST* setSide = leftType == TYPE_SET ? node->left : node->right;
+                    if (!node->type_def && setSide && setSide->type_def) node->type_def = setSide->type_def;
+                }
                 else {
                     node->var_type = TYPE_VOID;
                 }

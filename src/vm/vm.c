@@ -14716,6 +14716,15 @@ native_step_resume:;
                 if (IS_STRING(*final_a) || \
                     (IS_CHAR(*final_a) && \
                      (IS_STRING(*final_b) || IS_CHAR(*final_b) || concat_text_any))) { \
+                    /* A PSCAL string cannot hold #0 (its text ends \
+                     * there): 'a' + #0 + 'b' was silently 'ab'. */ \
+                    if (frontendIsPascal() && \
+                        ((IS_CHAR(*final_a) && AS_CHAR(*final_a) == 0) || \
+                         (IS_CHAR(*final_b) && AS_CHAR(*final_b) == 0))) { \
+                        runtimeError(vm, "Runtime Error: a string cannot hold #0 in PSCAL (the text would end there); use an array of Char or a byte array for data with zero bytes."); \
+                        freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                        return INTERPRET_RUNTIME_ERROR; \
+                    } \
                     char a_buffer[5] = {0}; \
                     char b_buffer[5] = {0}; \
                     char* coerced_b = NULL; \
@@ -17610,6 +17619,15 @@ comparison_error_label:
                     }
 
                     if (VALUE_TYPE(value_to_set) == TYPE_CHAR) {
+                        /* s[i] := #0 would end a PSCAL string there (a PChar
+                         * walking a buffer may still write its #0). */
+                        if (AS_CHAR(value_to_set) == 0 && frontendIsPascal() &&
+                            char_po && char_po->retained_string) {
+                            runtimeError(vm, "Runtime Error: a string cannot hold #0 in PSCAL (the text would end there); use an array of Char or a byte array for data with zero bytes.");
+                            freeValue(&value_to_set);
+                            freeValue(&pointer_to_lvalue);
+                            return INTERPRET_RUNTIME_ERROR;
+                        }
                         *char_target_addr = AS_CHAR(value_to_set);
                     } else if (VALUE_TYPE(value_to_set) == TYPE_WIDECHAR ||
                                isIntegerFamilyType(VALUE_TYPE(value_to_set))) {

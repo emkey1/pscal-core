@@ -1747,7 +1747,14 @@ static bool pascalSetTypeShape(AST *set_type, long long *out_bytes, long long *o
     }
     if (!set_type || set_type->var_type != TYPE_SET || !set_type->right) return false;
     long long lo, hi;
-    if (!pascalOrdinalTypeRange(set_type->right, &lo, &hi, 0) || lo < 0 || hi > 255 || hi < lo) return false;
+    if (!pascalOrdinalTypeRange(set_type->right, &lo, &hi, 0) || lo < 0 || hi < lo) return false;
+    if (hi > 255) {
+        /* Past Free Pascal's 256 elements (a PSCAL extension): a bitmap from
+         * element 0 to the last, rounded up to 4 bytes. */
+        if (out_base) return false;
+        *out_bytes = (hi / 8 + 1 + 3) / 4 * 4;
+        return true;
+    }
     if (pscalLexerPackedSets()) {
         long long n = hi / 8 - lo / 8 + 1;
         *out_bytes = (n == 3) ? 4 : n;
@@ -7815,6 +7822,11 @@ Value vmBuiltinStringOfChar(VM* vm, int arg_count, Value* args) {
     long long count = AS_INTEGER(args[1]);
     if (count <= 0) {
         return unicode_fill ? makeUnicodeString("") : makeString("");
+    }
+    if (fill == 0 && VALUE_TYPE(args[0]) == TYPE_CHAR && frontendIsPascal()) {
+        /* The result would be '' (its text ends at the first #0). */
+        runtimeError(vm, "Runtime Error: a string cannot hold #0 in PSCAL (the text would end there); use an array of Char or a byte array for data with zero bytes.");
+        return makeString("");
     }
 
     // A string's length is an int everywhere downstream (Length, indexing),
