@@ -282,6 +282,14 @@ static bool compareProcPointerParams(AST* lhsParams, AST* rhsParams, const char*
     return true;
 }
 
+/* `call` names a function whose result is a routine of procType's shape. */
+static bool pascalFunctionReturnsRoutineFor(AST* call, AST* procType, AST* root) {
+    Symbol* fs = resolveProcedureSymbolInScope(call->token->value, call, root);
+    if (!fs || !fs->type_def || fs->type_def->type != AST_FUNCTION_DECL || !fs->type_def->right) return false;
+    AST* rt = resolveTypeAlias(fs->type_def->right);
+    return rt && rt->type == AST_PROC_PTR_TYPE && (rt == procType || procPtrTypesHaveSameShape(rt, procType));
+}
+
 static bool verifyProcPointerAgainstDecl(AST* lhsProcPtr, AST* decl, const char* procName, bool emitError) {
     if (!lhsProcPtr || lhsProcPtr->type != AST_PROC_PTR_TYPE || !decl) {
         return true;
@@ -2846,7 +2854,12 @@ resolved_field: ;
                                      pascal_semantic_error_count++;
                                  } else if (aname) {
                                      Symbol* as = resolveProcedureSymbolInScope(aname, node, globalProgramNode);
-                                     if (as && as->type_def) {
+                                     if (as && as->type_def && actual->type == AST_PROCEDURE_CALL &&
+                                         !verifyProcPointerAgainstDecl(ftype, as->type_def, aname, false)) {
+                                         /* MakeAcc or MakeAcc() for a function that returns
+                                          * a routine of the parameter's type: it is called,
+                                          * as in Free Pascal. */
+                                     } else if (as && as->type_def) {
                                          verifyProcPointerAgainstDecl(ftype, as->type_def, aname, true);
                                      } else {
                                          fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", aname);
@@ -2864,6 +2877,10 @@ resolved_field: ;
                                          fprintf(stderr, "Type error: argument %d's procedure type does not match the parameter's.\n", i + 1);
                                          pascal_semantic_error_count++;
                                      }
+                                 } else if (actual->type == AST_PROCEDURE_CALL && actual->child_count == 0 &&
+                                            !actual->left && actual->token && actual->token->value &&
+                                            pascalFunctionReturnsRoutineFor(actual, ftype, globalProgramNode)) {
+                                     /* MakeAcc: called, as in Free Pascal. */
                                  } else {
                                      fprintf(stderr, "Type error: expected '@proc' or anonymous routine literal for procedure pointer argument.\n");
                                      pascal_semantic_error_count++;

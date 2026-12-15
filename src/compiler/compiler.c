@@ -821,6 +821,10 @@ static void fileElementInfo(AST *fileType, VarType *outType, const char **outNam
         }
     } else if (strcasecmp(file_token, "text") == 0 || strcasecmp(file_token, "textfile") == 0) {
         *outText = true;
+    } else if (frontendIsPascal() && strcasecmp(file_token, "file") == 0 && !resolved_file_type->right) {
+        /* An untyped file: TYPE_UNKNOWN tells the VM, so it opens in binary
+         * and FileSize, Seek and FilePos count records of its record size. */
+        *outType = TYPE_UNKNOWN;
     }
 }
 
@@ -5952,6 +5956,20 @@ static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int lin
     return true;
 }
 
+/* A call of a function whose result is a routine of `procType`'s shape. */
+static bool pascalCallReturnsRoutineFor(AST* call, AST* procType) {
+    if (!frontendIsPascal() || !call || call->type != AST_PROCEDURE_CALL) return false;
+    AST* rt = resolveTypeAlias(call->type_def);
+    if ((!rt || rt->type != AST_PROC_PTR_TYPE) && call->token && call->token->value && !call->left) {
+        Symbol* fs = resolveProcedureSymbolInScope(call->token->value, call, gCurrentProgramRoot);
+        if (fs && fs->type_def && fs->type_def->type == AST_FUNCTION_DECL && fs->type_def->right) {
+            rt = resolveTypeAlias(fs->type_def->right);
+        }
+    }
+    return rt && rt->type == AST_PROC_PTR_TYPE &&
+           (rt == procType || procPtrTypesHaveSameShape(rt, procType));
+}
+
 static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_node) {
     if (!expectedProcPtr || expectedProcPtr->type != AST_PROC_PTR_TYPE || !arg_node) {
         return true;
@@ -5979,6 +5997,9 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
             return false;
         }
         return true;
+    } else if (arg_node->type == AST_PROCEDURE_CALL && arg_node->child_count == 0 &&
+               pascalCallReturnsRoutineFor(arg_node, expectedProcPtr)) {
+        return true;   /* MakeAcc: called, its result passed */
     } else {
         fprintf(stderr, "Type error: expected '@proc' or anonymous routine literal for procedure pointer argument.\n");
         compiler_had_error = true;
@@ -5996,6 +6017,10 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
     AST* expectedParams = (expectedProcPtr->child_count > 0) ? expectedProcPtr->children[0] : NULL;
     int expectedCount = expectedParams ? expectedParams->child_count : 0;
     int actualCount = actualDecl->child_count;
+    if (arg_node->type == AST_PROCEDURE_CALL && expectedCount != actualCount &&
+        pascalCallReturnsRoutineFor(arg_node, expectedProcPtr)) {
+        return true;   /* MakeAcc(): called, its result passed */
+    }
     if (expectedCount != actualCount) {
         fprintf(stderr, "Type error: proc pointer arity mismatch for '%s' (expected %d, got %d).\n",
                 aname, expectedCount, actualCount);
@@ -6087,6 +6112,7 @@ static void compileProcedureReferenceArgument(AST* arg_node, BytecodeChunk* chun
     compileRValue(arg_node, chunk, getLine(arg_node));
 }
 
+static bool fieldBaseIsValueOnly(AST* base);
 static void compileArrayReadBase(AST* base, BytecodeChunk* chunk, int line) {
     if (!base) {
         fprintf(stderr, "L%d: Compiler error: Array access missing base expression.\n", line);
@@ -6123,6 +6149,12 @@ static void compileArrayReadBase(AST* base, BytecodeChunk* chunk, int line) {
             break;
         }
         case AST_FIELD_ACCESS:
+            if (fieldBaseIsValueOnly(base)) {   /* F(x).arr[i] */
+                compileRValue(base, chunk, getLine(base));
+            } else {
+                compileLValue(base, chunk, getLine(base));
+            }
+            break;
         case AST_DEREFERENCE:
             compileLValue(base, chunk, getLine(base));
             break;
@@ -8763,7 +8795,15 @@ static AST* recordTypeForFieldBase(AST* base) {
 /* A field base with no address: a call returning a record (`F(x).Kind`), or
  * a field of one (`F(x).Inner.Kind`). */
 static bool fieldBaseIsValueOnly(AST* base) {
-    while (base && base->type == AST_FIELD_ACCESS) {
+    /* F(x).a, F(x).arr[i].b: fields and elements of a function's record
+     * result, which has no address. */
+    while (base && (base->type == AST_FIELD_ACCESS ||
+                    (base->type == AST_ARRAY_ACCESS && base->left &&
+                     !isPascalStringType(base->left->var_type) &&
+                     base->left->var_type != TYPE_POINTER))) {
+        if (base->type == AST_FIELD_ACCESS && base->left && base->left->var_type == TYPE_POINTER) {
+            return false;
+        }
         base = base->left;
     }
     if (!base || base->type != AST_PROCEDURE_CALL) return false;
@@ -9980,6 +10020,7 @@ static AST* pascalResolvedTypeNode(AST* type_node) {
     return t;
 }
 
+static void pascalTypeRecordLiteral(AST* lit, AST* recType);
 static void pascalEmitStructuredInit(AST* target, AST* init, AST* type_node, int line) {
     AST* actual = pascalResolvedTypeNode(type_node);
     if (init->type == AST_ARRAY_LITERAL && actual && actual->type == AST_ARRAY_TYPE &&
@@ -10031,12 +10072,56 @@ static void pascalEmitStructuredInit(AST* target, AST* init, AST* type_node, int
     setLeft(assign, copyAST(target));
     AST* value = copyAST(init);
     if (value->type == AST_RECORD_LITERAL && actual && !value->type_def) {
-        value->type_def = actual;
-        setTypeAST(value, TYPE_RECORD);
+        pascalTypeRecordLiteral(value, actual);
     }
     setRight(assign, value);
     compileStatement(assign, current_init_chunk, line);
     freeAST(assign);
+}
+
+/* Types a record constant and the record constants inside it, from their
+ * fields' declared types: (name: 'a'; pos: (x: 1; y: 2)). */
+static void pascalTypeRecordLiteral(AST* lit, AST* recType) {
+    AST* rt = resolveTypeAlias(recType);
+    if (rt && rt->type == AST_TYPE_DECL && rt->left) rt = resolveTypeAlias(rt->left);
+    if (!lit || !rt || rt->type != AST_RECORD_TYPE) return;
+    if (!lit->type_def) {
+        lit->type_def = rt;
+        setTypeAST(lit, TYPE_RECORD);
+    }
+    for (int i = 0; i < lit->child_count; i++) {
+        AST* fa = lit->children[i];
+        if (!fa || fa->type != AST_ASSIGN || !fa->left || !fa->right ||
+            !fa->left->token || !fa->left->token->value) continue;
+        AST* fieldType = NULL;
+        for (AST* r = rt; r && r->type == AST_RECORD_TYPE && !fieldType; ) {
+            for (int j = 0; j < r->child_count && !fieldType; j++) {
+                AST* decl = r->children[j];
+                if (!decl || decl->type != AST_VAR_DECL) continue;
+                for (int k = 0; k < decl->child_count; k++) {
+                    AST* nm = decl->children[k];
+                    if (nm && nm->token && nm->token->value &&
+                        strcasecmp(nm->token->value, fa->left->token->value) == 0) {
+                        fieldType = decl->right;
+                        break;
+                    }
+                }
+            }
+            AST* parent = resolveTypeAlias(r->extra);
+            if (!parent || parent == r) break;
+            r = parent;
+        }
+        if (!fieldType) continue;
+        AST* ft = resolveTypeAlias(fieldType);
+        if (fa->right->type == AST_RECORD_LITERAL) {
+            pascalTypeRecordLiteral(fa->right, fieldType);
+        } else if (fa->right->type == AST_ARRAY_LITERAL && ft && ft->type == AST_ARRAY_TYPE) {
+            for (int k = 0; k < fa->right->child_count; k++) {
+                AST* el = fa->right->children[k];
+                if (el && el->type == AST_RECORD_LITERAL) pascalTypeRecordLiteral(el, ft->right);
+            }
+        }
+    }
 }
 
 /* Compiles a Pascal declaration whose initial value holds a record

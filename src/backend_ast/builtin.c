@@ -1884,11 +1884,13 @@ static long long pascalEnumSize(const Value *v) {
         if (looked) def = looked;
         while (def && def->type == AST_TYPE_DECL && def->left) def = def->left;
     }
+    long long least = pscalLexerPackEnum();
     if (def && def->type == AST_ENUM_TYPE) {
         int count = def->child_count;
         need = count > 65536 ? 4 : count > 256 ? 2 : 1;
+        /* The {$packenum} in force where the type was declared. */
+        if (def->i_val == 1 || def->i_val == 2 || def->i_val == 4) least = def->i_val;
     }
-    long long least = pscalLexerPackEnum();
     return need > least ? need : least;
 }
 
@@ -11961,7 +11963,9 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
         }
         new_record_size = (int)size_val;
         FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) = true;
-    } else if (new_record_size <= 0) {
+    } else if (new_record_size <= 0 || FILE_ELEMENT_TYPE(*fileVarLValue) == TYPE_UNKNOWN) {
+        /* An untyped file opened with no record size has 128-byte records
+         * again, whatever an earlier Reset(F, n) set. */
         new_record_size = PSCAL_DEFAULT_FILE_RECORD_SIZE;
         FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) = false;
     }
@@ -13156,7 +13160,9 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
         }
         new_record_size = (int)size_val;
         FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) = true;
-    } else if (new_record_size <= 0) {
+    } else if (new_record_size <= 0 || FILE_ELEMENT_TYPE(*fileVarLValue) == TYPE_UNKNOWN) {
+        /* An untyped file opened with no record size has 128-byte records
+         * again, whatever an earlier Reset(F, n) set. */
         new_record_size = PSCAL_DEFAULT_FILE_RECORD_SIZE;
         FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue) = false;
     }
@@ -14036,15 +14042,18 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
             available = (size_t)totalElements;
         }
         size_t requestedRecordsSize = (requestedRecordsULL > (unsigned long long)SIZE_MAX) ? SIZE_MAX : (size_t)requestedRecordsULL;
+        /* Count records of recordSize bytes each, as many whole records as
+         * the byte array holds. */
         size_t bytesToRead = requestedRecordsSize;
+        if (recordSize > 1) {
+            bytesToRead = (requestedRecordsSize > SIZE_MAX / (size_t)recordSize)
+                ? SIZE_MAX : requestedRecordsSize * (size_t)recordSize;
+        }
         if (bytesToRead > available) {
             bytesToRead = available;
         }
-        if (recordSize != 1 && bytesToRead > 0) {
-            runtimeError(vm, "BlockRead: record sizes larger than 1 require a raw pointer buffer.");
-            last_io_error = 1;
-            parameterError = true;
-            goto cleanup;
+        if (recordSize > 1) {
+            bytesToRead -= bytesToRead % (size_t)recordSize;
         }
         if (bytesToRead > 0) {
             bool elementByteCompatible =
@@ -14289,15 +14298,18 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
             available = (size_t)totalElements;
         }
         size_t requestedRecordsSize = (requestedRecordsULL > (unsigned long long)SIZE_MAX) ? SIZE_MAX : (size_t)requestedRecordsULL;
+        /* Count records of recordSize bytes each, as many whole records as
+         * the byte array holds. */
         size_t bytesToWrite = requestedRecordsSize;
+        if (recordSize > 1) {
+            bytesToWrite = (requestedRecordsSize > SIZE_MAX / (size_t)recordSize)
+                ? SIZE_MAX : requestedRecordsSize * (size_t)recordSize;
+        }
         if (bytesToWrite > available) {
             bytesToWrite = available;
         }
-        if (recordSize != 1 && bytesToWrite > 0) {
-            runtimeError(vm, "BlockWrite: record sizes larger than 1 require a raw pointer buffer.");
-            last_io_error = 1;
-            parameterError = true;
-            goto cleanup;
+        if (recordSize > 1) {
+            bytesToWrite -= bytesToWrite % (size_t)recordSize;
         }
         if (bytesToWrite > 0) {
             bool elementByteCompatible =
@@ -14826,7 +14838,14 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
         }
         Value* dst = (Value*)AS_POINTER(args[i]);
 
-        while (isspace((unsigned char)*p)) p++;
+        /* Pascal skips blanks only before a number or a Boolean: a string
+         * or a Char read takes them, as in Free Pascal (`Read(f, a, b);
+         * ReadLn(f, s)` on "10 20 alpha" gives s = ' alpha'). */
+        if (!(frontendIsPascal() &&
+              (VALUE_TYPE(*dst) == TYPE_CHAR || VALUE_TYPE(*dst) == TYPE_NIL ||
+               isPascalStringType(VALUE_TYPE(*dst))))) {
+            while (isspace((unsigned char)*p)) p++;
+        }
 
         // If the destination has not been initialized, default it to an empty
         // string so that Readln can populate it.  Variables declared as

@@ -467,6 +467,8 @@ static long long pasExprTerm(PasExpr *e) {
         if (pasSym(e, "*")) v *= pasExprFactor(e);
         else if (pasWord(e, "div")) { long long r = pasExprFactor(e); v = r ? v / r : 0; }
         else if (pasWord(e, "mod")) { long long r = pasExprFactor(e); v = r ? v % r : 0; }
+        else if (pasWord(e, "shl")) { long long r = pasExprFactor(e); v = (r >= 0 && r < 64) ? (long long)((unsigned long long)v << r) : 0; }
+        else if (pasWord(e, "shr")) { long long r = pasExprFactor(e); v = (r >= 0 && r < 64) ? (long long)((unsigned long long)v >> r) : 0; }
         else if (pasWord(e, "and")) { long long r = pasExprFactor(e); v = (v && r); }
         else return v;
     }
