@@ -467,6 +467,13 @@ bool pscalNativeBuiltinProfiling(void) {
     return gVmBuiltinProfileEnabled;
 }
 
+// The routine starting at pc (a frameless routine's frame, written on its
+// way out).
+static Symbol* vmNativeRoutineAt(HashTable* table, int pc, int depth);
+Symbol* pscalNativeRoutineSym(VM* vm, int pc) {
+    return vmNativeRoutineAt(vm->procedureTable, pc, 0);
+}
+
 // The array a pointer local (a var parameter) points to, as the VM's fused
 // element access through a pointer finds it; NULL where that path would not
 // run (the typed region then leaves the access to the ordinary C).
@@ -1228,6 +1235,77 @@ static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, 
     fprintf(f, "goto L%d; }\n", end);
 }
 
+enum { TT_NONE = 0, TT_I32, TT_I64, TT_DBL, TT_BOOL, TT_FLT, TT_CONFLICT = 0xFF };
+#define TT_MAXD 8
+#define TT_MAXL 64
+
+typedef struct {
+    bool set;
+    uint8_t rd;               // values on the region's own stack
+    uint8_t st[TT_MAXD];      // their types
+    uint64_t known;           // locals whose C variable holds the slot's value
+    uint64_t may;             // locals stored on some path here (frameless routines)
+} TTState;
+
+typedef struct {
+    BytecodeChunk* chunk;
+    HashTable* procedures;
+    int lo, hi;
+    const bool* live;
+    const bool* start;
+    const bool* jt;
+    const bool* entry;
+    const uint8_t* gtype;     // per global slot, its declared type (TT_)
+    const int* fused_run;     // the VM's fused runs (sNativeFusedRun)
+    const uint8_t* gaet;      // per global slot, an array's element type (TT_)
+    uint8_t aet[TT_MAXL];     // per local slot, an array's element type (TT_)
+    uint8_t ltype[TT_MAXL];
+    uint8_t prop[TT_MAXL];
+    bool probe;
+    bool* cand;               // per pc - lo
+    TTState* in;              // per pc - lo
+    uint64_t* livein;         // per pc - lo: locals read before written on
+    bool any;
+    bool has_builtin;
+    int min_size;             // a region without a loop needs this many instructions
+    // A frameless routine (fl): the whole routine as one C function on typed
+    // values, its locals only in C variables.
+    bool fl;
+    const bool* flok;         // per pc, the routines that run frameless
+    int nslots, arity;        // its frame's slots (parameters and locals)
+    uint8_t ret;              // its result's type (TT_NONE for a procedure)
+} TTCtx;
+
+static uint8_t ttFromVarType(VarType t) {
+    switch (t) {
+        case TYPE_INT32: return TT_I32;
+        case TYPE_INT64: return TT_I64;
+        case TYPE_DOUBLE: return TT_DBL;
+        case TYPE_BOOLEAN: return TT_BOOL;
+        default: return TT_NONE;
+    }
+}
+
+static const char* ttVarTypeName(uint8_t t) {
+    switch (t) {
+        case TT_I32: return "TYPE_INT32";
+        case TT_I64: return "TYPE_INT64";
+        case TT_DBL: return "TYPE_DOUBLE";
+        case TT_FLT: return "TYPE_FLOAT";
+        default: return "TYPE_BOOLEAN";
+    }
+}
+
+static const char* ttSuffix(uint8_t t) {
+    switch (t) {
+        case TT_I32: return "I32";
+        case TT_I64: return "I64";
+        case TT_DBL: return "DBL";
+        case TT_FLT: return "FLT";
+        default: return "BOOL";
+    }
+}
+
 // The fuser's run lengths while a program's C is written (fused_run[pc]:
 // the instructions a fused op at pc covers, 0 where none starts).
 static PSCAL_THREAD_LOCAL const int* sNativeFusedRun = NULL;
@@ -1237,6 +1315,10 @@ static PSCAL_THREAD_LOCAL const int* sNativeDirect = NULL;
 // The routine each such call names, as the translator resolved it (its
 // locals and parameter types for the inline frame), or NULL.
 static PSCAL_THREAD_LOCAL Symbol* const* sNativeDirectSym = NULL;
+// Per pc, the routines that run frameless (fl_<pc>), and whether any of them
+// does a builtin inline (they then wait while builtins are profiled).
+static PSCAL_THREAD_LOCAL const bool* sNativeFl = NULL;
+static PSCAL_THREAD_LOCAL bool sNativeFlBuiltin = false;
 
 // The Pascal exception globals live in each VM (vm->pasExc), not in their
 // symbols: the VM's global instructions divert them, so they stay there.
@@ -1376,6 +1458,26 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                 for (int i = 0; inl && i < arity; i++) {
                     AST* pa = ds->type_def->children[i];
                     if (!pa || (int)pa->var_type <= 0) inl = false;
+                }
+                if (sNativeFl && sNativeFl[dt] && ds && ds->bytecode_address == dt) {
+                    // A frameless routine: called as C on its arguments' payloads
+                    // when each has its parameter's type and there is room for the
+                    // frames a way out would write; its result pushed as RETURN
+                    // pushes it. A way out leaves its frames in the VM's.
+                    int ns = ds->arity + ds->locals_count;
+                    uint8_t rt = ttFromVarType(ds->type);
+                    fprintf(f, "    if (!pscalCellLocksNeeded()%s", sNativeFlBuiltin ? " && !pscalNativeBuiltinProfiling()" : "");
+                    for (int i = 0; i < arity; i++)
+                        fprintf(f, " && VALUE_TYPE(SP[%d]) == %s", i - arity, ttVarTypeName(ttFromVarType(ds->type_def->children[i]->var_type)));
+                    fprintf(f, " &&\n        (size_t)vm->frameCount + 2 < vm->frameCapacity && (size_t)(SP - vm->stack) + %d < vm->stackCommittedValues && !ATTN() && !NATIVE_DEEP()) {\n", ns + TT_MAXD + 2);
+                    fprintf(f, "      Value* b_ = SP - %d; %s r_ = fl_%d(vm, b_, &vm->frames[vm->frameCount]", arity, rt == TT_DBL ? "FLRd" : "FLRi", dt);
+                    for (int i = 0; i < arity; i++) fprintf(f, ", TT_UN_%s(b_[%d])", ttSuffix(ttFromVarType(ds->type_def->children[i]->var_type)), i);
+                    fprintf(f, ");\n      if (__builtin_expect(r_.b == 0, 1)) { ");
+                    if (rt) fprintf(f, "b_[0] = TT_BOX(%s, TT_TG_%s(r_.v)); SP = b_ + 1; ", ttVarTypeName(rt), ttSuffix(rt));
+                    else fprintf(f, "SP = b_; ");
+                    fprintf(f, "goto L%d; }\n"
+                               "      vm->frames[vm->frameCount].return_address = vm->chunk->code + %d; vm->frameCount += (int)r_.b; goto dispatch_go; }\n",
+                            pc + 4, pc + 4);
                 }
                 fprintf(f, "    { long t_;\n");
                 if (inl) {
@@ -1668,70 +1770,6 @@ static void vmNativeMarkRoutines(HashTable* table, const bool* start, bool* seg,
 // leaves the region and runs in the ordinary C.
 // TT_FLT: a Single constant (fpc's type for a literal such as 0.5), only
 // beside a Double, where the VM computes in double and gives a Double.
-enum { TT_NONE = 0, TT_I32, TT_I64, TT_DBL, TT_BOOL, TT_FLT, TT_CONFLICT = 0xFF };
-#define TT_MAXD 8
-#define TT_MAXL 64
-
-typedef struct {
-    bool set;
-    uint8_t rd;               // values on the region's own stack
-    uint8_t st[TT_MAXD];      // their types
-    uint64_t known;           // locals whose C variable holds the slot's value
-} TTState;
-
-typedef struct {
-    BytecodeChunk* chunk;
-    HashTable* procedures;
-    int lo, hi;
-    const bool* live;
-    const bool* start;
-    const bool* jt;
-    const bool* entry;
-    const uint8_t* gtype;     // per global slot, its declared type (TT_)
-    const int* fused_run;     // the VM's fused runs (sNativeFusedRun)
-    const uint8_t* gaet;      // per global slot, an array's element type (TT_)
-    uint8_t aet[TT_MAXL];     // per local slot, an array's element type (TT_)
-    uint8_t ltype[TT_MAXL];
-    uint8_t prop[TT_MAXL];
-    bool probe;
-    bool* cand;               // per pc - lo
-    TTState* in;              // per pc - lo
-    uint64_t* livein;         // per pc - lo: locals read before written on
-    bool any;
-    bool has_builtin;
-    int min_size;             // a region without a loop needs this many instructions
-} TTCtx;
-
-static uint8_t ttFromVarType(VarType t) {
-    switch (t) {
-        case TYPE_INT32: return TT_I32;
-        case TYPE_INT64: return TT_I64;
-        case TYPE_DOUBLE: return TT_DBL;
-        case TYPE_BOOLEAN: return TT_BOOL;
-        default: return TT_NONE;
-    }
-}
-
-static const char* ttVarTypeName(uint8_t t) {
-    switch (t) {
-        case TT_I32: return "TYPE_INT32";
-        case TT_I64: return "TYPE_INT64";
-        case TT_DBL: return "TYPE_DOUBLE";
-        case TT_FLT: return "TYPE_FLOAT";
-        default: return "TYPE_BOOLEAN";
-    }
-}
-
-static const char* ttSuffix(uint8_t t) {
-    switch (t) {
-        case TT_I32: return "I32";
-        case TT_I64: return "I64";
-        case TT_DBL: return "DBL";
-        case TT_FLT: return "FLT";
-        default: return "BOOL";
-    }
-}
-
 static bool ttIsInt(uint8_t t) { return t == TT_I32 || t == TT_I64; }
 static bool ttIsNum(uint8_t t) { return ttIsInt(t) || t == TT_DBL; }
 
@@ -1846,6 +1884,11 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
             long long k;
             return ttBuiltinKind(c, pc, &k) != 0;
         }
+        case CALL_USER_PROC:
+            return c->fl;
+        case RETURN:
+            *falls = false;
+            return c->fl;
         case JUMP_IF_FALSE:
         case JUMP: {
             int t = pc + *len + vmNativeRel32(code + pc + 1);
@@ -1873,6 +1916,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         bool est;
         if (ttElem(c, pc, &eb, &es, &est, &el)) {
             uint8_t T = eb == 2 ? c->gaet[es] : c->aet[es];
+            if (c->fl && eb != 2) return false;  // no slots to hold the array
             if (!est) {
                 if (d < 1 || !ttIsInt(s->st[d - 1])) return false;
                 o->st[d - 1] = T;
@@ -1901,6 +1945,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         case GET_LOCAL: {
             int sl = code[pc + 1];
             if (sl >= TT_MAXL || !c->ltype[sl]) return false;
+            if (c->fl && !(s->known & (1ULL << sl))) return false;
             TT_PUSH(c->ltype[sl]);
             o->known |= 1ULL << sl;
             return true;
@@ -1919,8 +1964,11 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             // SET_LOCAL converts an Integer for a Double slot; the
             // address store is done here only for a value of the slot's type.
             if (!(v == T || (op == SET_LOCAL && T == TT_DBL && v == TT_I32))) return false;
+            // A local not yet set (nil) takes the value's own type.
+            if (c->fl && !(s->known & (1ULL << sl)) && v != T) return false;
             o->rd--;
             o->known |= 1ULL << sl;
+            o->may |= 1ULL << sl;
             return true;
         }
         case GET_GSLOT: {
@@ -1981,9 +2029,31 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             return true;
         case RESET_LOCAL: {
             int sl = code[pc + 1];
-            if (sl < TT_MAXL) o->known &= ~(1ULL << sl);
+            if (sl < TT_MAXL) { o->known &= ~(1ULL << sl); o->may &= ~(1ULL << sl); }
             return true;
         }
+        case CALL_USER_PROC: {
+            // Frameless: a call to a frameless routine, each argument of its
+            // parameter's type (an integer for a Double, converted as the
+            // VM's call converts it).
+            if (!c->fl) return false;
+            int t = vmNativeCallTarget(ch, c->procedures, pc);
+            Symbol* cs = vmNativeCallSymbol(ch, c->procedures, pc);
+            int ar = code[pc + 3];
+            if (t < 0 || t >= ch->count || !c->flok[t] || !cs || cs->arity != ar || d < ar || !cs->type_def ||
+                cs->type_def->child_count < ar) return false;
+            for (int i = 0; i < ar; i++) {
+                uint8_t pt = ttFromVarType(cs->type_def->children[i]->var_type), at = s->st[d - ar + i];
+                if (!(at == pt || (pt == TT_DBL && ttIsInt(at)))) return false;
+            }
+            o->rd = (uint8_t)(d - ar);
+            if (cs->type != TYPE_VOID) TT_PUSH(ttFromVarType(cs->type));
+            return true;
+        }
+        case RETURN:
+            if (!c->fl) return false;
+            if (c->ret) return d == 1 && s->st[0] == c->ret;
+            return d == 0;
         case CALL_BUILTIN: {
             long long k = 0;
             int kind = ttBuiltinKind(c, pc, &k);
@@ -2245,6 +2315,78 @@ static void ttAnalyzeSeg(TTCtx* c) {
     if (c->any) ttFinish(c);
 }
 
+// Frameless routines (level 3's second step): a routine whose every
+// instruction a region can hold, with the parameters typed on entry and
+// nothing else set, calls only to routines of the same kind and a result of
+// a type regions handle, runs as one C function on typed values with no VM
+// frame (fl_<pc>). Where it cannot go on (a check that fails, a signal, no
+// room for the frames it would have had), each active call writes its frame
+// and stack into the VM, innermost first as the C returns, and the VM's own
+// code goes on at that instruction: nothing is run twice.
+//
+// Whether the routine [c->lo, c->hi) is such a routine, with c->ltype and
+// c->flok decided: its states from its start, every instruction reached held
+// and, at each, the locals stored on some path the ones stored on all (a
+// local's slot the VM fills on one path only would differ on the way out).
+static bool flRun(TTCtx* c, uint64_t params) {
+    int lo = c->lo, hi = c->hi;
+    for (int p = lo; p < hi; p++) { c->in[p - lo].set = false; c->cand[p - lo] = c->start[p] && c->live[p]; }
+    if (!c->cand[0]) return false;
+    TTState* h = &c->in[0];
+    memset(h, 0, sizeof(*h));
+    h->set = true;
+    h->known = h->may = params;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int p = lo; p < hi; p++) {
+            if (!c->cand[p - lo] || !c->in[p - lo].set) continue;
+            int len, tgt;
+            bool falls;
+            TTState o;
+            if (!ttShape(c, p, &len, &tgt, &falls) || !ttStep(c, p, &c->in[p - lo], &o)) {
+                if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: %d: %d %s not held\n", lo, p, kOpcodeNames[c->chunk->code[p]]);
+                return false;
+            }
+            int succ[2] = { falls ? p + len : -1, tgt };
+            for (int k = 0; k < 2; k++) {
+                int q = succ[k];
+                if (q < 0) continue;
+                if (q < lo || q >= hi || !c->cand[q - lo]) return false;
+                TTState* iq = &c->in[q - lo];
+                if (!iq->set) { *iq = o; iq->set = true; changed = true; continue; }
+                if (iq->rd != o.rd || memcmp(iq->st, o.st, o.rd) != 0) return false;
+                uint64_t nk = iq->known & o.known, nm = iq->may | o.may;
+                if (nk != iq->known || nm != iq->may) { iq->known = nk; iq->may = nm; changed = true; }
+            }
+        }
+    }
+    for (int p = lo; p < hi; p++) {
+        if (c->cand[p - lo] && c->in[p - lo].set && c->in[p - lo].known != c->in[p - lo].may) {
+            if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: %d: %d a local set on one path only\n", lo, p);
+            return false;
+        }
+        c->cand[p - lo] = c->cand[p - lo] && c->in[p - lo].set;
+    }
+    return true;
+}
+
+// A routine's symbol as frameless routines need it: scalar parameters by
+// value, a scalar result or none, no upvalues, no routines nested in it (they
+// would reach its locals) and at most TT_MAXL slots. NULL otherwise.
+static Symbol* flSymbol(HashTable* procedures, int lo) {
+    Symbol* rs = vmNativeRoutineAt(procedures, lo, 0);
+    if (!rs || rs->upvalue_count != 0 || !rs->type_def || rs->type_def->child_count < rs->arity) return NULL;
+    if (rs->arity + rs->locals_count > TT_MAXL || rs->arity > 6) return NULL;
+    if (rs->type != TYPE_VOID && !ttFromVarType(rs->type)) return NULL;
+    for (int i = 0; i < rs->arity; i++) {
+        AST* pa = rs->type_def->children[i];
+        if (!pa || pa->by_ref || !ttFromVarType(pa->var_type)) return NULL;
+    }
+    HashTable* nested = (HashTable*)rs->type_def->symbol_table;
+    if (nested) for (int i = 0; i < HASHTABLE_SIZE; ++i) if (nested->buckets[i]) return NULL;
+    return rs;
+}
+
 static void ttStackVar(char* b, size_t n, uint8_t t, int i) { snprintf(b, n, "%s%d", t == TT_DBL || t == TT_FLT ? "td" : "ti", i); }
 static void ttLocalVar(char* b, size_t n, uint8_t t, int s) { snprintf(b, n, "%s%d", t == TT_DBL ? "ld" : "li", s); }
 
@@ -2260,7 +2402,37 @@ static void ttFlush(FILE* f, const TTState* s) {
 
 // Where a check before the instruction at pc fails: its ordinary C, with
 // the stack as it was before it.
-static void ttFail(FILE* f, const TTState* s, int pc) {
+// Frameless: this call's frame into the VM -- its slots (a local not set is
+// nil, as in the VM), the first nops values of its stack after them, the
+// frame's fields as vmCallUserProcAt sets them (its return address is the
+// caller's to set).
+static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
+    for (int sl = 0; sl < c->nslots; sl++) {
+        char v[16];
+        if (sl < TT_MAXL && (s->known & (1ULL << sl)) && c->ltype[sl]) {
+            ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
+            fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", sl, ttVarTypeName(c->ltype[sl]), ttSuffix(c->ltype[sl]), v);
+        } else {
+            fprintf(f, "base[%d] = makeNil(); ", sl);
+        }
+    }
+    for (int i = 0; i < nops; i++) {
+        char v[16];
+        ttStackVar(v, sizeof(v), s->st[i], i);
+        fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", c->nslots + i, ttVarTypeName(s->st[i]), ttSuffix(s->st[i]), v);
+    }
+    fprintf(f, "FL_FRAME(%d, %d); ", c->lo, c->nslots);
+}
+
+// Frameless: leave at pc, the VM to go on there with this state.
+static void flBail(FILE* f, const TTCtx* c, const TTState* s, int pc) {
+    fprintf(f, "{ ");
+    flSave(f, c, s, s->rd);
+    fprintf(f, "vm->ip = vm->lastInstruction = vm->chunk->code + %d; SP = base + %d; FL_RET(1); }", pc, c->nslots + s->rd);
+}
+
+static void ttFail(FILE* f, const TTCtx* c, const TTState* s, int pc) {
+    if (c->fl) { flBail(f, c, s, pc); return; }
     fprintf(f, "{ ");
     ttFlush(f, s);
     fprintf(f, "goto G%d; }", pc);
@@ -2270,6 +2442,13 @@ static void ttFail(FILE* f, const TTState* s, int pc) {
 // else through the stack's move to q's ordinary C. Backward, the loop-top
 // checks first.
 static void ttGoto(FILE* f, const TTCtx* c, const TTState* o, int from, int q) {
+    if (c->fl) {
+        // Every successor is the routine's own; backward, the loop-top checks
+        // are the VM's to act on.
+        if (q <= from) { fprintf(f, "if (ATTN()) "); flBail(f, c, o, q); fprintf(f, " "); }
+        fprintf(f, "goto F%d;", q);
+        return;
+    }
     bool in = q >= c->lo && q < c->hi && c->cand[q - c->lo];
     if (q <= from) {
         fprintf(f, "if (ATTN()) { ");
@@ -2341,7 +2520,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
     char A[16] = "", B[16] = "", R[16] = "", Lv[16] = "";
     if (d >= 2) ttStackVar(A, sizeof(A), s->st[d - 2], d - 2);
     if (d >= 1) ttStackVar(B, sizeof(B), s->st[d - 1], d - 1);
-    fprintf(f, "R%d: /* %s */\n    ", pc, kOpcodeNames[op]);
+    fprintf(f, "%c%d: /* %s */\n    ", c->fl ? 'F' : 'R', pc, kOpcodeNames[op]);
     {
         int eb, es, el;
         bool est;
@@ -2361,18 +2540,18 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                        "          !a_->lower_bounds || !a_->upper_bounds || a_->is_packed || !a_->elements || %s < a_->lower_bounds[0] || %s > a_->upper_bounds[0]%s) ",
                     est ? " || vm->pascal_addr_one_past" : "", I, I,
                     est ? " || atomic_load_explicit(&a_->header.refcount, memory_order_relaxed) > 1u" : "");
-            ttFail(f, s, pc);
+            ttFail(f, c, s, pc);
             fprintf(f, "\n      Value* e_ = &a_->elements[%s - a_->lower_bounds[0]];\n", I);
             if (!est) {
                 ttStackVar(R, sizeof(R), T, d - 1);
                 fprintf(f, "      if (VALUE_TYPE(*e_) != %s) ", ttVarTypeName(T));
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, "\n      %s = TT_UN_%s(*e_); }\n", R, ttSuffix(T));
             } else {
                 fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
                            "      if (a_->element_type_def != ed_) { ek_ = pscalNativeElemStoreOk(a_->element_type_def, %s); ed_ = a_->element_type_def; }\n"
                            "      if (VALUE_TYPE(*e_) != %s || !ek_) ", ttVarTypeName(T), ttVarTypeName(T));
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, "\n      __atomic_store_n(&e_->bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), A);
             }
             fprintf(f, "    ");
@@ -2406,9 +2585,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             uint8_t T = c->ltype[sl];
             ttLocalVar(Lv, sizeof(Lv), T, sl);
             ttStackVar(R, sizeof(R), T, d);
-            if (!(s->known & (1ULL << sl))) {
+            if (!c->fl && !(s->known & (1ULL << sl))) {
                 fprintf(f, "if (VALUE_TYPE(slots[%d]) != %s) ", sl, ttVarTypeName(T));
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, "\n    %s = TT_UN_%s(slots[%d]); ", Lv, ttSuffix(T), sl);
             }
             fprintf(f, "%s = %s;", R, Lv);
@@ -2422,7 +2601,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             char val[48];
             if (T == TT_DBL && v == TT_I32) snprintf(val, sizeof(val), "(double)%s", B);
             else snprintf(val, sizeof(val), "%s", B);
-            if (s->known & (1ULL << sl)) {
+            if (c->fl) {
+                fprintf(f, "%s = %s;", Lv, val);
+            } else if (s->known & (1ULL << sl)) {
                 fprintf(f, "%s = %s; slots[%d].bits = TT_TG_%s(%s);", Lv, val, sl, ttSuffix(T), Lv);
             } else {
                 fprintf(f, "if (VALUE_TYPE(slots[%d]) == %s) { %s = %s; slots[%d].bits = TT_TG_%s(%s); }\n",
@@ -2433,7 +2614,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                             sl, Lv, val, sl, ttVarTypeName(T), ttSuffix(T), Lv);
                 }
                 fprintf(f, "    else ");
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
             }
             break;
         }
@@ -2443,7 +2624,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttStackVar(R, sizeof(R), T, d);
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s) ", g, ttVarTypeName(T));
-            ttFail(f, s, pc);
+            ttFail(f, c, s, pc);
             fprintf(f, "\n      %s = TT_UN_%s(*c_); }", R, ttSuffix(T));
             break;
         }
@@ -2452,7 +2633,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             uint8_t T = c->gtype[g];
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s || pscalCellLocksNeeded()) ", g, ttVarTypeName(T));
-            ttFail(f, s, pc);
+            ttFail(f, c, s, pc);
             fprintf(f, "\n      c_->bits = TT_TG_%s(%s); }", ttSuffix(T), B);
             break;
         }
@@ -2462,12 +2643,12 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttStackVar(R, sizeof(R), r, d - 2);
             if (r == TT_I32) {
                 fprintf(f, "{ int64_t r_ = %s %c %s; if (r_ < INT32_MIN || r_ > INT32_MAX) ", A, sym, B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = r_; }", R);
             } else if (r == TT_I64) {
                 const char* bi = op == ADD ? "add" : op == SUBTRACT ? "sub" : "mul";
                 fprintf(f, "{ long long r_; if (__builtin_%s_overflow((long long)%s, (long long)%s, &r_)) ", bi, A, B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = r_; }", R);
             } else if ((a == TT_DBL || a == TT_FLT) && (b == TT_DBL || b == TT_FLT)) {
                 fprintf(f, "%s = %s %c %s;", R, A, sym, B);
@@ -2481,11 +2662,11 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttStackVar(R, sizeof(R), TT_DBL, d - 2);
             if ((a == TT_DBL || a == TT_FLT) && (b == TT_DBL || b == TT_FLT)) {
                 fprintf(f, "if (%s == 0.0) ", B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = %s / %s;", R, A, B);
             } else {
                 fprintf(f, "if ((long double)%s == 0.0L) ", B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = (double)((long double)%s / (long double)%s);", R, A, B);
             }
             break;
@@ -2496,15 +2677,15 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             const char* mn = r == TT_I32 ? "INT32_MIN" : "INT64_MIN";
             if (op == INT_DIV) {
                 fprintf(f, "if (%s == 0 || (%s == %s && %s == -1)) ", B, A, mn, B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = %s / %s;", R, A, B);
             } else if (r == TT_I32) {
                 fprintf(f, "if (%s == 0) ", B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = (%s == INT32_MIN && %s == -1) ? 0 : %s %% %s;", R, A, B, A, B);
             } else {
                 fprintf(f, "if (%s == 0) ", B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = (%s == -1) ? 0 : %s %% %s;", R, B, A, B);
             }
             break;
@@ -2523,7 +2704,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         case NEGATE:
             if (s->st[d - 1] == TT_I32) {
                 fprintf(f, "if (%s == INT32_MIN) ", B);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
                 fprintf(f, " %s = -%s;", B, B);
             } else {
                 fprintf(f, "%s = -%s;", B, B);
@@ -2565,11 +2746,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         case RESET_LOCAL: {
             // A local's slot back to nil, as RESET_LOCAL does for an inline scalar.
             int sl = code[pc + 1];
-            if (sl < TT_MAXL && (s->known & (1ULL << sl))) {
+            if (c->fl) {
+                // Only the C variable: the local is not set from here on.
+            } else if (sl < TT_MAXL && (s->known & (1ULL << sl))) {
                 fprintf(f, "slots[%d] = makeNil();", sl);
             } else {
                 fprintf(f, "if (INLINE_T(VALUE_TYPE(slots[%d]))) slots[%d] = makeNil(); else ", sl, sl);
-                ttFail(f, s, pc);
+                ttFail(f, c, s, pc);
             }
             break;
         }
@@ -2580,6 +2763,45 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             break;
         case JUMP:
             ttGoto(f, c, &o, pc, tgt);
+            break;
+        case CALL_USER_PROC: {
+            // Frameless to frameless, as a C call; first the checks the VM's
+            // call would act on (a signal, the C stack's budget, room for the
+            // frames and stack a way out would write).
+            int t = vmNativeCallTarget(ch, c->procedures, pc);
+            Symbol* cs = vmNativeCallSymbol(ch, c->procedures, pc);
+            int ar = code[pc + 3], below = d - ar, cns = cs->arity + cs->locals_count;
+            uint8_t rt = ttFromVarType(cs->type);
+            fprintf(f, "{ Value* nb_ = base + %d;\n"
+                       "      if (ATTN() || NATIVE_DEEP() || fr + 2 >= vm->frames + vm->frameCapacity || (size_t)(nb_ - vm->stack) + %d >= vm->stackCommittedValues) ",
+                    c->nslots + below, cns + TT_MAXD + 2);
+            flBail(f, c, s, pc);
+            fprintf(f, "\n      %s r_ = fl_%d(vm, nb_, fr + 1", rt == TT_DBL ? "FLRd" : "FLRi", t);
+            for (int i = 0; i < ar; i++) {
+                char v[16];
+                uint8_t pt = ttFromVarType(cs->type_def->children[i]->var_type), at = s->st[below + i];
+                ttStackVar(v, sizeof(v), at, below + i);
+                if (pt == TT_DBL && at != TT_DBL) fprintf(f, ", (double)%s", v);
+                else fprintf(f, ", %s", v);
+            }
+            fprintf(f, ");\n      if (__builtin_expect(r_.b != 0, 0)) { fr[1].return_address = vm->chunk->code + %d; ", pc + 4);
+            {
+                TTState sb = *s;
+                flSave(f, c, &sb, below);
+            }
+            fprintf(f, "FL_RET(r_.b + 1); }\n");
+            if (rt) {
+                char v[16];
+                ttStackVar(v, sizeof(v), rt, below);
+                fprintf(f, "      %s = r_.v; }", v);
+            } else {
+                fprintf(f, "      }");
+            }
+            break;
+        }
+        case RETURN:
+            if (c->ret) fprintf(f, "{ FL_RESULT r_ = { %s, 0 }; return r_; }", B);
+            else fprintf(f, "{ FL_RESULT r_ = { 0, 0 }; return r_; }");
             break;
         default:
             break;
@@ -2597,6 +2819,33 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
 // instruction the region does not hold).
 static bool ttNeedsStub(const TTCtx* c, int pc, int prev_reg_end) {
     return c->entry[pc] || c->jt[pc] || prev_reg_end != pc;
+}
+
+// A frameless routine's C function's head (its prototype without the ';').
+static void flProto(FILE* f, const TTCtx* c) {
+    fprintf(f, "PSCAL_NATIVE_SEG %s fl_%d(VM* vm, Value* base, CallFrame* fr", c->ret == TT_DBL ? "FLRd" : "FLRi", c->lo);
+    for (int i = 0; i < c->arity; i++) fprintf(f, ", %s a%d", c->ltype[i] == TT_DBL ? "double" : "int64_t", i);
+    fprintf(f, ")");
+}
+
+// The frameless routine c (flRun done): base is where its frame's slots would
+// start on the VM's stack, fr its frame's place, both written only on the way
+// out. Returns its result, and in .b 0, or how many frames it and the calls
+// it is inside wrote (the VM goes on in the innermost).
+static void flEmitFn(FILE* f, TTCtx* c) {
+    fprintf(f, "\n#define FL_RESULT %s\n", c->ret == TT_DBL ? "FLRd" : "FLRi");
+    flProto(f, c);
+    fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n");
+    fprintf(f, "    int64_t ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7; double td0, td1, td2, td3, td4, td5, td6, td7;\n");
+    for (int sl = 0; sl < TT_MAXL; sl++) {
+        if (!c->ltype[sl]) continue;
+        char v[16];
+        ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
+        if (sl < c->arity) fprintf(f, "    %s %s = a%d;\n", c->ltype[sl] == TT_DBL ? "double" : "int64_t", v, sl);
+        else fprintf(f, "    %s %s = 0;\n", c->ltype[sl] == TT_DBL ? "double" : "int64_t", v);
+    }
+    for (int pc = c->lo; pc < c->hi; pc++) if (c->cand[pc - c->lo]) ttEmitOp(f, c, pc);
+    fprintf(f, "}\n#undef FL_RESULT\n");
 }
 
 // Writes the C into `nfiles` files, to be compiled at the same time: each
@@ -2714,6 +2963,12 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "#define TT_TG_I32(x) pscalTagInt32((int32_t)(x))\n#define TT_TG_I64(x) ((uint64_t)(int64_t)(x))\n"
                "#define TT_TG_DBL(x) pscalBoxDouble((double)(x))\n#define TT_TG_BOOL(x) pscalTagBoolean((x) != 0)\n"
                "static inline Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n");
+    // Frameless routines: a result and, in b, the frames a way out wrote.
+    fprintf(f, "typedef struct { int64_t v; long b; } FLRi;\ntypedef struct { double v; long b; } FLRd;\n"
+               "#define FL_RET(N) do { FL_RESULT rr_ = { 0, (N) }; return rr_; } while (0)\n"
+               "#define FL_FRAME(LO, NS) do { Symbol* fs_ = flsym_ ? flsym_ : (flsym_ = pscalNativeRoutineSym(vm, (LO))); fr->slots = base; fr->function_symbol = fs_;"
+               " fr->locals_count = fs_ ? fs_->locals_count : 0; fr->upvalue_count = 0; fr->upvalues = NULL; fr->owns_upvalues = false;"
+               " fr->closureEnv = NULL; fr->discard_result_on_return = false; fr->vtable = NULL; fr->slotCount = (NS); } while (0)\n");
     {
         // The inline scalar types as a constant mask: a call per fast path
         // into the binary was a large part of their cost.
@@ -2785,9 +3040,71 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         gaet[g] = (gaet[g] == 0 || gaet[g] == t) && t ? t : TT_CONFLICT;
     }
     for (int g = 0; g < chunk->global_slot_count; g++) if (gaet[g] == TT_CONFLICT) gaet[g] = 0;
+    // Frameless routines: those flSymbol takes, each with its locals' types
+    // from its regions' analysis, then, until none drops out, those flRun
+    // holds given the rest (a call is held only to one still in).
+    bool* flok = calloc((size_t)n + 1, 1);
+    uint8_t (*fl_ltype)[TT_MAXL] = calloc((size_t)nseg + 1, TT_MAXL);
+    bool fl_builtin = false;
+    int min_size = getenv("PSCAL_NATIVE_TT_MIN") ? atoi(getenv("PSCAL_NATIVE_TT_MIN")) : 4;
+    if (level3 && getenv("PSCAL_NATIVE_NO_FL") == NULL) {
+        for (int k = 0; k < nseg; k++) {
+            int lo = seg_lo[k], hi = seg_lo[k + 1];
+            if (!seg_has[k] || lo == 0 || !flSymbol(procedures, lo)) continue;
+            TTCtx tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.chunk = chunk; tc.procedures = procedures; tc.lo = lo; tc.hi = hi;
+            tc.live = live; tc.start = start; tc.jt = jt; tc.entry = entry; tc.gtype = gtype; tc.fused_run = fused_run; tc.gaet = gaet;
+            tc.min_size = min_size;
+            tc.cand = calloc((size_t)(hi - lo) + 1, 1);
+            tc.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
+            tc.livein = calloc((size_t)(hi - lo) + 1, sizeof(uint64_t));
+            ttAnalyzeSeg(&tc);
+            memcpy(fl_ltype[k], tc.ltype, TT_MAXL);
+            flok[lo] = true;
+            free(tc.cand); free(tc.in); free(tc.livein);
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (int k = 0; k < nseg; k++) {
+                int lo = seg_lo[k], hi = seg_lo[k + 1];
+                if (!flok[lo]) continue;
+                Symbol* rs = flSymbol(procedures, lo);
+                TTCtx tc;
+                memset(&tc, 0, sizeof(tc));
+                tc.chunk = chunk; tc.procedures = procedures; tc.lo = lo; tc.hi = hi;
+                tc.live = live; tc.start = start; tc.jt = jt; tc.entry = entry; tc.gtype = gtype; tc.fused_run = fused_run; tc.gaet = gaet;
+                memcpy(tc.ltype, fl_ltype[k], TT_MAXL);
+                tc.fl = true; tc.flok = flok; tc.arity = rs->arity; tc.nslots = rs->arity + rs->locals_count;
+                tc.ret = ttFromVarType(rs->type);
+                tc.cand = calloc((size_t)(hi - lo) + 1, 1);
+                tc.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
+                uint64_t params = rs->arity >= 64 ? ~0ULL : (1ULL << rs->arity) - 1;
+                if (!flRun(&tc, params)) { flok[lo] = false; changed = true; }
+                free(tc.cand); free(tc.in);
+            }
+        }
+        for (int k = 0; k < nseg; k++) {
+            if (!flok[seg_lo[k]]) continue;
+            for (int pc = seg_lo[k]; pc < seg_lo[k + 1]; pc++) if (start[pc] && live[pc] && code[pc] == CALL_BUILTIN) fl_builtin = true;
+            if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: routine at %d runs frameless\n", seg_lo[k]);
+        }
+    }
+    sNativeFl = flok;
+    sNativeFlBuiltin = fl_builtin;
     fprintf(f, "#define PSCAL_NATIVE_STACK_BUDGET 131072u\n");
     fprintf(f, "#define NATIVE_DEEP() ((size_t)(pscal_native_stack_base - (char*)__builtin_frame_address(0)) > PSCAL_NATIVE_STACK_BUDGET)\n");
     for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_);\n", seg_lo[k]);
+    for (int k = 0; k < nseg; k++) {
+        if (!flok[seg_lo[k]]) continue;
+        Symbol* rs = flSymbol(procedures, seg_lo[k]);
+        TTCtx tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.lo = seg_lo[k]; tc.arity = rs->arity; tc.ret = ttFromVarType(rs->type);
+        memcpy(tc.ltype, fl_ltype[k], TT_MAXL);
+        flProto(f, &tc);
+        fprintf(f, ";\n");
+    }
     char** seg_text = calloc((size_t)nseg + 1, sizeof(char*));
     size_t* seg_size = calloc((size_t)nseg + 1, sizeof(size_t));
     FILE* pre_f = f;
@@ -2952,6 +3269,21 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             free(bbuf);
         }
         fprintf(f, "}\n");
+        if (flok[lo]) {
+            Symbol* rs = flSymbol(procedures, lo);
+            TTCtx fc2;
+            memset(&fc2, 0, sizeof(fc2));
+            fc2.chunk = chunk; fc2.procedures = procedures; fc2.lo = lo; fc2.hi = hi;
+            fc2.live = live; fc2.start = start; fc2.jt = jt; fc2.entry = entry; fc2.gtype = gtype; fc2.fused_run = fused_run; fc2.gaet = gaet;
+            memcpy(fc2.ltype, fl_ltype[k], TT_MAXL);
+            fc2.fl = true; fc2.flok = flok; fc2.arity = rs->arity; fc2.nslots = rs->arity + rs->locals_count;
+            fc2.ret = ttFromVarType(rs->type);
+            fc2.cand = calloc((size_t)(hi - lo) + 1, 1);
+            fc2.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
+            uint64_t params = (1ULL << rs->arity) - 1;
+            if (flRun(&fc2, params)) flEmitFn(f, &fc2);
+            free(fc2.cand); free(fc2.in);
+        }
         fclose(f);
         f = pre_f;
     }
@@ -3024,6 +3356,9 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(fused_run);
     sNativeDirect = NULL;
     free(direct);
+    sNativeFl = NULL;
+    free(flok);
+    free(fl_ltype);
     sNativeDirectSym = NULL;
     free(direct_sym);
     free(gtype);
