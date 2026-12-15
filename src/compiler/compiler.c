@@ -13802,9 +13802,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                             }
                         }
                     } else if (methodSignature) {
-                        int metadataOffset = 1 - interfaceArgStart;
-                        if (metadataOffset < 0) metadataOffset = 0;
-                        int meta_index = i + metadataOffset;
+                        int suppliedArgs = node->child_count - interfaceArgStart;
+                        int metaBase = methodSignature->child_count == suppliedArgs + 1 ? 1 : 0;
+                        int meta_index = i - interfaceArgStart + metaBase;
                         if (meta_index >= 0 && meta_index < methodSignature->child_count) {
                             AST* param_node = methodSignature->children[meta_index];
                             if (param_node && param_node->by_ref) {
@@ -15829,8 +15829,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 writeBytecodeChunk(chunk, CALL_HOST, line);
                 writeBytecodeChunk(chunk, (uint8_t)HOST_FN_INTERFACE_LOOKUP, line);
 
-                int metadataOffset = 1 - interfaceArgStart;
-                if (metadataOffset < 0) metadataOffset = 0;
+                /* The signature lists the receiver first only when it has one
+                 * parameter more than the call supplies (an interface's own
+                 * method declaration does not). */
+                int suppliedArgs = node->child_count - interfaceArgStart;
+                int metaBase = (methodSignature && methodSignature->child_count == suppliedArgs + 1) ? 1 : 0;
+                int metadataOffset = metaBase - interfaceArgStart;
                 for (int i = interfaceArgStart; i < node->child_count; i++) {
                     AST* arg_node = node->children[i];
                     bool is_var_param = false;
