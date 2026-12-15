@@ -11846,6 +11846,18 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         return false;
     }
 
+    /* Pascal: a static array of Char assigned to a string stands for the
+     * text it holds (s := chars). */
+    if (frontendIsPascal() && VALUE_TYPE(*value_to_set) == TYPE_ARRAY &&
+        isPascalStringType(VALUE_TYPE(*target_lvalue_ptr))) {
+        char *text = pascalCharArrayText(value_to_set);
+        if (text) {
+            freeValue(value_to_set);
+            *value_to_set = makeString(text);
+            free(text);
+        }
+    }
+
     if (declaredTypeNode == OWNED_POINTER_SENTINEL) {
         // GET_ELEMENT_ADDRESS's row of a multi-dimensional
         // array (`m[1] := row`): a view whose storage is m's

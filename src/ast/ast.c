@@ -2347,6 +2347,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                     if (clsType) {
                         AST* ptrNode = newASTNode(AST_POINTER_TYPE, NULL);
                         if (ptrNode) {
+                            setTypeAST(ptrNode, TYPE_POINTER);
                             setRight(ptrNode, clsType);
                             node->type_def = ptrNode;
                         }
@@ -2415,6 +2416,9 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                         } else if (declNode->type == AST_FUNCTION_DECL) {
                             if (declNode->right) node->var_type = declNode->right->var_type;
                             else node->var_type = TYPE_VOID;
+                            /* A parameterless call by bare name (`First^.v`):
+                             * its value has the result type. */
+                            node->type_def = declNode->right;
                         } else {
                             node->var_type = TYPE_VOID;
                         }
@@ -2443,7 +2447,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                                         if (!f || f->type != AST_VAR_DECL) continue;
                                         for (int j = 0; j < f->child_count; j++) {
                                             AST* v = f->children[j];
-                                            if (v && v->token && strcmp(v->token->value, varName) == 0) {
+                                            if (v && v->token && strcasecmp(v->token->value, varName) == 0) {
                                                 node->var_type = f->var_type;
                                                 node->type_def = f->right;
                                                 goto resolved_field;
@@ -3549,6 +3553,8 @@ VarType getBuiltinReturnType(const char* name) {
     /* Threading helpers (new API) */
     if (strcasecmp(name, "createthread") == 0) return TYPE_THREAD;
     if (strcasecmp(name, "waitforthread") == 0) return TYPE_INTEGER;
+    if (strcasecmp(name, "threadsetname") == 0) return TYPE_BOOLEAN;
+    if (strcasecmp(name, "threadlookup") == 0) return TYPE_INTEGER;
 
     /* HTTP session helpers */
     if (strcasecmp(name, "httpsession") == 0) return TYPE_INTEGER;

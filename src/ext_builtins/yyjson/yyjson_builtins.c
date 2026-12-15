@@ -373,6 +373,10 @@ static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args
     char host_path[PATH_MAX];
     yyjson_read_err err;
     yyjson_doc *doc = yyjson_read_file(pscalPathVirtualized_hostPath(path, host_path), 0, NULL, &err);
+    if (!doc && !frontendIsAether()) {
+        /* As YyjsonRead: -1 for a file that cannot be read or is not JSON. */
+        return makeInt(YYJSON_UNUSED_HANDLE);
+    }
     if (!doc) {
         runtimeError(vm, "YyjsonReadFile failed at position %zu: %s", err.pos, err.msg ? err.msg : "unknown error");
         return makeInt(YYJSON_UNUSED_HANDLE);

@@ -3613,6 +3613,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_randseed", vmBuiltinPascalRandSeed},
     {"__pas_mt_random", vmBuiltinPascalMtRandom},
     {"__pas_mt_random_real", vmBuiltinPascalMtRandomReal},
+    {"__pas_open_array_value", vmBuiltinPascalOpenArrayValue},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3815,6 +3816,7 @@ static const struct {
     {"__pas_randseed", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_mt_random", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_mt_random_real", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_open_array_value", LANG_BIT(FRONTEND_KIND_PASCAL)},
 };
 #define LANGUAGE_ONLY_BUILTIN_COUNT (sizeof(languageOnlyBuiltins) / sizeof(languageOnlyBuiltins[0]))
 static int g_language_only_ids[LANGUAGE_ONLY_BUILTIN_COUNT];
@@ -4722,6 +4724,12 @@ Value vmBuiltinSqr(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinChr(VM* vm, int arg_count, Value* args) {
+    /* chr(n, 1) is Pascal's WideChar(n) cast: the low 16 bits, a wide char. */
+    if (arg_count == 2 && frontendIsPascal() && IS_INTLIKE(args[0]) && IS_INTLIKE(args[1]) &&
+        AS_INTEGER(args[1]) != 0) {
+        long long wide = AS_INTEGER(args[0]) & 0xFFFF;
+        return wide <= PASCAL_CHAR_MAX ? makeChar((int)wide) : makeWideChar((int)wide);
+    }
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
         runtimeError(vm, "Chr expects 1 integer argument.");
         return makeChar('\0');
@@ -4743,6 +4751,10 @@ Value vmBuiltinChr(VM* vm, int arg_count, Value* args) {
     if (code <= (frontendIsAether() ? 127 : PASCAL_CHAR_MAX)) {
         return makeChar((int)code);
     }
+    /* Pascal: a Char is a byte, and Chr keeps the low 8 bits as Free Pascal
+     * does without {$R+} (Chr(300) is ','); under {$R+} the range check
+     * raises before this is reached. */
+    if (frontendIsPascal()) return makeChar((int)(code & 0xFF));
     return makeWideChar((int)code);
 }
 
@@ -4753,7 +4765,8 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
     }
     Value arg = args[0];
     /* Pascal: a Char stays a Char (Succ('Z') is '['); IS_INTLIKE takes it too. */
-    if (!(frontendIsPascal() && VALUE_TYPE(arg) == TYPE_CHAR) && IS_INTLIKE(arg)) {
+    if (!(frontendIsPascal() && (VALUE_TYPE(arg) == TYPE_CHAR || VALUE_TYPE(arg) == TYPE_BOOLEAN)) &&
+        IS_INTLIKE(arg)) {
         // The successor of the type's largest value does not exist: it was a
         // signed overflow (undefined behaviour, wrapping to the minimum).
         long long cur = AS_INTEGER(arg);
@@ -4778,11 +4791,13 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
                 return makeVoid();
             }
             return makeChar(AS_CHAR(arg) + 1);
-        case TYPE_BOOLEAN: {
-            long long next_val = VAL_INT(arg) + 1;
-            int bool_result = next_val > 1 ? 1 : (next_val != 0);
-            return makeBoolean(bool_result);
-        }
+        case TYPE_BOOLEAN:
+            /* Succ(False) is True; True has no successor, as Pred(False). */
+            if (VAL_INT(arg) != 0) {
+                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ boolean overflow.");
+                return makeVoid();
+            }
+            return makeBoolean(1);
         case TYPE_ENUM: {
             int ordinal = AS_ENUM(arg).ordinal;
             /* The member count comes from the value's metadata, or else its
@@ -5927,7 +5942,11 @@ Value vmBuiltinPascalInsert(VM* vm, int arg_count, Value* args) {
     if (max_len > 0 && !unicode && total > (size_t)max_len) {
         total = (size_t)max_len;
     }
-    char *buf = (char *)malloc(slen + ilen + 1);
+    /* A string[N]'s buffer is written in place up to N characters by later
+     * stores (strncpy pads to N), so it must keep room for N. */
+    size_t cap = slen + ilen;
+    if (max_len > 0 && (size_t)max_len > cap) cap = (size_t)max_len;
+    char *buf = (char *)calloc(cap + 1, 1);
     if (!buf) {
         runtimeError(vm, "Insert: memory allocation failed.");
         return makeVoid();
@@ -7608,29 +7627,56 @@ static Value copyArraySlice(VM* vm, const Value* src, long long index, long long
     return out;
 }
 
+/* Free Pascal: a static array of Char stands for the string it holds, up to
+ * its first #0 when it starts at index 0, else all of it. The text (malloc'd),
+ * or NULL when v is not such an array (or memory ran out). */
+char *pascalCharArrayText(const Value *v) {
+    if (!v || VALUE_TYPE(*v) != TYPE_ARRAY) return NULL;
+    ArrayObj *ca = PSCAL_VALUE_PTR(*v, ArrayObj);
+    if (!ca || ca->is_dynamic || ca->dimensions != 1 || ca->element_type != TYPE_CHAR ||
+        !ca->lower_bounds || !ca->upper_bounds || !(ca->is_packed ? ca->raw != NULL : ca->elements != NULL)) {
+        return NULL;
+    }
+    long long lower = ca->lower_bounds[0];
+    long long n = (long long)ca->upper_bounds[0] - lower + 1;
+    if (n < 0) n = 0;
+    char *text = (char *)malloc((size_t)n + 1);
+    if (!text) return NULL;
+    long long len = 0;
+    for (long long k = 0; k < n; k++) {
+        char c = ca->is_packed ? (char)ca->raw[k] : (char)AS_CHAR(ca->elements[k]);
+        if (c == '\0' && lower == 0) break;
+        text[len++] = c;
+    }
+    text[len] = '\0';
+    return text;
+}
+
+/* __pas_open_array_value(a): a by-value open array parameter is the routine's
+ * own copy. A static array argument already arrives as one; a dynamic array
+ * is shared by reference, so it is copied here. */
+Value vmBuiltinPascalOpenArrayValue(VM* vm, int arg_count, Value* args) {
+    if (arg_count != 1) {
+        runtimeError(vm, "__pas_open_array_value expects 1 argument.");
+        return makeVoid();
+    }
+    if (VALUE_TYPE(args[0]) == TYPE_ARRAY) {
+        ArrayObj *a = PSCAL_VALUE_PTR(args[0], ArrayObj);
+        if (a && a->is_dynamic && a->dimensions == 1) {
+            return copyArraySlice(vm, &args[0], 0, LLONG_MAX);
+        }
+    }
+    return makeCopyOfValue(&args[0]);
+}
+
 Value vmBuiltinCopy(VM* vm, int arg_count, Value* args) {
     /* Free Pascal: a static array of Char stands for the string it holds (up
      * to its first #0 when it starts at 0), so Copy(chars, 1, 4) is text. */
     if (frontendIsPascal() && arg_count == 3 && VALUE_TYPE(args[0]) == TYPE_ARRAY &&
         IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
-        ArrayObj *ca = PSCAL_VALUE_PTR(args[0], ArrayObj);
-        if (ca && !ca->is_dynamic && ca->dimensions == 1 && ca->element_type == TYPE_CHAR &&
-            ca->lower_bounds && ca->upper_bounds && (ca->is_packed ? ca->raw != NULL : ca->elements != NULL)) {
-            long long lower = ca->lower_bounds[0];
-            long long n = (long long)ca->upper_bounds[0] - lower + 1;
-            if (n < 0) n = 0;
-            char *text = (char *)malloc((size_t)n + 1);
-            if (!text) {
-                runtimeError(vm, "Copy: out of memory.");
-                return makeString("");
-            }
-            long long len = 0;
-            for (long long k = 0; k < n; k++) {
-                char c = ca->is_packed ? (char)ca->raw[k] : (char)AS_CHAR(ca->elements[k]);
-                if (c == '\0' && lower == 0) break;
-                text[len++] = c;
-            }
-            text[len] = '\0';
+        char *text = pascalCharArrayText(&args[0]);
+        if (text) {
+            long long len = (long long)strlen(text);
             long long start = AS_INTEGER(args[1]);
             long long count = AS_INTEGER(args[2]);
             if (start < 1) start = 1;
@@ -8434,6 +8480,11 @@ Value vmBuiltinSetlength(VM* vm, int arg_count, Value* args) {
         // may share by reference count: unshare it first.
         valueEnsureUnique(target);
 
+        /* A string[N] keeps its cap: it is cut to N, and its buffer keeps
+         * room for N because later stores write it in place. */
+        int fixed_cap = (VALUE_TYPE(*target) == TYPE_STRING) ? STRING_MAX_LENGTH(*target) : -1;
+        if (fixed_cap > 0 && new_len > fixed_cap) new_len = fixed_cap;
+
         size_t alloc_len = (size_t)new_len;
         size_t copy_len = 0;
         bool unicode_target = (VALUE_TYPE(*target) == TYPE_UNICODE_STRING);
@@ -8450,7 +8501,8 @@ Value vmBuiltinSetlength(VM* vm, int arg_count, Value* args) {
             alloc_len = copy_len + (((size_t)new_len > copy_cp_len) ? ((size_t)new_len - copy_cp_len) : 0);
         }
 
-        char* new_buf = (char*)malloc(alloc_len + 1);
+        if (fixed_cap > 0 && (size_t)fixed_cap > alloc_len) alloc_len = (size_t)fixed_cap;
+        char* new_buf = (char*)calloc(alloc_len + 1, 1);
         if (!new_buf) {
             runtimeError(vm, "SetLength: memory allocation failed.");
             return makeVoid();
@@ -8475,7 +8527,7 @@ Value vmBuiltinSetlength(VM* vm, int arg_count, Value* args) {
         new_buf[copy_len] = '\0';
 
         AS_STRING(*target) = new_buf;
-        STRING_MAX_LENGTH(*target) = -1;
+        STRING_MAX_LENGTH(*target) = fixed_cap > 0 ? fixed_cap : -1;
         return makeVoid();
     }
 
@@ -16415,11 +16467,25 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
     VarType dest_type = isPascalStringType(VALUE_TYPE(*dest)) ? VALUE_TYPE(*dest) : TYPE_STRING;
+    /* A string[N] destination keeps its cap, cut to N, with room for N
+     * (later stores write the buffer in place). */
+    int fixed_cap = (dest_type == TYPE_STRING) ? STRING_MAX_LENGTH(*dest) : -1;
+    if (fixed_cap > 0) {
+        char *capped = (char *)calloc((size_t)fixed_cap + 1, 1);
+        if (!capped) {
+            free(new_buf);
+            runtimeError(vm, "Str: memory allocation failed.");
+            return makeVoid();
+        }
+        strncpy(capped, new_buf, (size_t)fixed_cap);
+        free(new_buf);
+        new_buf = capped;
+    }
     freeValue(dest);
     SET_VALUE_TYPE(dest, dest_type);
     pscalStringEnsureObj(dest); // freeValue left dest->s_val NULL
     AS_STRING(*dest) = new_buf;
-    STRING_MAX_LENGTH(*dest) = -1;
+    STRING_MAX_LENGTH(*dest) = fixed_cap > 0 ? fixed_cap : -1;
     return makeVoid();
 }
 
@@ -18466,6 +18532,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_randseed", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_mt_random", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_mt_random_real", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_open_array_value", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

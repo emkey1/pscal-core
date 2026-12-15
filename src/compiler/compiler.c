@@ -102,6 +102,7 @@ static InterfaceBoxingResult maybeAutoBoxInterfaceForType(AST* interfaceType,
                                                           bool strictRecord);
 static const char* getSerializablePointerBaseTypeName(AST* type_node);
 static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const char* fieldName);
+static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const char* fieldName);
 static bool closureLiteralEscapesCurrentRoutine(AST *expr_node);
 static void markClosureLiteralEscapes(Symbol *psym);
 static PSCAL_THREAD_LOCAL BytecodeChunk* tracked_vtable_chunk = NULL;
@@ -5056,6 +5057,10 @@ static AST* getRecordTypeFromExpr(AST* expr) {
     }
     if (expr->type == AST_DEREFERENCE) {
         AST* ptr_type = resolveTypeAlias(expr->left->type_def);
+        /* F()^.x: the pointer is a call's result. */
+        if (!ptr_type && expr->left->type == AST_PROCEDURE_CALL) {
+            ptr_type = resolveTypeAlias(argumentDeclaredType(expr->left));
+        }
         if (ptr_type && ptr_type->type == AST_POINTER_TYPE) {
             return resolveTypeAlias(ptr_type->right);
         }
@@ -5176,6 +5181,9 @@ static bool firstChildIsReceiver(AST* callNode, AST* callReceiver) {
     AST* first = callNode->children[0];
     if (!first) return false;
     if (first == callReceiver) return true;
+    /* Pascal never repeats the receiver among the arguments, so an argument
+     * spelled like it is a real argument (`a.Mul(a)`). */
+    if (frontendIsPascal()) return false;
     if (first->type == AST_VARIABLE && callReceiver->type == AST_VARIABLE &&
         first->token && first->token->value &&
         callReceiver->token && callReceiver->token->value &&
@@ -5311,6 +5319,27 @@ static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const c
         writeBytecodeChunk(chunk, (uint8_t)fieldOffset, line);
     } else {
         writeBytecodeChunk(chunk, LOAD_FIELD_VALUE16, line);
+        emitShort(chunk, (uint16_t)fieldOffset, line);
+    }
+    return true;
+}
+
+// The address of the receiver's field `fieldName`, for a bare field name used
+// as a target inside a method (assignment, var argument, indexing).
+static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const char* fieldName) {
+    if (!chunk || !fieldName || !current_class_record_type) return false;
+    AST* recordType = resolveTypeAlias(current_class_record_type);
+    if (!recordType || recordType->type != AST_RECORD_TYPE) return false;
+    int fieldOffset = getRecordFieldOffset(recordType, fieldName);
+    if (fieldOffset < 0) return false;
+    if (recordTypeHasVTable(recordType)) fieldOffset++;
+    int myself_idx = ensureMyselfGlobalNameIndex(chunk);
+    emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
+    if (fieldOffset <= UINT8_MAX) {
+        writeBytecodeChunk(chunk, GET_FIELD_OFFSET, line);
+        writeBytecodeChunk(chunk, (uint8_t)fieldOffset, line);
+    } else {
+        writeBytecodeChunk(chunk, GET_FIELD_OFFSET16, line);
         emitShort(chunk, (uint16_t)fieldOffset, line);
     }
     return true;
@@ -8928,6 +8957,10 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         writeBytecodeChunk(chunk, GET_UPVALUE_ADDRESS, line);
                     }
                     writeBytecodeChunk(chunk, (uint8_t)upvalue_slot, line);
+                } else if (frontendIsPascal() && emitImplicitMyselfFieldAddress(chunk, line, varName)) {
+                    /* A bare field name inside a method is the receiver's
+                     * field, as when it is read (the field wins over a
+                     * global of the same name). */
                 } else {
                     const char* slotName = topLevelBlockSlotName(varName, node);
                     if (!globalVariableExists(slotName) && !lookupGlobalSymbol(slotName)) {
@@ -11253,6 +11286,29 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
 
     if (blockNode && blockNode->type == AST_BLOCK) {
         pascalBoxEscapingLocals(&fc, blockNode, fc.local_count, return_value_slot);
+    }
+
+    /* A by-value open array parameter (`a: array of T`, neither var nor const)
+     * is the routine's own copy, also when the caller passed a dynamic array. */
+    if (frontendIsPascal()) {
+        for (int i = 0; i < func_decl_node->child_count; i++) {
+            AST* param = func_decl_node->children[i];
+            if (!param || param->type != AST_VAR_DECL || param->by_ref || param->is_const_param) continue;
+            AST* ptype = param->right;
+            if (!ptype || ptype->type != AST_ARRAY_TYPE || ptype->child_count != 0) continue;
+            for (int j = 0; j < param->child_count; j++) {
+                AST* v = param->children[j];
+                if (!v || !v->token || !v->token->value) continue;
+                int slot = resolveLocal(&fc, v->token->value);
+                if (slot < 0 || slot > UINT8_MAX || fc.locals[slot].boxed) continue;
+                noteLocalSlotUse(&fc, slot);
+                writeBytecodeChunk(chunk, GET_LOCAL, line);
+                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                emitPascalCastBuiltin(chunk, "__pas_open_array_value", 1, line);
+                writeBytecodeChunk(chunk, SET_LOCAL, line);
+                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+            }
+        }
     }
 
     // Step 4: Compile the function body.
@@ -16093,6 +16149,18 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
              * Boolean(1), Byte(300), Double(3). The argument is on the stack.
              * A real does not cast to an ordinal type (Trunc and Round do
              * that), as in Free Pascal. */
+            /* Byte, Word, Char and the like are also built-ins, which skip
+             * the cast below: a real still does not cast to one. */
+            if (!func_symbol && frontendIsPascal() && isBuiltin(functionName) && call_arg_count == 1 &&
+                pascalCastTargetType(functionName) != TYPE_VOID &&
+                !isRealType(pascalCastTargetType(functionName)) &&
+                receiver_offset < node->child_count && node->children[receiver_offset] &&
+                isRealType(node->children[receiver_offset]->var_type)) {
+                fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs an ordinal value, got %s. Use Trunc or Round to turn a real into an integer.\n",
+                        line, functionName, varTypeToString(node->children[receiver_offset]->var_type));
+                compiler_had_error = true;
+                break;
+            }
             if (!func_symbol && frontendIsPascal() && !isBuiltin(functionName) &&
                 pascalCastTargetType(functionName) != TYPE_VOID) {
                 VarType target = pascalCastTargetType(functionName);
@@ -16149,7 +16217,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         writeBytecodeChunk(chunk, NOT_EQUAL, line);
                     }
                 } else if (target == TYPE_CHAR || target == TYPE_WIDECHAR) {
-                    if (from != TYPE_CHAR && from != TYPE_WIDECHAR) {
+                    if (target == TYPE_WIDECHAR && from != TYPE_WIDECHAR) {
+                        /* WideChar(n): 16 bits, as Free Pascal's WideChar
+                         * (chr's second argument asks for that). */
+                        emitConstant(chunk, addIntConstant(chunk, 1), line);
+                        emitPascalCastBuiltin(chunk, "chr", 2, line);
+                    } else if (from != TYPE_CHAR && from != TYPE_WIDECHAR) {
                         emitPascalCastBuiltin(chunk, "chr", 1, line);
                     }
                 } else {
