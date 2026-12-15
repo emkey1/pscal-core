@@ -16476,7 +16476,10 @@ Value vmBuiltinStr(VM* vm, int arg_count, Value* args) {
                 break;
             }
             default:
-                if (IS_INTLIKE(val)) {
+                if (VALUE_TYPE(val) == TYPE_UINT64) {
+                    /* a QWord above High(Int64) is not negative */
+                    snprintf(buffer, sizeof(buffer), "%llu", (unsigned long long)AS_INTEGER(val));
+                } else if (IS_INTLIKE(val)) {
                     snprintf(buffer, sizeof(buffer), "%lld", AS_INTEGER(val));
                 } else {
                     runtimeError(vm, "Str expects a numeric, char, or formatted string argument.");

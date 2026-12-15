@@ -5490,7 +5490,12 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
         freeValue(&c);
         if (wraps) return pvt;
     }
-    if (pr == 0 || ar == 0 || pr == 64 || pvt == avt) return TYPE_VOID;
+    if (pr == 0 || ar == 0 || pvt == avt) return TYPE_VOID;
+    /* A wider parameter takes the argument's value in its own type: a Byte
+     * passed for a QWord or an Integer parameter is not a Byte inside the
+     * routine, so `a := a * a` does not wrap at 8 bits. */
+    if (ar < pr) return pvt;
+    if (pr == 64) return TYPE_VOID;
     bool narrowing = ar > pr || (ar == pr && isUnsignedIntVarType(pvt) != isUnsignedIntVarType(avt));
     if (!narrowing || constantFitsInIntType(arg, pvt)) return TYPE_VOID;
     return pvt;

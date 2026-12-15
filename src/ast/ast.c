@@ -3086,6 +3086,39 @@ resolved_field: ;
             case AST_ARRAY_ACCESS: {
                 node->var_type = TYPE_VOID;
                 node->type_def = NULL;
+                /* board[i][j] over array[1..3, 1..3]: Free Pascal reads it as
+                 * board[i, j]. Fold the inner access's indexes into this one
+                 * while it names fewer than the array's dimensions. */
+                if (frontendIsPascal() && node->left && node->left->type == AST_ARRAY_ACCESS &&
+                    node->left->left && node->left->child_count > 0) {
+                    AST *inner = node->left;
+                    AST *at = resolveTypeAlias(inner->left->type_def);
+                    if (at && at->type == AST_ARRAY_TYPE && at->child_count > inner->child_count) {
+                        int outerCount = node->child_count;
+                        AST **outerKids = node->children;
+                        node->children = NULL;
+                        node->child_count = 0;
+                        node->child_capacity = 0;
+                        for (int k = 0; k < outerCount; k++) {
+                            if (outerKids[k]) addChild(inner, outerKids[k]);
+                        }
+                        free(outerKids);
+                        AST *base = inner->left;
+                        inner->left = NULL;
+                        node->children = inner->children;
+                        node->child_count = inner->child_count;
+                        node->child_capacity = inner->child_capacity;
+                        inner->children = NULL;
+                        inner->child_count = 0;
+                        inner->child_capacity = 0;
+                        for (int k = 0; k < node->child_count; k++) {
+                            if (node->children[k]) node->children[k]->parent = node;
+                        }
+                        node->left = NULL;
+                        freeAST(inner);
+                        setLeft(node, base);
+                    }
+                }
                 if (node->left) {
                     AST *arrayType = resolveTypeAlias(node->left->type_def);
                     if (arrayType && arrayType->type == AST_ARRAY_TYPE) {
