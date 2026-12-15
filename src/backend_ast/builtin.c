@@ -6353,6 +6353,21 @@ Value vmBuiltinPascalToPChar(VM* vm, int arg_count, Value* args) {
 /* Free Pascal's C-string routines (units Strings and SysUtils) on PChars. */
 static bool pascalPCharArg(VM* vm, const Value* p, PascalPCharView* v, const char* who) {
     if (pascalPCharOpen(p, v)) return true;
+    /* A string literal (or a Char) for a PChar parameter, as Free Pascal
+     * converts a constant: a pointer to a copy of its text, in place of the
+     * argument, which the VM frees after the call. */
+    if (p && (VALUE_TYPE(*p) == TYPE_STRING || VALUE_TYPE(*p) == TYPE_CHAR)) {
+        Value conv[2] = { *p, makeInt(1) };
+        Value ptr = vmBuiltinPascalToPChar(vm, 2, conv);
+        if (VALUE_TYPE(ptr) == TYPE_POINTER) {
+            Value* slot = (Value*)p;
+            freeValue(slot);
+            *slot = ptr;
+            if (pascalPCharOpen(p, v)) return true;
+        } else {
+            freeValue(&ptr);
+        }
+    }
     if (p && (VALUE_TYPE(*p) == TYPE_NIL || (VALUE_TYPE(*p) == TYPE_POINTER && !AS_POINTER(*p)))) {
         runtimeError(vm, "Runtime Error: %s was given a nil PChar.", who);
     } else {
@@ -11990,7 +12005,9 @@ Value vmBuiltinPower(VM* vm, int arg_count, Value* args) {
     bool base_is_int = IS_INTLIKE(args[0]);
     bool exp_is_int  = IS_INTLIKE(args[1]);
 
-    if (base_is_int && exp_is_int) {
+    /* Pascal's Power is Real whatever its arguments, as Free Pascal's
+     * Math.Power (the type pass already types the call Real). */
+    if (base_is_int && exp_is_int && !frontendIsPascal()) {
         long long base = AS_INTEGER(args[0]);
         long long exp  = AS_INTEGER(args[1]);
         if (exp >= 0) {

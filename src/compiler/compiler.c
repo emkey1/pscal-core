@@ -12779,8 +12779,26 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 callee_lower[0] = '\0';
             }
 
+            // Unit.Routine names the unit's routine, even when the program
+            // has one of the same name.
+            if (callee_lower[0] != '\0' && node->left && node->left->type == AST_VARIABLE &&
+                node->left->token && node->left->token->value && !strchr(callee_lower, '.')) {
+                char unit_qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+                snprintf(unit_qualified, sizeof(unit_qualified), "%s.%s",
+                         node->left->token->value, callee_lower);
+                toLowerString(unit_qualified);
+                if (!lookupGlobalSymbol(node->left->token->value) &&
+                    !lookupLocalSymbol(node->left->token->value)) {
+                    proc_symbol_lookup = lookupProcedure(unit_qualified);
+                }
+            }
+            // r.Method(...) is the record's method even when a routine of the
+            // same name exists.
+            if (!proc_symbol_lookup && node->left && receiverMethodName[0] != '\0') {
+                proc_symbol_lookup = lookupProcedure(receiverMethodName);
+            }
             // First, try direct (unqualified) lookup
-            if (callee_lower[0] != '\0') {
+            if (!proc_symbol_lookup && callee_lower[0] != '\0') {
                 proc_symbol_lookup = lookupProcedure(callee_lower);
             }
 
@@ -13603,6 +13621,9 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         (param_index == 0 && node->child_count - receiver_offset == 2 &&
                          (strcasecmp(calleeName, "getmem") == 0 || strcasecmp(calleeName, "allocmem") == 0)) ||
                         (param_index <= 1 && strcasecmp(calleeName, "settextbuf") == 0) ||
+                        /* Swap(var A, var B); Swap(X) with one argument is a function. */
+                        (param_index <= 1 && node->child_count - receiver_offset == 2 &&
+                         strcasecmp(calleeName, "swap") == 0) ||
                         (param_index == 0 && strncasecmp(calleeName, "interlocked", 11) == 0) ||
                         (param_index == 1 && (strcasecmp(calleeName, "fileread") == 0 ||
                                               strcasecmp(calleeName, "__pas_md5_into") == 0)) ||
@@ -15013,7 +15034,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 isPascalStringType(node->children[0]->var_type)) {
                 AST* td = node->children[0]->type_def;
                 for (int hops = 0; td && hops < 16; hops++) {
-                    if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                    /* An alias such as TShort = string[5]: a reference
+                     * carries the type it names. */
+                    if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
                         td->var_type != TYPE_STRING && td->token && td->token->value) {
                         AST* looked = lookupType(td->token->value);
                         if (!looked || looked == td) break;
@@ -15026,7 +15051,9 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
                 long long bytes = (long long)sizeof(void*);
                 if (td && td->right && td->right->type == AST_NUMBER) {
-                    bytes = td->right->i_val + 1;
+                    Value cv = evaluateCompileTimeValue(td->right);
+                    bytes = (IS_INTLIKE(cv) ? AS_INTEGER(cv) : td->right->i_val) + 1;
+                    freeValue(&cv);
                 }
                 Value sz = makeInt64(bytes);
                 emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
@@ -15094,7 +15121,11 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 bool is_high = strcasecmp(node->token->value, "high") == 0;
                 AST* td = node->children[0]->type_def;
                 for (int hops = 0; td && hops < 16; hops++) {
-                    if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                    /* An alias such as TShort = string[5]: a reference
+                     * carries the type it names. */
+                    if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
                         td->var_type != TYPE_STRING && td->token && td->token->value) {
                         AST* looked = lookupType(td->token->value);
                         if (!looked || looked == td) break;
@@ -15298,7 +15329,19 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             func_name_lower[sizeof(func_name_lower) - 1] = '\0';
             toLowerString(func_name_lower);
 
-            func_symbol_lookup = lookupProcedure(func_name_lower);
+            // Unit.Routine names the unit's routine, even when the program
+            // has one of the same name.
+            if (node->left && node->left->type == AST_VARIABLE && node->left->token &&
+                node->left->token->value && !strchr(func_name_lower, '.') &&
+                !lookupGlobalSymbol(node->left->token->value) &&
+                !lookupLocalSymbol(node->left->token->value)) {
+                char unit_qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+                snprintf(unit_qualified, sizeof(unit_qualified), "%s.%s",
+                         node->left->token->value, func_name_lower);
+                toLowerString(unit_qualified);
+                func_symbol_lookup = lookupProcedure(unit_qualified);
+            }
+            if (!func_symbol_lookup) func_symbol_lookup = lookupProcedure(func_name_lower);
 
             if (!func_symbol_lookup && current_compilation_unit_name) {
                 char qualified_name_lower[MAX_SYMBOL_LENGTH * 2 + 2];

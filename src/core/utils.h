@@ -559,6 +559,10 @@ Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codep
 // string: Inc(p), p[i]). Index may be the string's length: its terminating #0.
 Value makeStringObjCharPointer(StringObj* s, size_t index);
 Value makeString(const char *val);
+/* A builtin argument that should be text: a Char (a one-character Pascal
+ * literal such as 'x') becomes a one-character string in place. The VM frees
+ * the argument after the call either way. */
+void pscalCharArgToString(Value *v);
 Value makeStringLen(const char *val, size_t len);
 Value makeChar(int c);
 Value makeUnicodeString(const char *val);

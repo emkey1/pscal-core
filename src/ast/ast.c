@@ -1164,6 +1164,16 @@ static const char* phIntTypeName(AST* recv) {
 }
 
 static int phIntSize(AST* recv) {
+    /* An integer literal has fpc's smallest type that holds it
+     * (255.ToHexString is 'FF', a Byte's). */
+    if (recv->type == AST_NUMBER && recv->token && recv->token->type == TOKEN_INTEGER_CONST &&
+        recv->token->value) {
+        long long v = strtoll(recv->token->value, NULL, 10);
+        if (v >= -128 && v <= 255) return 1;
+        if (v >= -32768 && v <= 65535) return 2;
+        if (v >= -2147483648LL && v <= 4294967295LL) return 4;
+        return 8;
+    }
     switch (recv->var_type) {
         case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: return 1;
         case TYPE_INT16: case TYPE_UINT16: case TYPE_WORD: return 2;
@@ -2737,6 +2747,13 @@ resolved_field: ;
                              isPascalStringType(node->children[0]->var_type) &&
                              strcasecmp(node->token->value, "upcase") == 0) {
                              node->var_type = TYPE_STRING;
+                         }
+                         /* Copy of a dynamic array is an array of its type. */
+                         if (frontendIsPascal() && node->child_count >= 1 && node->children[0] &&
+                             node->children[0]->var_type == TYPE_ARRAY &&
+                             strcasecmp(node->token->value, "copy") == 0) {
+                             node->var_type = TYPE_ARRAY;
+                             node->type_def = node->children[0]->type_def;
                          }
                           if (node->var_type == TYPE_VOID && isBuiltin(node->token->value)) {
                               // Known built-in procedure

@@ -8,6 +8,7 @@ static Value vmBuiltinFileExists(struct VM_s* vm, int arg_count, Value* args) {
         runtimeError(vm, "FileExists expects exactly 1 argument.");
         return makeBoolean(0);
     }
+    if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (!isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "FileExists argument must be a string.");
         return makeBoolean(0);

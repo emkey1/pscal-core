@@ -3727,6 +3727,13 @@ Value makeWord(unsigned int val) {
     return v;
 }
 
+void pscalCharArgToString(Value *v) {
+    if (v && VALUE_TYPE(*v) == TYPE_CHAR) {
+        char text[2] = { (char)AS_CHAR(*v), 0 };
+        *v = makeString(text);
+    }
+}
+
 Value makeString(const char *val) {
     Value v;
     memset(&v, 0, sizeof(Value)); // Initialize all fields
