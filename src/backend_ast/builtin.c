@@ -7811,12 +7811,14 @@ Value vmBuiltinTrim(VM* vm, int arg_count, Value* args) {
     }
 
     const unsigned char *start = (const unsigned char *)source;
-    while (*start != '\0' && isspace(*start)) {
+    /* Free Pascal's Trim: every character up to ' ' goes, control
+     * characters included. */
+    while (*start != '\0' && *start <= ' ') {
         start++;
     }
 
     const unsigned char *end = (const unsigned char *)source + strlen(source);
-    while (end > start && isspace(end[-1])) {
+    while (end > start && end[-1] <= ' ') {
         end--;
     }
 
