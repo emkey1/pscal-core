@@ -93,13 +93,31 @@ static inline const char *pscal_program_version_string(void) {
     return value;
 }
 
+// The latest tag and, in an umbrella build (PSCAL_SUITE_COMMIT, from the same
+// regenerated header as PSCAL_BUILD_COMMIT), the umbrella commit the binary was
+// built from: "V.1R34, suite 1dfd4ba4". A frontend's own commit stays the same
+// while pscal-core or another component moves; the suite's does not.
 static inline const char *pscal_git_tag_string(void) {
     static PSCAL_THREAD_LOCAL int initialized = 0;
+#ifdef PSCAL_SUITE_COMMIT
+    static PSCAL_THREAD_LOCAL char storage[sizeof(PSCAL_GIT_TAG_RAW) + sizeof(", suite ") + sizeof(PSCAL_SUITE_COMMIT)];
+#else
     static PSCAL_THREAD_LOCAL char storage[sizeof(PSCAL_GIT_TAG_RAW)];
+#endif
     static PSCAL_THREAD_LOCAL const char *value = NULL;
 
     if (!initialized) {
+#ifdef PSCAL_SUITE_COMMIT
+        char tag[sizeof(PSCAL_GIT_TAG_RAW)];
+        const char *t = pscal_normalize_define(PSCAL_GIT_TAG_RAW, tag, sizeof(tag));
+        size_t tl = strlen(t);
+        memcpy(storage, t, tl);
+        memcpy(storage + tl, ", suite ", sizeof(", suite ") - 1);
+        memcpy(storage + tl + sizeof(", suite ") - 1, PSCAL_SUITE_COMMIT, sizeof(PSCAL_SUITE_COMMIT));
+        value = storage;
+#else
         value = pscal_normalize_define(PSCAL_GIT_TAG_RAW, storage, sizeof(storage));
+#endif
         initialized = 1;
     }
 
