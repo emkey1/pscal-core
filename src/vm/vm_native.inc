@@ -1313,6 +1313,7 @@ typedef struct {
     const int* fused_run;     // the VM's fused runs (sNativeFusedRun)
     const uint8_t* gaet;      // per global slot, an array's element type (TT_)
     uint8_t aet[TT_MAXL];     // per local slot, an array's element type (TT_)
+    uint8_t aer[TT_MAXL];     // per local slot, an array's elements' flat record type (TT_REC + k)
     uint8_t ltype[TT_MAXL];
     uint8_t prop[TT_MAXL];
     bool probe;
@@ -1513,6 +1514,15 @@ static void ttRecEmitDefs(FILE* f) {
                     j, k, j, ttVarTypeName(r->ft[j]), j, ttSuffix(r->ft[j]));
         }
         fprintf(f, "    return true;\n}\n");
+        // rt<k>_chk: a record of this shape with each field's value in its own
+        // cell (an array's element a region reads and stores by offset).
+        fprintf(f, "static inline bool rt%d_chk(const Value* v) {\n    RecordObj* ro; const FieldValue* f_; rt%d_names();\n"
+                   "    if (VALUE_TYPE(*v) != TYPE_RECORD || !(ro = PSCAL_VALUE_PTR(*v, RecordObj)) || ro->fields != ro->field_block || ro->has_overlay || ro->field_count != %d) return false;\n",
+                k, k, r->nf);
+        for (int j = 0; j < r->nf; j++)
+            fprintf(f, "    f_ = &ro->field_block[%d]; if (f_->name != RN%d[%d] || f_->variant_shared || f_->overlay_index || (f_->storage && f_->storage != &f_->value) || VALUE_TYPE(f_->value) != %s) return false;\n",
+                    j, k, j, ttVarTypeName(r->ft[j]));
+        fprintf(f, "    return true;\n}\n");
         // rt<k>_put: SET_LOCAL's in-place record assignment (valueAssignAggregateInPlace)
         // into a record of this shape held only by the cell; false, nothing
         // written, for anything else.
@@ -1544,6 +1554,8 @@ static PSCAL_THREAD_LOCAL Symbol* const* sNativeDirectSym = NULL;
 // Per pc, the routines that run frameless (fl_<pc>), and whether any of them
 // does a builtin inline (they then wait while builtins are profiled).
 static PSCAL_THREAD_LOCAL const bool* sNativeFl = NULL;
+// Per global slot, an array's elements' flat record type (TT_REC + k), or 0.
+static PSCAL_THREAD_LOCAL const uint8_t* sNativeGaer = NULL;
 // Per pc, the instructions translated (each has its label), while C is written.
 static PSCAL_THREAD_LOCAL const bool* sNativeLive = NULL;
 // Per constant, the type record fields of that name are declared with in
@@ -1760,7 +1772,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                         uint8_t pt = ttParamType(ds, i);
                         if (ttIsRec(pt)) fprintf(f, " RT%d ra%d_;", pt - TT_REC, i);
                     }
-                    fprintf(f, "\n    if (!pscalCellLocksNeeded()%s", sNativeFlBuiltin ? " && !pscalNativeBuiltinProfiling()" : "");
+                    fprintf(f, "\n    if (!pscalCellLocksNeeded() && !TT_EXC_PENDING()%s", sNativeFlBuiltin ? " && !pscalNativeBuiltinProfiling()" : "");
                     for (int i = 0; i < arity; i++) {
                         uint8_t pt = ttParamType(ds, i);
                         if (ttIsRec(pt)) fprintf(f, " && rt%d_get(&b_[%d], &ra%d_)", pt - TT_REC, i, i);
@@ -2115,6 +2127,11 @@ static bool ttGlobalOk(const TTCtx* c, int g) {
 // GET_FIELD_ADDRESS[16] f after the base, the array is that field of the
 // record there (Sim.F[i]): *fname is f's constant, else -1, and *et the
 // element type the region assumes. False where pc starts no such access.
+// With a constant index (Perm[0]: LOAD_ELEMENT_VALUE_CONST flat, or
+// GET_ELEMENT_ADDRESS_CONST flat; SWAP; SET_INDIRECT) no index is on the
+// stack: sTTElemFlat is the element's place from the array's first, else -1.
+static PSCAL_THREAD_LOCAL long long sTTElemFlat = -1;
+static PSCAL_THREAD_LOCAL bool sNativeConstElems = false;
 static bool ttElem(const TTCtx* c, int pc, int* base, int* slot, bool* store, int* len, int* fname, uint8_t* et) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
@@ -2134,10 +2151,19 @@ static bool ttElem(const TTCtx* c, int pc, int* base, int* slot, bool* store, in
         e = pc + bl;
         if (*fname >= ch->constants_count || !sNativeFaet || !sNativeFaet[*fname]) return false;
     }
-    if (e + 1 >= n || code[e + 1] != 1) return false;
-    if (code[e] == LOAD_ELEMENT_VALUE) { *store = false; *len = bl + 2; }
-    else if (code[e] == GET_ELEMENT_ADDRESS && e + 3 < n && code[e + 2] == SWAP && code[e + 3] == SET_INDIRECT) { *store = true; *len = bl + 4; }
-    else return false;
+    sTTElemFlat = -1;
+    if (e + 4 < n && (code[e] == LOAD_ELEMENT_VALUE_CONST || code[e] == GET_ELEMENT_ADDRESS_CONST) && sNativeConstElems) {
+        long long flat = (long long)(((uint32_t)code[e + 1] << 24) | ((uint32_t)code[e + 2] << 16) | ((uint32_t)code[e + 3] << 8) | code[e + 4]);
+        if (code[e] == LOAD_ELEMENT_VALUE_CONST) { *store = false; *len = bl + 5; }
+        else if (e + 6 < n && code[e + 5] == SWAP && code[e + 6] == SET_INDIRECT) { *store = true; *len = bl + 7; }
+        else return false;
+        sTTElemFlat = flat;
+    } else {
+        if (e + 1 >= n || code[e + 1] != 1) return false;
+        if (code[e] == LOAD_ELEMENT_VALUE) { *store = false; *len = bl + 2; }
+        else if (code[e] == GET_ELEMENT_ADDRESS && e + 3 < n && code[e + 2] == SWAP && code[e + 3] == SET_INDIRECT) { *store = true; *len = bl + 4; }
+        else return false;
+    }
     if (*base == 2) {
         int g = *slot;
         if (g >= ch->global_slot_count || g == ch->global_myself_slot || vmNativeIsPasExcSlot(ch, g)) return false;
@@ -2210,7 +2236,8 @@ static bool ttConstElem(const TTCtx* c, int pc, int* idx, long long* flat, int* 
 // LOAD_FIELD_VALUE_BY_NAME[16] f, or GET_FIELD_ADDRESS[16] f; SWAP;
 // SET_INDIRECT. The field's type is the one record types declare for that
 // name (c->ftype), checked on every access. False where pc starts none.
-typedef struct { int base, slot, len, name, fj; bool elem, store; uint8_t t; } TTField;
+static PSCAL_THREAD_LOCAL bool sNativeElemRecs = false;
+typedef struct { int base, slot, len, name, fj, rj; bool elem, store; uint8_t t, rk; } TTField;
 static bool ttField(const TTCtx* c, int pc, TTField* fd) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
@@ -2218,6 +2245,8 @@ static bool ttField(const TTCtx* c, int pc, TTField* fd) {
     uint8_t op = code[pc];
     int bl;
     fd->fj = -1;
+    fd->rj = -1;
+    fd->rk = 0;
     if (!c->ftype && !c->fl) return false;
     if (op == GET_LOCAL_ADDRESS || op == GET_LOCAL) { bl = 2; fd->base = op == GET_LOCAL ? 1 : 0; fd->slot = code[pc + 1]; }
     else if (op == GET_GSLOT_ADDRESS) { bl = 3; fd->base = 2; fd->slot = (code[pc + 1] << 8) | code[pc + 2]; }
@@ -2243,6 +2272,17 @@ static bool ttField(const TTCtx* c, int pc, TTField* fd) {
         fd->t = sTTRec[c->ltype[fd->slot] - TT_REC].ft[fd->fj];
         return true;
     }
+    // An element of an array of flat records: the field by its place in
+    // the record type (the element's shape is checked where it is reached).
+    if (!c->fl && fd->elem && sNativeElemRecs) {
+        uint8_t rk = TT_NONE;
+        if (fd->base == 2) {
+            int g = fd->slot;
+            if (sNativeGaer && g < ch->global_slot_count && g != ch->global_myself_slot && !vmNativeIsPasExcSlot(ch, g)) rk = sNativeGaer[g];
+        } else if (fd->slot < TT_MAXL) rk = c->aer[fd->slot];
+        int j = ttIsRec(rk) ? ttRecField(ch, rk, fd->name) : -1;
+        if (j >= 0) { fd->rk = rk; fd->rj = j; fd->t = sTTRec[rk - TT_REC].ft[j]; return true; }
+    }
     if (!c->ftype || !c->ftype[fd->name]) return false;
     fd->t = c->ftype[fd->name];
     if (fd->base == 2) {
@@ -2250,6 +2290,53 @@ static bool ttField(const TTCtx* c, int pc, TTField* fd) {
         if (g >= ch->global_slot_count || g == ch->global_myself_slot || vmNativeIsPasExcSlot(ch, g)) return false;
     }
     return true;
+}
+
+// A record field's cell kept for a region's run (fm<k>_, fc<k>_, fx<k>_ in
+// the C): which record a local, a pointer local, a global or an array's
+// element holds, where its field is and that a store may write it all hold
+// until the region is left, for the reasons an array's facts do. So a field
+// access is checked in full once per entry, and for an element's field once
+// per index: the next access through the same key with the same index is the
+// cell's read or store. A key is the base, the field, read or store and, for
+// an element, where its index came from (the local read just before, else
+// the site itself), so Sys[I].X and Sys[J].X do not take turns in one key.
+#define TT_RKEYS 48
+typedef struct { int base, slot, src; } TTRKey;
+static PSCAL_THREAD_LOCAL TTRKey sTTRKey[TT_RKEYS];
+static PSCAL_THREAD_LOCAL int sTTRKeyN = 0;
+#define TT_FKEYS 128
+typedef struct { int base, slot, src, name; bool elem, store; } TTFKey;
+static PSCAL_THREAD_LOCAL TTFKey sTTFKey[TT_FKEYS];
+static PSCAL_THREAD_LOCAL int sTTFKeyN = 0;
+// Where the index of an element access at pc came from: the local read just
+// before it, else the site itself.
+static int ttIndexSrc(const TTCtx* c, int pc) {
+    int prev = -1;
+    for (int q = c->lo; q < pc; q += getInstructionLength(c->chunk, q)) prev = q;
+    if (prev >= 0 && c->chunk->code[prev] == GET_LOCAL && prev + 2 == pc) return c->chunk->code[prev + 1];
+    return -pc - 1;
+}
+// An array's element record kept for a region's run (em<k>_, er<k>_, ex<k>_,
+// ew<k>_ in the C): the element at one index, a record of its array's flat
+// record type, and whether a store may write its fields. The next access
+// through the same key with the same index is a field at its offset.
+static int ttRKey(const TTCtx* c, int pc, const TTField* fd, bool add) {
+    int src = ttIndexSrc(c, pc);
+    for (int i = 0; i < sTTRKeyN; i++) if (sTTRKey[i].base == fd->base && sTTRKey[i].slot == fd->slot && sTTRKey[i].src == src) return i;
+    if (!add || sTTRKeyN >= TT_RKEYS) return -1;
+    sTTRKey[sTTRKeyN] = (TTRKey){ fd->base, fd->slot, src };
+    return sTTRKeyN++;
+}
+static int ttFKey(const TTCtx* c, int pc, const TTField* fd, bool add) {
+    int src = fd->elem ? ttIndexSrc(c, pc) : 0;
+    for (int i = 0; i < sTTFKeyN; i++) {
+        const TTFKey* k = &sTTFKey[i];
+        if (k->base == fd->base && k->slot == fd->slot && k->src == src && k->name == fd->name && k->elem == fd->elem && k->store == fd->store) return i;
+    }
+    if (!add || sTTFKeyN >= TT_FKEYS) return -1;
+    sTTFKey[sTTFKeyN] = (TTFKey){ fd->base, fd->slot, src, fd->name, fd->elem, fd->store };
+    return sTTFKeyN++;
 }
 
 // A CALL_BUILTIN regions do in C: 1 for __pascal_to_ordinal, 2 for
@@ -2311,10 +2398,11 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
     }
     switch (op) {
         case CONST_0: case CONST_1: case PUSH_IMMEDIATE_INT8: case CONST_TRUE: case CONST_FALSE:
-        case CONSTANT: case CONSTANT16: case GET_LOCAL: case SET_LOCAL: case GET_GSLOT:
+        case CONSTANT: case CONSTANT16: case GET_LOCAL: case SET_LOCAL: case GET_GSLOT: case SET_GSLOT:
         case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
         case NEGATE: case NOT: case DUP: case POP: case RESET_LOCAL: case TO_BOOL:
+        case INC_LOCAL: case DEC_LOCAL:
             return true;
         case GET_LOCAL_ADDRESS:
             if (pc + 3 >= n || code[pc + 2] != SWAP || code[pc + 3] != SET_INDIRECT) return false;
@@ -2370,9 +2458,21 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         if (ttElem(c, pc, &eb, &es, &est, &el, &ef, &T)) {
             if (c->fl && eb != 2) return false;  // no slots to hold the array
             if (est && T == TT_U8) return false; // a Byte store converts and checks its range
+            long long cf = sTTElemFlat;          // a constant index: none on the stack
+            if (!est && cf >= 0) {
+                if (d >= TT_MAXD) return false;
+                o->st[d] = T;
+                o->rd = (uint8_t)(d + 1);
+                return true;
+            }
             if (!est) {
                 if (d < 1 || !ttIsInt(s->st[d - 1])) return false;
                 o->st[d - 1] = T;
+                return true;
+            }
+            if (cf >= 0) {
+                if (d < 1 || s->st[d - 1] != T) return false;
+                o->rd -= 1;
                 return true;
             }
             if (d < 2 || !ttIsInt(s->st[d - 1]) || s->st[d - 2] != T) return false;
@@ -2455,6 +2555,17 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             o->rd--;
             return true;
         }
+        case SET_GSLOT: {
+            // A scalar global's store of a value of its type (an Integer for
+            // a Double or an Int64, converted as the VM's store converts it).
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            if (d < 1 || !ttGlobalOk(c, g) || getenv("PSCAL_NATIVE_NO_SET_GSLOT")) return false;
+            if (ch->global_slot_is_const && ch->global_slot_is_const[g]) return false;
+            uint8_t v = s->st[d - 1], T = c->gtype[g];
+            if (!(v == T || (v == TT_I32 && (T == TT_DBL || T == TT_I64)) || (v == TT_FLT && T == TT_DBL))) return false;
+            o->rd--;
+            return true;
+        }
         case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD: {
             if (d < 2) return false;
             uint8_t a = s->st[d - 2], b = s->st[d - 1], r;
@@ -2504,6 +2615,15 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         case RESET_LOCAL: {
             int sl = code[pc + 1];
             if (sl < TT_MAXL) { o->known &= ~(1ULL << sl); o->may &= ~(1ULL << sl); }
+            return true;
+        }
+        case INC_LOCAL: case DEC_LOCAL: {
+            // Inc(x)/Dec(x) on an Integer or Int64 local (a result outside
+            // its type is the VM's to decide).
+            int sl = code[pc + 1];
+            if (sl >= TT_MAXL || !ttIsInt(c->ltype[sl]) || getenv("PSCAL_NATIVE_NO_INC_LOCAL")) return false;
+            if (c->fl && !(s->known & (1ULL << sl))) return false;
+            o->known |= 1ULL << sl;
             return true;
         }
         case CALL_USER_PROC: {
@@ -2750,7 +2870,7 @@ static void ttFinish(TTCtx* c) {
             }
             if (elem) {}
             else if (op == SET_LOCAL || op == GET_LOCAL_ADDRESS || op == RESET_LOCAL) li &= ~bit;
-            if (!elem && op == GET_LOCAL) li |= bit;
+            if (!elem && (op == GET_LOCAL || op == INC_LOCAL || op == DEC_LOCAL)) li |= bit;
             if (li != c->livein[p - lo]) { c->livein[p - lo] = li; changed = true; }
         }
     }
@@ -2772,7 +2892,8 @@ static void ttAnalyzeSeg(TTCtx* c) {
     // INIT_LOCAL_ARRAY or its parameter's declared type (a guess the region
     // checks on every element it reads or stores).
     memset(c->aet, 0, sizeof(c->aet));
-    bool aconf[TT_MAXL] = { false };
+    memset(c->aer, 0, sizeof(c->aer));
+    bool aconf[TT_MAXL] = { false }, rseen[TT_MAXL] = { false };
     for (int pc = c->lo; pc < c->hi; pc += getInstructionLength(c->chunk, pc)) {
         uint8_t* code = c->chunk->code;
         if (code[pc] != INIT_LOCAL_ARRAY || pc + 3 >= c->chunk->count) continue;
@@ -2782,6 +2903,10 @@ static void ttAnalyzeSeg(TTCtx* c) {
         uint8_t t = dims <= 1 ? ttElemFromVarType((VarType)code[at]) : TT_NONE;
         if (c->aet[sl] && c->aet[sl] != t) aconf[sl] = true;
         c->aet[sl] = t;
+        uint8_t rk = dims == 1 && code[at] == TYPE_RECORD && at + 2 < c->chunk->count ? ttRecOfName(c->chunk, (code[at + 1] << 8) | code[at + 2]) : TT_NONE;
+        if (rseen[sl] && c->aer[sl] != rk) aconf[sl] = true;
+        rseen[sl] = true;
+        c->aer[sl] = rk;
     }
     if (rs && rs->type_def) {
         for (int i = 0; i < rs->arity && i < TT_MAXL && i < rs->type_def->child_count; i++) {
@@ -2792,9 +2917,13 @@ static void ttAnalyzeSeg(TTCtx* c) {
                 AST* r = cands[k] ? vmResolveTypeAlias(cands[k]) : NULL;
                 if (r && r->type == AST_ARRAY_TYPE && r->child_count <= 1) c->aet[i] = ttElemFromVarType(vmResolveArrayElementType(r));
             }
+            for (int k = 0; k < 2 && !c->aer[i]; k++) {
+                AST* r = cands[k] ? vmResolveTypeAlias(cands[k]) : NULL;
+                if (r && r->type == AST_ARRAY_TYPE && r->child_count == 1 && vmResolveArrayElementType(r) == TYPE_RECORD) c->aer[i] = ttRecOfAst(r->right);
+            }
         }
     }
-    for (int sl = 0; sl < TT_MAXL; sl++) if (aconf[sl]) c->aet[sl] = TT_NONE;
+    for (int sl = 0; sl < TT_MAXL; sl++) if (aconf[sl]) c->aet[sl] = c->aer[sl] = TT_NONE;
     for (int pass = 0; pass < 4; pass++) {
         memset(c->prop, 0, sizeof(c->prop));
         c->probe = true;
@@ -3000,6 +3129,7 @@ static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
     fprintf(f, "L%d: /* typed entry */\n", pc);
     fprintf(f, "    if (__builtin_expect((size_t)(SP - vm->stack) + %d >= vm->stackCommittedValues, 0)) goto G%d;\n", TT_MAXD, pc);
     if (c->has_builtin) fprintf(f, "    if (pscalNativeBuiltinProfiling()) goto G%d;\n", pc);
+    if (c->chunk->global_pas_exc_pending_slot >= 0) fprintf(f, "    if (TT_EXC_PENDING()) goto G%d;\n", pc);
     // Every local the region holds as known has its slot's type checked (its
     // stores rely on it); only those it may read before writing are loaded.
     uint64_t load = s->known & c->livein[pc - c->lo];
@@ -3030,6 +3160,40 @@ static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
     // kept the rest alive everywhere and the hot variables left registers.
     for (int k = 0; k < sTTAKeyN; k++)
         fprintf(f, " am%d_ = as%d_ = apk%d_ = false; aa%d_ = NULL; ar%d_ = NULL; ae%d_ = NULL; alb%d_ = aub%d_ = 0;", k, k, k, k, k, k, k, k);
+    // The field cells kept: those of the accesses this entry reaches.
+    if (sTTFKeyN > 0 || sTTRKeyN > 0) {
+        int n = c->hi - c->lo;
+        bool* seen = calloc((size_t)n, 1);
+        int* work = malloc(sizeof(int) * (size_t)n);
+        bool used[TT_FKEYS] = { false }, rused[TT_RKEYS] = { false };
+        int top = 0;
+        if (seen && work) { work[top++] = pc; seen[pc - c->lo] = true; }
+        while (top > 0) {
+            int q = work[--top], len, tgt;
+            bool falls;
+            TTField fd;
+            int eb, es, el, ef;
+            bool est;
+            uint8_t eT;
+            long long cf;
+            if (!ttShape(c, q, &len, &tgt, &falls)) continue;
+            if (!ttElem(c, q, &eb, &es, &est, &el, &ef, &eT) && !ttConstElem(c, q, &eb, &cf, &el, &eT) && ttField(c, q, &fd) && fd.fj < 0) {
+                int k = fd.rk ? ttRKey(c, q, &fd, false) : ttFKey(c, q, &fd, false);
+                if (k >= 0) (fd.rk ? rused : used)[k] = true;
+            }
+            int succ[2] = { falls ? q + len : -1, tgt };
+            for (int i = 0; i < 2; i++) {
+                int t = succ[i];
+                if (t < c->lo || t >= c->hi || !c->cand[t - c->lo] || seen[t - c->lo]) continue;
+                seen[t - c->lo] = true;
+                work[top++] = t;
+            }
+        }
+        free(seen);
+        free(work);
+        for (int k = 0; k < sTTFKeyN; k++) if (used[k]) fprintf(f, " fm%d_ = false; fc%d_ = NULL; fx%d_ = 0;", k, k, k);
+        for (int k = 0; k < sTTRKeyN; k++) if (rused[k]) fprintf(f, " em%d_ = ew%d_ = false; er%d_ = NULL; ex%d_ = 0;", k, k, k, k);
+    }
     fprintf(f, "\n    goto R%d;\n", pc);
 }
 
@@ -3112,6 +3276,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             // store with the record unshared; then the field's value is the
             // cell.
             const char* I = B;
+            long long cf = sTTElemFlat;          // a constant index: none on the stack
+            const char* SV = cf >= 0 ? B : A;    // a store's value
+            int ri = cf >= 0 ? d : d - 1;        // a read's result
             int ak = c->fl ? -1 : ttAKey(eb, es, ef, false);
             bool rchk = est && ak < 0;   // uncached: a store's checks with the others
             // 1. The cell holding the array (c_), and its record (ro_).
@@ -3174,24 +3341,31 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 }
             }
             // 4. The element.
-            fprintf(f, "      if (%s < %s || %s > %s%s) ", I, LB, I, UB, est ? " || vm->pascal_addr_one_past" : "");
+            char OFF[96];
+            if (cf >= 0) {
+                snprintf(OFF, sizeof(OFF), "%lldLL", cf);
+                fprintf(f, "      if (%lldLL > %s - %s%s) ", cf, UB, LB, est ? " || vm->pascal_addr_one_past" : "");
+            } else {
+                snprintf(OFF, sizeof(OFF), "%s - %s", I, LB);
+                fprintf(f, "      if (%s < %s || %s > %s%s) ", I, LB, I, UB, est ? " || vm->pascal_addr_one_past" : "");
+            }
             ttFail(f, c, s, pc);
             if (T == TT_U8) {
                 // A Byte array is packed (its bytes in raw, the union's other
                 // member) or holds Values; a read takes either.
-                ttStackVar(R, sizeof(R), T, d - 1);
-                fprintf(f, "\n      if (%s) %s = ((const uint8_t*)%s)[%s - %s];\n"
-                           "      else { Value* e_ = &%s[%s - %s]; if (VALUE_TYPE(*e_) != TYPE_BYTE) ", PK, R, EL, I, LB, EL, I, LB);
+                ttStackVar(R, sizeof(R), T, ri);
+                fprintf(f, "\n      if (%s) %s = ((const uint8_t*)%s)[%s];\n"
+                           "      else { Value* e_ = &%s[%s]; if (VALUE_TYPE(*e_) != TYPE_BYTE) ", PK, R, EL, OFF, EL, OFF);
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = TT_UN_U8(*e_); } }\n", R);
             } else {
-                fprintf(f, "\n      Value* e_ = &%s[%s - %s];\n      if (VALUE_TYPE(*e_) != %s) ", EL, I, LB, ttVarTypeName(T));
+                fprintf(f, "\n      Value* e_ = &%s[%s];\n      if (VALUE_TYPE(*e_) != %s) ", EL, OFF, ttVarTypeName(T));
                 ttFail(f, c, s, pc);
                 if (!est) {
-                    ttStackVar(R, sizeof(R), T, d - 1);
+                    ttStackVar(R, sizeof(R), T, ri);
                     fprintf(f, "\n      %s = TT_UN_%s(*e_); }\n", R, ttSuffix(T));
                 } else {
-                    fprintf(f, "\n      __atomic_store_n(&e_->bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), A);
+                    fprintf(f, "\n      __atomic_store_n(&e_->bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), SV);
                 }
             }
             fprintf(f, "    ");
@@ -3214,6 +3388,43 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             fprintf(f, "\n");
             return;
         }
+        if (ttField(c, pc, &fd) && fd.rk) {
+            // A field of an element of an array of flat records: the element
+            // reached and checked as the fused access checks it, and against
+            // its record type, once per index; then the field at its offset.
+            uint8_t T = fd.t;
+            const char* I = B;
+            const char* V = fd.store ? A : "";
+            int rk = ttRKey(c, pc, &fd, false), kt = fd.rk - TT_REC;
+            fprintf(f, "{ RecordObj* e_; bool w_;\n      ");
+            if (rk >= 0) fprintf(f, "if (em%d_ && ex%d_ == %s) { e_ = er%d_; w_ = ew%d_; }\n      else ", rk, rk, I, rk, rk);
+            fprintf(f, "{ ");
+            if (fd.base == 0) fprintf(f, "Value* c_ = &slots[%d];", fd.slot);
+            else if (fd.base == 1) fprintf(f, "Value* c_ = pscalNativeArrayCellFromPtr(&slots[%d]);", fd.slot);
+            else fprintf(f, "Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;", fd.slot);
+            fprintf(f, " ArrayObj* a_ = NULL;\n        if (!c_ || %s || VALUE_TYPE(*c_) != TYPE_ARRAY || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions != 1 || !a_->lower_bounds ||\n"
+                       "            !a_->upper_bounds || a_->is_packed || !a_->elements || %s < a_->lower_bounds[0] || %s > a_->upper_bounds[0] ||\n"
+                       "            !rt%d_chk(&a_->elements[%s - a_->lower_bounds[0]])) ", LK, I, I, kt, I);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n        e_ = PSCAL_VALUE_PTR(a_->elements[%s - a_->lower_bounds[0]], RecordObj);\n"
+                       "        w_ = atomic_load_explicit(&a_->header.refcount, memory_order_relaxed) <= 1u && atomic_load_explicit(&e_->header.refcount, memory_order_relaxed) <= 1u;\n", I);
+            if (rk >= 0) fprintf(f, "        er%d_ = e_; ew%d_ = w_; ex%d_ = %s; em%d_ = true;", rk, rk, rk, I, rk);
+            fprintf(f, " }\n      FieldValue* f_ = &e_->field_block[%d];\n", fd.rj);
+            if (!fd.store) {
+                ttStackVar(R, sizeof(R), T, d - 1);
+                fprintf(f, "      (void)w_; %s = TT_UN_%s(f_->value); }\n", R, ttSuffix(T));
+            } else {
+                fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
+                           "      if (f_->type_def != ed_) { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); ed_ = f_->type_def; }\n"
+                           "      if (!w_ || !ek_ || vm->pascal_addr_one_past) ", ttVarTypeName(T));
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n      __atomic_store_n(&f_->value.bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), V);
+            }
+            fprintf(f, "    ");
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+        }
         if (ttField(c, pc, &fd)) {
             // The VM's fused field access (vmFusedFieldImpl; through a pointer
             // local, vmFuseLocalPointerField's): one thread, the record in its
@@ -3224,6 +3435,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             uint8_t T = fd.t;
             const char* I = B;                                   // an element's index
             const char* V = fd.store ? (fd.elem ? A : B) : "";   // a store's value
+            int fk = c->fl ? -1 : ttFKey(c, pc, &fd, false);     // the cell kept for the region's run
+            fprintf(f, "{ Value* v_;\n      ");
+            if (fk >= 0) {
+                fprintf(f, "if (fm%d_", fk);
+                if (fd.elem) fprintf(f, " && fx%d_ == %s", fk, I);
+                fprintf(f, ") v_ = fc%d_;\n      else ", fk);
+            }
             fprintf(f, "{ ");
             if (fd.base == 0) fprintf(f, "Value* c_ = &slots[%d];", fd.slot);
             else if (fd.base == 1 && fd.elem) fprintf(f, "Value* c_ = pscalNativeArrayCellFromPtr(&slots[%d]);", fd.slot);
@@ -3250,18 +3468,33 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                        "      if (!fn_ || fi_ >= ro_->field_count || ro_->field_block[fi_].name != fn_) { int k_ = pscalNativeFieldIndex(vm, r_, %d); if (k_ < 0) ", fd.name);
             ttFail(f, c, s, pc);
             fprintf(f, " fi_ = (uint32_t)k_; fn_ = ro_->field_block[k_].name; }\n"
-                       "      FieldValue* f_ = &ro_->field_block[fi_]; Value* v_ = f_->storage ? f_->storage : &f_->value;\n");
+                       "      FieldValue* f_ = &ro_->field_block[fi_]; v_ = f_->storage ? f_->storage : &f_->value;\n");
             if (!fd.store) {
                 ttStackVar(R, sizeof(R), T, fd.elem ? d - 1 : d);
                 fprintf(f, "      if (f_->variant_shared || f_->overlay_index || VALUE_TYPE(*v_) != %s) ", ttVarTypeName(T));
                 ttFail(f, c, s, pc);
-                fprintf(f, "\n      %s = TT_UN_%s(*v_); }\n", R, ttSuffix(T));
+                fprintf(f, "\n");
             } else {
                 fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
                            "      if (f_->type_def != ed_) { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); ed_ = f_->type_def; }\n"
                            "      if (f_->variant_shared || f_->overlay_index || VALUE_TYPE(*v_) != %s || !ek_) ", ttVarTypeName(T), ttVarTypeName(T));
                 ttFail(f, c, s, pc);
-                fprintf(f, "\n      __atomic_store_n(&v_->bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), V);
+                fprintf(f, "\n");
+            }
+            if (fk >= 0) {
+                fprintf(f, "      fc%d_ = v_; fm%d_ = true;", fk, fk);
+                if (fd.elem) fprintf(f, " fx%d_ = %s;", fk, I);
+            }
+            fprintf(f, " }\n");
+            if (!fd.store) {
+                fprintf(f, "      %s = TT_UN_%s(*v_); }\n", R, ttSuffix(T));
+            } else {
+                if (fk >= 0) {
+                    fprintf(f, "      if (vm->pascal_addr_one_past) ");
+                    ttFail(f, c, s, pc);
+                    fprintf(f, "\n");
+                }
+                fprintf(f, "      __atomic_store_n(&v_->bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), V);
             }
             fprintf(f, "    ");
             ttGoto(f, c, &o, pc, pc + len);
@@ -3344,6 +3577,21 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                        "      if (!c_ || VALUE_TYPE(*c_) != %s || pscalCellLocksNeeded()) ", g, ttVarTypeName(T));
             ttFail(f, c, s, pc);
             fprintf(f, "\n      c_->bits = TT_TG_%s(%s); }", ttSuffix(T), B);
+            break;
+        }
+        case SET_GSLOT: {
+            // The VM's store takes the globals' lock, skips the store while a
+            // Pascal exception is pending and refuses a constant: here only
+            // with one thread, a variable's cell of the declared type and
+            // none pending (the region is not entered with one).
+            int g = (code[pc + 1] << 8) | code[pc + 2];
+            uint8_t T = c->gtype[g], v = s->st[d - 1];
+            fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
+                       "      if (!c_ || VALUE_TYPE(*c_) != %s || s_->type != %s || s_->is_const || pscalCellLocksNeeded()) ",
+                    g, ttVarTypeName(T), ttVarTypeName(T));
+            ttFail(f, c, s, pc);
+            if (T == TT_DBL && v == TT_I32) fprintf(f, "\n      c_->bits = TT_TG_DBL((double)%s); }", B);
+            else fprintf(f, "\n      c_->bits = TT_TG_%s(%s); }", ttSuffix(T), B);
             break;
         }
         case ADD: case SUBTRACT: case MULTIPLY: {
@@ -3471,6 +3719,23 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 else
                     fprintf(f, "%s = (int32_t)((uint32_t)%s %s ((uint64_t)%s & 31u));", R, X, shr ? ">>" : "<<", A);
             }
+            break;
+        }
+        case INC_LOCAL: case DEC_LOCAL: {
+            int sl = code[pc + 1];
+            uint8_t T = c->ltype[sl];
+            ttLocalVar(Lv, sizeof(Lv), T, sl);
+            if (!c->fl && !(s->known & (1ULL << sl))) {
+                fprintf(f, "if (VALUE_TYPE(slots[%d]) != %s) ", sl, ttVarTypeName(T));
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n    %s = TT_UN_%s(slots[%d]);\n    ", Lv, ttSuffix(T), sl);
+            }
+            if (T == TT_I32) fprintf(f, "{ int64_t r_ = %s %c 1; if (r_ < INT32_MIN || r_ > INT32_MAX) ", Lv, op == INC_LOCAL ? '+' : '-');
+            else fprintf(f, "{ int64_t r_; if (__builtin_add_overflow(%s, (int64_t)%d, &r_)) ", Lv, op == INC_LOCAL ? 1 : -1);
+            ttFail(f, c, s, pc);
+            fprintf(f, " %s = r_;", Lv);
+            if (!c->fl) fprintf(f, " slots[%d].bits = TT_TG_%s(%s);", sl, ttSuffix(T), Lv);
+            fprintf(f, " }");
             break;
         }
         case RESET_LOCAL: {
@@ -3678,9 +3943,11 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     const char* lvl = getenv("PSCAL_NATIVE_LEVEL");
     bool level2 = !(lvl && atoi(lvl) == 1);
     // Typed regions (level 3's first step) unless PSCAL_NATIVE_LEVEL is 1 or
-    // 2. Not where Pascal exceptions are declared: the VM skips stores while
-    // one is pending, which the regions' stores do not test.
-    bool level3 = level2 && !(lvl && atoi(lvl) == 2) && !exc;
+    // 2. Where Pascal exceptions are declared the VM skips stores while one
+    // is pending: a region and a frameless routine are entered only with
+    // none pending (TT_EXC_PENDING), and nothing in them raises one (what
+    // could leaves for the ordinary C first).
+    bool level3 = level2 && !(lvl && atoi(lvl) == 2) && !(exc && getenv("PSCAL_NATIVE_NO_EXC_REGIONS"));
     for (int pc = 0; pc < n; pc++) entry[pc] = (entry[pc] || all_entries) && live[pc];
 
     // The definitions every file shares, then each routine, each into a
@@ -3720,6 +3987,11 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "#define TT_TG_I32(x) pscalTagInt32((int32_t)(x))\n#define TT_TG_I64(x) ((uint64_t)(int64_t)(x))\n"
                "#define TT_TG_DBL(x) pscalBoxDouble((double)(x))\n#define TT_UN_U8(v) ((int64_t)pscalUntagByte((v).bits))\n#define TT_TG_U8(x) pscalTagByte((uint8_t)(x))\n#define TT_TG_BOOL(x) pscalTagBoolean((x) != 0)\n"
                "static inline Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n");
+    // A Pascal exception pending (the VM's global stores are skipped then).
+    if (chunk->global_pas_exc_pending_slot >= 0)
+        fprintf(f, "#define TT_EXC_PENDING() (VALUE_TYPE(vm->pasExc[0]) == TYPE_BOOLEAN && pscalUntagBoolean(vm->pasExc[0].bits))\n");
+    else
+        fprintf(f, "#define TT_EXC_PENDING() 0\n");
     // Frameless routines: a result and, in b, the frames a way out wrote.
     fprintf(f, "typedef struct { int64_t v; long b; } FLRi;\ntypedef struct { double v; long b; } FLRd;\n"
                "#define FL_RET(N) do { FL_RESULT rr_; memset(&rr_, 0, sizeof(rr_)); rr_.b = (N); return rr_; } while (0)\n"
@@ -3802,6 +4074,19 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeFaet = faet;
     sTTRecN = 0;
     if (level3 && getenv("PSCAL_NATIVE_NO_RECORDS") == NULL) ttRecBuild(chunk);
+    // Each global array's elements' flat record type (one dimension).
+    uint8_t* gaer = calloc((size_t)chunk->global_slot_count + 1, 1);
+    for (int pc = 0; sTTRecN > 0 && pc + 4 < n; pc += getInstructionLength(chunk, pc)) {
+        if (code[pc] != DEFINE_GLOBAL_SLOT || code[pc + 3] != TYPE_ARRAY) continue;
+        int g = (code[pc + 1] << 8) | code[pc + 2], dims = code[pc + 4], at = pc + 5 + dims * 4;
+        if (g >= chunk->global_slot_count || at + 2 >= n) continue;
+        uint8_t t = dims == 1 && code[at] == TYPE_RECORD ? ttRecOfName(chunk, (code[at + 1] << 8) | code[at + 2]) : TT_NONE;
+        gaer[g] = (gaer[g] == 0 || gaer[g] == t) && t ? t : TT_CONFLICT;
+    }
+    for (int g = 0; g < chunk->global_slot_count; g++) if (gaer[g] == TT_CONFLICT) gaer[g] = 0;
+    sNativeGaer = gaer;
+    sNativeElemRecs = sTTRecN > 0 && getenv("PSCAL_NATIVE_NO_ELEM_RECORDS") == NULL;
+    sNativeConstElems = getenv("PSCAL_NATIVE_NO_CONST_ELEMS") == NULL;
     ttRecEmitDefs(f);
     // Frameless routines: those flSymbol takes, each with its locals' types
     // from its regions' analysis, then, until none drops out, those flRun
@@ -3920,6 +4205,26 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                     else if (ttConstElem(&tc, q, &eb, &cf, &el, &eT)) ttAKey(6, eb, -1, true);
                 }
             }
+            sTTFKeyN = 0;
+            sTTRKeyN = 0;
+            if (getenv("PSCAL_NATIVE_NO_FIELD_CACHE") == NULL) {
+                for (int q = lo; q < hi; q++) {
+                    if (!start[q] || !live[q]) continue;
+                    int eb, es, el, ef;
+                    bool est;
+                    uint8_t eT;
+                    long long cf;
+                    TTField fd;
+                    if (ttElem(&tc, q, &eb, &es, &est, &el, &ef, &eT) || ttConstElem(&tc, q, &eb, &cf, &el, &eT)) continue;
+                    if (!ttField(&tc, q, &fd) || fd.fj >= 0) continue;
+                    if (fd.rk) ttRKey(&tc, q, &fd, true);
+                    else ttFKey(&tc, q, &fd, true);
+                }
+            }
+            for (int k = 0; k < sTTRKeyN; k++)
+                fprintf(f, "    bool em%d_ = false, ew%d_ = false; RecordObj* er%d_ = NULL; int64_t ex%d_ = 0; (void)em%d_; (void)ew%d_; (void)er%d_; (void)ex%d_;\n", k, k, k, k, k, k, k, k);
+            for (int k = 0; k < sTTFKeyN; k++)
+                fprintf(f, "    bool fm%d_ = false; Value* fc%d_ = NULL; int64_t fx%d_ = 0; (void)fm%d_; (void)fc%d_; (void)fx%d_;\n", k, k, k, k, k, k);
             // One variable each, not arrays: clang kept arrays in memory and
             // the fluid program ran at half speed on arm64.
             for (int k = 0; k < sTTAKeyN; k++)
@@ -4155,6 +4460,8 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     free(direct_sym);
     free(gtype);
     free(gaet);
+    free(gaer);
+    sNativeGaer = NULL;
     sNativeFaet = NULL;
     free(faet);
     free(seg_lo);
