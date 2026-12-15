@@ -75,6 +75,8 @@ bool pscalNativeBuiltinProfiling(void);
 Value* pscalNativeArrayCellFromPtr(Value* pv);
 bool pscalNativeElemStoreOk(struct AST* def, int t);
 struct Symbol_s* pscalNativeRoutineSym(VM* vm, int pc);
+int pscalNativeFieldIndex(VM* vm, Value* rec, int name_idx);
+Value* pscalNativeRecordFromPtr(Value* pv);
 
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc);

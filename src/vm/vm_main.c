@@ -8,6 +8,7 @@
 #include "vm/vm_fx_policy.h"
 #include "ext_builtins/plugin_loader.h"
 #include "common/frontend_kind.h"
+#include "vm/vm_native.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +42,8 @@ static void initSymbolSystem(void) {
 #endif
 }
 
-static const char *PSCALVM_USAGE = "Usage: pscalvm <bytecode_file> [program_parameters...]\n";
+static const char *PSCALVM_USAGE = "Usage: pscalvm [--native] <bytecode_file> [program_parameters...]\n"
+    "  --native  translate the program to C, compile it (cached) and run that; the VM if it fails\n";
 
 int pscalvm_main(int argc, char* argv[]) {
     FrontendKind previousKind = frontendPushKind(FRONTEND_KIND_PASCAL);
@@ -76,7 +78,13 @@ int pscalvm_main(int argc, char* argv[]) {
     }
 
     int argi = 1;
-    while (argi < argc && (pscalFxIsCliFlag(argv[argi]) || pscalExtIsCliFlag(argv[argi]))) {
+    bool native = false;
+    while (argi < argc && (strcmp(argv[argi], "--native") == 0 || pscalFxIsCliFlag(argv[argi]) || pscalExtIsCliFlag(argv[argi]))) {
+        if (strcmp(argv[argi], "--native") == 0) {
+            native = true;
+            argi++;
+            continue;
+        }
         const char *value = (argi + 1 < argc) ? argv[argi + 1] : NULL;
         bool ok = pscalFxIsCliFlag(argv[argi]) ? pscalFxHandleCliFlag(argv[argi], value)
                                                 : pscalExtHandleCliFlag(argv[argi], value);
@@ -122,6 +130,9 @@ int pscalvm_main(int argc, char* argv[]) {
 
     VM vm;
     initVM(&vm);
+    // --native: as the front ends' flag, the program translated to C and
+    // compiled (cached), the VM where that fails.
+    if (native && !gPscalOptDisabled) vmNativePrepare(&chunk, procedure_table, false);
     InterpretResult result = interpretBytecode(&vm, &chunk, globalSymbols, constGlobalSymbols, procedure_table, 0);
     freeVM(&vm);
     freeBytecodeChunk(&chunk);
