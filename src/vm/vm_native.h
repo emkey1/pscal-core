@@ -77,6 +77,7 @@ bool pscalNativeElemStoreOk(struct AST* def, int t);
 struct Symbol_s* pscalNativeRoutineSym(VM* vm, int pc);
 int pscalNativeFieldIndex(VM* vm, Value* rec, int name_idx);
 Value* pscalNativeRecordFromPtr(Value* pv);
+void pscalNativeRecMake(VM* vm, Value* out, int name_idx, int nf, const char* const* names, const Value* vals);
 
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc);

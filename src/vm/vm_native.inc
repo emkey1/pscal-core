@@ -651,6 +651,30 @@ bool pscalNativeTypeDefault(VM* vm, uint8_t type, uint16_t type_name_idx) {
     return true;
 }
 
+// A frameless routine's flat record back as a VM record: a copy of the type's
+// default (constant name_idx names it, as PUSH_TYPE_DEFAULT's does), its
+// fields names[] (interned) set to vals, into *out. Nil if there is none.
+void pscalNativeRecMake(VM* vm, Value* out, int name_idx, int nf, const char* const* names, const Value* vals) {
+    const Value* prototype = vmTypeDefaultPrototype(vm, TYPE_RECORD, (uint16_t)name_idx);
+    Value r = prototype ? makeCopyOfValue(prototype) : makeNil();
+    RecordObj* ro = VALUE_TYPE(r) == TYPE_RECORD ? PSCAL_VALUE_PTR(r, RecordObj) : NULL;
+    for (int j = 0; ro && j < nf; j++) {
+        FieldValue* fv = NULL;
+        if (ro->fields == ro->field_block && (uint32_t)j < ro->field_count && ro->field_block[j].name == names[j]) {
+            fv = &ro->field_block[j];
+        } else {
+            for (FieldValue* q = ro->fields; q; q = q->next) {
+                if (q->name && strcasecmp(q->name, names[j]) == 0) { fv = q; break; }
+            }
+        }
+        if (!fv) continue;
+        Value* dst = fv->storage ? fv->storage : &fv->value;
+        freeValue(dst);
+        *dst = vals[j];
+    }
+    *out = r;
+}
+
 _Thread_local char* pscal_native_stack_base = NULL;
 
 // CALL_USER_PROC at pc: the routine's address, or -1 after an error.
@@ -1329,6 +1353,173 @@ static const char* ttSuffix(uint8_t t) {
     }
 }
 
+// Flat records in frameless routines: a record type whose fields are all
+// scalars regions handle (no variant part, at most TT_RF fields) is a C
+// struct there (RT<k>), its TT type TT_REC + k. Values of it are unpacked
+// from the VM's records where a frameless routine is called and packed into
+// fresh records where one returns to the VM or leaves on a way out.
+#define TT_REC 0x10
+#define TT_NREC 16
+#define TT_RF 8
+static bool ttIsRec(uint8_t t) { return t >= TT_REC && t < TT_REC + TT_NREC; }
+typedef struct {
+    AST* ast;                 // the resolved record type
+    int name_idx;             // a constant holding its name (PUSH_TYPE_DEFAULT's)
+    int nf;
+    uint8_t ft[TT_RF];
+    const char* fname[TT_RF]; // interned, in the record's field order
+} TTRec;
+static PSCAL_THREAD_LOCAL TTRec sTTRec[TT_NREC];
+static PSCAL_THREAD_LOCAL int sTTRecN = 0;
+
+static bool ttIdent(const char* s) {
+    if (!s || !*s) return false;
+    for (const char* p = s; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '_')) return false;
+    return true;
+}
+
+// The program's flat record types, each checked on a record built from it
+// as the VM builds one: one block, no overlay, its fields in layout order,
+// each with its own inline value of the declared type.
+static void ttRecBuild(BytecodeChunk* chunk) {
+    sTTRecN = 0;
+    for (TypeEntry* te = type_table; te && sTTRecN < TT_NREC; te = te->next) {
+        AST* rt = te->typeAST;
+        if (rt && rt->type == AST_TYPE_DECL && rt->left) rt = rt->left;
+        rt = rt ? vmResolveTypeAlias(rt) : NULL;
+        if (!rt || rt->type != AST_RECORD_TYPE || !te->name) continue;
+        bool dup = false;
+        for (int k = 0; k < sTTRecN; k++) if (sTTRec[k].ast == rt) dup = true;
+        if (dup) continue;
+        TTRec r;
+        memset(&r, 0, sizeof(r));
+        r.ast = rt;
+        r.name_idx = -1;
+        for (int k = 0; k < chunk->constants_count && k < 65536; k++) {
+            Value* cv = &chunk->constants[k];
+            if (VALUE_TYPE(*cv) == TYPE_STRING && AS_STRING(*cv) && strcasecmp(AS_STRING(*cv), te->name) == 0) { r.name_idx = k; break; }
+        }
+        if (r.name_idx < 0) continue;
+        bool ok = true;
+        for (int i = 0; ok; i++) {
+            const char* name = NULL;
+            AST* td = NULL;
+            VarType dt = TYPE_UNKNOWN;
+            if (!pscalRecordTypeFieldInfo(rt, (uint16_t)i, &name, &td, &dt)) break;
+            uint8_t t = ttFromVarType(dt);
+            if (i >= TT_RF || !t || !ttIdent(name)) { ok = false; break; }
+            r.ft[i] = t;
+            r.fname[i] = pscalInternName(name);
+            r.nf = i + 1;
+        }
+        if (!ok || r.nf == 0) continue;
+        Value probe = makeValueForType(TYPE_RECORD, rt, NULL);
+        RecordObj* ro = VALUE_TYPE(probe) == TYPE_RECORD ? PSCAL_VALUE_PTR(probe, RecordObj) : NULL;
+        if (!ro || ro->fields != ro->field_block || ro->has_overlay || ro->field_count != (uint32_t)r.nf) ok = false;
+        for (int j = 0; ok && j < r.nf; j++) {
+            FieldValue* fv = &ro->field_block[j];
+            Value* fx = fv->storage ? fv->storage : &fv->value;
+            if (fv->name != r.fname[j] || fv->variant_shared || fv->overlay_index || ttFromVarType(VALUE_TYPE(*fx)) != r.ft[j]) ok = false;
+        }
+        if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: record type %s: %s\n", te->name, ok ? "flat" : "not flat");
+        freeValue(&probe);
+        if (ok) sTTRec[sTTRecN++] = r;
+    }
+}
+
+static uint8_t ttRecOfAst(AST* t) {
+    AST* r = t ? vmResolveTypeAlias(t) : NULL;
+    if (!r) return TT_NONE;
+    for (int k = 0; k < sTTRecN; k++) if (sTTRec[k].ast == r) return (uint8_t)(TT_REC + k);
+    return TT_NONE;
+}
+
+static uint8_t ttRecOfName(BytecodeChunk* ch, int idx) {
+    if (idx < 0 || idx >= ch->constants_count || VALUE_TYPE(ch->constants[idx]) != TYPE_STRING || !AS_STRING(ch->constants[idx])) return TT_NONE;
+    const char* nm = AS_STRING(ch->constants[idx]);
+    for (int k = 0; k < sTTRecN; k++) {
+        int ni = sTTRec[k].name_idx;
+        if (ni == idx || strcasecmp(AS_STRING(ch->constants[ni]), nm) == 0) return (uint8_t)(TT_REC + k);
+    }
+    return TT_NONE;
+}
+
+// The field named by constant idx in flat record type t: its index, or -1.
+static int ttRecField(BytecodeChunk* ch, uint8_t t, int idx) {
+    if (!ttIsRec(t) || idx < 0 || idx >= ch->constants_count || VALUE_TYPE(ch->constants[idx]) != TYPE_STRING || !AS_STRING(ch->constants[idx])) return -1;
+    const TTRec* r = &sTTRec[t - TT_REC];
+    for (int j = 0; j < r->nf; j++) if (strcasecmp(r->fname[j], AS_STRING(ch->constants[idx])) == 0) return j;
+    return -1;
+}
+
+// A routine's parameter i and result as frameless routines take them: a
+// scalar's TT type, a flat record's, or TT_NONE (by reference, or neither).
+static uint8_t ttParamType(Symbol* rs, int i) {
+    if (!rs || !rs->type_def || i >= rs->type_def->child_count) return TT_NONE;
+    AST* pa = rs->type_def->children[i];
+    if (!pa || pa->by_ref) return TT_NONE;
+    uint8_t t = ttFromVarType(pa->var_type);
+    if (t || pa->var_type != TYPE_RECORD) return t;
+    t = ttRecOfAst(pa->type_def);
+    return t ? t : ttRecOfAst(pa->right);
+}
+
+static uint8_t ttRetType(Symbol* rs) {
+    if (!rs) return TT_NONE;
+    uint8_t t = ttFromVarType(rs->type);
+    if (t || rs->type != TYPE_RECORD || !rs->type_def) return t;
+    return ttRecOfAst(rs->type_def->right);
+}
+
+// A C type's name for a TT type (scalars as the region's variables hold them).
+static void ttCType(char* b, size_t n, uint8_t t) {
+    if (ttIsRec(t)) snprintf(b, n, "RT%d", t - TT_REC);
+    else snprintf(b, n, "%s", t == TT_DBL ? "double" : "int64_t");
+}
+static void flResultType(char* b, size_t n, uint8_t t) {
+    if (ttIsRec(t)) snprintf(b, n, "FLR%d", t - TT_REC);
+    else snprintf(b, n, "%s", t == TT_DBL ? "FLRd" : "FLRi");
+}
+
+// Each flat record type's struct, result type and its moves to and from the
+// VM's records (rt<k>_get: false where the record is not one of that shape).
+static void ttRecEmitDefs(FILE* f) {
+    for (int k = 0; k < sTTRecN; k++) {
+        const TTRec* r = &sTTRec[k];
+        fprintf(f, "typedef struct {");
+        for (int j = 0; j < r->nf; j++) fprintf(f, " %s f%d;", r->ft[j] == TT_DBL ? "double" : "int64_t", j);
+        fprintf(f, " } RT%d;\ntypedef struct { RT%d v; long b; } FLR%d;\n", k, k, k);
+        fprintf(f, "static const char* RN%d[%d];\nstatic inline void rt%d_names(void) { if (__builtin_expect(!RN%d[%d], 0)) {", k, r->nf, k, k, r->nf - 1);
+        for (int j = 0; j < r->nf; j++) fprintf(f, " RN%d[%d] = pscalInternName(\"%s\");", k, j, r->fname[j]);
+        fprintf(f, " } }\n");
+        fprintf(f, "static inline bool rt%d_get(const Value* v, RT%d* o) {\n    RecordObj* ro; const FieldValue* f_; const Value* x_; rt%d_names();\n"
+                   "    if (VALUE_TYPE(*v) != TYPE_RECORD || !(ro = PSCAL_VALUE_PTR(*v, RecordObj)) || ro->fields != ro->field_block || ro->has_overlay || ro->field_count != %d) return false;\n",
+                k, k, k, r->nf);
+        for (int j = 0; j < r->nf; j++) {
+            fprintf(f, "    f_ = &ro->field_block[%d]; x_ = f_->storage ? f_->storage : &f_->value;\n"
+                       "    if (f_->name != RN%d[%d] || f_->variant_shared || f_->overlay_index || VALUE_TYPE(*x_) != %s) return false; o->f%d = TT_UN_%s(*x_);\n",
+                    j, k, j, ttVarTypeName(r->ft[j]), j, ttSuffix(r->ft[j]));
+        }
+        fprintf(f, "    return true;\n}\n");
+        // rt<k>_put: SET_LOCAL's in-place record assignment (valueAssignAggregateInPlace)
+        // into a record of this shape held only by the cell; false, nothing
+        // written, for anything else.
+        fprintf(f, "static inline bool rt%d_put(Value* cell, RT%d x) {\n    RecordObj* ro; FieldValue* f_; rt%d_names();\n"
+                   "    if (VALUE_TYPE(*cell) != TYPE_RECORD || !(ro = PSCAL_VALUE_PTR(*cell, RecordObj)) || ro->fields != ro->field_block || ro->has_overlay || ro->field_count != %d ||\n"
+                   "        atomic_load_explicit(&ro->header.refcount, memory_order_acquire) != 1u || atomic_load_explicit(&ro->pins, memory_order_acquire) != 0) return false;\n",
+                k, k, k, r->nf);
+        for (int j = 0; j < r->nf; j++)
+            fprintf(f, "    f_ = &ro->field_block[%d]; if (f_->name != RN%d[%d] || f_->variant_shared || f_->overlay_index || !f_->owns_storage || VALUE_TYPE(*(f_->storage ? f_->storage : &f_->value)) != %s) return false;\n",
+                    j, k, j, ttVarTypeName(r->ft[j]));
+        for (int j = 0; j < r->nf; j++)
+            fprintf(f, "    f_ = &ro->field_block[%d]; (f_->storage ? f_->storage : &f_->value)->bits = TT_TG_%s(x.f%d);\n", j, ttSuffix(r->ft[j]), j);
+        fprintf(f, "    return true;\n}\n");
+        fprintf(f, "static inline void rt%d_box(VM* vm, Value* out, RT%d x) {\n    Value v_[%d]; rt%d_names();\n", k, k, r->nf, k);
+        for (int j = 0; j < r->nf; j++) fprintf(f, "    v_[%d] = TT_BOX(%s, TT_TG_%s(x.f%d));\n", j, ttVarTypeName(r->ft[j]), ttSuffix(r->ft[j]), j);
+        fprintf(f, "    pscalNativeRecMake(vm, out, %d, %d, RN%d, v_);\n}\n", r->name_idx, r->nf, k);
+    }
+}
+
 // The fuser's run lengths while a program's C is written (fused_run[pc]:
 // the instructions a fused op at pc covers, 0 where none starts).
 static PSCAL_THREAD_LOCAL const int* sNativeFusedRun = NULL;
@@ -1341,6 +1532,8 @@ static PSCAL_THREAD_LOCAL Symbol* const* sNativeDirectSym = NULL;
 // Per pc, the routines that run frameless (fl_<pc>), and whether any of them
 // does a builtin inline (they then wait while builtins are profiled).
 static PSCAL_THREAD_LOCAL const bool* sNativeFl = NULL;
+// Per pc, the instructions translated (each has its label), while C is written.
+static PSCAL_THREAD_LOCAL const bool* sNativeLive = NULL;
 // Per constant, the type record fields of that name are declared with in
 // the program's record types (TT_; none where they differ or aren't scalar).
 static uint8_t* vmNativeFieldTypes(BytecodeChunk* chunk) {
@@ -1515,18 +1708,45 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                     // frames a way out would write; its result pushed as RETURN
                     // pushes it. A way out leaves its frames in the VM's.
                     int ns = ds->arity + ds->locals_count;
-                    uint8_t rt = ttFromVarType(ds->type);
-                    fprintf(f, "    if (!pscalCellLocksNeeded()%s", sNativeFlBuiltin ? " && !pscalNativeBuiltinProfiling()" : "");
-                    for (int i = 0; i < arity; i++)
-                        fprintf(f, " && VALUE_TYPE(SP[%d]) == %s", i - arity, ttVarTypeName(ttFromVarType(ds->type_def->children[i]->var_type)));
+                    uint8_t rt = ttRetType(ds);
+                    char rtn[16];
+                    flResultType(rtn, sizeof(rtn), rt);
+                    // A flat record argument is unpacked (its shape checked) and
+                    // its reference dropped before the call: a way out writes
+                    // fresh values into the frame's slots.
+                    fprintf(f, "    { Value* b_ = SP - %d;", arity);
+                    for (int i = 0; i < arity; i++) {
+                        uint8_t pt = ttParamType(ds, i);
+                        if (ttIsRec(pt)) fprintf(f, " RT%d ra%d_;", pt - TT_REC, i);
+                    }
+                    fprintf(f, "\n    if (!pscalCellLocksNeeded()%s", sNativeFlBuiltin ? " && !pscalNativeBuiltinProfiling()" : "");
+                    for (int i = 0; i < arity; i++) {
+                        uint8_t pt = ttParamType(ds, i);
+                        if (ttIsRec(pt)) fprintf(f, " && rt%d_get(&b_[%d], &ra%d_)", pt - TT_REC, i, i);
+                        else fprintf(f, " && VALUE_TYPE(b_[%d]) == %s", i, ttVarTypeName(pt));
+                    }
                     fprintf(f, " &&\n        (size_t)vm->frameCount + 2 < vm->frameCapacity && (size_t)(SP - vm->stack) + %d < vm->stackCommittedValues && !ATTN() && !NATIVE_DEEP()) {\n", ns + TT_MAXD + 2);
-                    fprintf(f, "      Value* b_ = SP - %d; %s r_ = fl_%d(vm, b_, &vm->frames[vm->frameCount]", arity, rt == TT_DBL ? "FLRd" : "FLRi", dt);
-                    for (int i = 0; i < arity; i++) fprintf(f, ", TT_UN_%s(b_[%d])", ttSuffix(ttFromVarType(ds->type_def->children[i]->var_type)), i);
+                    for (int i = 0; i < arity; i++) if (ttIsRec(ttParamType(ds, i))) fprintf(f, "      freeValue(&b_[%d]); b_[%d] = makeNil();\n", i, i);
+                    fprintf(f, "      %s r_ = fl_%d(vm, b_, &vm->frames[vm->frameCount]", rtn, dt);
+                    for (int i = 0; i < arity; i++) {
+                        uint8_t pt = ttParamType(ds, i);
+                        if (ttIsRec(pt)) fprintf(f, ", ra%d_", i);
+                        else fprintf(f, ", TT_UN_%s(b_[%d])", ttSuffix(pt), i);
+                    }
                     fprintf(f, ");\n      if (__builtin_expect(r_.b == 0, 1)) { ");
-                    if (rt) fprintf(f, "b_[0] = TT_BOX(%s, TT_TG_%s(r_.v)); SP = b_ + 1; ", ttVarTypeName(rt), ttSuffix(rt));
+                    if (ttIsRec(rt)) {
+                        // Stored by the SET_LOCAL after the call: straight into the
+                        // local's record where it can take it in place.
+                        int q = pc + 4;
+                        if (sNativeLive && q + 2 < n && start[q] && sNativeLive[q] && code[q] == SET_LOCAL && fc.code[q] == SET_LOCAL && sNativeLive[q + 2] && start[q + 2] &&
+                            !(sNativeFusedRun && sNativeFusedRun[q] > 0))
+                            fprintf(f, "if (rt%d_put(&slots[%d], r_.v)) { SP = b_; goto L%d; } ", rt - TT_REC, code[q + 1], q + 2);
+                        fprintf(f, "rt%d_box(vm, &b_[0], r_.v); SP = b_ + 1; ", rt - TT_REC);
+                    }
+                    else if (rt) fprintf(f, "b_[0] = TT_BOX(%s, TT_TG_%s(r_.v)); SP = b_ + 1; ", ttVarTypeName(rt), ttSuffix(rt));
                     else fprintf(f, "SP = b_; ");
                     fprintf(f, "goto L%d; }\n"
-                               "      vm->frames[vm->frameCount].return_address = vm->chunk->code + %d; vm->frameCount += (int)r_.b; goto dispatch_go; }\n",
+                               "      vm->frames[vm->frameCount].return_address = vm->chunk->code + %d; vm->frameCount += (int)r_.b; goto dispatch_go; } }\n",
                             pc + 4, pc + 4);
                 }
                 fprintf(f, "    { long t_;\n");
@@ -1880,14 +2100,15 @@ static bool ttElem(const TTCtx* c, int pc, int* base, int* slot, bool* store, in
 // LOAD_FIELD_VALUE_BY_NAME[16] f, or GET_FIELD_ADDRESS[16] f; SWAP;
 // SET_INDIRECT. The field's type is the one record types declare for that
 // name (c->ftype), checked on every access. False where pc starts none.
-typedef struct { int base, slot, len, name; bool elem, store; uint8_t t; } TTField;
+typedef struct { int base, slot, len, name, fj; bool elem, store; uint8_t t; } TTField;
 static bool ttField(const TTCtx* c, int pc, TTField* fd) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
     int n = ch->count;
     uint8_t op = code[pc];
     int bl;
-    if (!c->ftype) return false;
+    fd->fj = -1;
+    if (!c->ftype && !c->fl) return false;
     if (op == GET_LOCAL_ADDRESS || op == GET_LOCAL) { bl = 2; fd->base = op == GET_LOCAL ? 1 : 0; fd->slot = code[pc + 1]; }
     else if (op == GET_GSLOT_ADDRESS) { bl = 3; fd->base = 2; fd->slot = (code[pc + 1] << 8) | code[pc + 2]; }
     else return false;
@@ -1904,7 +2125,15 @@ static bool ttField(const TTCtx* c, int pc, TTField* fd) {
     else if ((fo == GET_FIELD_ADDRESS || fo == GET_FIELD_ADDRESS16) && e + fl + 1 < n && code[e + fl] == SWAP &&
              code[e + fl + 1] == SET_INDIRECT) { fd->store = true; fd->len = e + fl + 2 - pc; }
     else return false;
-    if (fd->name >= ch->constants_count || !c->ftype[fd->name]) return false;
+    if (fd->name >= ch->constants_count) return false;
+    // Frameless: a field of a local holding a flat record (its C struct's).
+    if (c->fl && fd->base == 0 && !fd->elem && fd->slot < TT_MAXL && ttIsRec(c->ltype[fd->slot])) {
+        fd->fj = ttRecField(ch, c->ltype[fd->slot], fd->name);
+        if (fd->fj < 0) return false;
+        fd->t = sTTRec[c->ltype[fd->slot] - TT_REC].ft[fd->fj];
+        return true;
+    }
+    if (!c->ftype || !c->ftype[fd->name]) return false;
     fd->t = c->ftype[fd->name];
     if (fd->base == 2) {
         int g = fd->slot;
@@ -1924,11 +2153,15 @@ static int ttBuiltinKind(const TTCtx* c, int pc, long long* k) {
     if (ni >= ch->constants_count || VALUE_TYPE(ch->constants[ni]) != TYPE_STRING || !AS_STRING(ch->constants[ni])) return 0;
     const char* name = AS_STRING(ch->constants[ni]);
     // 3..7: sqrt, sin, cos, exp, ln of one argument (vmBuiltinSqrt and the
-    // rest: the double function on the argument as a double, a Double).
-    static const char* const kMath[] = { "sqrt", "sin", "cos", "exp", "ln" };
-    for (int m = 0; m < 5; m++) {
+    // rest: the double function on the argument as a double, a Double); 8:
+    // abs of a Double (vmBuiltinAbs's fabsl, a Double).
+    static const char* const kMath[] = { "sqrt", "sin", "cos", "exp", "ln", "abs" };
+    for (int m = 0; m < 6; m++) {
         if (strcmp(name, kMath[m]) == 0) { *k = 0; return code[pc + 3] == 1 ? 3 + m : 0; }
     }
+    // 9: __pas_value_array of a flat record in a frameless routine, a copy
+    // of the value (its C struct already is one).
+    if (strcmp(name, "__pas_value_array") == 0) { *k = 0; return c->fl && code[pc + 3] == 1 ? 9 : 0; }
     int kind = strcmp(name, "__pascal_to_ordinal") == 0 ? 1 : strcmp(name, "__pas_shift") == 0 ? 2 : 0;
     if (!kind || code[pc + 3] != (kind == 1 ? 2 : 3)) return 0;
     if (pc >= 2 && c->start[pc - 2] && code[pc - 2] == PUSH_IMMEDIATE_INT8) {
@@ -1968,7 +2201,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         case CONSTANT: case CONSTANT16: case GET_LOCAL: case SET_LOCAL: case GET_GSLOT:
         case ADD: case SUBTRACT: case MULTIPLY: case DIVIDE: case INT_DIV: case MOD:
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
-        case NEGATE: case NOT: case DUP: case POP: case RESET_LOCAL:
+        case NEGATE: case NOT: case DUP: case POP: case RESET_LOCAL: case TO_BOOL:
             return true;
         case GET_LOCAL_ADDRESS:
             if (pc + 3 >= n || code[pc + 2] != SWAP || code[pc + 3] != SET_INDIRECT) return false;
@@ -1983,6 +2216,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
             return ttBuiltinKind(c, pc, &k) != 0;
         }
         case CALL_USER_PROC:
+        case PUSH_TYPE_DEFAULT:
             return c->fl;
         case RETURN:
             *falls = false;
@@ -2026,7 +2260,10 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         }
         TTField fd;
         if (ttField(c, pc, &fd)) {
-            if (c->fl && fd.base != 2) return false;  // no slots to hold the record
+            if (c->fl && fd.base != 2) {
+                // No slots to hold the record: only a flat record's C struct, set.
+                if (fd.fj < 0 || !(s->known & (1ULL << fd.slot))) return false;
+            }
             int k = fd.elem ? 1 : 0;                   // the index below the value
             if (d < k + (fd.store ? 1 : 0)) return false;
             if (fd.elem && !ttIsInt(s->st[d - 1])) return false;
@@ -2126,6 +2363,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         case NEGATE:
             return d >= 1 && (s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_DBL);
         case NOT:
+        case TO_BOOL:
             return d >= 1 && s->st[d - 1] == TT_BOOL;
         case DUP:
             if (d < 1) return false;
@@ -2157,11 +2395,24 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             if (t < 0 || t >= ch->count || !c->flok[t] || !cs || cs->arity != ar || d < ar || !cs->type_def ||
                 cs->type_def->child_count < ar) return false;
             for (int i = 0; i < ar; i++) {
-                uint8_t pt = ttFromVarType(cs->type_def->children[i]->var_type), at = s->st[d - ar + i];
-                if (!(at == pt || (pt == TT_DBL && ttIsInt(at)))) return false;
+                uint8_t pt = ttParamType(cs, i), at = s->st[d - ar + i];
+                // The VM's call makes an Integer or a Single argument a Double.
+                if (!pt || !(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)))) return false;
             }
             o->rd = (uint8_t)(d - ar);
-            if (cs->type != TYPE_VOID) TT_PUSH(ttFromVarType(cs->type));
+            if (cs->type != TYPE_VOID) {
+                uint8_t rt = ttRetType(cs);
+                if (!rt) return false;
+                TT_PUSH(rt);
+            }
+            return true;
+        }
+        case PUSH_TYPE_DEFAULT: {
+            // Frameless: a flat record's default, every field zero.
+            if (!c->fl || code[pc + 1] != TYPE_RECORD) return false;
+            uint8_t rt = ttRecOfName(ch, (code[pc + 2] << 8) | code[pc + 3]);
+            if (!rt) return false;
+            TT_PUSH(rt);
             return true;
         }
         case RETURN:
@@ -2171,8 +2422,9 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         case CALL_BUILTIN: {
             long long k = 0;
             int kind = ttBuiltinKind(c, pc, &k);
+            if (kind == 9) return d >= 1 && ttIsRec(s->st[d - 1]);
             if (kind >= 3) {
-                if (d < 1 || !(s->st[d - 1] == TT_DBL || s->st[d - 1] == TT_I32)) return false;
+                if (d < 1 || !(s->st[d - 1] == TT_DBL || (s->st[d - 1] == TT_I32 && kind != 8))) return false;
                 o->st[d - 1] = TT_DBL;
                 return true;
             }
@@ -2490,6 +2742,29 @@ static bool flRun(TTCtx* c, uint64_t params) {
     return true;
 }
 
+// A frameless routine's flat record slots: its parameters of such a type,
+// and each local whose only stores of a default are of one such type
+// (PUSH_TYPE_DEFAULT; SET_LOCAL). Slots the scalar analysis typed keep it.
+static void flRecLtypes(TTCtx* c, Symbol* rs) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    for (int i = 0; i < rs->arity && i < TT_MAXL; i++) {
+        uint8_t t = ttParamType(rs, i);
+        if (ttIsRec(t)) c->ltype[i] = t;
+    }
+    uint8_t seen[TT_MAXL] = { 0 };
+    for (int pc = c->lo; pc < c->hi; pc += getInstructionLength(ch, pc)) {
+        if (code[pc] != PUSH_TYPE_DEFAULT || code[pc + 1] != TYPE_RECORD) continue;
+        int q = pc + 4;
+        if (q + 1 >= c->hi || code[q] != SET_LOCAL || code[q + 1] >= TT_MAXL) continue;
+        int sl = code[q + 1];
+        uint8_t t = ttRecOfName(ch, (code[pc + 2] << 8) | code[pc + 3]);
+        if (!t) continue;
+        seen[sl] = (seen[sl] == 0 || seen[sl] == t) ? t : TT_CONFLICT;
+    }
+    for (int sl = rs->arity; sl < TT_MAXL; sl++) if (!c->ltype[sl] && ttIsRec(seen[sl])) c->ltype[sl] = seen[sl];
+}
+
 // A routine's symbol as frameless routines need it: scalar parameters by
 // value, a scalar result or none, no upvalues, no routines nested in it (they
 // would reach its locals) and at most TT_MAXL slots. NULL otherwise.
@@ -2497,18 +2772,30 @@ static Symbol* flSymbol(HashTable* procedures, int lo) {
     Symbol* rs = vmNativeRoutineAt(procedures, lo, 0);
     if (!rs || rs->upvalue_count != 0 || !rs->type_def || rs->type_def->child_count < rs->arity) return NULL;
     if (rs->arity + rs->locals_count > TT_MAXL || rs->arity > 6) return NULL;
-    if (rs->type != TYPE_VOID && !ttFromVarType(rs->type)) return NULL;
+    if (rs->type != TYPE_VOID && !ttRetType(rs)) {
+        if (getenv("PSCAL_NATIVE_TT_DEBUG") && rs->type == TYPE_RECORD) fprintf(stderr, "fl: %d: result not a flat record\n", lo);
+        return NULL;
+    }
     for (int i = 0; i < rs->arity; i++) {
+        if (ttParamType(rs, i)) continue;
         AST* pa = rs->type_def->children[i];
-        if (!pa || pa->by_ref || !ttFromVarType(pa->var_type)) return NULL;
+        if (getenv("PSCAL_NATIVE_TT_DEBUG") && pa && pa->var_type == TYPE_RECORD)
+            fprintf(stderr, "fl: %d: parameter %d not a flat record by value\n", lo, i);
+        return NULL;
     }
     HashTable* nested = (HashTable*)rs->type_def->symbol_table;
     if (nested) for (int i = 0; i < HASHTABLE_SIZE; ++i) if (nested->buckets[i]) return NULL;
     return rs;
 }
 
-static void ttStackVar(char* b, size_t n, uint8_t t, int i) { snprintf(b, n, "%s%d", t == TT_DBL || t == TT_FLT ? "td" : "ti", i); }
-static void ttLocalVar(char* b, size_t n, uint8_t t, int s) { snprintf(b, n, "%s%d", t == TT_DBL ? "ld" : "li", s); }
+static void ttStackVar(char* b, size_t n, uint8_t t, int i) {
+    if (ttIsRec(t)) snprintf(b, n, "tr%d_%d", t - TT_REC, i);
+    else snprintf(b, n, "%s%d", t == TT_DBL || t == TT_FLT ? "td" : "ti", i);
+}
+static void ttLocalVar(char* b, size_t n, uint8_t t, int s) {
+    if (ttIsRec(t)) snprintf(b, n, "lr%d", s);
+    else snprintf(b, n, "%s%d", t == TT_DBL ? "ld" : "li", s);
+}
 
 // The region's stack moved to the VM's (as the VM would hold it).
 static void ttFlush(FILE* f, const TTState* s) {
@@ -2531,7 +2818,8 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
         char v[16];
         if (sl < TT_MAXL && (s->known & (1ULL << sl)) && c->ltype[sl]) {
             ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
-            fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", sl, ttVarTypeName(c->ltype[sl]), ttSuffix(c->ltype[sl]), v);
+            if (ttIsRec(c->ltype[sl])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", c->ltype[sl] - TT_REC, sl, v);
+            else fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", sl, ttVarTypeName(c->ltype[sl]), ttSuffix(c->ltype[sl]), v);
         } else {
             fprintf(f, "base[%d] = makeNil(); ", sl);
         }
@@ -2539,7 +2827,8 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
     for (int i = 0; i < nops; i++) {
         char v[16];
         ttStackVar(v, sizeof(v), s->st[i], i);
-        fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", c->nslots + i, ttVarTypeName(s->st[i]), ttSuffix(s->st[i]), v);
+        if (ttIsRec(s->st[i])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", s->st[i] - TT_REC, c->nslots + i, v);
+        else fprintf(f, "base[%d] = TT_BOX(%s, TT_TG_%s(%s)); ", c->nslots + i, ttVarTypeName(s->st[i]), ttSuffix(s->st[i]), v);
     }
     fprintf(f, "FL_FRAME(%d, %d); ", c->lo, c->nslots);
 }
@@ -2680,6 +2969,20 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             return;
         }
         TTField fd;
+        if (ttField(c, pc, &fd) && fd.fj >= 0) {
+            // A flat record local's field: its C struct's member.
+            char Lr[16];
+            ttLocalVar(Lr, sizeof(Lr), c->ltype[fd.slot], fd.slot);
+            if (fd.store) fprintf(f, "%s.f%d = %s;\n", Lr, fd.fj, B);
+            else {
+                ttStackVar(R, sizeof(R), fd.t, d);
+                fprintf(f, "%s = %s.f%d;\n", R, Lr, fd.fj);
+            }
+            fprintf(f, "    ");
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+        }
         if (ttField(c, pc, &fd)) {
             // The VM's fused field access (vmFusedFieldImpl; through a pointer
             // local, vmFuseLocalPointerField's): one thread, the record in its
@@ -2892,11 +3195,20 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         }
         case POP:
             break;
+        case PUSH_TYPE_DEFAULT: {
+            char ct[16];
+            ttStackVar(R, sizeof(R), o.st[d], d);
+            ttCType(ct, sizeof(ct), o.st[d]);
+            fprintf(f, "memset(&%s, 0, sizeof(%s));", R, ct);
+            break;
+        }
         case CALL_BUILTIN: {
             long long k = 0;
             int kind = ttBuiltinKind(c, pc, &k);
-            if (kind >= 3) {
-                static const char* const fn[] = { "sqrt", "sin", "cos", "exp", "log" };
+            if (kind == 9) {
+                // The struct on the stack is the copy.
+            } else if (kind >= 3) {
+                static const char* const fn[] = { "sqrt", "sin", "cos", "exp", "log", "fabs" };
                 char X[16];
                 ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
                 ttStackVar(R, sizeof(R), TT_DBL, d - 1);
@@ -2955,15 +3267,17 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             int t = vmNativeCallTarget(ch, c->procedures, pc);
             Symbol* cs = vmNativeCallSymbol(ch, c->procedures, pc);
             int ar = code[pc + 3], below = d - ar, cns = cs->arity + cs->locals_count;
-            uint8_t rt = ttFromVarType(cs->type);
+            uint8_t rt = ttRetType(cs);
+            char rtn[16];
+            flResultType(rtn, sizeof(rtn), rt);
             fprintf(f, "{ Value* nb_ = base + %d;\n"
                        "      if (ATTN() || NATIVE_DEEP() || fr + 2 >= vm->frames + vm->frameCapacity || (size_t)(nb_ - vm->stack) + %d >= vm->stackCommittedValues) ",
                     c->nslots + below, cns + TT_MAXD + 2);
             flBail(f, c, s, pc);
-            fprintf(f, "\n      %s r_ = fl_%d(vm, nb_, fr + 1", rt == TT_DBL ? "FLRd" : "FLRi", t);
+            fprintf(f, "\n      %s r_ = fl_%d(vm, nb_, fr + 1", rtn, t);
             for (int i = 0; i < ar; i++) {
                 char v[16];
-                uint8_t pt = ttFromVarType(cs->type_def->children[i]->var_type), at = s->st[below + i];
+                uint8_t pt = ttParamType(cs, i), at = s->st[below + i];
                 ttStackVar(v, sizeof(v), at, below + i);
                 if (pt == TT_DBL && at != TT_DBL) fprintf(f, ", (double)%s", v);
                 else fprintf(f, ", %s", v);
@@ -2984,8 +3298,8 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             break;
         }
         case RETURN:
-            if (c->ret) fprintf(f, "{ FL_RESULT r_ = { %s, 0 }; return r_; }", B);
-            else fprintf(f, "{ FL_RESULT r_ = { 0, 0 }; return r_; }");
+            if (c->ret) fprintf(f, "{ FL_RESULT r_; memset(&r_, 0, sizeof(r_)); r_.v = %s; return r_; }", B);
+            else fprintf(f, "{ FL_RESULT r_; memset(&r_, 0, sizeof(r_)); return r_; }");
             break;
         default:
             break;
@@ -3007,8 +3321,14 @@ static bool ttNeedsStub(const TTCtx* c, int pc, int prev_reg_end) {
 
 // A frameless routine's C function's head (its prototype without the ';').
 static void flProto(FILE* f, const TTCtx* c) {
-    fprintf(f, "PSCAL_NATIVE_SEG %s fl_%d(VM* vm, Value* base, CallFrame* fr", c->ret == TT_DBL ? "FLRd" : "FLRi", c->lo);
-    for (int i = 0; i < c->arity; i++) fprintf(f, ", %s a%d", c->ltype[i] == TT_DBL ? "double" : "int64_t", i);
+    char rtn[16];
+    flResultType(rtn, sizeof(rtn), c->ret);
+    fprintf(f, "PSCAL_NATIVE_SEG %s fl_%d(VM* vm, Value* base, CallFrame* fr", rtn, c->lo);
+    for (int i = 0; i < c->arity; i++) {
+        char ct[16];
+        ttCType(ct, sizeof(ct), c->ltype[i]);
+        fprintf(f, ", %s a%d", ct, i);
+    }
     fprintf(f, ")");
 }
 
@@ -3017,16 +3337,35 @@ static void flProto(FILE* f, const TTCtx* c) {
 // out. Returns its result, and in .b 0, or how many frames it and the calls
 // it is inside wrote (the VM goes on in the innermost).
 static void flEmitFn(FILE* f, TTCtx* c) {
-    fprintf(f, "\n#define FL_RESULT %s\n", c->ret == TT_DBL ? "FLRd" : "FLRi");
+    char rtn[16];
+    flResultType(rtn, sizeof(rtn), c->ret);
+    fprintf(f, "\n#define FL_RESULT %s\n", rtn);
     flProto(f, c);
     fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n");
     fprintf(f, "    int64_t ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7; double td0, td1, td2, td3, td4, td5, td6, td7;\n");
+    // A flat record's stack places, for each type the routine's states hold.
+    bool used[TT_NREC] = { false };
+    for (int p = c->lo; p < c->hi; p++) {
+        if (!c->cand[p - c->lo]) continue;
+        const TTState* st = &c->in[p - c->lo];
+        for (int i = 0; i < st->rd; i++) if (ttIsRec(st->st[i])) used[st->st[i] - TT_REC] = true;
+        TTState o;
+        if (ttStep(c, p, st, &o)) for (int i = 0; i < o.rd; i++) if (ttIsRec(o.st[i])) used[o.st[i] - TT_REC] = true;
+    }
+    for (int k = 0; k < TT_NREC; k++) {
+        if (!used[k]) continue;
+        fprintf(f, "    RT%d", k);
+        for (int i = 0; i < TT_MAXD; i++) fprintf(f, "%s tr%d_%d", i ? "," : "", k, i);
+        fprintf(f, ";\n");
+    }
     for (int sl = 0; sl < TT_MAXL; sl++) {
         if (!c->ltype[sl]) continue;
-        char v[16];
+        char v[16], ct[16];
         ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
-        if (sl < c->arity) fprintf(f, "    %s %s = a%d;\n", c->ltype[sl] == TT_DBL ? "double" : "int64_t", v, sl);
-        else fprintf(f, "    %s %s = 0;\n", c->ltype[sl] == TT_DBL ? "double" : "int64_t", v);
+        ttCType(ct, sizeof(ct), c->ltype[sl]);
+        if (sl < c->arity) fprintf(f, "    %s %s = a%d;\n", ct, v, sl);
+        else if (ttIsRec(c->ltype[sl])) fprintf(f, "    %s %s; memset(&%s, 0, sizeof(%s));\n", ct, v, v, v);
+        else fprintf(f, "    %s %s = 0;\n", ct, v);
     }
     for (int pc = c->lo; pc < c->hi; pc++) if (c->cand[pc - c->lo]) ttEmitOp(f, c, pc);
     fprintf(f, "}\n#undef FL_RESULT\n");
@@ -3149,7 +3488,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "static inline Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n");
     // Frameless routines: a result and, in b, the frames a way out wrote.
     fprintf(f, "typedef struct { int64_t v; long b; } FLRi;\ntypedef struct { double v; long b; } FLRd;\n"
-               "#define FL_RET(N) do { FL_RESULT rr_ = { 0, (N) }; return rr_; } while (0)\n"
+               "#define FL_RET(N) do { FL_RESULT rr_; memset(&rr_, 0, sizeof(rr_)); rr_.b = (N); return rr_; } while (0)\n"
                "#define FL_FRAME(LO, NS) do { Symbol* fs_ = flsym_ ? flsym_ : (flsym_ = pscalNativeRoutineSym(vm, (LO))); fr->slots = base; fr->function_symbol = fs_;"
                " fr->locals_count = fs_ ? fs_->locals_count : 0; fr->upvalue_count = 0; fr->upvalues = NULL; fr->owns_upvalues = false;"
                " fr->closureEnv = NULL; fr->discard_result_on_return = false; fr->vtable = NULL; fr->slotCount = (NS); } while (0)\n");
@@ -3225,6 +3564,9 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     }
     for (int g = 0; g < chunk->global_slot_count; g++) if (gaet[g] == TT_CONFLICT) gaet[g] = 0;
     uint8_t* ftypes = level3 && getenv("PSCAL_NATIVE_NO_FIELDS") == NULL ? vmNativeFieldTypes(chunk) : NULL;
+    sTTRecN = 0;
+    if (level3 && getenv("PSCAL_NATIVE_NO_RECORDS") == NULL) ttRecBuild(chunk);
+    ttRecEmitDefs(f);
     // Frameless routines: those flSymbol takes, each with its locals' types
     // from its regions' analysis, then, until none drops out, those flRun
     // holds given the rest (a call is held only to one still in).
@@ -3245,6 +3587,8 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             tc.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
             tc.livein = calloc((size_t)(hi - lo) + 1, sizeof(uint64_t));
             ttAnalyzeSeg(&tc);
+            tc.fl = true;
+            flRecLtypes(&tc, flSymbol(procedures, lo));
             memcpy(fl_ltype[k], tc.ltype, TT_MAXL);
             flok[lo] = true;
             free(tc.cand); free(tc.in); free(tc.livein);
@@ -3261,7 +3605,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                 tc.live = live; tc.start = start; tc.jt = jt; tc.entry = entry; tc.gtype = gtype; tc.fused_run = fused_run; tc.gaet = gaet; tc.ftype = ftypes;
                 memcpy(tc.ltype, fl_ltype[k], TT_MAXL);
                 tc.fl = true; tc.flok = flok; tc.arity = rs->arity; tc.nslots = rs->arity + rs->locals_count;
-                tc.ret = ttFromVarType(rs->type);
+                tc.ret = ttRetType(rs);
                 tc.cand = calloc((size_t)(hi - lo) + 1, 1);
                 tc.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
                 uint64_t params = rs->arity >= 64 ? ~0ULL : (1ULL << rs->arity) - 1;
@@ -3276,6 +3620,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         }
     }
     sNativeFl = flok;
+    sNativeLive = live;
     sNativeFlBuiltin = fl_builtin;
     fprintf(f, "#define PSCAL_NATIVE_STACK_BUDGET 131072u\n");
     fprintf(f, "#define NATIVE_DEEP() ((size_t)(pscal_native_stack_base - (char*)__builtin_frame_address(0)) > PSCAL_NATIVE_STACK_BUDGET)\n");
@@ -3285,7 +3630,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         Symbol* rs = flSymbol(procedures, seg_lo[k]);
         TTCtx tc;
         memset(&tc, 0, sizeof(tc));
-        tc.lo = seg_lo[k]; tc.arity = rs->arity; tc.ret = ttFromVarType(rs->type);
+        tc.lo = seg_lo[k]; tc.arity = rs->arity; tc.ret = ttRetType(rs);
         memcpy(tc.ltype, fl_ltype[k], TT_MAXL);
         flProto(f, &tc);
         fprintf(f, ";\n");
@@ -3462,7 +3807,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             fc2.live = live; fc2.start = start; fc2.jt = jt; fc2.entry = entry; fc2.gtype = gtype; fc2.fused_run = fused_run; fc2.gaet = gaet; fc2.ftype = ftypes;
             memcpy(fc2.ltype, fl_ltype[k], TT_MAXL);
             fc2.fl = true; fc2.flok = flok; fc2.arity = rs->arity; fc2.nslots = rs->arity + rs->locals_count;
-            fc2.ret = ttFromVarType(rs->type);
+            fc2.ret = ttRetType(rs);
             fc2.cand = calloc((size_t)(hi - lo) + 1, 1);
             fc2.in = calloc((size_t)(hi - lo) + 1, sizeof(TTState));
             uint64_t params = (1ULL << rs->arity) - 1;
@@ -3542,6 +3887,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeDirect = NULL;
     free(direct);
     sNativeFl = NULL;
+    sNativeLive = NULL;
     free(flok);
     free(fl_ltype);
     free(ftypes);
