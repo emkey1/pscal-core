@@ -14431,6 +14431,40 @@ static void byteVarArgsEnd(ByteVarArg *shims, Value *args, int start, int count)
     free(shims);
 }
 
+/* Pascal: what Read and Readln give a variable at the end of a text file,
+ * as Free Pascal does: '' for a string, 0 for a number, False, and Ctrl-Z
+ * (#26) for a Char; IOResult stays 0. The variable used to keep its old
+ * value, so a loop reading past the end saw the last line again. (Free
+ * Pascal stops with error 106 for a Real; PSCAL gives 0, as for an
+ * integer.) */
+static void pascalReadEofValue(Value* dst) {
+    if (!dst) return;
+    if (VALUE_TYPE(*dst) == TYPE_NIL) {
+        SET_VALUE_TYPE(dst, TYPE_STRING);
+        pscalStringEnsureObj(dst);
+        AS_STRING(*dst) = NULL;
+    }
+    switch (VALUE_TYPE(*dst)) {
+        case TYPE_INT8: case TYPE_INT16: case TYPE_INT32: case TYPE_INT64:
+        case TYPE_UINT8: case TYPE_BYTE: case TYPE_UINT16: case TYPE_WORD:
+        case TYPE_UINT32: case TYPE_UINT64: case TYPE_BOOLEAN:
+            SET_INT_VALUE(dst, 0);
+            break;
+        case TYPE_FLOAT: case TYPE_DOUBLE: case TYPE_LONG_DOUBLE:
+            SET_REAL_VALUE(dst, 0.0L);
+            break;
+        case TYPE_CHAR:
+            SET_CHAR_VALUE(dst, 26);
+            SET_INT_VALUE(dst, 26);
+            break;
+        case TYPE_STRING: case TYPE_UNICODE_STRING:
+            (void)builtinRebindStringValue(dst, "", 0);
+            break;
+        default:
+            break;
+    }
+}
+
 Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
     FILE* input_stream = stdin;
     bool default_input = true;
@@ -14507,7 +14541,11 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         }
         if (VALUE_TYPE(*dst) == TYPE_CHAR) {
             int ch = vmInputGetc(vm, input_stream);
-            if (ch == EOF) { io_error = feof(input_stream) ? 0 : 1; break; }
+            if (ch == EOF) {
+                io_error = feof(input_stream) ? 0 : 1;
+                if (!io_error && frontendIsPascal()) { pascalReadEofValue(dst); continue; }
+                break;
+            }
             SET_CHAR_VALUE(dst, ch);
             SET_INT_VALUE(dst, AS_CHAR(*dst));
             continue;
@@ -14556,6 +14594,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         size_t buffer_len = 0;
         if (!readTokenAlloc(vm, input_stream, &buffer, &buffer_len)) {
             io_error = feof(input_stream) ? 0 : 1;
+            if (!io_error && frontendIsPascal()) { free(buffer); pascalReadEofValue(dst); continue; }
             break;
         }
 
@@ -14688,6 +14727,15 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
                     vm ? (int)vm->abort_requested : -1,
                     vm ? (int)vm->exit_requested : -1,
                     vm ? (int)vm->suspend_unwind_requested : -1);
+        }
+        if (!io_error && frontendIsPascal()) {
+            ByteVarArg *eofArgs = byteVarArgsBegin(args, var_start_index, arg_count);
+            for (int i = var_start_index; i < arg_count; i++) {
+                if (VALUE_TYPE(args[i]) == TYPE_POINTER && AS_POINTER(args[i])) {
+                    pascalReadEofValue((Value*)AS_POINTER(args[i]));
+                }
+            }
+            byteVarArgsEnd(eofArgs, args, var_start_index, arg_count);
         }
         if (input_stream == stdin) vmEnableRawMode();
         vmCommitLastIoError(io_error);
