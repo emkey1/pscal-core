@@ -2035,7 +2035,10 @@ static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long lon
         case TYPE_STRING:
             if (STRING_MAX_LENGTH(*v) > 0) {
                 *size = (long long)STRING_MAX_LENGTH(*v) + 1;   /* a ShortString: bytes */
-                *align = 1;
+                /* Free Pascal aligns a ShortString field on 2 bytes: a Byte
+                 * before string[5] puts it at offset 2, and a record of
+                 * string[5] and a Byte is 8 bytes. */
+                *align = 2;
                 return true;
             }
             *size = *align = (long long)sizeof(void *);

@@ -7326,6 +7326,19 @@ static bool foldConstantSetLiteral(AST* node, Value* out) {
     return true;
 }
 
+/* `and` / `or` work on bits when the node is not a truth value and its left
+ * operand is an integer, and also, in Pascal, whenever the left operand is a
+ * plain integer (not Boolean or Char) and the right one is not Boolean. */
+static bool andOrIsBitwise(AST* node) {
+    if (!node || !node->left) return false;
+    VarType l = node->left->var_type;
+    if (node->var_type != TYPE_BOOLEAN && isIntlikeType(l)) return true;
+    if (frontendIsPascal() && isIntegerFamilyType(l) &&
+        (!node->right || node->right->var_type != TYPE_BOOLEAN)) return true;
+    return false;
+}
+
+static bool pascalSizeOfTypeArgument(AST* call, const char** out_name);
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
     if (!node) return makeVoid(); // Or some error indicator
@@ -7541,6 +7554,14 @@ Value evaluateCompileTimeValue(AST* node) {
                             }
                         }
                         freeValue(&arg);
+                    } else if (strcasecmp(funcName, "sizeof") == 0 && node->child_count == 1) {
+                        /* SizeOf(T) in a constant: `IntBytes = SizeOf(LongInt)`. */
+                        const char* type_name = NULL;
+                        long long bytes = 0;
+                        if (frontendIsPascal() && pascalSizeOfTypeArgument(node, &type_name) &&
+                            pscalSizeOfTypeName(type_name, &bytes)) {
+                            return makeInt64(bytes);
+                        }
                     } else if (strcasecmp(funcName, "ord") == 0 && node->child_count == 1) {
                         Value arg = evaluateCompileTimeValue(node->children[0]);
                         Value result = makeVoid();
@@ -15027,8 +15048,10 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
         }
         case AST_BINARY_OP: {
             if (node_token && node_token->type == TOKEN_AND) {
-                // Check annotated type to decide between bitwise and logical AND
-                if (node->var_type != TYPE_BOOLEAN && node->left && isIntlikeType(node->left->var_type)) {
+                // Check annotated type to decide between bitwise and logical AND.
+                // An integer left operand makes it bitwise whatever the node
+                // says: an inlined body can arrive here typed Boolean.
+                if (andOrIsBitwise(node)) {
                     // Bitwise AND for integer types
                     compileRValue(node->left, chunk, getLine(node->left));
                     compileRValue(node->right, chunk, getLine(node->right));
@@ -15056,7 +15079,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
             } else if (node_token && node_token->type == TOKEN_OR) {
                 // Check annotated type for bitwise vs. logical OR
-                if (node->var_type != TYPE_BOOLEAN && node->left && isIntlikeType(node->left->var_type)) {
+                if (andOrIsBitwise(node)) {
                     // Bitwise OR for integer types
                     compileRValue(node->left, chunk, getLine(node->left));
                     compileRValue(node->right, chunk, getLine(node->right));
