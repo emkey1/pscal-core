@@ -13295,6 +13295,13 @@ Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
     long long sizeBytes = -1;
 
     if (AS_FILE(*fileValue)) {
+        /* Writes still in the stdio buffer count (FileSize was 0 after a
+         * BlockWrite until the file was closed). A seek to where the file
+         * is flushes them, and is safe on a file open only for reading. */
+        {
+            off_t here = ftello(AS_FILE(*fileValue));
+            if (here >= (off_t)0) fseeko(AS_FILE(*fileValue), here, SEEK_SET);
+        }
         int fd = fileno(AS_FILE(*fileValue));
         if (fd >= 0) {
             struct stat st;
@@ -15825,6 +15832,7 @@ Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "dosMkdir expects at least one path.");
         return makeInt(EINVAL);
     }
+    last_io_error = last_err; /* Pascal's MkDir reports through IOResult */
     return makeInt(last_err);
 }
 
@@ -15834,7 +15842,9 @@ Value vmBuiltinDosRmdir(VM* vm, int arg_count, Value* args) {
         return makeInt(errno);
     }
     int rc = rmdir(AS_STRING(args[0]));
-    return makeInt(rc == 0 ? 0 : errno);
+    int err = rc == 0 ? 0 : (errno ? errno : EIO);
+    last_io_error = err; /* Pascal's RmDir reports through IOResult */
+    return makeInt(err);
 }
 
 Value vmBuiltinDosFindfirst(VM* vm, int arg_count, Value* args) {

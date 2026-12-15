@@ -2544,7 +2544,9 @@ static bool vmCurrencyArith(VM* vm, int op, const Value* a, const Value* b, Valu
         double x = VALUE_TYPE(*a) == TYPE_CURRENCY ? (double)(int64_t)a->bits / 10000.0 : (double)AS_REAL(*a);
         double y = VALUE_TYPE(*b) == TYPE_CURRENCY ? (double)(int64_t)b->bits / 10000.0 : (double)AS_REAL(*b);
         if (y == 0.0) {
-            runtimeError(vm, "Runtime Error: Division by zero.");
+            if (!vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) {
+                runtimeError(vm, "Runtime Error: Division by zero.");
+            }
             return false;
         }
         *out = makeDouble(x / y);
@@ -14960,6 +14962,7 @@ native_step_resume:;
              current_instruction_code == MULTIPLY || current_instruction_code == DIVIDE)) { \
             if (!vmCurrencyArith(vm, current_instruction_code, &a_val_popped, &b_val_popped, &result_val)) { \
                 freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                if (vmPascalTakeUnwound(vm)) break; \
                 return INTERPRET_RUNTIME_ERROR; \
             } \
             op_is_handled = true; \
@@ -14980,6 +14983,12 @@ native_step_resume:;
                     float fb = VALUE_TYPE(b_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(b_val_popped) \
                                                                        : (float)asI64(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0f) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
@@ -15000,6 +15009,12 @@ native_step_resume:;
                     double da = VAL_REAL64(a_val_popped); \
                     double db = VAL_REAL64(b_val_popped); \
                     if (current_instruction_code == DIVIDE && db == 0.0) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
@@ -15019,6 +15034,12 @@ native_step_resume:;
                     long double fa = asLd(a_val_popped); \
                     long double fb = asLd(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0L) { \
+                        /* Pascal: EZeroDivide, which a try can catch. */ \
+                        if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
+                            freeValue(&a_val_popped); freeValue(&b_val_popped); \
+                            vmPascalTakeUnwound(vm); \
+                            break; \
+                        } \
                         runtimeError(vm, "Runtime Error: Division by zero."); \
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
