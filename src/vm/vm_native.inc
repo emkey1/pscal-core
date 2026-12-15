@@ -394,7 +394,9 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
 
 // ADD, SUBTRACT, MULTIPLY or DIVIDE at pc for operands translated code has
 // no fast path for (sets, strings, mixed types): the VM's whole case
-// (BINARY_OP), without a return to the VM. 0, or 1 after its error.
+// (BINARY_OP), without a return to the VM. 0, 1 after its error, or 2 where
+// it raised a Pascal exception a try catches (a real division by zero):
+// the VM is at the handler then, not at the next instruction.
 int pscalNativeBinary(VM* vm, uint32_t pc) {
     uint8_t op = vm->chunk->code[pc];
     vm->lastInstruction = vm->chunk->code + pc;
@@ -406,7 +408,7 @@ int pscalNativeBinary(VM* vm, uint32_t pc) {
         case DIVIDE:   BINARY_OP("/", DIVIDE); break;
         default:       return 1;
     }
-    return 0;
+    return vm->ip == vm->chunk->code + pc + 1 ? 0 : 2;
 }
 
 // GET_GSLOT's copy of a global that is not an inline scalar.
@@ -1086,7 +1088,7 @@ static void vmNativeEmitBinary(FILE* f, uint8_t op, const char* A, const char* B
     }
     fprintf(f, "      else if (INLINE_T(VALUE_TYPE(A_)) && INLINE_T(VALUE_TYPE(B_)) && pscalNativeIntOpV(%d, A_, B_, &o_)) { A_ = o_; %s }\n", op, pop);
     if (strcmp(fail, "STEP") == 0 && (op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE))
-        fprintf(f, "      else if (pscalNativeBinary(vm, %d)) return INTERPRET_RUNTIME_ERROR; }\n", pc);
+        fprintf(f, "      else { int b_ = pscalNativeBinary(vm, %d); if (b_ == 1) return INTERPRET_RUNTIME_ERROR; if (b_) goto dispatch_go; } }\n", pc);
     else if (strcmp(fail, "STEP") == 0) fprintf(f, "      else STEP(%d); }\n", pc);
     else fprintf(f, "      else %s }\n", fail);
     fprintf(f, "#undef A_\n#undef B_\n");
