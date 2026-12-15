@@ -1,7 +1,9 @@
 #include <stdio.h>
+#include <sys/stat.h>
 #include "core/utils.h"
 #include "backend_ast/builtin.h"
 #include "common/path_virtualization.h"
+#include "common/frontend_kind.h"
 
 static Value vmBuiltinFileExists(struct VM_s* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
@@ -17,6 +19,12 @@ static Value vmBuiltinFileExists(struct VM_s* vm, int arg_count, Value* args) {
     if (!path) {
         runtimeError(vm, "FileExists received NIL string.");
         return makeBoolean(0);
+    }
+    /* Free Pascal's FileExists is false for a directory (DirectoryExists
+     * asks about those); fopen opens one for reading on some systems. */
+    if (frontendIsPascal()) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return makeBoolean(0);
     }
     FILE* f = fopen(path, "r");
     if (f) {

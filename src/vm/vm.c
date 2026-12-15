@@ -16148,12 +16148,22 @@ dispatch_switch:
                     }
                     comparison_succeeded = true;
                 }
-                // Closure and NIL comparison
-                else if ((VALUE_TYPE(a_val) == TYPE_CLOSURE || VALUE_TYPE(a_val) == TYPE_NIL) &&
-                         (VALUE_TYPE(b_val) == TYPE_CLOSURE || VALUE_TYPE(b_val) == TYPE_NIL)) {
+                // Closure and NIL comparison; a closure against a plain routine
+                // value (its address, as @Routine gives) is equal only when it
+                // captures nothing and starts at that address.
+                else if ((VALUE_TYPE(a_val) == TYPE_CLOSURE || VALUE_TYPE(a_val) == TYPE_NIL ||
+                          (VALUE_TYPE(b_val) == TYPE_CLOSURE && IS_INTLIKE(a_val))) &&
+                         (VALUE_TYPE(b_val) == TYPE_CLOSURE || VALUE_TYPE(b_val) == TYPE_NIL ||
+                          (VALUE_TYPE(a_val) == TYPE_CLOSURE && IS_INTLIKE(b_val)))) {
                     bool closures_equal = false;
                     if (VALUE_TYPE(a_val) == TYPE_NIL && VALUE_TYPE(b_val) == TYPE_NIL) {
                         closures_equal = true;
+                    } else if (VALUE_TYPE(a_val) == TYPE_CLOSURE && IS_INTLIKE(b_val)) {
+                        closures_equal = !AS_CLOSURE(a_val).env &&
+                                         (long long)AS_CLOSURE(a_val).entry_offset == AS_INTEGER(b_val);
+                    } else if (VALUE_TYPE(b_val) == TYPE_CLOSURE && IS_INTLIKE(a_val)) {
+                        closures_equal = !AS_CLOSURE(b_val).env &&
+                                         (long long)AS_CLOSURE(b_val).entry_offset == AS_INTEGER(a_val);
                     } else if (VALUE_TYPE(a_val) == TYPE_CLOSURE && VALUE_TYPE(b_val) == TYPE_CLOSURE) {
                         closures_equal = (AS_CLOSURE(a_val).entry_offset == AS_CLOSURE(b_val).entry_offset) &&
                                          (AS_CLOSURE(a_val).symbol == AS_CLOSURE(b_val).symbol) &&

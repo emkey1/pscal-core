@@ -4778,7 +4778,19 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
         }
         case TYPE_ENUM: {
             int ordinal = AS_ENUM(arg).ordinal;
-            if (ENUM_META(arg) && ordinal + 1 >= ENUM_META(arg)->member_count) {
+            /* The member count comes from the value's metadata, or else its
+             * enumeration type (a value with no metadata stepped past the
+             * last member without an error). */
+            int members = ENUM_META(arg) ? ENUM_META(arg)->member_count : -1;
+            if (members < 0 && ENUM_TYPE_DEF(arg)) {
+                AST* et = ENUM_TYPE_DEF(arg);
+                for (int hops = 0; et && et->type != AST_ENUM_TYPE && hops < 8; hops++) {
+                    et = (et->type == AST_TYPE_DECL || et->type == AST_TYPE_REFERENCE) && (et->left || et->right)
+                             ? (et->left ? et->left : et->right) : NULL;
+                }
+                if (et && et->type == AST_ENUM_TYPE) members = et->child_count;
+            }
+            if (members >= 0 && ordinal + 1 >= members) {
                 if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ enum overflow.");
                 return makeVoid();
             }
