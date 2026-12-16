@@ -97,6 +97,9 @@ long pscalNativeCallUserProc(VM* vm, uint32_t pc);
 // while less than PSCAL_NATIVE_STACK_BUDGET bytes below it are in use.
 // _Thread_local, not PSCAL_THREAD_LOCAL (that is iOS-only).
 extern _Thread_local char* pscal_native_stack_base;
+// The lowest address they may do so at (pscalNativeStackLimit, set with the base).
+extern _Thread_local char* pscal_native_stack_limit;
+char* pscalNativeStackLimit(char* here);
 int pscalNativeReturn(VM* vm);
 int pscalNativeAttend(VM* vm);
 int pscalNativeCallBuiltin(VM* vm, uint32_t pc);

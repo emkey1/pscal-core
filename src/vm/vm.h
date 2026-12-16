@@ -509,6 +509,10 @@ typedef struct VM_s {
     int incdec_cache_id[2];
     signed char incdec_cache_kind[2];
     bool incdec_cache_pure[2];
+
+    // Translated code's calls between frameless routines until the next
+    // full test for a signal, an abort or a pause (ATTN_CALL).
+    int native_attn_tick;
 } VM;
 
 // --- Public VM Interface ---
