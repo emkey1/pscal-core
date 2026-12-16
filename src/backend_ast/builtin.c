@@ -18309,7 +18309,9 @@ static Value threadSpawnOrSubmitCommon(VM* vm, int arg_count, Value* args, bool 
 
     if (builtin_id < 0 || !builtin_name) {
         if (frontendIsAether()) {
-            runtimeError(vm, "[AETH-RUNTIME-TASK-TARGET] %s: '%s' is not a builtin: a task runs "
+            /* "'println' is not a builtin" was wrong: println is one the
+             * front end lowers (an Aether test campaign, 2026-12-16). */
+            runtimeError(vm, "[AETH-RUNTIME-TASK-TARGET] %s: '%s' cannot run as a task: a task runs "
                              "sleep or dns_lookup, by name.\n"
                              "hint: to run your own function concurrently, call it inside "
                              "`par { ... }`; for HTTP, use http_request_async and http_await.",
