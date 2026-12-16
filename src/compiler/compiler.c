@@ -12347,7 +12347,54 @@ static bool compileIncDecLocalDirect(AST* node, BytecodeChunk* chunk, int line) 
     return true;
 }
 
+/* Pascal's {$I+} (on unless switched off, as in Free Pascal): a call of an
+ * I/O routine that sets IOResult is followed by __pas_iocheck, which ends
+ * the program with the error (or raises EInOutError in a try) instead of
+ * leaving it in IOResult. Under {$I-} the error waits in IOResult. Only the
+ * routines themselves: a program's own Close or Reset is not checked. */
+static bool pascalIoCheckedCall(AST* node) {
+    if (!node || !frontendIsPascal() || !(node->pas_checks & PSCAL_LEXER_CHECK_IO)) return false;
+    switch (node->type) {
+        case AST_WRITE: case AST_WRITELN:
+            /* Writes to standard output are not checked: they do not fail
+             * in a way a program could handle, and a check after every
+             * Writeln would cost every program. Writes to a file are. */
+            return node->child_count > 0 && node->children[0] &&
+                   node->children[0]->var_type == TYPE_FILE;
+        case AST_READ: case AST_READLN:
+            return true;
+        case AST_PROCEDURE_CALL: break;
+        default: return false;
+    }
+    if (!node->token || !node->token->value) return false;
+    static const char* const kIoRoutines[] = {
+        "reset", "rewrite", "append", "close", "rename", "erase", "seek",
+        "filepos", "filesize", "blockread", "blockwrite", "write", "writeln",
+        "read", "readln", "mkdir", "chdir", "rmdir", NULL
+    };
+    const char* name = node->token->value;
+    bool listed = false;
+    for (int i = 0; kIoRoutines[i]; i++) {
+        if (strcasecmp(name, kIoRoutines[i]) == 0) { listed = true; break; }
+    }
+    if (!listed) return false;
+    char lower[16];
+    size_t n = strlen(name);
+    if (n >= sizeof(lower)) return false;
+    for (size_t i = 0; i <= n; i++) lower[i] = (char)tolower((unsigned char)name[i]);
+    return !lookupProcedure(lower) && isBuiltin(name);
+}
+
+static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_line_approx);
 static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_approx) {
+    compileStatementBody(node, chunk, current_line_approx);
+    if (pascalIoCheckedCall(node)) {
+        int line = getLine(node);
+        emitBuiltinProcedureCall(chunk, "__pas_iocheck", 0, line > 0 ? line : current_line_approx);
+    }
+}
+
+static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     if (!node) return;
     int line = getLine(node);
     if (line <= 0) line = current_line_approx;
@@ -14583,7 +14630,18 @@ static void compileSpawnArgument(Symbol* proc_symbol, AST* call, int index, Byte
     }
 }
 
+static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_approx);
+/* FilePos(F), FileSize(F) in an expression: the {$I+} check runs after the
+ * call, its result left on the stack. */
 static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_approx) {
+    compileRValueBody(node, chunk, current_line_approx);
+    if (node && node->type == AST_PROCEDURE_CALL && pascalIoCheckedCall(node)) {
+        int line = getLine(node);
+        emitBuiltinProcedureCall(chunk, "__pas_iocheck", 0, line > 0 ? line : current_line_approx);
+    }
+}
+
+static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_approx) {
     if (!node) return;
     int line = getLine(node);
     if (line <= 0) line = current_line_approx;

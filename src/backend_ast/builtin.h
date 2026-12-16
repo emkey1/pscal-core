@@ -606,6 +606,7 @@ Value vmBuiltinReadln(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinWrite(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinEof(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinIoresult(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalIoCheck(struct VM_s* vm, int arg_count, Value* args);
 
 /* VM-native memory stream functions */
 Value vmBuiltinMstreamcreate(struct VM_s* vm, int arg_count, Value* args);

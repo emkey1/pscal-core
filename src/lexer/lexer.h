@@ -29,6 +29,10 @@ typedef struct {
 
 #define PSCAL_LEXER_CHECK_OVERFLOW 0x1
 #define PSCAL_LEXER_CHECK_RANGE    0x2
+/* {$I+} / {$IOCHECKS ON}, on unless switched off as in Free Pascal: an I/O
+ * routine's error ends the program (or raises EInOutError in a try) instead
+ * of waiting in IOResult. */
+#define PSCAL_LEXER_CHECK_IO       0x4
 
 /* The PSCAL_LEXER_CHECK_* bits a node made now takes (AST.pas_checks): the
  * switches where the Pascal parser's lexer last read a token, or 0 outside a

@@ -245,6 +245,14 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
             } else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') {
                 lexerSetCheck(lexer, PSCAL_LEXER_CHECK_RANGE, false);
             }
+        } else if (strncmp(sw, "iochecks", 8) == 0 && (sw[8] == ' ' || sw[8] == '\t')) {
+            const char *arg = sw + 8;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (strncmp(arg, "on", 2) == 0 || arg[0] == '+') {
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_IO, true);
+            } else if (strncmp(arg, "off", 3) == 0 || arg[0] == '-') {
+                lexerSetCheck(lexer, PSCAL_LEXER_CHECK_IO, false);
+            }
         } else if (strncmp(sw, "assertions", 10) == 0 && (sw[10] == ' ' || sw[10] == '\t')) {
             const char *arg = sw + 10;
             while (*arg == ' ' || *arg == '\t') arg++;
@@ -262,6 +270,10 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
                     if (q[1] == '+') sLexerOverflowChecksSeen = true;
                     lexerSetCheck(lexer, q[0] == 'q' ? PSCAL_LEXER_CHECK_OVERFLOW : PSCAL_LEXER_CHECK_RANGE,
                                   q[1] == '+');
+                }
+                if (q[0] == 'i' && (q[1] == '+' || q[1] == '-') &&
+                    (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
+                    lexerSetCheck(lexer, PSCAL_LEXER_CHECK_IO, q[1] == '+');
                 }
                 if (q[0] == 'h' && (q[1] == '+' || q[1] == '-') &&
                     (q[2] == '\0' || q[2] == ',' || q[2] == ' ')) {
@@ -368,6 +380,7 @@ void initLexer(Lexer *lexer, const char *text) {
     }
 
     memset(lexer, 0, sizeof(*lexer));
+    lexer->pas_checks = PSCAL_LEXER_CHECK_IO; /* {$I+} is Free Pascal's default */
 
     lexer->text = text;
     lexer->text_len = text ? strlen(text) : 0; // Calculate length once at the start
