@@ -1401,6 +1401,7 @@ typedef struct {
     uint8_t ret;              // its result's type (TT_NONE for a procedure)
     const uint8_t* ftype;     // per constant, a record field of that name's type (TT_)
     uint64_t addr;            // frameless: scalar locals whose address is passed to a var parameter
+    uint64_t maybe;           // frameless: locals set on some paths only somewhere (ms_ in the C says which are set)
 } TTCtx;
 
 // Cardinal (TYPE_UINT32) in regions: TT_U32 where the Value's type is known
@@ -1488,6 +1489,22 @@ static bool ttIsRef(uint8_t t) { return (t & 0xC0) == TT_REF; }
 // an argument for a var parameter), a `Value*`. The call gives it its type.
 #define TT_GADDR 0x80
 static uint8_t ttRefOf(uint8_t t) { return (uint8_t)(t & 0x3F); }
+// TT_REF | (TT_ARR + k) and TT_REF | (TT_SAR + t): a var or const parameter
+// that is an array of one dimension of flat records k, or of scalars t (a TT_
+// element type). The RF's p is the cell holding the array, read and stored
+// where it is: nothing is unpacked. What a frameless routine finds out about
+// such an array (its elements' place, its bounds, an element's record) holds
+// for the rest of that call: frameless routines call only each other, and
+// none of their instructions resizes or replaces an array or assigns a whole
+// element, in C or, after a way out, in the VM (the caller of a routine that
+// left never goes on in C). PSCAL_NATIVE_NO_ARRAY_REFS turns these off.
+#define TT_SAR 0x30
+static bool ttIsSar(uint8_t t) { return t > TT_SAR && t < TT_SAR + 16; }
+static bool ttIsArrRef(uint8_t t) { return ttIsRef(t) && (ttIsArr(ttRefOf(t)) || ttIsSar(ttRefOf(t))); }
+// TT_SAR + t alone: an array of scalars by value (a const parameter), as
+// TT_ARR + k is: the Value holding it, borrowed from the caller, read only.
+static bool ttIsArrVal(uint8_t t) { return ttIsArr(t) || ttIsSar(t); }
+static PSCAL_THREAD_LOCAL bool sNativeArrRefs = false;
 static PSCAL_THREAD_LOCAL bool sNativeRefs = false;
 static PSCAL_THREAD_LOCAL bool sNativeNested = false;
 typedef struct {
@@ -1602,6 +1619,23 @@ static uint8_t ttParamType(Symbol* rs, int i) {
         if (pa->var_type == TYPE_INT32 || pa->var_type == TYPE_INT64 || pa->var_type == TYPE_DOUBLE || pa->var_type == TYPE_BOOLEAN ||
             pa->var_type == TYPE_UINT64) b = ttFromVarType(pa->var_type);
         else if (pa->var_type == TYPE_RECORD) { b = ttRecOfAst(pa->type_def); if (!b) b = ttRecOfAst(pa->right); }
+        else if (pa->var_type == TYPE_ARRAY && sNativeArrRefs) {
+            // An array of one dimension (a dynamic array declares none), as
+            // regions type one: of flat records, or of scalars.
+            for (int w = 0; w < 2 && !b; w++) {
+                AST* r = w == 0 ? pa->type_def : pa->right;
+                r = r ? vmResolveTypeAlias(r) : NULL;
+                if (!r || r->type != AST_ARRAY_TYPE || r->child_count > 1) continue;
+                VarType et = vmResolveArrayElementType(r);
+                if (et == TYPE_RECORD) {
+                    uint8_t k = r->child_count == 1 ? ttRecOfAst(r->right) : TT_NONE;
+                    if (k) b = (uint8_t)(TT_ARR + (k - TT_REC));
+                } else {
+                    uint8_t t = ttElemFromVarType(et);
+                    if (t) b = (uint8_t)(TT_SAR + t);
+                }
+            }
+        }
         return b ? (uint8_t)(TT_REF | b) : TT_NONE;
     }
     uint8_t t = ttFromVarType(pa->var_type);
@@ -1614,6 +1648,14 @@ static uint8_t ttParamType(Symbol* rs, int i) {
             if (!r || r->type != AST_ARRAY_TYPE || r->child_count != 1 || vmResolveArrayElementType(r) != TYPE_RECORD) continue;
             uint8_t k = ttRecOfAst(r->right);
             if (k) return (uint8_t)(TT_ARR + (k - TT_REC));
+        }
+        // Of scalars (a dynamic array declares no dimension).
+        for (int w = 0; w < 2 && sNativeArrRefs; w++) {
+            AST* r = w == 0 ? pa->type_def : pa->right;
+            r = r ? vmResolveTypeAlias(r) : NULL;
+            if (!r || r->type != AST_ARRAY_TYPE || r->child_count > 1) continue;
+            uint8_t et = ttElemFromVarType(vmResolveArrayElementType(r));
+            if (et) return (uint8_t)(TT_SAR + et);
         }
         return TT_NONE;
     }
@@ -1632,7 +1674,7 @@ static uint8_t ttRetType(Symbol* rs) {
 // A C type's name for a TT type (scalars as the region's variables hold them).
 static void ttCType(char* b, size_t n, uint8_t t) {
     if (ttIsRef(t)) snprintf(b, n, "RF");
-    else if (ttIsArr(t)) snprintf(b, n, "const Value*");
+    else if (ttIsArrVal(t)) snprintf(b, n, "const Value*");
     else if (ttIsRec(t)) snprintf(b, n, "RT%d", t - TT_REC);
     else snprintf(b, n, "%s", t == TT_N ? "TN" : t == TT_DBL ? "double" : "int64_t");
 }
@@ -1982,6 +2024,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                         if (ttIsRef(pt)) {
                             uint8_t bt = ttRefOf(pt);
                             fprintf(f, " && (rc%d_ = pscalNativeRefCell(&b_[%d]))", i, i);
+                            if (ttIsArrRef(pt)) { fprintf(f, " && VALUE_TYPE(*rc%d_) == TYPE_ARRAY", i); continue; }
                             if (recref && ttIsRec(bt) && ng) {
                                 fprintf(f, " && ((rc%d_ >= vm->stack && rc%d_ < b_)", i, i);
                                 for (int j = 0; j < ng; j++) fprintf(f, " || rc%d_ == pscalNativeGlobalCell(vm, %d)", i, gcand[j]);
@@ -1990,9 +2033,9 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                             else if (recref) fprintf(f, " && rc%d_ >= vm->stack && rc%d_ < b_", i, i);
                             if (ttIsRec(bt)) fprintf(f, " && rt%d_pok(rc%d_) && rt%d_get(rc%d_, &rr%d_)", bt - TT_REC, i, bt - TT_REC, i, i);
                             else fprintf(f, " && VALUE_TYPE(*rc%d_) == %s", i, ttVarTypeName(bt));
-                            for (int j = 0; recref && j < i; j++) if (ttIsRef(ttParamType(ds, j))) fprintf(f, " && rc%d_ != rc%d_", i, j);
+                            for (int j = 0; recref && j < i; j++) if (ttIsRef(ttParamType(ds, j)) && !ttIsArrRef(ttParamType(ds, j))) fprintf(f, " && rc%d_ != rc%d_", i, j);
                         }
-                        else if (ttIsArr(pt)) fprintf(f, " && VALUE_TYPE(b_[%d]) == TYPE_ARRAY", i);
+                        else if (ttIsArrVal(pt)) fprintf(f, " && VALUE_TYPE(b_[%d]) == TYPE_ARRAY", i);
                         else if (ttIsRec(pt)) fprintf(f, " && rt%d_get(&b_[%d], &ra%d_)", pt - TT_REC, i, i);
                         else if (pt == TT_N) fprintf(f, " && TT_ISN(VALUE_TYPE(b_[%d]))", i);
                         else fprintf(f, " && VALUE_TYPE(b_[%d]) == %s", i, ttVarTypeName(pt));
@@ -2004,7 +2047,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                         uint8_t pt = ttParamType(ds, i);
                         if (ttIsRef(pt) && ttIsRec(ttRefOf(pt))) fprintf(f, ", (RF){ &rr%d_, (Value*)((uintptr_t)&b_[%d] | 1u) }", i, i);
                         else if (ttIsRef(pt)) fprintf(f, ", (RF){ rc%d_, (Value*)((uintptr_t)&b_[%d] | 1u) }", i, i);
-                        else if (ttIsArr(pt)) fprintf(f, ", &b_[%d]", i);
+                        else if (ttIsArrVal(pt)) fprintf(f, ", &b_[%d]", i);
                         else if (ttIsRec(pt)) fprintf(f, ", ra%d_", i);
                         else fprintf(f, ", TT_UN_%s(b_[%d])", ttSuffix(pt), i);
                     }
@@ -2016,7 +2059,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                     fprintf(f, "      if (__builtin_expect(r_.b == 0, 1)) { ");
                     for (int i = 0; i < arity; i++) {
                         uint8_t pt = ttParamType(ds, i);
-                        if (ttIsRef(pt) || ttIsArr(pt)) fprintf(f, "freeValue(&b_[%d]); ", i);
+                        if (ttIsRef(pt) || ttIsArrVal(pt)) fprintf(f, "freeValue(&b_[%d]); ", i);
                     }
                     if (ttIsRec(rt)) {
                         // Stored by the SET_LOCAL after the call: straight into the
@@ -2521,7 +2564,13 @@ static bool ttField(const TTCtx* c, int pc, TTField* fd) {
     }
     // An element of an array of flat records: the field by its place in
     // the record type (the element's shape is checked where it is reached).
-    if (!c->fl && fd->elem && sNativeElemRecs) {
+    // Frameless: of a global array, of an array parameter by reference, or
+    // (read only) of one by value.
+    bool fl_elem = c->fl && sNativeArrRefs && fd->elem &&
+                   (fd->base == 2 ||
+                    (fd->slot < TT_MAXL && (fd->base == 1 ? ttIsRef(c->ltype[fd->slot]) && ttIsArr(ttRefOf(c->ltype[fd->slot]))
+                                                        : ttIsArr(c->ltype[fd->slot]) && !fd->store)));
+    if ((!c->fl || fl_elem) && fd->elem && sNativeElemRecs) {
         uint8_t rk = TT_NONE;
         if (fd->base == 2) {
             int g = fd->slot;
@@ -2632,7 +2681,7 @@ static int ttRefOp(const TTCtx* c, int pc, int* len) {
     int n = c->chunk->count;
     if (!c->fl || code[pc] != GET_LOCAL || pc + 2 >= n) return 0;
     int sl = code[pc + 1];
-    if (sl >= TT_MAXL || !ttIsRef(c->ltype[sl])) return 0;
+    if (sl >= TT_MAXL || !ttIsRef(c->ltype[sl]) || ttIsArrRef(c->ltype[sl])) return 0;
     if (code[pc + 2] == GET_INDIRECT) { *len = 3; return 1; }
     if (pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) { *len = 4; return 2; }
     return 0;
@@ -2769,7 +2818,11 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             return true;
         }
         if (ttElem(c, pc, &eb, &es, &est, &el, &ef, &T)) {
-            if (c->fl && eb != 2) return false;  // no slots to hold the array
+            // Frameless has no slots to hold an array: a global's, or an
+            // array parameter's by reference.
+            if (c->fl && eb != 2 &&
+                !(eb == 1 && ef < 0 && es < TT_MAXL && ttIsRef(c->ltype[es]) && ttIsSar(ttRefOf(c->ltype[es])) && (s->known & (1ULL << es))) &&
+                !(eb == 0 && ef < 0 && !est && es < TT_MAXL && ttIsSar(c->ltype[es]) && (s->known & (1ULL << es)))) return false;
             if (est && T == TT_U8) return false; // a Byte store converts and checks its range
             long long cf = sTTElemFlat;          // a constant index: none on the stack
             if (!est && cf >= 0) {
@@ -2795,8 +2848,9 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         TTField fd;
         if (ttField(c, pc, &fd)) {
             if (c->fl && fd.base != 2) {
-                // No slots to hold the record: only a flat record's C struct, set.
-                if (fd.fj < 0 || !(s->known & (1ULL << fd.slot))) return false;
+                // No slots to hold the record: only a flat record's C struct,
+                // set, or an array parameter's element.
+                if ((fd.fj < 0 && !fd.rk) || !(s->known & (1ULL << fd.slot))) return false;
             }
             int k = fd.elem ? 1 : 0;                   // the index below the value
             if (d < k + (fd.store ? 1 : 0)) return false;
@@ -2875,7 +2929,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                 o->rd--;
                 return true;
             }
-            if (ttIsRef(T) || ttIsArr(T)) return false;   // a parameter's reference or array is not assigned
+            if (ttIsRef(T) || ttIsArrVal(T)) return false;   // a parameter's reference or array is not assigned
             // SET_LOCAL converts an Integer for a Double slot; the
             // address store is done here only for a value of the slot's type.
             // Both store an integer into an integer slot of another type as
@@ -3053,7 +3107,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                 if (at == TT_GADDR) {
                     if (!ttIsRef(pt) || ttIsRef(ttRefOf(pt))) return false;
                     if (ttIsRec(ttRefOf(pt)) && (!sNativeGlobTouch || sNativeGlobTouch[t])) return false;
-                    if (!ttIsRec(ttRefOf(pt)) && !ttRefScalar(ttRefOf(pt))) return false;
+                    if (!ttIsRec(ttRefOf(pt)) && !ttRefScalar(ttRefOf(pt)) && !ttIsArrRef(pt)) return false;
                     continue;
                 }
                 if (!pt || !(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)) || (pt == TT_N && ttIsExt(at)))) return false;
@@ -3413,10 +3467,22 @@ static bool flRun(TTCtx* c, uint64_t params) {
             }
         }
     }
+    // A local set on some of the paths to an instruction (a for loop's limit
+    // inside another loop): whether it is set is kept as the routine runs
+    // (ms_), for the way out to write the slot as the VM would have it. Not a
+    // TN, whose store depends on whether the slot is set.
+    c->maybe = 0;
     for (int p = lo; p < hi; p++) {
         if (c->cand[p - lo] && c->in[p - lo].set && c->in[p - lo].known != c->in[p - lo].may) {
-            if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: %d: %d a local set on one path only\n", lo, p);
-            return false;
+            uint64_t diff = c->in[p - lo].may & ~c->in[p - lo].known;
+            bool ok = sNativeArrRefs && !(c->in[p - lo].known & ~c->in[p - lo].may);
+            for (int sl = 0; ok && sl < TT_MAXL; sl++)
+                if ((diff & (1ULL << sl)) && (!c->ltype[sl] || c->ltype[sl] == TT_N || ttIsRef(c->ltype[sl]) || ttIsArrVal(c->ltype[sl]))) ok = false;
+            if (!ok) {
+                if (getenv("PSCAL_NATIVE_TT_DEBUG")) fprintf(stderr, "fl: %d: %d a local set on one path only\n", lo, p);
+                return false;
+            }
+            c->maybe |= diff;
         }
         c->cand[p - lo] = c->cand[p - lo] && c->in[p - lo].set;
     }
@@ -3431,7 +3497,7 @@ static void flRecLtypes(TTCtx* c, Symbol* rs) {
     uint8_t* code = ch->code;
     for (int i = 0; i < rs->arity && i < TT_MAXL; i++) {
         uint8_t t = ttParamType(rs, i);
-        if (ttIsRec(t) || ttIsRef(t) || ttIsArr(t)) c->ltype[i] = t;
+        if (ttIsRec(t) || ttIsRef(t) || ttIsArrVal(t)) c->ltype[i] = t;
     }
     uint8_t seen[TT_MAXL] = { 0 };
     for (int pc = c->lo; pc < c->hi; pc += getInstructionLength(ch, pc)) {
@@ -3444,6 +3510,18 @@ static void flRecLtypes(TTCtx* c, Symbol* rs) {
         seen[sl] = (seen[sl] == 0 || seen[sl] == t) ? t : TT_CONFLICT;
     }
     for (int sl = rs->arity; sl < TT_MAXL; sl++) if (!c->ltype[sl] && ttIsRec(seen[sl])) c->ltype[sl] = seen[sl];
+}
+
+// A frameless routine's array slots as the element and field shapes look
+// them up: each array parameter's element type, from its slot's type.
+static void flArrTypes(TTCtx* c) {
+    memset(c->aet, 0, sizeof(c->aet));
+    memset(c->aer, 0, sizeof(c->aer));
+    for (int sl = 0; sl < TT_MAXL; sl++) {
+        uint8_t t = c->ltype[sl], b = ttIsRef(t) ? ttRefOf(t) : t;
+        if (ttIsSar(b)) c->aet[sl] = (uint8_t)(b - TT_SAR);
+        if (ttIsArr(b) && (ttIsRef(t) || t == b)) c->aer[sl] = (uint8_t)(TT_REC + (b - TT_ARR));
+    }
 }
 
 // A routine's symbol as frameless routines need it: scalar parameters by
@@ -3462,6 +3540,13 @@ static Symbol* flSymbol(HashTable* procedures, int lo) {
         AST* pa = rs->type_def->children[i];
         if (getenv("PSCAL_NATIVE_TT_DEBUG") && pa && pa->var_type == TYPE_RECORD)
             fprintf(stderr, "fl: %d: parameter %d not a flat record by value\n", lo, i);
+        else if (getenv("PSCAL_NATIVE_TT_DEBUG") && pa) {
+            AST* r0 = pa->type_def ? vmResolveTypeAlias(pa->type_def) : NULL;
+            AST* r1 = pa->right ? vmResolveTypeAlias(pa->right) : NULL;
+            fprintf(stderr, "fl: %d: parameter %d (%s%s) not taken: type_def %s/%d children, right %s/%d children\n", lo, i, pa->by_ref ? "by reference, " : "",
+                    varTypeToString(pa->var_type), r0 ? astTypeToString(r0->type) : "none", r0 ? r0->child_count : -1,
+                    r1 ? astTypeToString(r1->type) : "none", r1 ? r1->child_count : -1);
+        }
         return NULL;
     }
     HashTable* nested = (HashTable*)rs->type_def->symbol_table;
@@ -3472,13 +3557,13 @@ static Symbol* flSymbol(HashTable* procedures, int lo) {
 static void ttStackVar(char* b, size_t n, uint8_t t, int i) {
     if (ttIsRef(t)) snprintf(b, n, "tf%d", i);
     else if (t == TT_GADDR) snprintf(b, n, "tg%d", i);
-    else if (ttIsArr(t)) snprintf(b, n, "ta%d", i);
+    else if (ttIsArrVal(t)) snprintf(b, n, "ta%d", i);
     else if (ttIsRec(t)) snprintf(b, n, "tr%d_%d", t - TT_REC, i);
     else snprintf(b, n, "%s%d", t == TT_N ? "tn" : t == TT_DBL || t == TT_FLT ? "td" : "ti", i);
 }
 static void ttLocalVar(char* b, size_t n, uint8_t t, int s) {
     if (ttIsRef(t)) snprintf(b, n, "lf%d", s);
-    else if (ttIsArr(t)) snprintf(b, n, "la%d", s);
+    else if (ttIsArrVal(t)) snprintf(b, n, "la%d", s);
     else if (ttIsRec(t)) snprintf(b, n, "lr%d", s);
     else snprintf(b, n, "%s%d", t == TT_N ? "ln" : t == TT_DBL ? "ld" : "li", s);
 }
@@ -3525,9 +3610,16 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
         if (sl < TT_MAXL && (s->known & (1ULL << sl)) && c->ltype[sl]) {
             ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
             if (ttIsRef(c->ltype[sl])) fprintf(f, "pscalNativeRefSave(&base[%d], %s.c); ", sl, v);
-            else if (ttIsArr(c->ltype[sl])) fprintf(f, "pscalNativeArrSave(&base[%d], %s); ", sl, v);
+            else if (ttIsArrVal(c->ltype[sl])) fprintf(f, "pscalNativeArrSave(&base[%d], %s); ", sl, v);
             else if (ttIsRec(c->ltype[sl])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", c->ltype[sl] - TT_REC, sl, v);
             else { char bx[96]; ttBoxExpr(bx, sizeof(bx), c->ltype[sl], v); fprintf(f, "base[%d] = %s; ", sl, bx); }
+        } else if (sl < TT_MAXL && (s->may & c->maybe & (1ULL << sl)) && c->ltype[sl]) {
+            // Set on some paths here: as the routine's run has it.
+            ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
+            fprintf(f, "if (ms_ & 0x%llxULL) { ", 1ULL << sl);
+            if (ttIsRec(c->ltype[sl])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", c->ltype[sl] - TT_REC, sl, v);
+            else { char bx[96]; ttBoxExpr(bx, sizeof(bx), c->ltype[sl], v); fprintf(f, "base[%d] = %s; ", sl, bx); }
+            fprintf(f, "} else base[%d] = makeNil(); ", sl);
         } else {
             fprintf(f, "base[%d] = makeNil(); ", sl);
         }
@@ -3537,7 +3629,7 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
         ttStackVar(v, sizeof(v), s->st[i], i);
         if (ttIsRef(s->st[i])) fprintf(f, "pscalNativeRefSave(&base[%d], %s.c); ", c->nslots + i, v);
         else if (s->st[i] == TT_GADDR) fprintf(f, "pscalNativeRefSave(&base[%d], %s); ", c->nslots + i, v);
-        else if (ttIsArr(s->st[i])) fprintf(f, "pscalNativeArrSave(&base[%d], %s); ", c->nslots + i, v);
+        else if (ttIsArrVal(s->st[i])) fprintf(f, "pscalNativeArrSave(&base[%d], %s); ", c->nslots + i, v);
         else if (ttIsRec(s->st[i])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", s->st[i] - TT_REC, c->nslots + i, v);
         else { char bx[96]; ttBoxExpr(bx, sizeof(bx), s->st[i], v); fprintf(f, "base[%d] = %s; ", c->nslots + i, bx); }
     }
@@ -3705,7 +3797,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             // An array constant's element: the constant as the VM holds it,
             // checked as an element read's array is.
             ttStackVar(R, sizeof(R), T, cf >= 0 ? d : d - 1);
-            int ck = c->fl ? -1 : ttAKey(6, eb, -1, false);
+            int ck = c->fl && !sNativeArrRefs ? -1 : ttAKey(6, eb, -1, false);
             if (ck >= 0) {
                 fprintf(f, "{ if (!am%d_) { Value* c_ = &K[%d]; ArrayObj* a_ = NULL;\n"
                            "        if (VALUE_TYPE(*c_) != TYPE_ARRAY || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions != 1 || !a_->lower_bounds ||\n"
@@ -3751,7 +3843,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             long long cf = sTTElemFlat;          // a constant index: none on the stack
             const char* SV = cf >= 0 ? B : A;    // a store's value
             int ri = cf >= 0 ? d : d - 1;        // a read's result
-            int ak = c->fl ? -1 : ttAKey(eb, es, ef, false);
+            int ak = c->fl && !sNativeArrRefs ? -1 : ttAKey(eb, es, ef, false);
             bool rchk = est && ak < 0;   // uncached: a store's checks with the others
             // 1. The cell holding the array (c_), and its record (ro_).
             if (ak >= 0) fprintf(f, "{ if (!am%d_) {\n      ", ak);
@@ -3772,7 +3864,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 ttFail(f, c, s, pc);
                 fprintf(f, " c_ = f_->storage ? f_->storage : &f_->value; }\n      ");
             }
+            else if (eb == 0 && c->fl) fprintf(f, "c_ = (Value*)la%d;", es);
             else if (eb == 0) fprintf(f, "c_ = &slots[%d];", es);
+            else if (eb == 1 && c->fl) fprintf(f, "c_ = (Value*)lf%d.p;", es);
             else if (eb == 1) fprintf(f, "c_ = pscalNativeArrayCellFromPtr(&slots[%d]);", es);
             else fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; c_ = s_ ? s_->value : NULL; }", es);
             // 2. The array there.
@@ -3929,7 +4023,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             fprintf(f, "{ RecordObj* e_; bool w_;\n      ");
             if (rk >= 0) fprintf(f, "if (em%d_ && ex%d_ == %s) { e_ = er%d_; w_ = ew%d_; }\n      else ", rk, rk, I, rk, rk);
             fprintf(f, "{ ");
-            if (fd.base == 0) fprintf(f, "Value* c_ = &slots[%d];", fd.slot);
+            if (fd.base == 0 && c->fl) fprintf(f, "Value* c_ = (Value*)la%d;", fd.slot);
+            else if (fd.base == 1 && c->fl) fprintf(f, "Value* c_ = (Value*)lf%d.p;", fd.slot);
+            else if (fd.base == 0) fprintf(f, "Value* c_ = &slots[%d];", fd.slot);
             else if (fd.base == 1) fprintf(f, "Value* c_ = pscalNativeArrayCellFromPtr(&slots[%d]);", fd.slot);
             else fprintf(f, "Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;", fd.slot);
             fprintf(f, " ArrayObj* a_ = NULL;\n        if (!c_ || %s || VALUE_TYPE(*c_) != TYPE_ARRAY || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions != 1 || !a_->lower_bounds ||\n"
@@ -4091,6 +4187,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             else snprintf(val, sizeof(val), "%s", VB);
             if (c->fl) {
                 fprintf(f, "%s = %s;", Lv, val);
+                if (c->maybe & (1ULL << sl)) fprintf(f, " ms_ |= 0x%llxULL;", 1ULL << sl);
             } else if (s->known & (1ULL << sl)) {
                 fprintf(f, "%s = %s; slots[%d].bits = TT_TG_%s(%s);", Lv, val, sl, ttSuffix(T), Lv);
             } else if (T == TT_N) {
@@ -4360,6 +4457,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             int sl = code[pc + 1];
             if (c->fl) {
                 // Only the C variable: the local is not set from here on.
+                if (sl < TT_MAXL && (c->maybe & (1ULL << sl))) fprintf(f, "ms_ &= ~0x%llxULL;", 1ULL << sl);
             } else if (sl < TT_MAXL && (s->known & (1ULL << sl))) {
                 fprintf(f, "slots[%d] = makeNil();", sl);
             } else {
@@ -4399,8 +4497,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 uint8_t bt = ttRefOf(pt);
                 // What the cell holds; and no other argument the same cell.
                 if (ttIsRec(bt)) fprintf(f, " || !rt%d_pok(tg%d) || !rt%d_get(tg%d, &gr%d_)", bt - TT_REC, below + i, bt - TT_REC, below + i, i);
+                else if (ttIsArrRef(pt)) { fprintf(f, " || VALUE_TYPE(*tg%d) != TYPE_ARRAY", below + i); continue; }
                 else fprintf(f, " || VALUE_TYPE(*tg%d) != %s", below + i, ttVarTypeName(bt));
-                for (int j = 0; j < i; j++) if (s->st[below + j] == TT_GADDR) fprintf(f, " || tg%d == tg%d", below + i, below + j);
+                for (int j = 0; j < i; j++) if (s->st[below + j] == TT_GADDR && !ttIsArrRef(ttParamType(cs, j))) fprintf(f, " || tg%d == tg%d", below + i, below + j);
             }
             fprintf(f, ") ");
             flBail(f, c, s, pc);
@@ -4495,7 +4594,7 @@ static void flEmitFn(FILE* f, TTCtx* c) {
     flResultType(rtn, sizeof(rtn), c->ret);
     fprintf(f, "\n#define FL_RESULT %s\n", rtn);
     flProto(f, c);
-    fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n    int tk_ = 0, lkf_ = -1; (void)tk_; (void)lkf_;\n");
+    fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n    int tk_ = 0, lkf_ = -1; uint64_t ms_ = 0; (void)tk_; (void)lkf_; (void)ms_;\n");
     fprintf(f, "    int64_t ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7; double td0, td1, td2, td3, td4, td5, td6, td7;\n");
     if (sNativeU32) fprintf(f, "    TN tn0, tn1, tn2, tn3, tn4, tn5, tn6, tn7;\n");
     if (sNativeRefs) fprintf(f, "    Value *tg0 = NULL, *tg1 = NULL, *tg2 = NULL, *tg3 = NULL, *tg4 = NULL, *tg5 = NULL, *tg6 = NULL, *tg7 = NULL;\n"
@@ -4532,6 +4631,31 @@ static void flEmitFn(FILE* f, TTCtx* c) {
         else if (ttIsRec(c->ltype[sl])) fprintf(f, "    %s %s; memset(&%s, 0, sizeof(%s));\n", ct, v, v, v);
         else if (c->ltype[sl] == TT_N) fprintf(f, "    %s %s = TT_MKN(0, TYPE_INT32);\n", ct, v);
         else fprintf(f, "    %s %s = 0;\n", ct, v);
+    }
+    // What the routine finds out about an array, a constant array or an
+    // array's element is kept for the call (see TT_SAR): one set of
+    // variables per array and per element index's source, as a region has.
+    sTTAKeyN = 0;
+    sTTFKeyN = 0;
+    sTTRKeyN = 0;
+    if (sNativeArrRefs) {
+        for (int q = c->lo; q < c->hi; q++) {
+            if (!c->cand[q - c->lo]) continue;
+            int eb, es, el, ef;
+            bool est;
+            uint8_t eT;
+            long long cf;
+            TTField fd;
+            if (ttElem(c, q, &eb, &es, &est, &el, &ef, &eT)) { if (getenv("PSCAL_NATIVE_NO_ARRAY_CACHE") == NULL) ttAKey(eb, es, ef, true); }
+            else if (ttConstElem(c, q, &eb, &cf, &el, &eT)) { if (getenv("PSCAL_NATIVE_NO_ARRAY_CACHE") == NULL) ttAKey(6, eb, -1, true); }
+            else if (ttField(c, q, &fd) && fd.fj < 0 && fd.rk && getenv("PSCAL_NATIVE_NO_FIELD_CACHE") == NULL) ttRKey(c, q, &fd, true);
+        }
+        for (int k = 0; k < sTTRKeyN; k++)
+            fprintf(f, "    bool em%d_ = false, ew%d_ = false; RecordObj* er%d_ = NULL; int64_t ex%d_ = 0; (void)em%d_; (void)ew%d_; (void)er%d_; (void)ex%d_;\n", k, k, k, k, k, k, k, k);
+        for (int k = 0; k < sTTAKeyN; k++)
+            fprintf(f, "    bool am%d_ = false, as%d_ = false; ArrayObj* aa%d_ = NULL; RecordObj* ar%d_ = NULL; Value* ae%d_ = NULL; long long alb%d_ = 0, aub%d_ = 0; bool apk%d_ = false;\n"
+                       "    (void)am%d_; (void)as%d_; (void)aa%d_; (void)ar%d_; (void)ae%d_; (void)alb%d_; (void)aub%d_; (void)apk%d_;\n",
+                    k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k);
     }
     for (int pc = c->lo; pc < c->hi; pc++) if (c->cand[pc - c->lo]) ttEmitOp(f, c, pc);
     fprintf(f, "}\n#undef FL_RESULT\n");
@@ -4764,6 +4888,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeFlt = level3 && frontendIsPascal() && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL;
     sNativeNested = level3 && getenv("PSCAL_NATIVE_NO_NESTED_RECORDS") == NULL;
     sNativeRefs = level3 && getenv("PSCAL_NATIVE_NO_REFS") == NULL;
+    sNativeArrRefs = sNativeRefs && getenv("PSCAL_NATIVE_NO_ARRAY_REFS") == NULL;
     if (level3 && getenv("PSCAL_NATIVE_NO_RECORDS") == NULL) ttRecBuild(chunk);
     // Each global array's elements' flat record type (one dimension).
     uint8_t* gaer = calloc((size_t)chunk->global_slot_count + 1, 1);
@@ -4849,6 +4974,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                 tc.chunk = chunk; tc.procedures = procedures; tc.lo = lo; tc.hi = hi;
                 tc.live = live; tc.start = start; tc.jt = jt; tc.entry = entry; tc.gtype = gtype; tc.fused_run = fused_run; tc.gaet = gaet; tc.ftype = ftypes;
                 memcpy(tc.ltype, fl_ltype[k], TT_MAXL);
+                flArrTypes(&tc);
                 tc.fl = true; tc.flok = flok; tc.arity = rs->arity; tc.nslots = rs->arity + rs->locals_count;
                 tc.ret = ttRetType(rs);
                 tc.cand = calloc((size_t)(hi - lo) + 1, 1);
@@ -5097,6 +5223,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             fc2.chunk = chunk; fc2.procedures = procedures; fc2.lo = lo; fc2.hi = hi;
             fc2.live = live; fc2.start = start; fc2.jt = jt; fc2.entry = entry; fc2.gtype = gtype; fc2.fused_run = fused_run; fc2.gaet = gaet; fc2.ftype = ftypes;
             memcpy(fc2.ltype, fl_ltype[k], TT_MAXL);
+            flArrTypes(&fc2);
             fc2.fl = true; fc2.flok = flok; fc2.arity = rs->arity; fc2.nslots = rs->arity + rs->locals_count;
             fc2.ret = ttRetType(rs);
             fc2.cand = calloc((size_t)(hi - lo) + 1, 1);
