@@ -1411,10 +1411,9 @@ static void vmNativeEmitFastRun(FILE* f, BytecodeChunk* chunk, int pc, int end, 
     fprintf(f, "goto L%d; }\n", end);
 }
 
-// TT_U8: a Byte, from an array's element or a local (a global of type Byte is
-// no region's). In arithmetic it is an Integer, as in the VM (the result is
-// typed by its value); a store into a Byte local is done here when the value
-// is in 0..255.
+// TT_U8: a Byte, from an array's element, a local or a global. In arithmetic
+// it is an Integer, as in the VM (the result is typed by its value); a store
+// into a Byte variable is done here when the value is in 0..255.
 // TT_U64: a QWord (TYPE_UINT64), its 64 bits in an int64_t. Bit operators,
 // shifts, the conversion to and from the other integers, +, - and * with
 // another QWord (the VM's rule: past the type's range the result wraps where
@@ -2536,6 +2535,20 @@ static bool ttElem(const TTCtx* c, int pc, int* base, int* slot, bool* store, in
 typedef struct { int eb, es, ef; } TTAKey;
 static PSCAL_THREAD_LOCAL TTAKey sTTAKey[TT_AKEYS];
 static PSCAL_THREAD_LOCAL int sTTAKeyN = 0;
+// The scalar globals a function's regions keep in C variables (gv<k>_) for a
+// region's run: read from its cell the first time (gm_), every store written
+// to the cell as well, so the cell is right wherever the region is left.
+// Sound because a region calls nothing and runs this way only while this is
+// the one thread (lk_): nothing else can store to the cell meanwhile.
+#define TT_GKEYS 64
+static PSCAL_THREAD_LOCAL int sTTGKey[TT_GKEYS];
+static PSCAL_THREAD_LOCAL int sTTGKeyN = 0;
+static int ttGKey(int g, bool add) {
+    for (int i = 0; i < sTTGKeyN; i++) if (sTTGKey[i] == g) return i;
+    if (!add || sTTGKeyN >= TT_GKEYS) return -1;
+    sTTGKey[sTTGKeyN] = g;
+    return sTTGKeyN++;
+}
 static int ttAKey(int eb, int es, int ef, bool add) {
     for (int i = 0; i < sTTAKeyN; i++) if (sTTAKey[i].eb == eb && sTTAKey[i].es == es && sTTAKey[i].ef == ef) return i;
     if (!add || sTTAKeyN >= TT_AKEYS) return -1;
@@ -2812,6 +2825,28 @@ static int flElemIncDecAt(const TTCtx* c, int pc, long long* flat, int* call) {
     if (t != TT_I32 && t != TT_I64) return 0;
     return flIncDecCall(c, *call);
 }
+// In a region: Inc(g) or Dec(g) of an Integer or Int64 global, alone or by
+// a small constant: GET_GSLOT_ADDRESS g, [the constant], the call. *call is
+// where the call is, *amt the amount. 1 for Inc, -1 for Dec, 0 for neither.
+static int ttGIncDec(const TTCtx* c, int pc, int* call, long long* amt) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (c->fl || pc + 11 >= ch->count || code[pc] != GET_GSLOT_ADDRESS || getenv("PSCAL_NATIVE_NO_GLOBAL_VARS")) return 0;
+    int g = (code[pc + 1] << 8) | code[pc + 2];
+    if (!ttGlobalOk(c, g) || (c->gtype[g] != TT_I32 && c->gtype[g] != TT_I64)) return 0;
+    if (ch->global_slot_is_const && ch->global_slot_is_const[g]) return 0;
+    int q = pc + 3, na = 1;
+    *amt = 1;
+    if (code[q] == PUSH_IMMEDIATE_INT8) { uint8_t raw = code[q + 1]; *amt = raw <= 0x7F ? (long long)raw : (long long)raw - 0x100LL; q += 2; na = 2; }
+    else if (code[q] == CONST_1) { q += 1; na = 2; }
+    if (code[q] != CALL_BUILTIN_PROC || code[q + 5] != na) return 0;
+    for (int i = pc + 1; i <= q; i++) if (c->jt[i]) return 0;
+    int nm = (code[q + 3] << 8) | code[q + 4];
+    if (nm >= ch->constants_count || VALUE_TYPE(ch->constants[nm]) != TYPE_STRING || !AS_STRING(ch->constants[nm])) return 0;
+    const char* name = AS_STRING(ch->constants[nm]);
+    *call = q;
+    return strcasecmp(name, "inc") == 0 ? 1 : strcasecmp(name, "dec") == 0 ? -1 : 0;
+}
 static int flElemIncDec(const TTCtx* c, int pc) {
     long long flat;
     int call;
@@ -2876,6 +2911,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         if (ttRefOp(c, pc, &rl)) { *len = rl; return true; }
         if (ttArrElem(c, pc, &as)) { *len = 4; return true; }
         { long long fl_; int call_; if (flElemIncDecAt(c, pc, &fl_, &call_)) { *len = call_ + 6 - pc; return true; } }
+        { long long am_; int call_; if (ttGIncDec(c, pc, &call_, &am_)) { *len = call_ + 6 - pc; return true; } }
         if (ttAddrArg(c, pc)) return true;
         if (ttGAddrArg(c, pc)) return true;
     }
@@ -3023,6 +3059,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             TT_PUSH(TT_GADDR);
             return true;
         }
+        { long long am_; int call_; if (ttGIncDec(c, pc, &call_, &am_)) return true; }
         if (flElemIncDec(c, pc)) {
             int sl = code[pc + 1], call;
             long long flat;
@@ -3122,7 +3159,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         }
         case GET_GSLOT_ADDRESS: {
             int g = (code[pc + 1] << 8) | code[pc + 2];
-            if (d < 1 || !ttGlobalOk(c, g) || s->st[d - 1] != c->gtype[g]) return false;
+            if (d < 1 || !ttGlobalOk(c, g) || (s->st[d - 1] != c->gtype[g] && !(c->gtype[g] == TT_U8 && (s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_I64 || s->st[d - 1] == TT_U32)))) return false;
             o->rd--;
             return true;
         }
@@ -3133,7 +3170,8 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             if (d < 1 || !ttGlobalOk(c, g) || getenv("PSCAL_NATIVE_NO_SET_GSLOT")) return false;
             if (ch->global_slot_is_const && ch->global_slot_is_const[g]) return false;
             uint8_t v = s->st[d - 1], T = c->gtype[g];
-            if (!(v == T || (v == TT_I32 && (T == TT_DBL || T == TT_I64)) || (v == TT_FLT && T == TT_DBL))) return false;
+            if (!(v == T || (v == TT_I32 && (T == TT_DBL || T == TT_I64 || T == TT_U8)) || (v == TT_FLT && T == TT_DBL) ||
+                  (T == TT_U8 && (v == TT_I64 || v == TT_U32)))) return false;
             o->rd--;
             return true;
         }
@@ -3948,6 +3986,11 @@ static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
         fprintf(f, "\n");
     }
     fprintf(f, "    lk_ = pscalCellLocksNeeded(); rpm_ = 0; tk_ = 0;");
+    if (!c->fl) fprintf(f, " idk_ = -1;");
+    if (!c->fl && sTTGKeyN) {
+        fprintf(f, " gm_ = gs_ = 0;");
+        for (int k = 0; k < sTTGKeyN; k++) fprintf(f, " gv%d_ = 0; gc%d_ = NULL;", k, k);
+    }
     // All of them, so none is live outside the regions (through the
     // ordinary C and its indirect jumps): with only the flags reset, clang
     // kept the rest alive everywhere and the hot variables left registers.
@@ -3999,6 +4042,18 @@ static const char* ttCmp(uint8_t op) {
         case LESS: return "<";
         default: return "<=";
     }
+}
+
+// Opens a block in which gv<gk>_ is global g's value and gc<gk>_ its cell.
+// With other threads about nothing is kept: a read takes the cell's value
+// as it is now, a store is the VM's.
+static void ttGlobalLoad(FILE* f, const TTCtx* c, const TTState* s, int pc, int g, int gk, bool read) {
+    uint8_t T = c->gtype[g];
+    // (With other threads gm_ is never set: one test either way.)
+    fprintf(f, "{ if (__builtin_expect(!(gm_ & 0x%llxULL), 0)) { Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
+               "        if (!c_ || VALUE_TYPE(*c_) != %s%s) ", 1ULL << gk, g, ttVarTypeName(T), read ? "" : " || lk_");
+    ttFail(f, c, s, pc);
+    fprintf(f, "\n        gc%d_ = c_; gv%d_ = TT_UN_%s(*c_); if (!lk_) gm_ |= 0x%llxULL; }", gk, gk, ttSuffix(T), 1ULL << gk);
 }
 
 static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
@@ -4061,6 +4116,34 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttGoto(f, c, &o, pc, pc + len);
             fprintf(f, "\n");
             return;
+        }
+        { long long am_; int call_, kind_ = ttGIncDec(c, pc, &call_, &am_);
+          if (kind_) {
+            // The global's value plus or minus the amount, where the VM's own
+            // Inc would run and the result is in the variable's type.
+            int g = (code[pc + 1] << 8) | code[pc + 2], gk = ttGKey(g, false);
+            uint8_t GT = c->gtype[g];
+            fprintf(f, "{ if (idk_ < 0) idk_ = pscalNativeIncDecOk(vm, %d);\n      if (!idk_) ", call_);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n      ");
+            if (gk >= 0) ttGlobalLoad(f, c, s, pc, g, gk, false);
+            else {
+                fprintf(f, "{ int64_t gv_; Value* gc_; { Symbol* s_ = vm->chunk->global_slots[%d].symbol; gc_ = s_ ? s_->value : NULL;\n"
+                           "        if (!gc_ || VALUE_TYPE(*gc_) != %s || lk_) ", g, ttVarTypeName(GT));
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n        gv_ = TT_UN_%s(*gc_); }", ttSuffix(GT));
+            }
+            char gv[16], gc[16];
+            if (gk >= 0) { snprintf(gv, sizeof(gv), "gv%d_", gk); snprintf(gc, sizeof(gc), "gc%d_", gk); }
+            else { snprintf(gv, sizeof(gv), "gv_"); snprintf(gc, sizeof(gc), "gc_"); }
+            fprintf(f, "\n      int64_t r_; if (__builtin_%s_overflow(%s, (int64_t)%lldLL, &r_)%s) ", kind_ > 0 ? "add" : "sub", gv, am_,
+                    GT == TT_I32 ? " || r_ < INT32_MIN || r_ > INT32_MAX" : "");
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n      %s = r_; %s->bits = TT_TG_%s(r_); } }\n    ", gv, gc, ttSuffix(GT));
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
         }
         if (flElemIncDec(c, pc) || (op == CALL_BUILTIN_PROC && flIncDecCall(c, pc))) {
             // Inc/Dec where the VM's own would run it and the result is in
@@ -4498,6 +4581,12 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             int g = (code[pc + 1] << 8) | code[pc + 2];
             uint8_t T = c->gtype[g];
             ttStackVar(R, sizeof(R), T, d);
+            int gk = c->fl ? -1 : ttGKey(g, false);
+            if (gk >= 0) {
+                ttGlobalLoad(f, c, s, pc, g, gk, true);
+                fprintf(f, "\n      %s = gv%d_; }", R, gk);
+                break;
+            }
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s) ", g, ttVarTypeName(T));
             ttFail(f, c, s, pc);
@@ -4507,6 +4596,18 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         case GET_GSLOT_ADDRESS: {
             int g = (code[pc + 1] << 8) | code[pc + 2];
             uint8_t T = c->gtype[g];
+            int gk = c->fl ? -1 : ttGKey(g, false);
+            if (T == TT_U8 && s->st[d - 1] != TT_U8) {
+                // Outside a Byte: the VM's store (its wrap, its warning).
+                fprintf(f, "if ((uint64_t)%s > 255u) ", B);
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n    ");
+            }
+            if (gk >= 0) {
+                ttGlobalLoad(f, c, s, pc, g, gk, false);
+                fprintf(f, "\n      gv%d_ = %s; gc%d_->bits = TT_TG_%s(gv%d_); }", gk, B, gk, ttSuffix(T), gk);
+                break;
+            }
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s || %s) ", g, ttVarTypeName(T), LK);
             ttFail(f, c, s, pc);
@@ -4520,6 +4621,20 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             // none pending (the region is not entered with one).
             int g = (code[pc + 1] << 8) | code[pc + 2];
             uint8_t T = c->gtype[g], v = s->st[d - 1];
+            int gk = c->fl ? -1 : ttGKey(g, false);
+            if (T == TT_U8 && v != TT_U8) {
+                fprintf(f, "if ((uint64_t)%s > 255u) ", B);
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n    ");
+            }
+            if (gk >= 0) {
+                ttGlobalLoad(f, c, s, pc, g, gk, false);
+                fprintf(f, "\n      if (!(gs_ & 0x%llxULL)) { Symbol* s_ = vm->chunk->global_slots[%d].symbol; if (s_->type != %s || s_->is_const) ", 1ULL << gk, g, ttVarTypeName(T));
+                ttFail(f, c, s, pc);
+                fprintf(f, " gs_ |= 0x%llxULL; }\n      gv%d_ = %s%s; gc%d_->bits = TT_TG_%s(gv%d_); }", 1ULL << gk,
+                        gk, T == TT_DBL && v == TT_I32 ? "(double)" : "", B, gk, ttSuffix(T), gk);
+                break;
+            }
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s || s_->type != %s || s_->is_const || %s) ",
                     g, ttVarTypeName(T), ttVarTypeName(T), LK);
@@ -4933,6 +5048,7 @@ static void flEmitFn(FILE* f, TTCtx* c) {
     // array's element is kept for the call (see TT_SAR): one set of
     // variables per array and per element index's source, as a region has.
     sTTAKeyN = 0;
+    sTTGKeyN = 0;
     sTTFKeyN = 0;
     sTTRKeyN = 0;
     if (sNativeArrRefs) {
@@ -5160,7 +5276,8 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
         if (code[pc] != DEFINE_GLOBAL_SLOT) continue;
         int g = (code[pc + 1] << 8) | code[pc + 2];
         if (g >= chunk->global_slot_count) continue;
-        uint8_t t = ttFromVarType((VarType)code[pc + 3]);
+        // (A Byte global too: read as an integer, stored when in 0..255.)
+        uint8_t t = code[pc + 3] == TYPE_BYTE && !getenv("PSCAL_NATIVE_NO_BYTE_LOCALS") && !getenv("PSCAL_NATIVE_NO_BYTE_GLOBALS") ? TT_U8 : ttFromVarType((VarType)code[pc + 3]);
         gtype[g] = (gtype[g] == 0 || gtype[g] == t) && t ? t : TT_CONFLICT;
     }
     for (int g = 0; g < chunk->global_slot_count; g++) if (gtype[g] == TT_CONFLICT) gtype[g] = 0;
@@ -5291,7 +5408,8 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeLive = live;
     sNativeFlBuiltin = fl_builtin;
     fprintf(f, "#define PSCAL_NATIVE_STACK_BUDGET 131072u\n");
-    fprintf(f, "#define NATIVE_DEEP() ((char*)__builtin_frame_address(0) < pscal_native_stack_limit)\n");
+    // (The limit from the VM: a thread-local read is a call in a shared library.)
+    fprintf(f, "#define NATIVE_DEEP() ((char*)__builtin_frame_address(0) < vm->native_stack_limit)\n");
     for (int k = 0; k < nseg; k++) if (seg_has[k]) fprintf(f, "PSCAL_NATIVE_SEG InterpretResult seg_%d(VM* vm, int depth_);\n", seg_lo[k]);
     for (int k = 0; k < nseg; k++) {
         if (!flok[seg_lo[k]]) continue;
@@ -5340,7 +5458,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             // and a region calls nothing that does), and the records its
             // pointer locals point to (a region neither sets such a local
             // nor disposes of anything).
-            fprintf(f, "    bool lk_ = true; uint64_t rpm_ = 0; Value* rp_[%d]; int tk_ = 0; (void)lk_; (void)rpm_; (void)rp_; (void)tk_;\n", TT_MAXL);
+            fprintf(f, "    bool lk_ = true; uint64_t rpm_ = 0; Value* rp_[%d]; int tk_ = 0, idk_ = -1; (void)lk_; (void)rpm_; (void)rp_; (void)tk_; (void)idk_;\n", TT_MAXL);
             sTTAKeyN = 0;
             if (getenv("PSCAL_NATIVE_NO_ARRAY_CACHE") == NULL) {
                 for (int q = lo; q < hi; q++) {
@@ -5352,6 +5470,19 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                     if (ttElem(&tc, q, &eb, &es, &est, &el, &ef, &eT)) ttAKey(eb, es, ef, true);
                     else if (ttConstElem(&tc, q, &eb, &cf, &el, &eT)) ttAKey(6, eb, -1, true);
                 }
+            }
+            sTTGKeyN = 0;
+            if (getenv("PSCAL_NATIVE_NO_GLOBAL_VARS") == NULL) {
+                for (int q = lo; q < hi; q++) {
+                    if (!start[q] || !live[q] || (code[q] != GET_GSLOT && code[q] != SET_GSLOT && code[q] != GET_GSLOT_ADDRESS)) continue;
+                    int g = (code[q + 1] << 8) | code[q + 2];
+                    if (ttGlobalOk(&tc, g) && gtype[g] != TT_N) ttGKey(g, true);
+                }
+            }
+            if (sTTGKeyN) fprintf(f, "    uint64_t gm_ = 0, gs_ = 0; (void)gm_; (void)gs_;\n");
+            for (int k = 0; k < sTTGKeyN; k++) {
+                uint8_t T = gtype[sTTGKey[k]];
+                fprintf(f, "    %s gv%d_ = 0; Value* gc%d_ = NULL; (void)gv%d_; (void)gc%d_;\n", T == TT_DBL || T == TT_FLT ? "double" : "int64_t", k, k, k, k);
             }
             sTTFKeyN = 0;
             sTTRKeyN = 0;
@@ -5574,7 +5705,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "    char* saved_ = pscal_native_stack_base;\n"
                "    char* savedl_ = pscal_native_stack_limit;\n"
                "    if (!saved_) { pscal_native_stack_base = (char*)__builtin_frame_address(0); pscal_native_stack_limit = pscalNativeStackLimit(pscal_native_stack_base); }\n"
+               "    char* savedv_ = vm->native_stack_limit;\n"
+               "    vm->native_stack_limit = pscal_native_stack_limit;\n"
                "    InterpretResult r = pscal_native_run(vm);\n"
+               "    vm->native_stack_limit = savedv_;\n"
                "    pscal_native_stack_base = saved_;\n"
                "    pscal_native_stack_limit = savedl_;\n"
                "    return r;\n}\n\n");
