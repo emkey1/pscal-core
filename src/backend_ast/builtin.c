@@ -3739,6 +3739,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_mt_random_real", vmBuiltinPascalMtRandomReal},
     {"__pas_open_array_value", vmBuiltinPascalOpenArrayValue},
     {"chdir", vmBuiltinDosChdir},
+    {"__pas_iocheck", vmBuiltinPascalIoCheck},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3841,6 +3842,7 @@ static const struct {
     {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"pred", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_iocheck", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_unwind", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -7613,6 +7615,7 @@ Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
         /* Its own flag, set before the one that makes the loop look: the
          * root can take abort_requested and runtime_error_raised one at a
          * time between two stores here and then carry on. */
+        if (!root->pas_exit_status) root->pas_exit_status = 217;
         atomic_store(&root->pas_unhandled_in_thread, true);
         root->runtime_error_raised = true;
         root->abort_requested = true;
@@ -7620,6 +7623,8 @@ Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
         vm->runtime_error_raised = true;
         return makeVoid();
     }
+    /* Free Pascal ends a program with an unhandled exception with 217. */
+    if (frontendIsPascal() && !vm->pas_exit_status) vm->pas_exit_status = 217;
     if (*message) {
         runtimeError(vm, "Unhandled exception: %s", message);
     } else {
@@ -15703,6 +15708,50 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
 }
 
 
+/* Free Pascal's text for an I/O error number (EInOutError's message). */
+static const char* pascalIoErrorText(int code) {
+    switch (code) {
+        case 2: return "File not found";
+        case 3: return "Path not found";
+        case 4: return "Too many open files";
+        case 5: return "Access denied";
+        case 6: return "Invalid file handle";
+        case 12: return "Invalid file access code";
+        case 15: return "Invalid drive number";
+        case 16: return "Cannot remove current directory";
+        case 17: return "Cannot rename across drives";
+        case 100: return "Disk read error";
+        case 101: return "Disk write error";
+        case 102: return "File not assigned";
+        case 103: return "File not open";
+        case 104: return "File not open for input";
+        case 105: return "File not open for output";
+        case 106: return "Invalid input";
+        default: return NULL;
+    }
+}
+
+/* {$I+}'s check after an I/O routine (the compiler emits it): an error the
+ * routine left in IOResult ends the program with its number as the exit
+ * status, or raises EInOutError in a try. IOResult is 0 afterwards. */
+Value vmBuiltinPascalIoCheck(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    int code = last_io_error;
+    if (code == 0) return makeVoid();
+    last_io_error = 0;
+    char unknown[48];
+    const char* text = pascalIoErrorText(code);
+    if (!text) {
+        snprintf(unknown, sizeof(unknown), "I/O error %d", code);
+        text = unknown;
+    }
+    if (vmPascalRaiseRuntime(vm, "EInOutError", text, true)) return makeVoid();
+    fflush(stdout);
+    fprintf(stderr, "Runtime error %d (line %d): %s\n", code, pascalCurrentLine(vm), text);
+    pascalEndProgram(vm, code & 0xFF);
+    return makeVoid();
+}
+
 Value vmBuiltinIoresult(VM* vm, int arg_count, Value* args) {
     if (arg_count != 0) { runtimeError(vm, "IOResult requires 0 arguments."); return makeInt(0); }
     int err = last_io_error;
@@ -18998,6 +19047,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pascal_to_ordinal", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_enter", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_iocheck", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_leave", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_unwind", AST_PROCEDURE_DECL, NULL);

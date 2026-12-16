@@ -2162,6 +2162,10 @@ static bool vmResolveStringIndex(VM* vm,
         }
 
         if (raw_index < 1 || (size_t)raw_index > len) {
+            /* Pascal: an ERangeError a try catches (vmPascalTakeUnwound). */
+            if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
+                return false;
+            }
             runtimeError(vm,
                          "Runtime Error: String index (%lld) out of bounds for string of length %zu.",
                          raw_index,
@@ -10943,8 +10947,30 @@ bool vmPascalTakeUnwound(VM* vm) {
     return unwound;
 }
 
+/* Free Pascal's runtime error number for an exception class the VM raises
+ * itself (its RTL's mapping; with no try to take it the run ends with it). */
+static int vmPascalRunErrorNumber(const char* className) {
+    if (!className) return 0;
+    if (strcmp(className, "ERangeError") == 0) return 201;
+    if (strcmp(className, "EDivByZero") == 0) return 200;
+    if (strcmp(className, "EZeroDivide") == 0) return 200;
+    if (strcmp(className, "EIntOverflow") == 0) return 215;
+    return 0;
+}
+
+int vmPascalExitStatus(VM* vm) {
+    VM* root = vm && vm->threadOwner ? vm->threadOwner : vm;
+    if (!vm || !frontendIsPascal()) return 0;
+    return vm->pas_exit_status ? vm->pas_exit_status : (root ? root->pas_exit_status : 0);
+}
+
 bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bool fromBuiltin) {
     if (!vm || !frontendIsPascal() || vmPascalOpenTryCount(vm) <= 0) {
+        /* No try takes it: the caller reports it and the run ends with
+         * Free Pascal's runtime error number as its status. */
+        if (vm && frontendIsPascal() && !vm->pas_exit_status) {
+            vm->pas_exit_status = vmPascalRunErrorNumber(className);
+        }
         return false;
     }
     Value* pending = vmPascalExceptionGlobal(vm, "__pas_exc_pending");
@@ -13608,6 +13634,7 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                                           true,
                                           &wants_length)) {
                     freeValue(&operand);
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -15520,6 +15547,7 @@ dispatch_switch:
                 bool pushed = vmPushStringCharAddress(vm, string_val, pscal_index, frontendIsPascal());
                 freeValue(&popped_string_ptr);
                 if (!pushed) {
+                    if (vmPascalTakeUnwound(vm)) break;
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 break;
@@ -16752,6 +16780,7 @@ comparison_error_label:
                         bool pushed = vmPushStringCharAddress(vm, base_val, pscal_index, true);
                         freeValue(&operand);
                         if (!pushed) {
+                            if (vmPascalTakeUnwound(vm)) break;
                             return INTERPRET_RUNTIME_ERROR;
                         }
                         break;
@@ -17207,6 +17236,11 @@ comparison_error_label:
                         size_t len = unicode ? utf8CodepointCount(str, byte_len) : byte_len;
 
                         if ((size_t)flat_offset >= len) {
+                            if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
+                                freeValue(&operand);
+                                vmPascalTakeUnwound(vm);
+                                break;
+                            }
                             unsigned long long display_index = vmDisplayIndexFromOffset(flat_offset);
                             runtimeError(vm,
                                          "Runtime Error: String index (%llu) out of bounds for string of length %zu.",
@@ -17450,6 +17484,11 @@ comparison_error_label:
                         size_t len = strlen(str);
 
                         if ((size_t)flat_offset >= len) {
+                            if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
+                                freeValue(&operand);
+                                vmPascalTakeUnwound(vm);
+                                break;
+                            }
                             unsigned long long display_index = vmDisplayIndexFromOffset(flat_offset);
                             runtimeError(vm,
                                          "Runtime Error: String index (%llu) out of bounds for string of length %zu.",
@@ -17990,6 +18029,7 @@ comparison_error_label:
                      } else {
                      if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal(), &wants_length)) {
                          freeValue(&index_val); freeValue(&base_val);
+                         if (vmPascalTakeUnwound(vm)) break;
                          return INTERPRET_RUNTIME_ERROR;
                      }
                      /* Pascal's s[0] is the length byte, a Char. */

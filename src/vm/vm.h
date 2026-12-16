@@ -489,6 +489,10 @@ typedef struct VM_s {
      * try (vmPascalRaiseRuntime): the builtin call unwinds once its
      * arguments are gone. */
     bool pas_unwind_after_builtin;
+    /* Pascal: the exit status Free Pascal gives the runtime error that
+     * ended the run (201 for a range check, 200 for a division by zero,
+     * 217 for an unhandled exception), or 0. vmPascalExitStatus. */
+    int pas_exit_status;
 
     // -O0 (gPscalOptDisabled when initVM ran): run without the hot-path
     // caches (resolved types, field indexes, pointer-copy shortcuts), as the
@@ -659,6 +663,9 @@ int vmPascalOpenTryCount(struct VM_s* vm);
  * builtin, leaving that to the builtin call. False with none open: the
  * caller reports the error as before. */
 bool vmPascalRaiseRuntime(struct VM_s* vm, const char* className, const char* message, bool fromBuiltin);
+/* The exit status for a Pascal run that ended in a runtime error, as Free
+ * Pascal's runtime error number (0 when there is none to give). */
+int vmPascalExitStatus(struct VM_s* vm);
 /* Takes the flag vmPascalRaiseRuntime leaves on an opcode's unwind. */
 bool vmPascalTakeUnwound(struct VM_s* vm);
 
