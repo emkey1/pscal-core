@@ -7988,6 +7988,14 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "[AETH-RUNTIME-FILE] toon_parse_file: the file cannot be opened.\n"
                  "hint: file_exists(path) tests first, and try_toon_parse_file(path) returns "
                  "ok = false instead of stopping.");
+    } else if (aetherMessageStartsWith(message, "toon_parse_file failed at position ")) {
+        /* The file's text is not JSON: it stopped with no code where
+         * toon_parse of the same text is coded (an Aether test campaign,
+         * 2026-12-16). */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TOON-PARSE] %s.\n"
+                 "hint: the file must hold valid JSON; try_toon_parse_file(path) returns ok = false "
+                 "instead of stopping.", message);
     } else if (aetherMessageStartsWith(message, "mstream_load: cannot open ")) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-FILE] %s\nhint: file_exists(path) tests first.", message);

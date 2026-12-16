@@ -2287,10 +2287,16 @@ static const StdSchemaRecord *stdSchemaRecord(const StdSchema *sc, StdSlice t) {
     return NULL;
 }
 
+/* Levels of the JSON written, a guard against a record that holds itself.
+ * It was 64 levels of the walk, which counted a record's pointer, its field
+ * and the array holding it as three: an acyclic chain of 22 records stopped
+ * (an Aether test campaign, 2026-12-16). */
+#define STD_JSON_MAX_DEPTH 256
+
 static bool stdJsonValue(VM *vm, StdBuf *b, const Value *v, const StdSchema *sc, StdSlice type, int depth) {
-    if (depth > 64) {
-        runtimeError(vm, "[AETH-RUNTIME-JSON-DEPTH] toon_encode: the value nests more than 64 levels deep "
-                         "(a record that holds itself?).");
+    if (depth > STD_JSON_MAX_DEPTH) {
+        runtimeError(vm, "[AETH-RUNTIME-JSON-DEPTH] toon_encode: the value nests more than %d levels deep "
+                         "(a record that holds itself?).", STD_JSON_MAX_DEPTH);
         return false;
     }
     if (!v) {
@@ -2306,7 +2312,7 @@ static bool stdJsonValue(VM *vm, StdBuf *b, const Value *v, const StdSchema *sc,
         }
         if (VALUE_TYPE(*p) == TYPE_RECORD || VALUE_TYPE(*p) == TYPE_ARRAY || VALUE_TYPE(*p) == TYPE_MAP ||
             isPascalStringType(VALUE_TYPE(*p)))
-            return stdJsonValue(vm, b, p, sc, type, depth + 1);
+            return stdJsonValue(vm, b, p, sc, type, depth); /* the record itself, not a level */
     }
     if (t == TYPE_NIL || t == TYPE_VOID) {
         stdBufAppend(b, "null", 4);
