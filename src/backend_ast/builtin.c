@@ -3740,6 +3740,9 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_open_array_value", vmBuiltinPascalOpenArrayValue},
     {"chdir", vmBuiltinDosChdir},
     {"__pas_iocheck", vmBuiltinPascalIoCheck},
+    {"__pas_sysutils_on", vmBuiltinPascalSysUtilsOn},
+    {"__pas_ansi_index", vmBuiltinPascalAnsiIndex},
+    {"__pas_exc_errorcode", vmBuiltinPascalExcErrorCode},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -3843,6 +3846,9 @@ static const struct {
     {"pred", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_iocheck", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_sysutils_on", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_ansi_index", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_exc_errorcode", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_try_leave", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_check", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_raise_unwind", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -6969,6 +6975,52 @@ static void pascalEndProgram(VM* vm, int code) {
     vmBuiltinHalt(vm, 1, &status);
 }
 
+/* An exception no try takes, in a program using SysUtils (or one it
+ * raised): reported as Free Pascal reports it, on standard error, and the
+ * program ends with 217. Does not return. */
+void vmPascalUnhandledException(VM* vm, const char* className, const char* message) {
+    fflush(stdout);
+    fprintf(stderr, "An unhandled exception occurred (line %d):\n%s: %s\n", pascalCurrentLine(vm),
+            className && *className ? className : "Exception", message ? message : "");
+    fflush(stderr);
+    pascalEndProgram(vm, 217);
+}
+
+/* __pas_sysutils_on, at the start of a program that uses SysUtils: from
+ * here its runtime errors are exceptions (vmPascalUsesSysUtils). */
+Value vmBuiltinPascalSysUtilsOn(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm) vm->pas_sysutils = true;
+    return makeVoid();
+}
+
+/* __pas_ansi_index, just before a string index under {$R+}{$H+}: the VM
+ * checks that index as an AnsiString's, 1..Length. */
+Value vmBuiltinPascalAnsiIndex(VM* vm, int arg_count, Value* args) {
+    (void)arg_count; (void)args;
+    if (vm) vm->pas_strict_string_index = true;
+    return makeVoid();
+}
+
+static const char* pascalIoErrorText(int code);
+/* E.ErrorCode in a handler: an EInOutError's I/O error number, from its
+ * message (__pas_exc_errorcode(class, message)); 0 for any other. */
+Value vmBuiltinPascalExcErrorCode(VM* vm, int arg_count, Value* args) {
+    (void)vm;
+    if (arg_count != 2 || !isPascalStringType(VALUE_TYPE(args[0])) || !isPascalStringType(VALUE_TYPE(args[1])))
+        return makeInt(0);
+    const char* klass = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
+    const char* msg = AS_STRING(args[1]) ? AS_STRING(args[1]) : "";
+    if (strcasecmp(klass, "EInOutError") != 0) return makeInt(0);
+    for (int code = 1; code < 256; code++) {
+        const char* text = pascalIoErrorText(code);
+        if (text && strcmp(text, msg) == 0) return makeInt(code);
+    }
+    int code = 0;
+    if (sscanf(msg, "I/O error %d", &code) == 1) return makeInt(code);
+    return makeInt(0);
+}
+
 /* RunError(Code): ends the program with Free Pascal's message on standard
  * error and Code (0 means 0) as the exit status. */
 Value vmBuiltinPascalRunError(VM* vm, int arg_count, Value* args) {
@@ -7625,6 +7677,10 @@ Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
     }
     /* Free Pascal ends a program with an unhandled exception with 217. */
     if (frontendIsPascal() && !vm->pas_exit_status) vm->pas_exit_status = 217;
+    if (frontendIsPascal()) {
+        vmPascalUnhandledException(vm, vmPascalExceptionClassName(vm), message);
+        return makeVoid();
+    }
     if (*message) {
         runtimeError(vm, "Unhandled exception: %s", message);
     } else {
@@ -11297,6 +11353,54 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
     return true;
 }
 
+/* Free Pascal's I/O routines do nothing while an I/O error waits in
+ * IOResult ({$I-} code that has not read it yet), so IOResult gives the
+ * first error; Eof and Eoln answer True, FilePos and FileSize 0. */
+#define PASCAL_IO_PENDING() (last_io_error != 0 && frontendIsPascal())
+
+/* Free Pascal's number for an OS error (its unix RTL's PosixToRunError):
+ * "Access denied" (5) for a permission, a directory or a name that is in the
+ * way, "File not found" (2), and so on. Other front ends keep errno. */
+static int pascalIoFromErrno(int e) {
+    if (e == 0) return 1;
+    if (!frontendIsPascal()) return e;
+    switch (e) {
+        case ENOENT: return 2;
+        case ENAMETOOLONG: return 3;
+        case ENFILE: case EMFILE: return 4;
+        case EPERM: case EACCES: case EROFS: case EEXIST: case ENOTEMPTY:
+        case EISDIR: case ENOTDIR: case EBUSY: case ETXTBSY: return 5;
+        case EBADF: return 6;
+        case EXDEV: return 17;
+        case EPIPE: case EINTR: case EIO: case EAGAIN: case ENOSPC: return 101;
+        case ENOMEM: case EFAULT: return 217;
+        case EINVAL: return 218;
+        default: return e;
+    }
+}
+
+/* Whether fv is Pascal's standard text file `name` ("output" or "input"):
+ * the cell of that global, which the program's own variable is. */
+static bool pascalIsStdTextVar(VM* vm, const Value* fv, const char* name) {
+    if (!vm || !fv || !frontendIsPascal() || !vm->vmGlobalSymbols) return false;
+    Symbol* sym = hashTableLookup(vm->vmGlobalSymbols, name);
+    return sym && sym->value == fv;
+}
+
+/* Rewrite(Output), Append(Output) or Reset(Input): the file is open again
+ * after a Close. One not assigned a file name (or assigned '') is the
+ * standard stream again: true, nothing left to do. One assigned a file
+ * (Assign(Input, 'data.txt')) opens that the usual way. */
+static bool pascalReopenStdText(VM* vm, Value* fv, bool for_reading) {
+    if (!pascalIsStdTextVar(vm, fv, for_reading ? "input" : "output")) return false;
+    if (for_reading) vm->pas_input_closed = false; else vm->pas_output_closed = false;
+    const char* name = FILE_FILENAME(*fv);
+    if (name && *name) return false;
+    AS_FILE(*fv) = for_reading ? stdin : stdout;
+    last_io_error = 0;
+    return true;
+}
+
 static void vmCommitLastIoError(int value) {
     last_io_error = value; // thread-local; no lock needed
 }
@@ -12177,6 +12281,7 @@ static bool vmOpenStandardTextFile(Value *fileVarLValue, bool for_reading) {
 }
 
 Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Rewrite requires 1 or 2 arguments.");
         return makeVoid();
@@ -12189,6 +12294,8 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
     Value* fileVarLValue = (Value*)AS_POINTER(args[0]); // Dereference the pointer
 
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Rewrite must be a file variable."); return makeVoid(); }
+    if (arg_count == 1 && pascalReopenStdText(vm, fileVarLValue, false)) return makeVoid();
+    if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Rewrite."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
@@ -12223,7 +12330,7 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
 
     FILE* f = fopen(FILE_FILENAME(*fileVarLValue), mode);
     if (f == NULL) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
     } else {
         last_io_error = 0;
     }
@@ -13435,6 +13542,7 @@ Value vmBuiltinAssign(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Reset requires 1 or 2 arguments.");
         return makeVoid();
@@ -13447,6 +13555,9 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
     Value* fileVarLValue = (Value*)AS_POINTER(args[0]); // Dereference the pointer
 
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Reset must be a file variable."); return makeVoid(); }
+    if (arg_count == 1 && pascalReopenStdText(vm, fileVarLValue, true)) return makeVoid();
+    /* Free Pascal's 102, "File not assigned". */
+    if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Reset."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, true)) return makeVoid();
@@ -13485,7 +13596,7 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
         f = fopen(FILE_FILENAME(*fileVarLValue), "rb");
     }
     if (f == NULL) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
     } else {
         last_io_error = 0;
     }
@@ -13494,6 +13605,7 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinAppend(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count != 1) { runtimeError(vm, "Append requires 1 argument."); return makeVoid(); }
 
     if (VALUE_TYPE(args[0]) != TYPE_POINTER || !AS_POINTER(args[0])) {
@@ -13503,13 +13615,16 @@ Value vmBuiltinAppend(VM* vm, int arg_count, Value* args) {
     Value* fileVarLValue = (Value*)AS_POINTER(args[0]);
 
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Append must be a file variable."); return makeVoid(); }
+    if (arg_count == 1 && pascalReopenStdText(vm, fileVarLValue, false)) return makeVoid();
+    /* Free Pascal's 102, "File not assigned". */
+    if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Append."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
 
     FILE* f = fopen(FILE_FILENAME(*fileVarLValue), "a");
     if (f == NULL) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
     } else {
         last_io_error = 0;
     }
@@ -13518,6 +13633,7 @@ Value vmBuiltinAppend(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinClose(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count != 1) { runtimeError(vm, "Close requires 1 argument."); return makeVoid(); }
     
     if (VALUE_TYPE(args[0]) != TYPE_POINTER || !AS_POINTER(args[0])) {
@@ -13533,12 +13649,18 @@ Value vmBuiltinClose(VM* vm, int arg_count, Value* args) {
         last_io_error = 103;
         return makeVoid();
     }
+    /* Close(Output) / Close(Input): writing (reading) without a file is
+     * then error 103 until Rewrite (Reset) opens it again, as in Free
+     * Pascal. The process's own stream stays open. */
+    if (pascalIsStdTextVar(vm, fileVarLValue, "output")) vm->pas_output_closed = true;
+    else if (pascalIsStdTextVar(vm, fileVarLValue, "input")) vm->pas_input_closed = true;
     vmMaybeCloseFileValue(fileVarLValue);
     // Standard Pascal does not de-assign the filename on Close.
     return makeVoid();
 }
 
 Value vmBuiltinRename(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count != 2) { runtimeError(vm, "Rename requires 2 arguments."); return makeVoid(); }
 
     if (VALUE_TYPE(args[0]) != TYPE_POINTER || !AS_POINTER(args[0])) {
@@ -13554,7 +13676,7 @@ Value vmBuiltinRename(VM* vm, int arg_count, Value* args) {
 
     int res = rename(FILE_FILENAME(*fileVarLValue), AS_STRING(args[1]));
     if (res != 0) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
     } else {
         last_io_error = 0;
         free(FILE_FILENAME(*fileVarLValue));
@@ -13567,6 +13689,7 @@ Value vmBuiltinRename(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinErase(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count != 1) { runtimeError(vm, "Erase requires 1 argument."); return makeVoid(); }
 
     if (VALUE_TYPE(args[0]) != TYPE_POINTER || !AS_POINTER(args[0])) {
@@ -13581,7 +13704,7 @@ Value vmBuiltinErase(VM* vm, int arg_count, Value* args) {
 
     int res = remove(FILE_FILENAME(*fileVarLValue));
     if (res != 0) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
     } else {
         last_io_error = 0;
     }
@@ -13618,6 +13741,7 @@ static long long seekRecordBytes(Value* f) {
 }
 
 Value vmBuiltinSeek(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     Value* f = seekFileArg(vm, arg_count, args, 2, "Seek");
     if (!f) return makeVoid();
     if (!IS_INTLIKE(args[1]) || AS_INTEGER(args[1]) < 0) {
@@ -13631,11 +13755,12 @@ Value vmBuiltinSeek(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinFilePos(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeInt64(0);
     Value* f = seekFileArg(vm, arg_count, args, 1, "FilePos");
     if (!f) return makeInt64(0);
     off_t at = ftello(AS_FILE(*f));
     if (at < 0) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
         return makeInt64(0);
     }
     last_io_error = 0;
@@ -13643,6 +13768,7 @@ Value vmBuiltinFilePos(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeInt64(0);
     if (arg_count != 1) {
         runtimeError(vm, "FileSize requires exactly 1 argument.");
         last_io_error = 1;
@@ -13714,7 +13840,7 @@ Value vmBuiltinFilesize(VM* vm, int arg_count, Value* args) {
     }
 
     if (sizeBytes < 0) {
-        last_io_error = errno ? errno : 1;
+        last_io_error = pascalIoFromErrno(errno);
         return makeInt(0);
     }
 
@@ -13749,6 +13875,7 @@ static FILE* pascalDefaultInputStream(VM* vm) {
 }
 
 Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeBoolean(true);
     FILE* stream = NULL;
 
     if (arg_count == 0) {
@@ -13760,7 +13887,9 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
             }
         }
         if (!stream) {
-            // No default input file has been opened; treat as EOF
+            // No default input file has been opened; treat as EOF (after
+            // Close(Input), I/O error 103 as well, as in Free Pascal).
+            if (vm->pas_input_closed && frontendIsPascal()) last_io_error = 103;
             return makeBoolean(true);
         }
     } else if (arg_count == 1) {
@@ -13774,7 +13903,10 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
             return makeBoolean(true);
         }
         if (!AS_FILE(*fileVarLValue)) {
-            return makeBoolean(true); // Closed file is treated as EOF
+            /* A file that is not open: True, and I/O error 103 in Pascal, as
+             * in Free Pascal. */
+            if (frontendIsPascal()) last_io_error = 103;
+            return makeBoolean(true);
         }
         stream = AS_FILE(*fileVarLValue);
     } else {
@@ -13811,11 +13943,12 @@ static FILE* pascalTextQueryStream(VM* vm, int arg_count, Value* args, const cha
     FILE* stream = NULL;
     if (arg_count == 0) {
         stream = pascalDefaultInputStream(vm);
-        if (!stream) { *closed = true; return NULL; }
+        if (!stream) { *closed = true; if (frontendIsPascal()) last_io_error = 103; return NULL; }
     } else if (arg_count == 1 && VALUE_TYPE(args[0]) == TYPE_POINTER && AS_POINTER(args[0]) &&
                VALUE_TYPE(*(Value*)AS_POINTER(args[0])) == TYPE_FILE) {
         stream = AS_FILE(*(Value*)AS_POINTER(args[0]));
-        if (!stream) { *closed = true; return NULL; }
+        /* Not open: I/O error 103 in Pascal, as in Free Pascal. */
+        if (!stream) { *closed = true; if (frontendIsPascal()) last_io_error = 103; return NULL; }
     } else {
         runtimeError(vm, "%s expects no argument or one file variable.", name);
         return NULL;
@@ -13827,6 +13960,7 @@ static FILE* pascalTextQueryStream(VM* vm, int arg_count, Value* args, const cha
 
 /* Eoln([f]): the next character ends the line (or the file has ended). */
 Value vmBuiltinPascalEoln(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeBoolean(true);
     bool closed = false;
     FILE* stream = pascalTextQueryStream(vm, arg_count, args, "Eoln", &closed);
     if (!stream) return makeBoolean(true);
@@ -13852,10 +13986,12 @@ static Value pascalSeekQuery(VM* vm, int arg_count, Value* args, bool to_eof) {
 }
 
 Value vmBuiltinPascalSeekEof(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeBoolean(true);
     return pascalSeekQuery(vm, arg_count, args, true);
 }
 
 Value vmBuiltinPascalSeekEoln(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeBoolean(true);
     return pascalSeekQuery(vm, arg_count, args, false);
 }
 
@@ -14195,6 +14331,15 @@ Value vmBuiltinPascalMd5Into(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) {
+        /* The record count it reports is 0, as Free Pascal's. */
+        if (arg_count == 4 && VALUE_TYPE(args[3]) == TYPE_POINTER && AS_POINTER(args[3])) {
+            Value* result = (Value*)AS_POINTER(args[3]);
+            Value zero = makeInt(0);
+            if (IS_INTLIKE(*result)) { SET_INT_VALUE(result, 0); } else { freeValue(result); *result = zero; }
+        }
+        return makeVoid();
+    }
     unsigned char* tempBuffer = NULL;
     Value* resultSlot = NULL;
     Value* fileValue = NULL;
@@ -14231,6 +14376,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
         goto cleanup;
     }
     if (!AS_FILE(*fileValue)) {
+        if (frontendIsPascal()) { last_io_error = 103; return makeVoid(); } /* "File not open" */
         runtimeError(vm, "BlockRead: file is not open.");
         last_io_error = 1;
         parameterError = true;
@@ -14339,7 +14485,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
         performedIO = true;
         bytesProcessed = (requestedBytes > 0) ? fread(rawPointer, 1, requestedBytes, stream) : 0;
         if (bytesProcessed < requestedBytes && ferror(stream)) {
-            last_io_error = errno ? errno : 1;
+            last_io_error = pascalIoFromErrno(errno);
         }
     } else {
         size_t available = 0;
@@ -14398,7 +14544,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
                 performedIO = true;
                 bytesProcessed = fread(AS_ARRAY_RAW(*bufferValue), 1, bytesToRead, stream);
                 if (bytesProcessed < bytesToRead && ferror(stream)) {
-                    last_io_error = errno ? errno : 1;
+                    last_io_error = pascalIoFromErrno(errno);
                 }
             } else {
                 tempBuffer = (unsigned char*)malloc(bytesToRead);
@@ -14412,7 +14558,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
                 performedIO = true;
                 bytesProcessed = fread(tempBuffer, 1, bytesToRead, stream);
                 if (bytesProcessed < bytesToRead && ferror(stream)) {
-                    last_io_error = errno ? errno : 1;
+                    last_io_error = pascalIoFromErrno(errno);
                 }
                 for (size_t i = 0; i < bytesProcessed && AS_ARRAY(*bufferValue); ++i) {
                     assignByteToValue(&AS_ARRAY(*bufferValue)[i], tempBuffer[i]);
@@ -14438,7 +14584,7 @@ cleanup:
 
     if (!parameterError) {
         if (!last_io_error && stream && ferror(stream)) {
-            last_io_error = errno ? errno : 1;
+            last_io_error = pascalIoFromErrno(errno);
         } else if (last_io_error != 1) {
             last_io_error = 0;
         }
@@ -14451,6 +14597,15 @@ cleanup:
 }
 
 Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) {
+        /* The record count it reports is 0, as Free Pascal's. */
+        if (arg_count == 4 && VALUE_TYPE(args[3]) == TYPE_POINTER && AS_POINTER(args[3])) {
+            Value* result = (Value*)AS_POINTER(args[3]);
+            Value zero = makeInt(0);
+            if (IS_INTLIKE(*result)) { SET_INT_VALUE(result, 0); } else { freeValue(result); *result = zero; }
+        }
+        return makeVoid();
+    }
     unsigned char* tempBuffer = NULL;
     Value* fileValue = NULL;
     Value* bufferValue = NULL;
@@ -14487,6 +14642,7 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
         goto cleanup;
     }
     if (!AS_FILE(*fileValue)) {
+        if (frontendIsPascal()) { last_io_error = 103; return makeVoid(); } /* "File not open" */
         runtimeError(vm, "BlockWrite: file is not open.");
         last_io_error = 1;
         parameterError = true;
@@ -14595,7 +14751,7 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
         performedIO = true;
         bytesProcessed = (requestedBytes > 0) ? fwrite(rawPointer, 1, requestedBytes, stream) : 0;
         if (bytesProcessed < requestedBytes && ferror(stream)) {
-            last_io_error = errno ? errno : 1;
+            last_io_error = pascalIoFromErrno(errno);
         }
     } else {
         size_t available = 0;
@@ -14650,7 +14806,7 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
                 performedIO = true;
                 bytesProcessed = fwrite(AS_ARRAY_RAW(*bufferValue), 1, bytesToWrite, stream);
                 if (bytesProcessed < bytesToWrite && ferror(stream)) {
-                    last_io_error = errno ? errno : 1;
+                    last_io_error = pascalIoFromErrno(errno);
                 }
             } else {
                 tempBuffer = (unsigned char*)malloc(bytesToWrite);
@@ -14667,7 +14823,7 @@ Value vmBuiltinBlockwrite(VM* vm, int arg_count, Value* args) {
                 performedIO = true;
                 bytesProcessed = fwrite(tempBuffer, 1, bytesToWrite, stream);
                 if (bytesProcessed < bytesToWrite && ferror(stream)) {
-                    last_io_error = errno ? errno : 1;
+                    last_io_error = pascalIoFromErrno(errno);
                 }
             }
         } else {
@@ -14690,7 +14846,7 @@ cleanup:
 
     if (!parameterError) {
         if (!last_io_error && stream && ferror(stream)) {
-            last_io_error = errno ? errno : 1;
+            last_io_error = pascalIoFromErrno(errno);
         } else if (last_io_error != 1) {
             last_io_error = 0;
         }
@@ -14720,13 +14876,17 @@ static void builtinIntTypeRange(VarType type, long long* lo, unsigned long long*
 
 /* Parse the decimal integer at `text` (leading whitespace skipped) for a
  * destination of type `type`. False when there is no number or it does not
- * fit the destination; SET_INT_VALUE would otherwise wrap it silently
- * (99999999999 read into an Integer came back as 1215752191). On success
- * *endp points past the digits. */
+ * fit. Pascal reads an Int64 (a QWord for an unsigned variable, so -5 into
+ * a Word is an error), as Free Pascal does, and the store keeps the
+ * variable's bits (99999999999 read into a LongInt is 1215752191, 300 into
+ * a Byte 44); only a number past that is error 106. Other front ends
+ * refuse a number the destination cannot hold. On success *endp points
+ * past the digits. */
 static bool builtinParseIntForType(VarType type, const char* text, const char** endp, long long* out) {
     long long lo;
     unsigned long long hi;
     builtinIntTypeRange(type, &lo, &hi);
+    if (frontendIsPascal()) builtinIntTypeRange(lo == 0 ? TYPE_UINT64 : TYPE_INT64, &lo, &hi);
     const char* p = text;
     while (isspace((unsigned char)*p)) p++;
     char* e = NULL;
@@ -14860,7 +15020,32 @@ static void pascalReadEofValue(Value* dst) {
     }
 }
 
+/* Free Pascal's text Read sets each variable to 0, '' or #0 before it looks
+ * for a pending I/O error or a file that is not open, so a Read that does
+ * nothing still empties its variables. A typed file's Read leaves them. */
+static void pascalReadSkipped(Value* args, int arg_count) {
+    if (!frontendIsPascal()) return;
+    int start = 0;
+    if (arg_count > 0) {
+        const Value* a0 = &args[0];
+        if (VALUE_TYPE(*a0) == TYPE_POINTER && AS_POINTER(*a0)) a0 = (const Value*)AS_POINTER(*a0);
+        if (VALUE_TYPE(*a0) == TYPE_FILE) {
+            if (FILE_ELEMENT_TYPE(*a0) != TYPE_VOID && FILE_ELEMENT_TYPE(*a0) != TYPE_UNKNOWN) return;
+            start = 1;
+        }
+    }
+    ByteVarArg *byteArgs = byteVarArgsBegin(args, start, arg_count);
+    for (int i = start; i < arg_count; i++) {
+        if (VALUE_TYPE(args[i]) != TYPE_POINTER || !AS_POINTER(args[i])) continue;
+        Value* dst = (Value*)AS_POINTER(args[i]);
+        pascalReadEofValue(dst);
+        if (VALUE_TYPE(*dst) == TYPE_CHAR) { SET_CHAR_VALUE(dst, 0); SET_INT_VALUE(dst, 0); }
+    }
+    byteVarArgsEnd(byteArgs, args, start, arg_count);
+}
+
 Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) { pascalReadSkipped(args, arg_count); return makeVoid(); }
     FILE* input_stream = stdin;
     bool default_input = true;
     int var_start_index = 0;
@@ -14875,6 +15060,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         if (VALUE_TYPE(*a0) == TYPE_POINTER && AS_POINTER(*a0)) a0 = (const Value*)AS_POINTER(*a0);
         if (VALUE_TYPE(*a0) == TYPE_FILE) {
             if (!AS_FILE(*a0)) {
+                if (frontendIsPascal()) { pascalReadSkipped(args, arg_count); vmCommitLastIoError(103); return makeVoid(); }
                 runtimeError(vm, "File not open for Read.");
                 io_error = 1;
                 vmCommitLastIoError(io_error);
@@ -14911,7 +15097,8 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
 
     if (default_input) {
         FILE* in = pascalDefaultInputStream(vm);
-        if (!in) {
+        if (!in || (vm->pas_input_closed && frontendIsPascal())) {
+            if (frontendIsPascal()) { pascalReadSkipped(args, arg_count); vmCommitLastIoError(103); return makeVoid(); }
             runtimeError(vm, "File not open for Read.");
             vmCommitLastIoError(1);
             return makeVoid();
@@ -15093,6 +15280,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) { pascalReadSkipped(args, arg_count); return makeVoid(); }
     fflush(stdout);
     FILE* input_stream = stdin;
     bool default_input = true;
@@ -15107,6 +15295,7 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
         if (VALUE_TYPE(*a0) == TYPE_POINTER && AS_POINTER(*a0)) a0 = (const Value*)AS_POINTER(*a0);
         if (VALUE_TYPE(*a0) == TYPE_FILE) {
             if (!AS_FILE(*a0)) {
+                if (frontendIsPascal()) { pascalReadSkipped(args, arg_count); vmCommitLastIoError(103); return makeVoid(); }
                 runtimeError(vm, "File not open for Readln.");
                 io_error = 1;
                 vmCommitLastIoError(io_error);
@@ -15120,7 +15309,8 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
 
     if (default_input) {
         FILE* in = pascalDefaultInputStream(vm);
-        if (!in) {
+        if (!in || (vm->pas_input_closed && frontendIsPascal())) {
+            if (frontendIsPascal()) { pascalReadSkipped(args, arg_count); vmCommitLastIoError(103); return makeVoid(); }
             runtimeError(vm, "File not open for Readln.");
             vmCommitLastIoError(1);
             return makeVoid();
@@ -15212,8 +15402,8 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
             case TYPE_UINT32:
             case TYPE_UINT64: {
                 // The number may be followed directly by the next field
-                // ("42abc" reads 42, then "abc"), but it must fit the
-                // variable: out of range is an error, not a wrapped value.
+                // ("42abc" reads 42, then "abc"). See builtinParseIntForType
+                // for a number the variable cannot hold.
                 const char* endp = p;
                 long long v = 0;
                 if (!builtinParseIntForType(VALUE_TYPE(*dst), p, &endp, &v)) {
@@ -15507,6 +15697,7 @@ static Value vmBuiltinReadAllStdin(VM *vm, int arg_count, Value *args) {
 #endif
 
 Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1) {
         runtimeError(vm, "Write expects at least a newline flag.");
         return makeVoid();
@@ -15547,6 +15738,8 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         }
         if (VALUE_TYPE(*first) == TYPE_FILE) {
             if (!AS_FILE(*first)) {
+                /* Free Pascal's 103, "File not open". */
+                if (frontendIsPascal()) { last_io_error = 103; return makeVoid(); }
                 runtimeError(vm, "File not open for writing.");
                 return makeVoid();
             }
@@ -15577,6 +15770,11 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
                 }
             }
         }
+    }
+
+    if (start_index == 1 && vm && vm->pas_output_closed && frontendIsPascal()) {
+        last_io_error = 103; /* after Close(Output) */
+        return makeVoid();
     }
 
     if (binary_file) {
@@ -16128,14 +16326,27 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
             }
         }
         if (status == 0) {
-            // The number must fit the variable: Val('99999999999', i, code)
-            // with an Integer i stored 1215752191 and Code 0. Out of range
-            // is reported one past the end, the variable left unchanged.
+            // Other front ends: the number must fit the variable. Out of
+            // range is reported one past the end, the variable left
+            // unchanged.
             long long lo;
             unsigned long long hi;
             builtinIntTypeRange(VALUE_TYPE(*dst), &lo, &hi);
             bool fits = (n < 0) ? (lo < 0 && n >= lo) : ((unsigned long long)n <= hi);
-            if (fits) {
+            if (frontendIsPascal()) {
+                /* Free Pascal reads an Int64 (a QWord for an unsigned
+                 * variable) and stores the variable's bits: Val('300', b, c)
+                 * with a Byte b gives 44 and Code 0. A minus sign is not
+                 * part of an unsigned number: Code is the position after it
+                 * and the variable 0. */
+                if (lo == 0 && n < 0 && !based) {
+                    const char* minus = strchr(s, '-');
+                    status = minus ? (long long)(minus - s) + 2 : 1;
+                    SET_INT_VALUE(dst, 0);
+                } else {
+                    SET_INT_VALUE(dst, n);
+                }
+            } else if (fits) {
                 SET_INT_VALUE(dst, n);
             } else {
                 status = (long long)strlen(s) + 1;
@@ -16301,6 +16512,7 @@ static int dosMkdirParents(const char *path) {
 }
 
 Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     bool parents = false;
     int first_path_idx = 0;
     if (arg_count <= 0) {
@@ -16333,7 +16545,9 @@ Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
         } else {
             rc = mkdir(path, 0777);
         }
-        if (rc != 0 && errno != EEXIST) {
+        /* Pascal's MkDir of a directory that is there fails (5), as in
+         * Free Pascal; mkdir -p's does not. */
+        if (rc != 0 && (errno != EEXIST || (frontendIsPascal() && !parents))) {
             last_err = errno ? errno : EIO;
         }
     }
@@ -16341,13 +16555,14 @@ Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "dosMkdir expects at least one path.");
         return makeInt(EINVAL);
     }
-    last_io_error = last_err; /* Pascal's MkDir reports through IOResult */
+    last_io_error = last_err ? pascalIoFromErrno(last_err) : 0; /* Pascal's MkDir reports through IOResult */
     return makeInt(last_err);
 }
 
 /* ChDir(Dir), Pascal's: the current directory becomes Dir; a failure is
  * reported through IOResult. */
 Value vmBuiltinDosChdir(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     char one[2] = {0, 0};
     const char *path = NULL;
     if (arg_count == 1 && VALUE_TYPE(args[0]) == TYPE_CHAR) {
@@ -16369,13 +16584,14 @@ Value vmBuiltinDosChdir(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinDosRmdir(VM* vm, int arg_count, Value* args) {
+    if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "dosRmdir expects 1 string argument.");
         return makeInt(errno);
     }
     int rc = rmdir(AS_STRING(args[0]));
     int err = rc == 0 ? 0 : (errno ? errno : EIO);
-    last_io_error = err; /* Pascal's RmDir reports through IOResult */
+    last_io_error = err ? pascalIoFromErrno(err) : 0; /* Pascal's RmDir reports through IOResult */
     return makeInt(err);
 }
 
@@ -19088,6 +19304,9 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Pred", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_enter", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_iocheck", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_sysutils_on", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_ansi_index", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__pas_exc_errorcode", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_try_leave", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_check", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_raise_unwind", AST_PROCEDURE_DECL, NULL);

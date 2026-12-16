@@ -33,6 +33,10 @@ typedef struct {
  * routine's error ends the program (or raises EInOutError in a try) instead
  * of waiting in IOResult. */
 #define PSCAL_LEXER_CHECK_IO       0x4
+/* {$H+} / {$LONGSTRINGS ON} (or {$mode delphi}): `string` is an AnsiString,
+ * whose characters run from 1 to its length. Not a check: carried with the
+ * others so a node knows it (with {$R+}, s[0] is a range error). */
+#define PSCAL_LEXER_LONG_STRINGS   0x8
 
 /* The PSCAL_LEXER_CHECK_* bits a node made now takes (AST.pas_checks): the
  * switches where the Pascal parser's lexer last read a token, or 0 outside a

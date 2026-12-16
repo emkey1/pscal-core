@@ -200,8 +200,12 @@ typedef struct StringObj {
     char *buffer;     // owned, NUL-terminated, or NULL; reassignable in place
     // Pascal's s[0] := Chr(n) shortening a string keeps the characters it
     // cut off here, as a ShortString keeps them past its length byte, so a
-    // later s[0] := Chr(m) brings them back. Owned, NUL-terminated, or NULL.
+    // later s[0] := Chr(m) brings them back. A character written past the
+    // length (s[i] := c, i up to the capacity) lands here too, without
+    // changing the length. Owned, short_tail_len bytes (a #0 is a position
+    // never written), or NULL.
     char *short_tail;
+    size_t short_tail_len;
     // How many of header.refcount's references are character pointers
     // (PointerObj.retained_string) rather than Values holding the string.
     // A character pointer keeps the StringObj alive but is not a second

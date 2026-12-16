@@ -1192,21 +1192,69 @@ static inline size_t vmStringLenForIndex(VM* vm, const char* str, long long raw_
     return strlen(str);
 }
 
+/* The size of a Pascal string's buffer as a ShortString sees it: N for a
+ * string[N], 255 for a plain string, which is a ShortString unless {$H+}
+ * makes it an AnsiString (then an index past the length is a bug fpc
+ * does not catch either, and {$R+} catches: vmTakeStrictStringIndex).
+ * 0 when the string is not one Pascal indexes so. */
+static int vmPascalShortCapacity(const Value* sv) {
+    if (!frontendIsPascal() || !sv || VALUE_TYPE(*sv) != TYPE_STRING) return 0;
+    const StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
+    int cap = (so && so->max_length > 0) ? so->max_length : 255;
+    return cap > 255 ? 0 : cap;
+}
+
+/* {$R+} under {$H+} asked (__pas_ansi_index) that the string index about
+ * to be used be checked as an AnsiString's, 1..Length. One index takes it. */
+static inline bool vmTakeStrictStringIndex(VM* vm) {
+    if (!vm || !vm->pas_strict_string_index) return false;
+    vm->pas_strict_string_index = false;
+    return true;
+}
+
 /* Reading s[i] of a Pascal ShortString past its length but inside its
  * capacity reads the string's own buffer, as in Free Pascal: a character
- * cut off by s[0] := Chr(n) (kept in short_tail), else #0, the byte a
- * string never written that far holds. `while s[1] = ',' do` on an empty
- * string is such a read. False when i is not such a position. */
-static bool vmShortStringByteAt(const Value* sv, long long raw_index, char* out) {
-    if (!frontendIsPascal() || !sv || VALUE_TYPE(*sv) != TYPE_STRING || raw_index < 1) return false;
+ * cut off by s[0] := Chr(n) or written there (kept in short_tail), else #0,
+ * the byte a string never written that far holds. `while s[1] = ',' do` on
+ * an empty string is such a read. False when i is not such a position. */
+static bool vmShortStringByteAt(const Value* sv, long long raw_index, char* out, bool strict) {
+    int cap = vmPascalShortCapacity(sv);
+    if (strict || cap <= 0 || raw_index < 1 || raw_index > cap) return false;
     const StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
-    if (!so || so->max_length <= 0 || so->max_length > 255 || raw_index > so->max_length) return false;
-    const char* cur = so->buffer ? so->buffer : "";
+    const char* cur = (so && so->buffer) ? so->buffer : "";
     size_t len = strlen(cur);
     if ((size_t)raw_index <= len) return false;
     size_t past = (size_t)raw_index - len - 1;
-    size_t tail_len = so->short_tail ? strlen(so->short_tail) : 0;
-    *out = past < tail_len ? so->short_tail[past] : '\0';
+    *out = (so && past < so->short_tail_len) ? so->short_tail[past] : '\0';
+    return true;
+}
+
+/* s[i] := c past a ShortString's length, inside its capacity: the character
+ * goes into the buffer and the length stays, as in Free Pascal; a later
+ * s[0] := Chr(n) takes it in. */
+static bool vmStoreShortStringPastLength(VM* vm, Value* sv, size_t raw_index, const Value* cv) {
+    char c;
+    if (VALUE_TYPE(*cv) == TYPE_CHAR) c = (char)AS_CHAR(*cv);
+    else if (isPascalStringType(VALUE_TYPE(*cv)) && AS_STRING(*cv) && strlen(AS_STRING(*cv)) == 1) c = AS_STRING(*cv)[0];
+    else { runtimeError(vm, "VM Error: Type mismatch for character assignment."); return false; }
+    if (c == '\0') {
+        runtimeError(vm, "Runtime Error: a string cannot hold #0 (s[%zu] := #0).", raw_index);
+        return false;
+    }
+    valueEnsureUnique(sv);
+    pscalStringEnsureObj(sv);
+    StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
+    size_t len = so->buffer ? strlen(so->buffer) : 0;
+    if (raw_index <= len) { so->buffer[raw_index - 1] = c; return true; }
+    size_t past = raw_index - len - 1;
+    if (past >= so->short_tail_len) {
+        char* tail = realloc(so->short_tail, past + 1);
+        if (!tail) { runtimeError(vm, "Runtime Error: out of memory."); return false; }
+        memset(tail + so->short_tail_len, 0, past + 1 - so->short_tail_len);
+        so->short_tail = tail;
+        so->short_tail_len = past + 1;
+    }
+    so->short_tail[past] = c;
     return true;
 }
 
@@ -1724,8 +1772,9 @@ static void aetherTextCell(Value* cell) {
 /* Pascal's s[0] := Chr(n): sets a string's length as a ShortString's length
  * byte does. Characters a shorter length cuts off are kept, as the
  * ShortString keeps them past its length byte, and a longer one brings them
- * back. A length past the characters the string has held is refused: their
- * contents are not defined. */
+ * back with any written past the length. A length taking in a position never
+ * written is refused: Free Pascal's byte there is whatever the memory held,
+ * and a PSCAL string cannot hold the #0 a fresh one has. */
 static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
     if (!frontendIsPascal() || !sv || VALUE_TYPE(*sv) != TYPE_STRING) {
         runtimeError(vm, "VM Error: Cannot assign to string length.");
@@ -1745,7 +1794,7 @@ static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
         runtimeError(vm, "Runtime Error: s[0] := Chr(%lld) is past the string's size of %d.", n, maxlen);
         return false;
     }
-    size_t tail_len = so->short_tail ? strlen(so->short_tail) : 0;
+    size_t tail_len = so->short_tail_len;
     if ((size_t)n == len) return true;
     if ((size_t)n < len) {
         size_t cut = len - (size_t)n;
@@ -1756,13 +1805,15 @@ static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
         tail[cut + tail_len] = '\0';
         free(so->short_tail);
         so->short_tail = tail;
+        so->short_tail_len = cut + tail_len;
         so->buffer[n] = '\0';
         return true;
     }
     size_t grow = (size_t)n - len;
-    if (grow > tail_len) {
-        runtimeError(vm, "Runtime Error: s[0] := Chr(%lld) lengthens the string past the %zu characters it has held.",
-                     n, len + tail_len);
+    const char* hole = grow <= tail_len ? memchr(so->short_tail, '\0', grow) : NULL;
+    if (grow > tail_len || hole) {
+        size_t first = hole ? len + (size_t)(hole - so->short_tail) + 1 : len + tail_len + 1;
+        runtimeError(vm, "Runtime Error: s[0] := Chr(%lld) takes in s[%zu], which was never written.", n, first);
         return false;
     }
     /* A string[N] buffer holds N + 1 bytes; assignments may rely on it. */
@@ -1773,7 +1824,8 @@ static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
     memcpy(buf, cur, len);
     memcpy(buf + len, so->short_tail, grow);
     buf[n] = '\0';
-    memmove(so->short_tail, so->short_tail + grow, tail_len - grow + 1);
+    memmove(so->short_tail, so->short_tail + grow, tail_len - grow);
+    so->short_tail_len = tail_len - grow;
     free(so->buffer);
     so->buffer = buf;
     return true;
@@ -1787,7 +1839,19 @@ static bool vmPushStringCharAddress(VM* vm, Value* string_val, long long raw_ind
     size_t len = unicode ? utf8CodepointCount(str, byte_len) : byte_len;
     size_t char_offset = 0;
     bool wants_length = false;
-    if (!vmResolveStringIndex(vm, raw_index, len, &char_offset, allow_length_query, &wants_length)) {
+    bool strict = vmTakeStrictStringIndex(vm);
+    /* A ShortString position past the length, inside the capacity: a
+     * STRING_LENGTH_SENTINEL pointer with the position in string_index
+     * (0 is s[0] itself), which SET_INDIRECT/GET_INDIRECT read and write in
+     * the string's buffer (vmStoreShortStringPastLength). */
+    if (!strict && !unicode && raw_index > 0 && (size_t)raw_index > len &&
+        raw_index <= vmPascalShortCapacity(string_val)) {
+        Value p = makePointer(string_val, STRING_LENGTH_SENTINEL);
+        PSCAL_VALUE_PTR(p, PointerObj)->string_index = (size_t)raw_index;
+        push(vm, p);
+        return true;
+    }
+    if (!vmResolveStringIndex(vm, raw_index, len, &char_offset, allow_length_query && !strict, &wants_length)) {
         return false;
     }
     if (!frontendIsZeroBasedStrings() && wants_length) {
@@ -10240,6 +10304,9 @@ void vmResetExecutionState(VM* vm) {
     vm->suspend_unwind_requested = false;
     vm->pascal_addr_one_past = false;
     vm->pas_unwind_after_builtin = false;
+    vm->pas_output_closed = false;
+    vm->pas_input_closed = false;
+    vm->pas_strict_string_index = false;
     vm->current_builtin_name = NULL;
     vm->trace_executed = 0;
     freeValue(&vm->threadMyself);
@@ -10964,12 +11031,33 @@ int vmPascalExitStatus(VM* vm) {
     return vm->pas_exit_status ? vm->pas_exit_status : (root ? root->pas_exit_status : 0);
 }
 
+/* The program uses SysUtils (__pas_sysutils_on): its runtime errors are
+ * exceptions, as in Free Pascal. A worker VM asks its root. */
+bool vmPascalUsesSysUtils(VM* vm) {
+    if (!vm || !frontendIsPascal()) return false;
+    VM* root = vm->threadOwner ? vm->threadOwner : vm;
+    return vm->pas_sysutils || root->pas_sysutils;
+}
+
+/* The class name of the exception being raised (__pas_exc_class), or NULL. */
+const char* vmPascalExceptionClassName(VM* vm) {
+    Value* klass = vmPascalExceptionGlobal(vm, "__pas_exc_class");
+    if (!klass || VALUE_TYPE(*klass) != TYPE_STRING || !AS_STRING(*klass) || !*AS_STRING(*klass)) return NULL;
+    return AS_STRING(*klass);
+}
+
 bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bool fromBuiltin) {
     if (!vm || !frontendIsPascal() || vmPascalOpenTryCount(vm) <= 0) {
-        /* No try takes it: the caller reports it and the run ends with
-         * Free Pascal's runtime error number as its status. */
+        /* No try takes it. With SysUtils it is an unhandled exception, as
+         * in Free Pascal: reported as one, status 217 (a worker's goes the
+         * old way, so the program, not the thread, decides). Otherwise the
+         * caller reports it and the run ends with Free Pascal's runtime
+         * error number as its status. */
+        if (vm && vmPascalUsesSysUtils(vm) && (!vm->threadOwner || vm->threadOwner == vm)) {
+            vmPascalUnhandledException(vm, className, message);
+        }
         if (vm && frontendIsPascal() && !vm->pas_exit_status) {
-            vm->pas_exit_status = vmPascalRunErrorNumber(className);
+            vm->pas_exit_status = vmPascalUsesSysUtils(vm) ? 217 : vmPascalRunErrorNumber(className);
         }
         return false;
     }
@@ -13623,7 +13711,8 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                 size_t char_offset = 0;
                 bool wants_length = false;
                 char past_ch = 0;
-                if ((size_t)pscal_index > len && vmShortStringByteAt(base_val, pscal_index, &past_ch)) {
+                bool strict = vmTakeStrictStringIndex(vm);
+                if ((size_t)pscal_index > len && vmShortStringByteAt(base_val, pscal_index, &past_ch, strict)) {
                     push(vm, makeChar(past_ch));
                     freeValue(&operand);
                     break;
@@ -13632,7 +13721,7 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                                           pscal_index,
                                           len,
                                           &char_offset,
-                                          true,
+                                          !strict,
                                           &wants_length)) {
                     freeValue(&operand);
                     if (vmPascalTakeUnwound(vm)) break;
@@ -17235,7 +17324,18 @@ comparison_error_label:
                         size_t byte_len = strlen(str);
                         bool unicode = VALUE_TYPE(*base_val) == TYPE_UNICODE_STRING;
                         size_t len = unicode ? utf8CodepointCount(str, byte_len) : byte_len;
+                        bool strict = vmTakeStrictStringIndex(vm);
 
+                        /* Past a ShortString's length, inside its capacity:
+                         * see vmPushStringCharAddress. */
+                        if (!strict && !unicode && (size_t)flat_offset >= len &&
+                            (long long)flat_offset + 1 <= vmPascalShortCapacity(base_val)) {
+                            Value p = makePointer(base_val, STRING_LENGTH_SENTINEL);
+                            PSCAL_VALUE_PTR(p, PointerObj)->string_index = (size_t)flat_offset + 1;
+                            push(vm, p);
+                            freeValue(&operand);
+                            break;
+                        }
                         if ((size_t)flat_offset >= len) {
                             if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
                                 freeValue(&operand);
@@ -17483,7 +17583,15 @@ comparison_error_label:
                     if (base_val && isPascalStringType(VALUE_TYPE(*base_val))) {
                         const char* str = AS_STRING(*base_val) ? AS_STRING(*base_val) : "";
                         size_t len = strlen(str);
+                        char past_ch = 0;
 
+                        if ((size_t)flat_offset >= len &&
+                            vmShortStringByteAt(base_val, (long long)flat_offset + 1, &past_ch, vmTakeStrictStringIndex(vm))) {
+                            push(vm, makeChar((unsigned char)past_ch));
+                            freeValue(&operand);
+                            break;
+                        }
+                        vm->pas_strict_string_index = false;
                         if ((size_t)flat_offset >= len) {
                             if (vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", false)) {
                                 freeValue(&operand);
@@ -17773,8 +17881,11 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                 } else if (PTR_BASE_TYPE_NODE(pointer_to_lvalue) == STRING_LENGTH_SENTINEL) {
+                    size_t past_index = PSCAL_VALUE_PTR(pointer_to_lvalue, PointerObj)->string_index;
                     if (!frontendIsZeroBasedStrings() &&
-                        !vmSetPascalStringLength(vm, (Value*)AS_POINTER(pointer_to_lvalue), &value_to_set)) {
+                        !(past_index
+                              ? vmStoreShortStringPastLength(vm, (Value*)AS_POINTER(pointer_to_lvalue), past_index, &value_to_set)
+                              : vmSetPascalStringLength(vm, (Value*)AS_POINTER(pointer_to_lvalue), &value_to_set))) {
                         freeValue(&value_to_set);
                         freeValue(&pointer_to_lvalue);
                         return INTERPRET_RUNTIME_ERROR;
@@ -17944,6 +18055,18 @@ comparison_error_label:
                 } else if (PTR_BASE_TYPE_NODE(pointer_val) == STRING_LENGTH_SENTINEL && !frontendIsZeroBasedStrings()) {
                     // Special case: request for string length via element 0.
                     Value* str_val = (Value*)AS_POINTER(pointer_val);
+                    size_t past_index = PSCAL_VALUE_PTR(pointer_val, PointerObj)->string_index;
+                    char past_ch = 0;
+                    if (past_index && str_val) {
+                        /* A ShortString position past the length: its buffer's
+                         * byte, or the character now there if the string grew. */
+                        const char* cur = AS_STRING(*str_val) ? AS_STRING(*str_val) : "";
+                        if (past_index <= strlen(cur)) push(vm, makeChar((unsigned char)cur[past_index - 1]));
+                        else {
+                            vmShortStringByteAt(str_val, (long long)past_index, &past_ch, false);
+                            push(vm, makeChar((unsigned char)past_ch));
+                        }
+                    } else {
                     size_t len = 0;
                     if (str_val && AS_STRING(*str_val)) {
                         size_t byte_len = strlen(AS_STRING(*str_val));
@@ -17952,6 +18075,7 @@ comparison_error_label:
                             : byte_len;
                     }
                     push(vm, frontendIsPascal() ? makeChar((int)(len & 0xFF)) : makeInt((long long)len));
+                    }
                 } else if (PTR_BASE_TYPE_NODE(pointer_val) == SHELL_FUNCTION_PTR_SENTINEL ||
                            PTR_BASE_TYPE_NODE(pointer_val) == OPAQUE_POINTER_SENTINEL) {
                     runtimeError(vm, "VM Error: Cannot dereference opaque/function pointer constants.");
@@ -18025,10 +18149,11 @@ comparison_error_label:
                      size_t char_offset = 0;
                      bool wants_length = false;
                      char past_ch = 0;
-                     if (pscal_index > 0 && (size_t)pscal_index > len && vmShortStringByteAt(&base_val, pscal_index, &past_ch)) {
+                     bool strict = vmTakeStrictStringIndex(vm);
+                     if (pscal_index > 0 && (size_t)pscal_index > len && vmShortStringByteAt(&base_val, pscal_index, &past_ch, strict)) {
                          result_char = past_ch;
                      } else {
-                     if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal(), &wants_length)) {
+                     if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal() && !strict, &wants_length)) {
                          freeValue(&index_val); freeValue(&base_val);
                          if (vmPascalTakeUnwound(vm)) break;
                          return INTERPRET_RUNTIME_ERROR;

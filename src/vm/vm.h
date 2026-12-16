@@ -493,6 +493,18 @@ typedef struct VM_s {
      * ended the run (201 for a range check, 200 for a division by zero,
      * 217 for an unhandled exception), or 0. vmPascalExitStatus. */
     int pas_exit_status;
+    /* Pascal: the program uses SysUtils (__pas_sysutils_on at its start),
+     * so a runtime error it does not catch is an unhandled exception, as
+     * in Free Pascal: reported as one, and the status is 217. */
+    bool pas_sysutils;
+    /* Pascal: Close(Output) / Close(Input) closed the standard text file;
+     * writing (reading) without a file is I/O error 103 until Rewrite
+     * (Reset) opens it again. */
+    bool pas_output_closed;
+    bool pas_input_closed;
+    /* Pascal {$R+} under {$H+} (__pas_ansi_index): the next string index
+     * must be 1..Length, as an AnsiString's is. Taken by that index. */
+    bool pas_strict_string_index;
 
     // -O0 (gPscalOptDisabled when initVM ran): run without the hot-path
     // caches (resolved types, field indexes, pointer-copy shortcuts), as the
@@ -665,6 +677,8 @@ int vmPascalOpenTryCount(struct VM_s* vm);
 bool vmPascalRaiseRuntime(struct VM_s* vm, const char* className, const char* message, bool fromBuiltin);
 /* The exit status for a Pascal run that ended in a runtime error, as Free
  * Pascal's runtime error number (0 when there is none to give). */
+bool vmPascalUsesSysUtils(struct VM_s* vm);
+const char* vmPascalExceptionClassName(struct VM_s* vm);
 int vmPascalExitStatus(struct VM_s* vm);
 /* Takes the flag vmPascalRaiseRuntime leaves on an opcode's unwind. */
 bool vmPascalTakeUnwound(struct VM_s* vm);

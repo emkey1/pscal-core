@@ -32,7 +32,7 @@ void pscalLexerSetNodeChecksActive(bool active) {
 static void lexerSetCheck(Lexer *lexer, unsigned char bit, bool on) {
     if (on) lexer->pas_checks |= bit;
     else lexer->pas_checks &= (unsigned char)~bit;
-    sLexerCurChecks = lexer->pas_checks;
+    sLexerCurChecks = lexer->pas_checks | (lexer->long_strings ? PSCAL_LEXER_LONG_STRINGS : 0);
 }
 
 bool pscalLexerTakeOverflowChecks(void) {
@@ -680,7 +680,7 @@ Token *stringLiteral(Lexer *lexer) {
 }
 
 Token *getNextToken(Lexer *lexer) {
-    sLexerCurChecks = lexer->pas_checks;
+    sLexerCurChecks = lexer->pas_checks | (lexer->long_strings ? PSCAL_LEXER_LONG_STRINGS : 0);
     int start_line = lexer->line;
     int start_column = lexer->column;
 #ifdef DEBUG

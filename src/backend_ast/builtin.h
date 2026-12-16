@@ -607,6 +607,10 @@ Value vmBuiltinWrite(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinEof(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinIoresult(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalIoCheck(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalSysUtilsOn(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalAnsiIndex(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalExcErrorCode(struct VM_s* vm, int arg_count, Value* args);
+void vmPascalUnhandledException(struct VM_s* vm, const char* className, const char* message);
 
 /* VM-native memory stream functions */
 Value vmBuiltinMstreamcreate(struct VM_s* vm, int arg_count, Value* args);
