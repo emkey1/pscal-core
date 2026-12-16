@@ -1390,7 +1390,10 @@ static Value stdIntToRadix(struct VM_s *vm, int arg_count, Value *args, unsigned
     unsigned long long v = (unsigned long long)AS_INTEGER(args[0]);
     long long digits = arg_count == 2 ? AS_INTEGER(args[1]) : 1;
     if (digits < 1) digits = 1;
-    if (digits > 64) digits = 64;
+    if (digits > (1LL << 28)) {
+        runtimeError(vm, "%s: %lld digits is too many.", name, digits);
+        return makeString("");
+    }
     char buf[65];
     int len = 0;
     unsigned mask = (1u << shift) - 1u;
@@ -1398,12 +1401,20 @@ static Value stdIntToRadix(struct VM_s *vm, int arg_count, Value *args, unsigned
         buf[len++] = "0123456789ABCDEF"[v & mask];
         v >>= shift;
     } while (v != 0 && len < 64);
-    while (len < digits) buf[len++] = '0';
-    for (int i = 0, j = len - 1; i < j; i++, j--) {
-        char c = buf[i]; buf[i] = buf[j]; buf[j] = c;
+    /* the padding past 64 digits too: "at least `digits`" (it stopped at 64) */
+    size_t total = (size_t)(digits > len ? digits : len);
+    char *out = (char *)malloc(total + 1);
+    if (!out) {
+        runtimeError(vm, "%s: out of memory.", name);
+        return makeString("");
     }
-    buf[len] = '\0';
-    return makeString(buf);
+    size_t pad = total - (size_t)len;
+    memset(out, '0', pad);
+    for (int i = 0; i < len; i++) out[pad + (size_t)i] = buf[len - 1 - i];
+    out[total] = '\0';
+    Value result = makeString(out);
+    free(out);
+    return result;
 }
 
 static Value vmBuiltinStdIntToHex(struct VM_s *vm, int arg_count, Value *args) {
