@@ -8386,8 +8386,14 @@ Value vmBuiltinCopy(VM* vm, int arg_count, Value* args) {
     /* Aether lowers a Text slice `s[a..b]` to copy(s, a, b - a). A negative
      * bound is not "from the end" there: `s[-3..]` and `s[..-1]` both gave ""
      * with no message. An end before the start (`s[3..1]`) stays "". */
-    if (frontendIsAether() && source && (start_idx < 0 || start_idx + count < 0)) {
-        long long bound = start_idx < 0 ? start_idx : start_idx + count;
+    /* `s[a..]` passes a count of 2^31 - 1: a start near the Int maximum
+     * overflowed `start + count` into a negative "bound" the program never
+     * wrote (an Aether test campaign, 2026-12-16). Past the maximum the end
+     * is the maximum. */
+    long long end_idx;
+    if (__builtin_add_overflow(start_idx, count, &end_idx)) end_idx = count > 0 ? LLONG_MAX : LLONG_MIN;
+    if (frontendIsAether() && source && (start_idx < 0 || end_idx < 0)) {
+        long long bound = start_idx < 0 ? start_idx : end_idx;
         /* -1 is most often `index_of`'s answer for text that is not there:
          * `let i = index_of(line, " "); line[..i]` on a line with no space (a
          * model tester's Rust series, round 1160), which the last-n hint does
