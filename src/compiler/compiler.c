@@ -5928,6 +5928,21 @@ static bool compilerProcPointerParamByRef(AST* param) {
 }
 
 static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool user_routine);
+/* Pascal: the parameter at `index` of the procedure type of the variable or
+ * parameter a call names (g(st) for g: TGen), or NULL when the call does not
+ * name such a variable. */
+static AST* pascalProcVarCallParam(AST* call, int index) {
+    if (!frontendIsPascal() || !call || !call->token || !call->token->value || call->left) return NULL;
+    AST* decl = findStaticDeclarationInAST(call->token->value, call, gCurrentProgramRoot);
+    if (!decl || decl->type != AST_VAR_DECL) return NULL;
+    AST* t = decl->right ? resolveTypeAlias(decl->right) : NULL;
+    if (t && t->type == AST_TYPE_DECL && t->left) t = resolveTypeAlias(t->left);
+    if (!t || t->type != AST_PROC_PTR_TYPE) return NULL;
+    AST* params = t->child_count > 0 ? t->children[0] : NULL;
+    if (!params || index < 0 || index >= params->child_count) return NULL;
+    return params->children[index];
+}
+
 /* Pascal: Ops[i](a, b) or P^(x), a call whose callee is an expression that
  * holds a routine (node->left; the call has no name). The arguments go on
  * the stack, then the routine, then an indirect call. False when node is not
@@ -16297,6 +16312,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                         bool is_var_param = false;
                         bool is_const_param = false;
                         AST* param_type_hint = NULL;
+                        AST* pv_param = (!func_symbol || !func_symbol->type_def) ? pascalProcVarCallParam(node, param_index) : NULL;
+                        if (pv_param) {
+                            /* g(st) for g: function(var s: QWord): QWord. */
+                            is_var_param = pv_param->by_ref != 0;
+                            is_const_param = pv_param->is_const_param;
+                        } else
                         if (func_symbol && func_symbol->type_def && param_index < func_symbol->type_def->child_count) {
                             AST* param_node = func_symbol->type_def->children[param_index];
                             if (param_node && param_node->by_ref) {

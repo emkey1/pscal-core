@@ -11797,7 +11797,9 @@ static bool vmStoreByteThroughAddress(VM* vm, uint8_t* byte_target_addr, const V
                      varTypeToString(VALUE_TYPE(*value_to_set)));
         return false;
     }
-    if (range_error) {
+    /* Pascal cuts the value to fit, silently as Free Pascal does; its
+     * {$R+} checks are compiled in. */
+    if (range_error && !frontendIsPascal()) {
         runtimeWarning(vm, "Warning: Range check error assigning to BYTE.");
     }
     *byte_target_addr = (uint8_t)stored;
@@ -12117,13 +12119,13 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         assignRealToIntChecked(vm, target_lvalue_ptr, AS_REAL(*value_to_set));
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_BYTE && VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-        if (VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 255) {
+        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 255) && !frontendIsPascal()) {
             runtimeWarning(vm, "Warning: Range check error assigning INTEGER %lld to BYTE.", VAL_INT(*value_to_set));
         }
         SET_INT_VALUE(target_lvalue_ptr, VAL_INT(*value_to_set) & 0xFF);
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_WORD && VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-        if (VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 65535) {
+        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 65535) && !frontendIsPascal()) {
             runtimeWarning(vm, "Warning: Range check error assigning INTEGER %lld to WORD.", VAL_INT(*value_to_set));
         }
         SET_INT_VALUE(target_lvalue_ptr, VAL_INT(*value_to_set) & 0xFFFF);
