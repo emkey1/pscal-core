@@ -4948,8 +4948,12 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 snprintf(UB2, sizeof(UB2), "(long long)a_->upper_bounds[1]");
                 snprintf(PK, sizeof(PK), "a_->is_packed");
                 if (est) {
-                    fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
-                               "      if (a_->element_type_def != ed_) { ek_ = pscalNativeElemStoreOk(a_->element_type_def, %s); ed_ = a_->element_type_def; }\n"
+                    // The site's last type and whether it takes this store (bit 0), one word
+                    // so a thread never pairs a type with another's answer; an odd type (a
+                    // sentinel) is never kept.
+                    fprintf(f, "      static uintptr_t ec_ = 2; uintptr_t ev_ = __atomic_load_n(&ec_, __ATOMIC_RELAXED); bool ek_;\n"
+               "      if ((ev_ & ~(uintptr_t)1) == (uintptr_t)a_->element_type_def) ek_ = ev_ & 1u;\n"
+               "      else { ek_ = pscalNativeElemStoreOk(a_->element_type_def, %s); if (!((uintptr_t)a_->element_type_def & 1u)) __atomic_store_n(&ec_, (uintptr_t)a_->element_type_def | (ek_ ? 1u : 0u), __ATOMIC_RELAXED); }\n"
                                "      if (!ek_) ", ttVarTypeName(T));
                     ttFail(f, c, s, pc);
                     fprintf(f, "\n");
@@ -5112,8 +5116,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 ttStackVar(R, sizeof(R), T, d - 1);
                 fprintf(f, "      (void)w_; %s = TT_UN_%s(f_->value); }\n", R, ttSuffix(T));
             } else {
-                fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
-                           "      if (f_->type_def != ed_) { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); ed_ = f_->type_def; }\n"
+                fprintf(f, "      static uintptr_t ec_ = 2; uintptr_t ev_ = __atomic_load_n(&ec_, __ATOMIC_RELAXED); bool ek_;\n"
+               "      if ((ev_ & ~(uintptr_t)1) == (uintptr_t)f_->type_def) ek_ = ev_ & 1u;\n"
+               "      else { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); if (!((uintptr_t)f_->type_def & 1u)) __atomic_store_n(&ec_, (uintptr_t)f_->type_def | (ek_ ? 1u : 0u), __ATOMIC_RELAXED); }\n"
                            "      if (!w_ || !ek_ || vm->pascal_addr_one_past) ", ttVarTypeName(T));
                 ttFail(f, c, s, pc);
                 fprintf(f, "\n      __atomic_store_n(&f_->value.bits, TT_TG_%s(%s), __ATOMIC_RELAXED); }\n", ttSuffix(T), V);
@@ -5173,8 +5178,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 ttFail(f, c, s, pc);
                 fprintf(f, "\n");
             } else {
-                fprintf(f, "      static _Thread_local AST* ed_ = (AST*)1; static _Thread_local bool ek_ = false;\n"
-                           "      if (f_->type_def != ed_) { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); ed_ = f_->type_def; }\n"
+                fprintf(f, "      static uintptr_t ec_ = 2; uintptr_t ev_ = __atomic_load_n(&ec_, __ATOMIC_RELAXED); bool ek_;\n"
+               "      if ((ev_ & ~(uintptr_t)1) == (uintptr_t)f_->type_def) ek_ = ev_ & 1u;\n"
+               "      else { ek_ = pscalNativeElemStoreOk(f_->type_def, %s); if (!((uintptr_t)f_->type_def & 1u)) __atomic_store_n(&ec_, (uintptr_t)f_->type_def | (ek_ ? 1u : 0u), __ATOMIC_RELAXED); }\n"
                            "      if (f_->variant_shared || f_->overlay_index || VALUE_TYPE(*v_) != %s || !ek_) ", ttVarTypeName(T), ttVarTypeName(T));
                 ttFail(f, c, s, pc);
                 fprintf(f, "\n");
