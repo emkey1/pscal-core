@@ -1304,7 +1304,18 @@ char *pscalFormatFpcRealFixedTyped(long double x, bool is_single, int width, int
     /* FPC writes at most 216 decimals (1.5:4:260 has 216). */
     if (decimals > 216) decimals = 216;
     double d = (double)x;
-    if (!isfinite(d) || decimals > 4000) {
+    if (isnan(d) || isinf(d)) {
+        /* x:w:d of an infinity or a NaN: Free Pascal's +Inf, -Inf or Nan,
+         * right-justified in the width. */
+        const char *text = isnan(d) ? "Nan" : (d < 0 ? "-Inf" : "+Inf");
+        int need = snprintf(NULL, 0, "%*s", width, text);
+        if (need < 0) return NULL;
+        char *out = (char *)malloc((size_t)need + 1);
+        if (!out) return NULL;
+        snprintf(out, (size_t)need + 1, "%*s", width, text);
+        return out;
+    }
+    if (decimals > 4000) {
         int need = snprintf(NULL, 0, "%*.*Lf", width, decimals, x);
         if (need < 0) return NULL;
         char *out = (char *)malloc((size_t)need + 1);

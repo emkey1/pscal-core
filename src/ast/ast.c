@@ -3115,6 +3115,7 @@ resolved_field: ;
                             if (looked) baseType = looked;
                         }
                         if (baseType) {
+                            VarType derefType = TYPE_VOID;
                             if (baseType->var_type == TYPE_VOID && baseType->token && baseType->token->value) {
                                 const char* tn = baseType->token->value;
                                 if      (strcasecmp(tn, "integer") == 0) baseType->var_type = TYPE_INTEGER;
@@ -3124,8 +3125,16 @@ resolved_field: ;
                                 else if (strcasecmp(tn, "boolean") == 0) baseType->var_type = TYPE_BOOLEAN;
                                 else if (strcasecmp(tn, "byte")    == 0) baseType->var_type = TYPE_BYTE;
                                 else if (strcasecmp(tn, "word")    == 0) baseType->var_type = TYPE_WORD;
+                                else {
+                                    /* LongInt, Int64, NativeInt, Cardinal, Double ...:
+                                     * without a type here `p^ or q^` over
+                                     * ^LongInt compiled as a Boolean `or`. */
+                                    VarType vt = lookupBuiltinPascalTypeName(tn);
+                                    if (vt == TYPE_VOID) vt = phBuiltinTypeName(tn);
+                                    derefType = vt; /* this node only: the type node is shared */
+                                }
                             }
-                            node->var_type = baseType->var_type;
+                            node->var_type = derefType != TYPE_VOID ? derefType : baseType->var_type;
                             node->type_def = baseType;
                         }
                     }
