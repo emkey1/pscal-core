@@ -5490,7 +5490,12 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
         freeValue(&c);
         if (wraps) return pvt;
     }
-    if (pr == 0 || ar == 0 || pr == 64 || pvt == avt) return TYPE_VOID;
+    if (pr == 0 || ar == 0 || pvt == avt) return TYPE_VOID;
+    /* A wider parameter takes the argument's value in its own type: a Byte
+     * passed for a QWord or an Integer parameter is not a Byte inside the
+     * routine, so `a := a * a` does not wrap at 8 bits. */
+    if (ar < pr) return pvt;
+    if (pr == 64) return TYPE_VOID;
     bool narrowing = ar > pr || (ar == pr && isUnsignedIntVarType(pvt) != isUnsignedIntVarType(avt));
     if (!narrowing || constantFitsInIntType(arg, pvt)) return TYPE_VOID;
     return pvt;
@@ -7326,6 +7331,38 @@ static bool foldConstantSetLiteral(AST* node, Value* out) {
     return true;
 }
 
+/* `and` / `or` work on bits when the node is not a truth value and its left
+ * operand is an integer, and also, in Pascal, whenever the left operand is a
+ * plain integer (not Boolean or Char) and the right one is not Boolean. */
+/* The width of a not/and/or/xor operand as Free Pascal sees it: the widest
+ * of its operands, so a QWord inside keeps the result 64 bits. */
+static VarType pasBitOpWidth(AST *n) {
+    if (!n) return TYPE_UNKNOWN;
+    AST *td = resolveTypeAlias(n->type_def);
+    VarType own = td ? td->var_type : n->var_type;
+    TokenType op = n->token ? n->token->type : TOKEN_UNKNOWN;
+    if (n->type == AST_UNARY_OP && op == TOKEN_NOT) {
+        VarType t = pasBitOpWidth(n->left);
+        return (t == TYPE_INT64 || t == TYPE_UINT64) ? t : own;
+    }
+    if (n->type == AST_BINARY_OP && (op == TOKEN_AND || op == TOKEN_OR || op == TOKEN_XOR)) {
+        VarType a = pasBitOpWidth(n->left), b = pasBitOpWidth(n->right);
+        if (a == TYPE_UINT64 || b == TYPE_UINT64) return TYPE_UINT64;
+        if (a == TYPE_INT64 || b == TYPE_INT64) return TYPE_INT64;
+    }
+    return own;
+}
+
+static bool andOrIsBitwise(AST* node) {
+    if (!node || !node->left) return false;
+    VarType l = node->left->var_type;
+    if (node->var_type != TYPE_BOOLEAN && isIntlikeType(l)) return true;
+    if (frontendIsPascal() && isIntegerFamilyType(l) &&
+        (!node->right || node->right->var_type != TYPE_BOOLEAN)) return true;
+    return false;
+}
+
+static bool pascalSizeOfTypeArgument(AST* call, const char** out_name);
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
     if (!node) return makeVoid(); // Or some error indicator
@@ -7405,6 +7442,14 @@ Value evaluateCompileTimeValue(AST* node) {
             return makeNil();
         case AST_VARIABLE: // Reference to another constant or an enum
             if (node->token && node->token->value) {
+                /* A local or parameter of the routine being compiled (or of
+                 * one it is nested in) hides a global constant of its name:
+                 * a[n] in function F(n: Integer) is not a[N]. */
+                if (frontendIsPascal()) {
+                    for (FunctionCompilerState* fc = current_function_compiler; fc; fc = fc->enclosing) {
+                        if (resolveLocal(fc, node->token->value) >= 0) return makeVoid();
+                    }
+                }
                 // First, check if it's a defined compile-time constant
                 Value* const_val_ptr = findCompilerConstant(node->token->value);
                 if (const_val_ptr) {
@@ -7515,8 +7560,15 @@ Value evaluateCompileTimeValue(AST* node) {
                             bool isLow = strcasecmp(funcName, "low") == 0;
                             for (size_t b = 0; b < sizeof(kBounds) / sizeof(kBounds[0]); b++) {
                                 if (strcasecmp(typeName, kBounds[b].name) == 0) {
-                                    return makeInt(isLow ? kBounds[b].lo : kBounds[b].hi);
+                                    /* makeInt keeps 32 bits: High(Int64) was -1 and
+                                     * High(Cardinal) -1 in a constant. */
+                                    long long v = isLow ? kBounds[b].lo : kBounds[b].hi;
+                                    if (strcasecmp(typeName, "int64") == 0) return makeInt64(v);
+                                    return (v > INT32_MAX || v < INT32_MIN) ? makeInt64(v) : makeInt(v);
                                 }
+                            }
+                            if (strcasecmp(typeName, "qword") == 0 || strcasecmp(typeName, "uint64") == 0) {
+                                return makeUInt64(isLow ? 0ULL : 18446744073709551615ULL);
                             }
                             if (strcasecmp(typeName, "char") == 0 || strcasecmp(typeName, "ansichar") == 0) {
                                 return makeChar(isLow ? 0 : 255);
@@ -7541,6 +7593,14 @@ Value evaluateCompileTimeValue(AST* node) {
                             }
                         }
                         freeValue(&arg);
+                    } else if (strcasecmp(funcName, "sizeof") == 0 && node->child_count == 1) {
+                        /* SizeOf(T) in a constant: `IntBytes = SizeOf(LongInt)`. */
+                        const char* type_name = NULL;
+                        long long bytes = 0;
+                        if (frontendIsPascal() && pascalSizeOfTypeArgument(node, &type_name) &&
+                            pscalSizeOfTypeName(type_name, &bytes)) {
+                            return makeInt64(bytes);
+                        }
                     } else if (strcasecmp(funcName, "ord") == 0 && node->child_count == 1) {
                         Value arg = evaluateCompileTimeValue(node->children[0]);
                         Value result = makeVoid();
@@ -8224,14 +8284,35 @@ static bool pascalIs64BitInt(AST* node) {
     if (!node) return false;
     AST* d = resolveTypeAlias(node->type_def);
     VarType t = (d && d->var_type != TYPE_VOID && d->var_type != TYPE_UNKNOWN) ? d->var_type : node->var_type;
-    return t == TYPE_INT64 || t == TYPE_UINT64;
+    if (t == TYPE_INT64 || t == TYPE_UINT64) return true;
+    /* A constant that needs 64 bits (High(Int64), 9223372036854775807, a
+     * const of either) is an Int64 operand, whatever its node was typed. */
+    if (node->type == AST_NUMBER || node->type == AST_VARIABLE ||
+        (node->type == AST_PROCEDURE_CALL && node->child_count == 1)) {
+        Value v = evaluateCompileTimeValue(node);
+        VarType vt = VALUE_TYPE(v);
+        bool wide = vt == TYPE_INT64 || vt == TYPE_UINT64 ||
+                    (IS_INTLIKE(v) && (AS_INTEGER(v) > INT32_MAX || AS_INTEGER(v) < INT32_MIN));
+        freeValue(&v);
+        if (wide) return true;
+    }
+    return false;
 }
 
 static bool pascalIsIntOperand(AST* node) {
     if (!node) return false;
     AST* d = resolveTypeAlias(node->type_def);
     VarType t = (d && d->var_type != TYPE_VOID && d->var_type != TYPE_UNKNOWN) ? d->var_type : node->var_type;
-    return isIntegerFamilyType(t);
+    if (isIntegerFamilyType(t)) return true;
+    /* High(Int64) and the like, typed only by their constant value. */
+    if (node->type == AST_PROCEDURE_CALL && node->child_count == 1) {
+        Value v = evaluateCompileTimeValue(node);
+        bool intlike = IS_INTLIKE(v) && VALUE_TYPE(v) != TYPE_CHAR && VALUE_TYPE(v) != TYPE_BOOLEAN &&
+                       VALUE_TYPE(v) != TYPE_ENUM;
+        freeValue(&v);
+        return intlike;
+    }
+    return false;
 }
 
 /* {$Q+}: whether an integer +, - or * of these operands can overflow (only
@@ -8487,6 +8568,57 @@ static bool pascalTakesInteriorRef(AST* node) {
     return false;
 }
 
+/* The length N of a string[N] or ShortString type (255), or 0 for a long
+ * string or any other type. */
+/* The enumeration a type is or is a subrange of (TMade = Sword..Ring is a
+ * TItem), named by its enum type's interned name; NULL for anything else. */
+static const char* pascalEnumBaseName(AST* t) {
+    for (int hops = 0; t && hops < 16; hops++) {
+        if (t->type == AST_TYPE_DECL && t->left) t = t->left;
+        else if (t->type == AST_TYPE_REFERENCE && t->right && t->right != t) t = t->right;
+        else if ((t->type == AST_TYPE_REFERENCE || t->type == AST_VARIABLE) && t->token &&
+                 t->token->value && lookupType(t->token->value) && lookupType(t->token->value) != t)
+            t = lookupType(t->token->value);
+        else break;
+    }
+    if (!t) return NULL;
+    if (t->type == AST_ENUM_TYPE) return t->token ? t->token->value : NULL;
+    if (t->type == AST_SUBRANGE && t->left) {
+        Value lo = evaluateCompileTimeValue(t->left);
+        const char* name = NULL;
+        if (VALUE_TYPE(lo) == TYPE_ENUM) name = AS_ENUM(lo).enum_name;
+        freeValue(&lo);
+        return name;
+    }
+    return NULL;
+}
+
+static long long pascalShortStringCap(AST* td) {
+    for (int hops = 0; td && hops < 16; hops++) {
+        if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+            td = td->right;
+        } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                   td->var_type != TYPE_STRING && td->token && td->token->value) {
+            AST* looked = lookupType(td->token->value);
+            if (!looked || looked == td) break;
+            td = looked;
+        } else if (td->type == AST_TYPE_DECL && td->left) {
+            td = td->left;
+        } else {
+            break;
+        }
+    }
+    if (!td || td->var_type != TYPE_STRING) return 0;
+    if (td->right && td->right->type == AST_NUMBER) {
+        Value cv = evaluateCompileTimeValue(td->right);
+        long long cap = IS_INTLIKE(cv) ? AS_INTEGER(cv) : 0;
+        freeValue(&cv);
+        return cap > 0 ? cap : 0;
+    }
+    if (td->token && td->token->value && strcasecmp(td->token->value, "shortstring") == 0) return 255;
+    return 0;
+}
+
 static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, bool is_const,
                                               BytecodeChunk* chunk, int current_line_approx) {
     if (param_type_hint && isEmptyArrayLiteral(node)) {
@@ -8513,6 +8645,20 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
             emitConstant(chunk, addStringConstant(chunk, ""), pline);
             writeBytecodeChunk(chunk, SWAP, pline);
             writeBytecodeChunk(chunk, ADD, pline);
+            return;
+        }
+        long long scap = pascalShortStringCap(param_type_hint);
+        if (scap > 0 && scap <= 255 && isPascalStringType(node->var_type) &&
+            !(pascalShortStringCap(node->type_def) > 0 && pascalShortStringCap(node->type_def) <= scap)) {
+            /* f(s) for f(const x: string[5]) or a ShortString parameter:
+             * the routine gets the text cut to the parameter's length, as
+             * an assignment to it would cut it (Free Pascal converts). */
+            emitConstant(chunk, addIntConstant(chunk, 1), pline);
+            emitConstant(chunk, addIntConstant(chunk, scap), pline);
+            int nameIndex = ensureBuiltinStringConstants(chunk, "copy", NULL);
+            writeBytecodeChunk(chunk, CALL_BUILTIN, pline);
+            emitShort(chunk, (uint16_t)nameIndex, pline);
+            writeBytecodeChunk(chunk, 3, pline);
             return;
         }
         if (node->type == AST_ADDR_OF && pascalPointerViewType(param_type_hint) != TYPE_UNKNOWN) {
@@ -12577,6 +12723,39 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 break;
             }
 
+            if (frontendIsPascal() && rvalue && rvalue->type == AST_NIL && lvalue &&
+                lvalue->var_type == TYPE_ARRAY) {
+                /* a := nil on a dynamic array empties it, as SetLength(a, 0)
+                 * does; storing a nil value lost the array's element type
+                 * and a later SetLength(a, n) refused the target. */
+                AST* td = lvalue->type_def;
+                for (int hops = 0; td && hops < 16; hops++) {
+                    if (td->type == AST_TYPE_DECL && td->left) td = td->left;
+                    else if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) td = td->right;
+                    else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) && td->token &&
+                             td->token->value && lookupType(td->token->value) &&
+                             lookupType(td->token->value) != td) td = lookupType(td->token->value);
+                    else break;
+                }
+                if (td && td->type == AST_ARRAY_TYPE && td->child_count == 0) {
+                    Token* st = newToken(TOKEN_IDENTIFIER, "setlength", line, 0);
+                    Token* zt = newToken(TOKEN_INTEGER_CONST, "0", line, 0);
+                    AST* call = newASTNode(AST_PROCEDURE_CALL, st);
+                    AST* zero = newASTNode(AST_NUMBER, zt);
+                    freeToken(st);
+                    freeToken(zt);
+                    zero->i_val = 0;
+                    setTypeAST(zero, TYPE_INTEGER);
+                    addChild(call, copyAST(lvalue));
+                    addChild(call, zero);
+                    call->parent = node->parent;
+                    compileStatement(call, chunk, line);
+                    call->parent = NULL;
+                    freeAST(call);
+                    break;
+                }
+            }
+
             if (isIntlikeType(lvalue->var_type) && isIntlikeType(rvalue->var_type)) {
                 /* A WideChar target holds any code point, so a Char or a
                  * small integer widens into it. */
@@ -13258,7 +13437,8 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 break;
             }
 
-            if (strcasecmp(calleeName, "lock") == 0) {
+            if (strcasecmp(calleeName, "lock") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
                 } else {
@@ -13267,7 +13447,8 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                 writeBytecodeChunk(chunk, MUTEX_LOCK, line);
                 break;
             }
-            if (strcasecmp(calleeName, "unlock") == 0) {
+            if (strcasecmp(calleeName, "unlock") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
                 } else {
@@ -13376,6 +13557,13 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         }
                         bool match = typesMatch(param_type, arg_node, false) ||
                                  pascalPCharArgMatches(param_type, param_node, arg_node);
+                        if (!match && frontendIsPascal() && arg_node) {
+                            /* Craft(Sword) for Craft(what: TMade), TMade = Sword..Ring:
+                             * a value of the enumeration a subrange is of. */
+                            const char* pb = pascalEnumBaseName(param_type);
+                            const char* ab = pascalEnumBaseName(arg_node->type_def);
+                            if (pb && ab && strcasecmp(pb, ab) == 0) continue;
+                        }
                         if (!match) {
                             /* Integer-family coercion for arguments: a value of one
                              * integer type (e.g. length()'s INTEGER == INT32) passed to
@@ -13587,6 +13775,12 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         }
                         if (getInterfaceASTForParam(param_node, param_type)) {
                             continue;
+                        }
+                        if (frontendIsPascal() && arg_node) {
+                            /* Craft(Sword) for Craft(what: TMade), TMade = Sword..Ring. */
+                            const char* pb = pascalEnumBaseName(param_type);
+                            const char* ab = pascalEnumBaseName(arg_node->type_def);
+                            if (pb && ab && strcasecmp(pb, ab) == 0) continue;
                         }
                         param_actual = resolveTypeAlias(param_type);
                         AST* arg_actual   = resolveTypeAlias(arg_node->type_def);
@@ -15027,8 +15221,10 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
         }
         case AST_BINARY_OP: {
             if (node_token && node_token->type == TOKEN_AND) {
-                // Check annotated type to decide between bitwise and logical AND
-                if (node->var_type != TYPE_BOOLEAN && node->left && isIntlikeType(node->left->var_type)) {
+                // Check annotated type to decide between bitwise and logical AND.
+                // An integer left operand makes it bitwise whatever the node
+                // says: an inlined body can arrive here typed Boolean.
+                if (andOrIsBitwise(node)) {
                     // Bitwise AND for integer types
                     compileRValue(node->left, chunk, getLine(node->left));
                     compileRValue(node->right, chunk, getLine(node->right));
@@ -15056,7 +15252,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
             } else if (node_token && node_token->type == TOKEN_OR) {
                 // Check annotated type for bitwise vs. logical OR
-                if (node->var_type != TYPE_BOOLEAN && node->left && isIntlikeType(node->left->var_type)) {
+                if (andOrIsBitwise(node)) {
                     // Bitwise OR for integer types
                     compileRValue(node->left, chunk, getLine(node->left));
                     compileRValue(node->right, chunk, getLine(node->right));
@@ -15133,6 +15329,12 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                             AST *lt_node = node->left ? resolveTypeAlias(node->left->type_def) : NULL;
                             VarType lt = lt_node ? lt_node->var_type : (node->left ? node->left->var_type : TYPE_UNKNOWN);
                             if (!isIntegerFamilyType(lt) && node->left) lt = node->left->var_type;
+                            /* not, and, or and xor keep their operands' width:
+                             * (not QWord(0)) shl 36 shifts 64 bits. */
+                            if (frontendIsPascal() && node->left && lt != TYPE_INT64 && lt != TYPE_UINT64) {
+                                VarType wt = pasBitOpWidth(node->left);
+                                if (wt == TYPE_INT64 || wt == TYPE_UINT64) lt = wt;
+                            }
                             /* Free Pascal on a 64-bit CPU computes +, -, *, div,
                              * mod and unary minus in Int64 when both operands
                              * are narrower, so (i + j) shr 1 shifts 64 bits
@@ -15365,6 +15567,64 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
                 freeValue(&bound);
             }
+            /* Low/High of a variable, field or element whose type is a
+             * subrange or an enumeration (d: 0..9, w: Mon..Tue): the type's
+             * bound, as in Free Pascal. The runtime builtin saw an Integer
+             * and answered with Integer's bounds, or refused an enum. */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && (strcasecmp(node->token->value, "high") == 0 ||
+                                       strcasecmp(node->token->value, "low") == 0) &&
+                node->children[0] && node->children[0]->type_def &&
+                !(node->children[0]->token && node->children[0]->token->value &&
+                  (node->children[0]->type == AST_VARIABLE ||
+                   node->children[0]->type == AST_PROCEDURE_CALL) &&
+                  lookupType(node->children[0]->token->value)) &&
+                !lookupProcedure("high")) {
+                bool is_high = strcasecmp(node->token->value, "high") == 0;
+                AST* td = node->children[0]->type_def;
+                const char* named = NULL;
+                for (int hops = 0; td && hops < 16; hops++) {
+                    if (td->type == AST_TYPE_DECL) {
+                        if (td->token && td->token->value) named = td->token->value;
+                        if (!td->left) break;
+                        td = td->left;
+                    } else if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        if (td->token && td->token->value) named = td->token->value;
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                               td->token && td->token->value) {
+                        AST* looked = lookupType(td->token->value);
+                        if (!looked || looked == td) break;
+                        named = td->token->value;
+                        td = looked;
+                    } else {
+                        break;
+                    }
+                }
+                Value b = makeVoid();
+                bool have = false;
+                if (td && td->type == AST_SUBRANGE && td->left && td->right) {
+                    b = evaluateCompileTimeValue(is_high ? td->right : td->left);
+                    have = true;
+                } else if (td && td->type == AST_ENUM_TYPE && named) {
+                    Token* t1 = newToken(TOKEN_IDENTIFIER, named, line, 0);
+                    Token* t2 = newToken(TOKEN_IDENTIFIER, node->token->value, line, 0);
+                    AST* tn = newASTNode(AST_VARIABLE, t1);
+                    AST* call = newASTNode(AST_PROCEDURE_CALL, t2);
+                    freeToken(t1);
+                    freeToken(t2);
+                    addChild(call, tn);
+                    b = evaluateCompileTimeValue(call);
+                    freeAST(call);
+                    have = true;
+                }
+                if (have && VALUE_TYPE(b) != TYPE_VOID && VALUE_TYPE(b) != TYPE_UNKNOWN) {
+                    emitConstant(chunk, addConstantToChunk(chunk, &b), line);
+                    freeValue(&b);
+                    break;
+                }
+                if (have) freeValue(&b);
+            }
             /* Low/High of a row of a multi-dimensional array, Grid[R] of
              * array[-2..2, 10..13]: the next dimension's bounds. */
             if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
@@ -15577,7 +15837,8 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 break;
             }
             // (indirect function pointer calls are handled later in the fallback path)
-            if (strcasecmp(functionName, "lock") == 0) {
+            if (strcasecmp(functionName, "lock") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
                 } else {
@@ -15586,7 +15847,8 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 writeBytecodeChunk(chunk, MUTEX_LOCK, line);
                 break;
             }
-            if (strcasecmp(functionName, "unlock") == 0) {
+            if (strcasecmp(functionName, "unlock") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
                 } else {

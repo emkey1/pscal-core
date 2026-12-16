@@ -1427,22 +1427,43 @@ static bool phRewriteStatic(AST* node, AST* recv, const char* method, int nargs,
 /* Math's InRange and EnsureRange with a real argument: Free Pascal's
  * Double forms (the unit's own take Int64). */
 static void pascalRewriteRealOverload(AST* node) {
-    if (!node->token || !node->token->value || node->left || node->child_count != 3) return;
+    if (!node->token || !node->token->value || node->left) return;
     const char* n = node->token->value;
+    bool cmp = strcasecmp(n, "comparevalue") == 0;
+    if (cmp ? (node->child_count < 2 || node->child_count > 3) : node->child_count != 3) return;
     const char* to = strcasecmp(n, "ensurerange") == 0 ? "_EnsureRangeF"
-                   : strcasecmp(n, "inrange") == 0 ? "_InRangeF" : NULL;
+                   : strcasecmp(n, "inrange") == 0 ? "_InRangeF"
+                   : cmp ? "_CompareValueF" : NULL;
     if (!to) return;
     Symbol* sym = resolveProcedureSymbolInScope(n, node, NULL);
-    Symbol* mathSym = lookupProcedure(strcasecmp(n, "inrange") == 0 ? "math.inrange" : "math.ensurerange");
+    Symbol* mathSym = lookupProcedure(strcasecmp(n, "inrange") == 0 ? "math.inrange"
+                                      : cmp ? "math.comparevalue" : "math.ensurerange");
     if (mathSym) mathSym = resolveSymbolAlias(mathSym);
     if (!sym || !mathSym || resolveSymbolAlias(sym) != mathSym) return;
-    bool real = false;
-    for (int i = 0; i < 3; i++) {
+    /* CompareValue(A, B, Delta) exists only for reals. */
+    bool real = cmp && node->child_count == 3;
+    for (int i = 0; i < node->child_count; i++) {
         AST* a = node->children[i];
         if (a && isRealType(a->var_type)) real = true;
     }
     if (!real) return;
     phBecomeCall(node, to, NULL, 0, 0);
+    phApplyDefaults(node);
+}
+
+/* SysUtils' IntToHex with an Int64 argument: Free Pascal's Int64 overload,
+ * whose negative values are 64-bit two's complement (the unit's IntToHex,
+ * taking every integer, gives a LongInt's -1 as FFFFFFFF). */
+static void pascalRewriteIntToHex64(AST* node) {
+    if (!node->token || !node->token->value || node->left || node->child_count != 2) return;
+    if (strcasecmp(node->token->value, "inttohex") != 0) return;
+    AST* a = node->children[0];
+    if (!a || a->var_type != TYPE_INT64) return;
+    Symbol* sym = resolveProcedureSymbolInScope("inttohex", node, NULL);
+    Symbol* own = lookupProcedure("sysutils.inttohex");
+    if (!sym || !own || resolveSymbolAlias(sym) != resolveSymbolAlias(own)) return;
+    if (!lookupProcedure("_inttohex64")) return;
+    phBecomeCall(node, "_IntToHex64", NULL, 0, 0);
 }
 
 /* TypInfo's GetEnumName(TypeInfo(T), n) and GetEnumValue(TypeInfo(T), s)
@@ -2208,6 +2229,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
         }
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteRealOverload(node);
+        if (node->type == AST_PROCEDURE_CALL) pascalRewriteIntToHex64(node);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteSwapFunction(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) {
             pascalRewriteTypInfo(node);
@@ -2927,6 +2949,18 @@ resolved_field: ;
                             else if (strcasecmp(tn, "boolean") == 0) node->var_type = TYPE_BOOLEAN;
                             else if (strcasecmp(tn, "byte")    == 0) node->var_type = TYPE_BYTE;
                             else if (strcasecmp(tn, "word")    == 0) node->var_type = TYPE_WORD;
+                            else if (strcasecmp(tn, "int64")   == 0) node->var_type = TYPE_INT64;
+                            else if (strcasecmp(tn, "qword") == 0 || strcasecmp(tn, "uint64") == 0)
+                                node->var_type = TYPE_UINT64;
+                            else if (strcasecmp(tn, "longint") == 0 || strcasecmp(tn, "int32") == 0)
+                                node->var_type = TYPE_INT32;
+                            else if (strcasecmp(tn, "cardinal") == 0 || strcasecmp(tn, "longword") == 0 ||
+                                     strcasecmp(tn, "dword") == 0 || strcasecmp(tn, "uint32") == 0)
+                                node->var_type = TYPE_UINT32;
+                            else if (strcasecmp(tn, "smallint") == 0 || strcasecmp(tn, "int16") == 0)
+                                node->var_type = TYPE_INT16;
+                            else if (strcasecmp(tn, "shortint") == 0 || strcasecmp(tn, "int8") == 0)
+                                node->var_type = TYPE_INT8;
                             else {
                                 node->var_type = arg->var_type;
                                 node->type_def = arg->type_def;
@@ -3080,6 +3114,39 @@ resolved_field: ;
             case AST_ARRAY_ACCESS: {
                 node->var_type = TYPE_VOID;
                 node->type_def = NULL;
+                /* board[i][j] over array[1..3, 1..3]: Free Pascal reads it as
+                 * board[i, j]. Fold the inner access's indexes into this one
+                 * while it names fewer than the array's dimensions. */
+                if (frontendIsPascal() && node->left && node->left->type == AST_ARRAY_ACCESS &&
+                    node->left->left && node->left->child_count > 0) {
+                    AST *inner = node->left;
+                    AST *at = resolveTypeAlias(inner->left->type_def);
+                    if (at && at->type == AST_ARRAY_TYPE && at->child_count > inner->child_count) {
+                        int outerCount = node->child_count;
+                        AST **outerKids = node->children;
+                        node->children = NULL;
+                        node->child_count = 0;
+                        node->child_capacity = 0;
+                        for (int k = 0; k < outerCount; k++) {
+                            if (outerKids[k]) addChild(inner, outerKids[k]);
+                        }
+                        free(outerKids);
+                        AST *base = inner->left;
+                        inner->left = NULL;
+                        node->children = inner->children;
+                        node->child_count = inner->child_count;
+                        node->child_capacity = inner->child_capacity;
+                        inner->children = NULL;
+                        inner->child_count = 0;
+                        inner->child_capacity = 0;
+                        for (int k = 0; k < node->child_count; k++) {
+                            if (node->children[k]) node->children[k]->parent = node;
+                        }
+                        node->left = NULL;
+                        freeAST(inner);
+                        setLeft(node, base);
+                    }
+                }
                 if (node->left) {
                     AST *arrayType = resolveTypeAlias(node->left->type_def);
                     if (arrayType && arrayType->type == AST_ARRAY_TYPE) {

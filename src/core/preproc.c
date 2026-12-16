@@ -413,7 +413,9 @@ static long long pasValueOfName(PasExpr *e, const char *name, size_t n) {
 
 static long long pasExprFactor(PasExpr *e) {
     pasSkipWs(e);
-    if (pasWord(e, "not")) return !pasExprFactor(e);
+    /* and, or, xor and not work on the bits, as in Free Pascal; a truth
+     * value is 0 or 1, so `not` of one is the other. */
+    if (pasWord(e, "not")) { long long x = pasExprFactor(e); return (x == 0 || x == 1) ? !x : ~x; }
     if (pasSym(e, "-")) return -pasExprFactor(e);
     if (pasSym(e, "+")) return pasExprFactor(e);
     if (pasSym(e, "(")) {
@@ -469,7 +471,7 @@ static long long pasExprTerm(PasExpr *e) {
         else if (pasWord(e, "mod")) { long long r = pasExprFactor(e); v = r ? v % r : 0; }
         else if (pasWord(e, "shl")) { long long r = pasExprFactor(e); v = (r >= 0 && r < 64) ? (long long)((unsigned long long)v << r) : 0; }
         else if (pasWord(e, "shr")) { long long r = pasExprFactor(e); v = (r >= 0 && r < 64) ? (long long)((unsigned long long)v >> r) : 0; }
-        else if (pasWord(e, "and")) { long long r = pasExprFactor(e); v = (v && r); }
+        else if (pasWord(e, "and")) { long long r = pasExprFactor(e); v &= r; }
         else return v;
     }
 }
@@ -479,8 +481,8 @@ static long long pasExprSimple(PasExpr *e) {
     for (;;) {
         if (pasSym(e, "+")) v += pasExprTerm(e);
         else if (pasSym(e, "-")) v -= pasExprTerm(e);
-        else if (pasWord(e, "or")) { long long r = pasExprTerm(e); v = (v || r); }
-        else if (pasWord(e, "xor")) { long long r = pasExprTerm(e); v = (!v != !r); }
+        else if (pasWord(e, "or")) { long long r = pasExprTerm(e); v |= r; }
+        else if (pasWord(e, "xor")) { long long r = pasExprTerm(e); v ^= r; }
         else return v;
     }
 }
