@@ -8532,6 +8532,34 @@ static bool pascalTakesInteriorRef(AST* node) {
     return false;
 }
 
+/* The length N of a string[N] or ShortString type (255), or 0 for a long
+ * string or any other type. */
+static long long pascalShortStringCap(AST* td) {
+    for (int hops = 0; td && hops < 16; hops++) {
+        if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+            td = td->right;
+        } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                   td->var_type != TYPE_STRING && td->token && td->token->value) {
+            AST* looked = lookupType(td->token->value);
+            if (!looked || looked == td) break;
+            td = looked;
+        } else if (td->type == AST_TYPE_DECL && td->left) {
+            td = td->left;
+        } else {
+            break;
+        }
+    }
+    if (!td || td->var_type != TYPE_STRING) return 0;
+    if (td->right && td->right->type == AST_NUMBER) {
+        Value cv = evaluateCompileTimeValue(td->right);
+        long long cap = IS_INTLIKE(cv) ? AS_INTEGER(cv) : 0;
+        freeValue(&cv);
+        return cap > 0 ? cap : 0;
+    }
+    if (td->token && td->token->value && strcasecmp(td->token->value, "shortstring") == 0) return 255;
+    return 0;
+}
+
 static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, bool is_const,
                                               BytecodeChunk* chunk, int current_line_approx) {
     if (param_type_hint && isEmptyArrayLiteral(node)) {
@@ -8558,6 +8586,20 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
             emitConstant(chunk, addStringConstant(chunk, ""), pline);
             writeBytecodeChunk(chunk, SWAP, pline);
             writeBytecodeChunk(chunk, ADD, pline);
+            return;
+        }
+        long long scap = pascalShortStringCap(param_type_hint);
+        if (scap > 0 && scap <= 255 && isPascalStringType(node->var_type) &&
+            !(pascalShortStringCap(node->type_def) > 0 && pascalShortStringCap(node->type_def) <= scap)) {
+            /* f(s) for f(const x: string[5]) or a ShortString parameter:
+             * the routine gets the text cut to the parameter's length, as
+             * an assignment to it would cut it (Free Pascal converts). */
+            emitConstant(chunk, addIntConstant(chunk, 1), pline);
+            emitConstant(chunk, addIntConstant(chunk, scap), pline);
+            int nameIndex = ensureBuiltinStringConstants(chunk, "copy", NULL);
+            writeBytecodeChunk(chunk, CALL_BUILTIN, pline);
+            emitShort(chunk, (uint16_t)nameIndex, pline);
+            writeBytecodeChunk(chunk, 3, pline);
             return;
         }
         if (node->type == AST_ADDR_OF && pascalPointerViewType(param_type_hint) != TYPE_UNKNOWN) {
@@ -15417,6 +15459,64 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     break;
                 }
                 freeValue(&bound);
+            }
+            /* Low/High of a variable, field or element whose type is a
+             * subrange or an enumeration (d: 0..9, w: Mon..Tue): the type's
+             * bound, as in Free Pascal. The runtime builtin saw an Integer
+             * and answered with Integer's bounds, or refused an enum. */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && (strcasecmp(node->token->value, "high") == 0 ||
+                                       strcasecmp(node->token->value, "low") == 0) &&
+                node->children[0] && node->children[0]->type_def &&
+                !(node->children[0]->token && node->children[0]->token->value &&
+                  (node->children[0]->type == AST_VARIABLE ||
+                   node->children[0]->type == AST_PROCEDURE_CALL) &&
+                  lookupType(node->children[0]->token->value)) &&
+                !lookupProcedure("high")) {
+                bool is_high = strcasecmp(node->token->value, "high") == 0;
+                AST* td = node->children[0]->type_def;
+                const char* named = NULL;
+                for (int hops = 0; td && hops < 16; hops++) {
+                    if (td->type == AST_TYPE_DECL) {
+                        if (td->token && td->token->value) named = td->token->value;
+                        if (!td->left) break;
+                        td = td->left;
+                    } else if (td->type == AST_TYPE_REFERENCE && td->right && td->right != td) {
+                        if (td->token && td->token->value) named = td->token->value;
+                        td = td->right;
+                    } else if ((td->type == AST_TYPE_REFERENCE || td->type == AST_VARIABLE) &&
+                               td->token && td->token->value) {
+                        AST* looked = lookupType(td->token->value);
+                        if (!looked || looked == td) break;
+                        named = td->token->value;
+                        td = looked;
+                    } else {
+                        break;
+                    }
+                }
+                Value b = makeVoid();
+                bool have = false;
+                if (td && td->type == AST_SUBRANGE && td->left && td->right) {
+                    b = evaluateCompileTimeValue(is_high ? td->right : td->left);
+                    have = true;
+                } else if (td && td->type == AST_ENUM_TYPE && named) {
+                    Token* t1 = newToken(TOKEN_IDENTIFIER, named, line, 0);
+                    Token* t2 = newToken(TOKEN_IDENTIFIER, node->token->value, line, 0);
+                    AST* tn = newASTNode(AST_VARIABLE, t1);
+                    AST* call = newASTNode(AST_PROCEDURE_CALL, t2);
+                    freeToken(t1);
+                    freeToken(t2);
+                    addChild(call, tn);
+                    b = evaluateCompileTimeValue(call);
+                    freeAST(call);
+                    have = true;
+                }
+                if (have && VALUE_TYPE(b) != TYPE_VOID && VALUE_TYPE(b) != TYPE_UNKNOWN) {
+                    emitConstant(chunk, addConstantToChunk(chunk, &b), line);
+                    freeValue(&b);
+                    break;
+                }
+                if (have) freeValue(&b);
             }
             /* Low/High of a row of a multi-dimensional array, Grid[R] of
              * array[-2..2, 10..13]: the next dimension's bounds. */
