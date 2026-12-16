@@ -2786,10 +2786,52 @@ bool pascalArrayTypeIsBitpacked(AST *arrayType) {
            strncasecmp(t->token->value, "bitpacked", 9) == 0;
 }
 
+static const char* astTokenText(const AST* n) {
+    return n && n->token && n->token->value ? n->token->value : "";
+}
+
+/* Two record type nodes with the same members: field groups with the same
+ * names and declared types, routines with the same names. */
+static bool recordAstSameMembers(const AST* a, const AST* b) {
+    if (!a || !b || a->type != AST_RECORD_TYPE || b->type != AST_RECORD_TYPE ||
+        a->child_count != b->child_count || a->i_val != b->i_val) {
+        return false;
+    }
+    for (int i = 0; i < a->child_count; i++) {
+        const AST* x = a->children[i];
+        const AST* y = b->children[i];
+        if (!x || !y) {
+            if (x != y) return false;
+            continue;
+        }
+        if (x->type != y->type || x->var_type != y->var_type || x->child_count != y->child_count ||
+            strcmp(astTokenText(x), astTokenText(y)) != 0) {
+            return false;
+        }
+        if (x->type == AST_VAR_DECL) {
+            for (int j = 0; j < x->child_count; j++) {
+                if (strcmp(astTokenText(x->children[j]), astTokenText(y->children[j])) != 0) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static const char* getTypeNameForRecord(AST* typeAst) {
     for (TypeEntry* entry = type_table; entry; entry = entry->next) {
         if (entry->typeAST == typeAst) {
             return entry->name;
+        }
+    }
+    /* A copy of a registered record (a cached chunk's pointer type holds its
+     * target by value, not the type table's node): the entry with the same
+     * members. Without it a cached run's record lost its vtable slot and each
+     * field read the next one's declared type. */
+    if (typeAst && typeAst->type == AST_RECORD_TYPE) {
+        for (TypeEntry* entry = type_table; entry; entry = entry->next) {
+            if (entry->typeAST != typeAst && recordAstSameMembers(entry->typeAST, typeAst)) {
+                return entry->name;
+            }
         }
     }
     return NULL;
