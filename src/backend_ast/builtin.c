@@ -17760,7 +17760,10 @@ Value vmBuiltinHalt(VM* vm, int arg_count, Value* args) {
     } else if (arg_count == 1 && IS_INTLIKE(args[0])) {
         code = AS_INTEGER(args[0]);
     } else {
+        /* It went on to exit with 0 after the error (an Aether test
+         * campaign, 2026-12-16): a run-time error ends with status 1. */
         runtimeError(vm, "Halt expects 0 or 1 integer argument.");
+        return makeVoid();
     }
     void (*hook)(void) = gVmHaltHook;
     gVmHaltHook = NULL;
