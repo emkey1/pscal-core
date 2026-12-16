@@ -5167,6 +5167,10 @@ Value vmBuiltinChr(VM* vm, int arg_count, Value* args) {
      * does without {$R+} (Chr(300) is ','); under {$R+} the range check
      * raises before this is reached. */
     if (frontendIsPascal()) return makeChar((int)(code & 0xFF));
+    /* Aether: a surrogate (U+D800..U+DFFF) names no character, and its UTF-8
+     * form is U+FFFD; the value itself must be U+FFFD too, or `chr(55296) ==
+     * "\ufffd"` was false until the result was stored in a Text local. */
+    if (frontendIsAether() && code >= 0xD800 && code <= 0xDFFF) code = 0xFFFD;
     return makeWideChar((int)code);
 }
 
