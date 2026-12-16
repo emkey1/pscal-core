@@ -2365,6 +2365,7 @@ static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long lo
             if (!pascalSetTypeShape(type_def, &bytes, &base)) return;
             if (bytes > size) bytes = size;
             memset(dst, 0, (size_t)bytes);
+            pscalSetList((SetObj *)so);
             for (int k = 0; so && k < so->set_size; k++) {
                 long long bit = so->set_values[k] - base;
                 if (bit >= 0 && bit < bytes * 8) dst[bit / 8] |= (uint8_t)(1u << (bit % 8));

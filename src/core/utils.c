@@ -5,6 +5,7 @@
 
 #include "utils.h"
 #include "core/globals.h"
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -2071,9 +2072,11 @@ void pscalMapPrint(FILE *stream, const MapObj *m) {
 // TYPE_SET never had reference semantics, unlike dynamic arrays).
 static void setObjDestroy(ObjHeader *header) {
     SetObj *s = (SetObj *)header;
-    if (s->set_values) {
+    if (s->set_values && !s->values_inline) {
         free(s->set_values);
     }
+    if (s->lazy_a) pscalObjRelease(&s->lazy_a->header);
+    if (s->lazy_b) pscalObjRelease(&s->lazy_b->header);
     free(s);
 }
 
@@ -2084,17 +2087,95 @@ static void registerSetObjDestructor(void) {
     atomic_store_explicit(&g_set_obj_destructor_registered, true, memory_order_release);
 }
 
+// The list of a set known by its bits alone (SetObj in types.h), built from
+// its two operands' lists. One thread builds it; another that needs it waits.
+void pscalSetMaterialize(SetObj *s) {
+    for (;;) {
+        unsigned char st = atomic_load_explicit(&s->bits_state, memory_order_acquire);
+        if (st < 3) return;
+        unsigned char want = 3;
+        if (st == 3 && atomic_compare_exchange_strong_explicit(&s->bits_state, &want, 4, memory_order_acq_rel, memory_order_acquire)) break;
+        sched_yield();
+    }
+    SetObj *a = s->lazy_a, *b = s->lazy_b;
+    uint64_t A[4], R[4];
+    int count = 0;
+    for (int i = 0; i < 4; i++) {
+        A[i] = atomic_load_explicit(&a->bits[i], memory_order_relaxed);
+        R[i] = atomic_load_explicit(&s->bits[i], memory_order_relaxed);
+        count += __builtin_popcountll(R[i]);
+    }
+    long long *v = malloc(sizeof(long long) * (size_t)(count > 0 ? count : 1));
+    if (!v) {
+        fprintf(stderr, "Malloc failed for set result\n");
+        EXIT_FAILURE_HANDLER();
+    }
+    int n = 0;
+    int an = a->set_values ? a->set_size : 0, bn = b->set_values ? b->set_size : 0;
+    if (s->lazy_op == '+') {
+        if (an > 0) memcpy(v, a->set_values, sizeof(long long) * (size_t)an);
+        n = an;
+        for (int i = 0; i < bn; i++) {
+            long long o = b->set_values[i];
+            if (!((A[o >> 6] >> (o & 63)) & 1u)) v[n++] = o;
+        }
+    } else {
+        for (int i = 0; i < an; i++) {
+            long long o = a->set_values[i];
+            if ((R[o >> 6] >> (o & 63)) & 1u) v[n++] = o;
+        }
+    }
+    s->set_values = v;
+    s->set_size = n;
+    s->capacity = count > 0 ? count : 1;
+    s->values_inline = 0;
+    s->lazy_a = s->lazy_b = NULL;
+    atomic_store_explicit(&s->bits_for, v, memory_order_relaxed);
+    atomic_store_explicit(&s->bits_n, n, memory_order_relaxed);
+    atomic_store_explicit(&s->bits_state, 1, memory_order_release);
+    pscalObjRelease(&a->header);
+    pscalObjRelease(&b->header);
+}
+
+bool pscalSetReserve(SetObj *s, int capacity) {
+    if (capacity <= s->capacity) return true;
+    long long *grown;
+    if (s->values_inline) {
+        grown = malloc(sizeof(long long) * (size_t)capacity);
+        if (grown && s->set_size > 0) memcpy(grown, s->set_values, sizeof(long long) * (size_t)s->set_size);
+    } else {
+        grown = realloc(s->set_values, sizeof(long long) * (size_t)capacity);
+    }
+    if (!grown) return false;
+    s->set_values = grown;
+    s->capacity = capacity;
+    s->values_inline = 0;
+    return true;
+}
+
 SetObj *pscalSetObjCreate(void) {
+    return pscalSetObjCreateSized(0);
+}
+
+SetObj *pscalSetObjCreateSized(int capacity) {
     PSCAL_ENSURE_DESTRUCTOR(g_set_obj_destructor_registered, g_set_obj_destructor_once, registerSetObjDestructor);
-    SetObj *s = malloc(sizeof(SetObj));
+    if (capacity < 0) capacity = 0;
+    SetObj *s = malloc(sizeof(SetObj) + sizeof(long long) * (size_t)capacity);
     if (!s) {
         fprintf(stderr, "FATAL: Memory allocation failed in pscalSetObjCreate\n");
         EXIT_FAILURE_HANDLER();
     }
     pscalObjHeaderInit(&s->header, TYPE_SET);
     s->set_size = 0;
-    s->capacity = 0;
-    s->set_values = NULL;
+    s->capacity = capacity;
+    s->set_values = capacity > 0 ? (long long *)(s + 1) : NULL;
+    s->values_inline = capacity > 0;
+    for (int i = 0; i < 4; i++) atomic_init(&s->bits[i], 0);
+    atomic_init(&s->bits_for, NULL);
+    atomic_init(&s->bits_n, -1);
+    atomic_init(&s->bits_state, 0);
+    s->lazy_a = s->lazy_b = NULL;
+    s->lazy_op = 0;
     return s;
 }
 
@@ -6275,6 +6356,7 @@ void printValueToStream(Value v, FILE *stream) {
                 fprintf(stream, "SET(size:0, values:[])");
                 break;
             }
+            pscalSetList(so);
             fprintf(stream, "SET(size:%d, values:[", so->set_size);
             for(int i = 0; i < so->set_size; ++i) {
                 fprintf(stream, "%lld%s", so->set_values[i], (i == so->set_size - 1) ? "" : ", ");
@@ -6541,7 +6623,7 @@ Value makeCopyOfValue(const Value *src) {
             // replace it with a fresh SetObj before touching anything,
             // never mutate the aliased pointer in place (that would
             // corrupt src's own SetObj).
-            SetObj *src_set = PSCAL_VALUE_PTR(*src, SetObj);
+            SetObj *src_set = pscalSetList(PSCAL_VALUE_PTR(*src, SetObj));
             SetObj *so = pscalSetObjCreate();
             pscalValueSetHeapPtrBits(&v, so);
             if (src_set && src_set->set_size > 0 && src_set->set_values != NULL) {
@@ -6556,6 +6638,17 @@ Value makeCopyOfValue(const Value *src) {
                 memcpy(so->set_values, src_set->set_values, array_size_bytes);
                 so->set_size = src_set->set_size;
                 so->capacity = src_set->set_size; // exact-fit copy
+                // Its bits too, if the source's are good for its list.
+                int bst = atomic_load_explicit(&src_set->bits_state, memory_order_acquire);
+                if ((bst == 1 || bst == 2) &&
+                    atomic_load_explicit(&src_set->bits_for, memory_order_relaxed) == src_set->set_values &&
+                    atomic_load_explicit(&src_set->bits_n, memory_order_relaxed) == src_set->set_size) {
+                    for (int bi = 0; bi < 4; bi++)
+                        atomic_store_explicit(&so->bits[bi], atomic_load_explicit(&src_set->bits[bi], memory_order_relaxed), memory_order_relaxed);
+                    atomic_store_explicit(&so->bits_for, so->set_values, memory_order_relaxed);
+                    atomic_store_explicit(&so->bits_n, so->set_size, memory_order_relaxed);
+                    atomic_store_explicit(&so->bits_state, (unsigned char)bst, memory_order_relaxed);
+                }
             }
             break;
         }
@@ -7202,12 +7295,7 @@ static bool setContainsOrdinalUtil(const Value* setVal, long long ordinal) {
     if (!setVal || setVal->type != TYPE_SET || !so || !so->set_values) {
         return false;
     }
-    for (int i = 0; i < so->set_size; i++) {
-        if (so->set_values[i] == ordinal) {
-            return true;
-        }
-    }
-    return false;
+    return pscalSetHasOrdinal(so, ordinal);
 }
 
 static void addOrdinalToResultSetUtil(Value* resultVal, long long ordinal) {
@@ -7220,13 +7308,10 @@ static void addOrdinalToResultSetUtil(Value* resultVal, long long ordinal) {
 
     if (s->set_size >= s->capacity) {
         int new_capacity = (s->capacity == 0) ? 8 : s->capacity * 2;
-        long long* new_values = realloc(s->set_values, sizeof(long long) * new_capacity);
-        if (!new_values) {
+        if (!pscalSetReserve(s, new_capacity)) {
             fprintf(stderr, "FATAL: realloc failed in addOrdinalToResultSetUtil\n");
             EXIT_FAILURE_HANDLER();
         }
-        s->set_values = new_values;
-        s->capacity = new_capacity;
     }
 
     s->set_values[s->set_size] = ordinal;
@@ -7266,18 +7351,62 @@ static void addOrdinalSeenUtil(Value* result, SetBitsUtil* seen, long long ordin
         SetObj* r = PSCAL_VALUE_PTR(*result, SetObj);
         if (r->set_size >= r->capacity) {
             int new_capacity = (r->capacity == 0) ? 8 : r->capacity * 2;
-            long long* new_values = realloc(r->set_values, sizeof(long long) * new_capacity);
-            if (!new_values) {
+            if (!pscalSetReserve(r, new_capacity)) {
                 fprintf(stderr, "FATAL: realloc failed in addOrdinalSeenUtil\n");
                 EXIT_FAILURE_HANDLER();
             }
-            r->set_values = new_values;
-            r->capacity = new_capacity;
         }
         r->set_values[r->set_size++] = ordinal;
         return;
     }
     addOrdinalToResultSetUtil(result, ordinal);
+}
+
+// Union ('+'), difference ('-') or intersection ('*') of two sets whose
+// members are all in 0..255 with none listed twice, from their bits: true
+// with the result in *out. When the result is A as it stands (a member
+// already there added, nothing of B in A taken away) it is A itself, shared
+// as a copy of a set is; otherwise a new set, its members in the order the
+// general code below gives them (A's, then for a union B's that A lacks).
+static bool setAlgebraBitsUtil(Value setA, Value setB, char op, Value *out) {
+    SetObj *a = PSCAL_VALUE_PTR(setA, SetObj);
+    SetObj *b = PSCAL_VALUE_PTR(setB, SetObj);
+    if (!a || !b || pscalSetBitsState(a) != 1 || pscalSetBitsState(b) != 1) return false;
+    uint64_t A[4], B[4], R[4];
+    int same = 1, count = 0;
+    for (int i = 0; i < 4; i++) {
+        A[i] = atomic_load_explicit(&a->bits[i], memory_order_relaxed);
+        B[i] = atomic_load_explicit(&b->bits[i], memory_order_relaxed);
+        R[i] = op == '+' ? (A[i] | B[i]) : op == '-' ? (A[i] & ~B[i]) : (A[i] & B[i]);
+        if (R[i] != A[i]) same = 0;
+        count += __builtin_popcountll(R[i]);
+    }
+    if (same) {
+        pscalObjRetain(&a->header);
+        *out = setA;
+        return true;
+    }
+    // Its bits now; its list when something asks (pscalSetList), from the
+    // two operands, which it holds until then. Each has its own list by now,
+    // so no result waits on another.
+    Value result;
+    memset(&result, 0, sizeof(result));
+    result.type = TYPE_SET;
+    SetObj *r = pscalSetObjCreate();
+    pscalValueSetHeapPtrBits(&result, r);
+    if (count > 0) {
+        pscalSetList(a);
+        pscalSetList(b);
+        pscalObjRetain(&a->header);
+        pscalObjRetain(&b->header);
+        r->lazy_a = a;
+        r->lazy_b = b;
+        r->lazy_op = op;
+        for (int i = 0; i < 4; i++) atomic_store_explicit(&r->bits[i], R[i], memory_order_relaxed);
+        atomic_store_explicit(&r->bits_state, 3, memory_order_release);
+    }
+    *out = result;
+    return true;
 }
 
 // --- Set operations exported via utils.h ---
@@ -7286,6 +7415,9 @@ Value setUnion(Value setA, Value setB) {
         fprintf(stderr, "Internal Error: Non-set type passed to setUnion.\n");
         return makeVoid();
     }
+    { Value fast; if (setAlgebraBitsUtil(setA, setB, '+', &fast)) return fast; }
+    pscalSetList(PSCAL_VALUE_PTR(setA, SetObj));
+    pscalSetList(PSCAL_VALUE_PTR(setB, SetObj));
 
     SetObj *a = PSCAL_VALUE_PTR(setA, SetObj);
     SetObj *b = PSCAL_VALUE_PTR(setB, SetObj);
@@ -7321,6 +7453,9 @@ Value setDifference(Value setA, Value setB) {
     if (setA.type != TYPE_SET || setB.type != TYPE_SET) {
         return makeVoid();
     }
+    { Value fast; if (setAlgebraBitsUtil(setA, setB, '-', &fast)) return fast; }
+    pscalSetList(PSCAL_VALUE_PTR(setA, SetObj));
+    pscalSetList(PSCAL_VALUE_PTR(setB, SetObj));
 
     SetObj *a = PSCAL_VALUE_PTR(setA, SetObj);
     Value result = makeValueForType(TYPE_SET, NULL, NULL);
@@ -7355,6 +7490,9 @@ Value setIntersection(Value setA, Value setB) {
     if (setA.type != TYPE_SET || setB.type != TYPE_SET) {
         return makeVoid();
     }
+    { Value fast; if (setAlgebraBitsUtil(setA, setB, '*', &fast)) return fast; }
+    pscalSetList(PSCAL_VALUE_PTR(setA, SetObj));
+    pscalSetList(PSCAL_VALUE_PTR(setB, SetObj));
 
     SetObj *a = PSCAL_VALUE_PTR(setA, SetObj);
     SetObj *b = PSCAL_VALUE_PTR(setB, SetObj);

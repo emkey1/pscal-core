@@ -586,6 +586,20 @@ bool pscalNativeSetSingleton(VM* vm) {
     return true;
 }
 
+// Before MAKE_SET_SINGLETON; ADD: whether the value on top is a member of
+// the set below it, a set whose union with a set of its members is itself
+// (setAlgebraBitsUtil's rule). Then the value is popped: the set is the sum.
+bool pscalNativeSetHasTop(VM* vm) {
+    if (vm->stackTop - vm->stack < 2 || VALUE_TYPE(vm->stackTop[-2]) != TYPE_SET) return false;
+    SetObj* so = PSCAL_VALUE_PTR(vm->stackTop[-2], SetObj);
+    long long ordinal = 0;
+    if (!so || !tryValueToOrdinal(&vm->stackTop[-1], &ordinal) || ordinal < 0 || ordinal > 255) return false;
+    if (pscalSetBitsState(so) != 1 || !pscalSetHasOrdinal(so, ordinal)) return false;
+    freeValue(&vm->stackTop[-1]);
+    vm->stackTop--;
+    return true;
+}
+
 // IN with a set on the right: its answer in place of the two operands.
 bool pscalNativeIn(VM* vm) {
     if (VALUE_TYPE(vm->stackTop[-1]) != TYPE_SET) return false;
@@ -2307,6 +2321,8 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                        "    if (vm->ip != vm->chunk->code + %d || ATTN()) goto dispatch;\n", pc + 2, pc, code[pc + 1], pc + 2);
             return;
         case MAKE_SET_SINGLETON:
+            // s + [x] (Include) with x in s already is s: no set is made.
+            if (pc + 2 < n && code[pc + 1] == ADD) fprintf(f, "    if (pscalNativeSetHasTop(vm)) goto L%d;\n", pc + 2);
             fprintf(f, "    if (!pscalNativeSetSingleton(vm)) STEP(%d);\n", pc);
             return;
         case AND: case OR: case XOR: case SHL: case SHR:

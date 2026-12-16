@@ -84,6 +84,7 @@ void pscalNativeArrSave(Value* dst, const Value* a);
 bool pscalNativeIncDecOk(VM* vm, uint32_t call_pc);
 void pscalNativeLocalArrMakeBytes(VM* vm, Value* dst, int lb, int n, int nm, const uint8_t* src);
 void pscalNativeFlLeft(int routine, int pc);
+bool pscalNativeSetHasTop(VM* vm);
 Value* pscalNativeLocalArrMake(VM* vm, Value* dst, int lb, int n, int vt, int nm);
 
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);

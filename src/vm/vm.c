@@ -6823,44 +6823,24 @@ static bool vmSetContains(const Value* setVal, const Value* itemVal) {
     long long item_ord;
     if (!tryValueToOrdinal(itemVal, &item_ord)) return false; // Item is not of a type that can be in a set
 
-    // Search for the ordinal value in the set's values array
-    if (!AS_SET(*setVal).set_values) return false;
-    for (int i = 0; i < AS_SET(*setVal).set_size; i++) {
-        if (AS_SET(*setVal).set_values[i] == item_ord) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool vmAddOrdinalToSet(Value* setVal, long long ordinal) {
-    if (!setVal || VALUE_TYPE(*setVal) != TYPE_SET) {
-        return false;
-    }
-    for (int i = 0; i < AS_SET(*setVal).set_size; i++) {
-        if (AS_SET(*setVal).set_values[i] == ordinal) {
-            return true;
-        }
-    }
-    if (AS_SET(*setVal).set_size >= SET_CAPACITY(*setVal)) {
-        int new_capacity = (SET_CAPACITY(*setVal) == 0) ? 8 : SET_CAPACITY(*setVal) * 2;
-        long long* new_values = realloc(AS_SET(*setVal).set_values, sizeof(long long) * new_capacity);
-        if (!new_values) {
-            return false;
-        }
-        AS_SET(*setVal).set_values = new_values;
-        SET_CAPACITY(*setVal) = new_capacity;
-    }
-    AS_SET(*setVal).set_values[AS_SET(*setVal).set_size++] = ordinal;
-    return true;
+    // The set's bits for a set of more than a few members, its list otherwise.
+    return pscalSetHasOrdinal(PSCAL_VALUE_PTR(*setVal, SetObj), item_ord);
 }
 
 static bool vmBuildSetFromOrdinal(Value* outSet, long long ordinal) {
     if (!outSet) {
         return false;
     }
-    *outSet = makeValueForType(TYPE_SET, NULL, NULL);
-    return vmAddOrdinalToSet(outSet, ordinal);
+    // One member, in the set's own block.
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = TYPE_SET;
+    SetObj* so = pscalSetObjCreateSized(1);
+    pscalValueSetHeapPtrBits(&v, so);
+    so->set_values[0] = ordinal;
+    so->set_size = 1;
+    *outSet = v;
+    return true;
 }
 
 // Largest set a range constructor may build. A set is a flat array of
@@ -6876,9 +6856,8 @@ typedef enum {
 
 // `[start..end]`: every ordinal from start to end, and the empty set when
 // start > end (ISO Pascal 6.7.1). A fresh range holds distinct ordinals, so
-// it is sized once and filled directly rather than through
-// vmAddOrdinalToSet's per-element duplicate scan. On failure *outSet is nil
-// and owns nothing.
+// it is sized once and filled directly, with no scan for duplicates. On
+// failure *outSet is nil and owns nothing.
 static VmSetRangeStatus vmBuildSetFromRange(Value* outSet, long long start_ord, long long end_ord) {
     *outSet = makeValueForType(TYPE_SET, NULL, NULL);
     if (start_ord > end_ord) {
@@ -6902,7 +6881,9 @@ static VmSetRangeStatus vmBuildSetFromRange(Value* outSet, long long start_ord, 
     for (size_t i = 0; i < count; i++) {
         values[i] = start_ord + (long long)i;
     }
-    free(AS_SET(*outSet).set_values);
+    if (!PSCAL_VALUE_PTR(*outSet, SetObj)->values_inline) free(AS_SET(*outSet).set_values);
+    PSCAL_VALUE_PTR(*outSet, SetObj)->values_inline = 0;
+    atomic_store_explicit(&PSCAL_VALUE_PTR(*outSet, SetObj)->bits_state, 0, memory_order_relaxed);
     AS_SET(*outSet).set_values = values;
     AS_SET(*outSet).set_size = (int)count;
     SET_CAPACITY(*outSet) = (int)count;
@@ -6920,8 +6901,8 @@ static int vmCompareOrdinals(const void* x, const void* y) {
 // compared pairwise; larger ones against a sorted copy of `super`.
 // Returns -1 if that copy cannot be allocated.
 static int vmSetIsSubset(const Value* sub, const Value* super) {
-    const SetObj* s = PSCAL_VALUE_PTR(*sub, SetObj);
-    const SetObj* t = PSCAL_VALUE_PTR(*super, SetObj);
+    const SetObj* s = pscalSetList(PSCAL_VALUE_PTR(*sub, SetObj));
+    const SetObj* t = pscalSetList(PSCAL_VALUE_PTR(*super, SetObj));
     int s_size = (s && s->set_values) ? s->set_size : 0;
     int t_size = (t && t->set_values) ? t->set_size : 0;
     if (s_size == 0) {
@@ -6929,6 +6910,13 @@ static int vmSetIsSubset(const Value* sub, const Value* super) {
     }
     if (t_size == 0) {
         return 0;
+    }
+    if (s_size + t_size > 8 && pscalSetBitsState((SetObj*)s) == 1 && pscalSetBitsState((SetObj*)t) == 1) {
+        for (int i = 0; i < 4; i++) {
+            if (atomic_load_explicit(&((SetObj*)s)->bits[i], memory_order_relaxed) &
+                ~atomic_load_explicit(&((SetObj*)t)->bits[i], memory_order_relaxed)) return 0;
+        }
+        return 1;
     }
     if ((long long)s_size * (long long)t_size <= 4096) {
         for (int i = 0; i < s_size; i++) {
@@ -12370,6 +12358,13 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
             // is freeValue'd a few lines down and would
             // otherwise abort on a stale non-NULL pointer tag.
             pscalValueSetHeapPtrBits(value_to_set, NULL);
+        } else if (VALUE_TYPE(*value_to_set) == TYPE_SET && PSCAL_VALUE_PTR(*value_to_set, SetObj)) {
+            // A set is never changed in place (every operation makes a new
+            // one), so the variable shares the one stored, as the stack
+            // shares a variable's when it is read.
+            Value replacement = *value_to_set;
+            pscalObjRetain(&PSCAL_VALUE_PTR(replacement, SetObj)->header);
+            replaceValueCell(target_lvalue_ptr, replacement, preserved_base);
         } else if (!valueAssignAggregateInPlace(target_lvalue_ptr, value_to_set)) {
             // (A record or static array assigned over one of
             // the same shape was instead copied into the
