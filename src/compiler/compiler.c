@@ -32,6 +32,17 @@ static PSCAL_THREAD_LOCAL int compiler_debug = 0;
 #define NO_VTABLE_ENTRY -1
 
 static PSCAL_THREAD_LOCAL bool compiler_had_error = false;
+/* "too many constants" came once per constant past the limit: 9,477 lines for
+ * a 50,000-entry map literal (an Aether test campaign, 2026-12-16). Once per
+ * compile. */
+static PSCAL_THREAD_LOCAL bool compiler_reported_constant_limit = false;
+
+static void reportTooManyConstants(int line, int index) {
+    compiler_had_error = true;
+    if (compiler_reported_constant_limit) return;
+    compiler_reported_constant_limit = true;
+    fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n", line, index);
+}
 
 /* Adds a jump still to be patched to a CASE statement's list. Out of memory is a compile
  * error and the jump is left out: the list is not written past its end, and no bytecode is
@@ -3080,9 +3091,7 @@ static void emitConstant(BytecodeChunk* chunk, int constant_index, int line) {
         writeBytecodeChunk(chunk, CONSTANT16, line);
         emitShort(chunk, (uint16_t)constant_index, line);
     } else {
-        fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n",
-                line, constant_index);
-        compiler_had_error = true;
+        reportTooManyConstants(line, constant_index);
     }
 }
 
@@ -3099,9 +3108,7 @@ static void emitConstantNoImmediate(BytecodeChunk* chunk, int constant_index, in
         writeBytecodeChunk(chunk, CONSTANT16, line);
         emitShort(chunk, (uint16_t)constant_index, line);
     } else {
-        fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n",
-                line, constant_index);
-        compiler_had_error = true;
+        reportTooManyConstants(line, constant_index);
     }
 }
 
@@ -3138,9 +3145,7 @@ static void emitGlobalNameIdx(BytecodeChunk* chunk, OpCode op8, OpCode op16,
     }
     if (op8 == op16) {
         if (name_idx > 0xFFFF) {
-            fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n",
-                    line, name_idx);
-            compiler_had_error = true;
+            reportTooManyConstants(line, name_idx);
             return;
         }
         writeBytecodeChunk(chunk, op8, line);
@@ -3154,9 +3159,7 @@ static void emitGlobalNameIdx(BytecodeChunk* chunk, OpCode op8, OpCode op16,
         writeBytecodeChunk(chunk, op16, line);
         emitShort(chunk, (uint16_t)name_idx, line);
     } else {
-        fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n",
-                line, name_idx);
-        compiler_had_error = true;
+        reportTooManyConstants(line, name_idx);
     }
 }
 
@@ -10221,6 +10224,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     gCurrentProgramRoot = rootNode;
     compilerGlobalCount = 0;
     compiler_had_error = false;
+    compiler_reported_constant_limit = false;
     current_function_compiler = NULL;
     resetNestedCallCaptures();
     compiler_defined_myself_global = false;
@@ -10304,6 +10308,7 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
     gCurrentProgramRoot = rootNode;
     compilerGlobalCount = 0;
     compiler_had_error = false;
+    compiler_reported_constant_limit = false;
     current_function_compiler = NULL;
     resetNestedCallCaptures();
     int saved_myself_flag = compiler_defined_myself_global;
@@ -10382,6 +10387,7 @@ void compilerResetState(void) {
     resetCompilerConstants();
     compilerSetConstantScope(NULL);
     compiler_had_error = false;
+    compiler_reported_constant_limit = false;
     postpone_global_initializers = false;
     resetAddressConstantTracking();
     if (address_constant_entries) {
