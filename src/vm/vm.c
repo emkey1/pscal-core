@@ -7771,9 +7771,16 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "return ok = false instead of stopping.", message);
     } else if (aetherMessageStartsWith(message, "write_file: cannot open '") ||
                aetherMessageStartsWith(message, "append_file: cannot open '")) {
-        snprintf(coded, sizeof(coded),
-                 "[AETH-RUNTIME-FILE] %s\nhint: the directory must exist: create it with "
-                 "mkdir(dir) first.", message);
+        /* The mkdir hint was given for every cause, a path that is a
+         * directory included (an Aether test campaign, 2026-12-16). */
+        const char *why = strstr(message, "is a directory")
+                              ? "the path names a directory: write to a file inside it, `dir + \"/name.txt\"`."
+                          : strstr(message, "no such file or directory")
+                              ? "the directory must exist: create it with mkdir(dir) first."
+                          : strstr(message, "permission denied")
+                              ? "the program may not write there: choose a path it owns."
+                              : "try_write_file(path, text) returns false instead of stopping.";
+        snprintf(coded, sizeof(coded), "[AETH-RUNTIME-FILE] %s\nhint: %s", message, why);
     } else if (strcmp(message, "VM Error: Call stack overflow.") == 0) {
         snprintf(coded, sizeof(coded),
                  "[AETH-RUNTIME-STACK-OVERFLOW] the call stack overflowed: a recursion went too "
