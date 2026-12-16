@@ -1451,6 +1451,21 @@ static void pascalRewriteRealOverload(AST* node) {
     phApplyDefaults(node);
 }
 
+/* SysUtils' IntToHex with an Int64 argument: Free Pascal's Int64 overload,
+ * whose negative values are 64-bit two's complement (the unit's IntToHex,
+ * taking every integer, gives a LongInt's -1 as FFFFFFFF). */
+static void pascalRewriteIntToHex64(AST* node) {
+    if (!node->token || !node->token->value || node->left || node->child_count != 2) return;
+    if (strcasecmp(node->token->value, "inttohex") != 0) return;
+    AST* a = node->children[0];
+    if (!a || a->var_type != TYPE_INT64) return;
+    Symbol* sym = resolveProcedureSymbolInScope("inttohex", node, NULL);
+    Symbol* own = lookupProcedure("sysutils.inttohex");
+    if (!sym || !own || resolveSymbolAlias(sym) != resolveSymbolAlias(own)) return;
+    if (!lookupProcedure("_inttohex64")) return;
+    phBecomeCall(node, "_IntToHex64", NULL, 0, 0);
+}
+
 /* TypInfo's GetEnumName(TypeInfo(T), n) and GetEnumValue(TypeInfo(T), s)
  * for an enumeration T: the unit's _TIEnumName(Ord(n), Names) and
  * _TIEnumValue(s, Names), Names being T's value names as its declaration
@@ -2214,6 +2229,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
         }
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteFormatSettings(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteRealOverload(node);
+        if (node->type == AST_PROCEDURE_CALL) pascalRewriteIntToHex64(node);
         if (node->type == AST_PROCEDURE_CALL) pascalRewriteSwapFunction(node, currentScopeNode, globalProgramNode);
         if (node->type == AST_PROCEDURE_CALL) {
             pascalRewriteTypInfo(node);
@@ -2933,6 +2949,18 @@ resolved_field: ;
                             else if (strcasecmp(tn, "boolean") == 0) node->var_type = TYPE_BOOLEAN;
                             else if (strcasecmp(tn, "byte")    == 0) node->var_type = TYPE_BYTE;
                             else if (strcasecmp(tn, "word")    == 0) node->var_type = TYPE_WORD;
+                            else if (strcasecmp(tn, "int64")   == 0) node->var_type = TYPE_INT64;
+                            else if (strcasecmp(tn, "qword") == 0 || strcasecmp(tn, "uint64") == 0)
+                                node->var_type = TYPE_UINT64;
+                            else if (strcasecmp(tn, "longint") == 0 || strcasecmp(tn, "int32") == 0)
+                                node->var_type = TYPE_INT32;
+                            else if (strcasecmp(tn, "cardinal") == 0 || strcasecmp(tn, "longword") == 0 ||
+                                     strcasecmp(tn, "dword") == 0 || strcasecmp(tn, "uint32") == 0)
+                                node->var_type = TYPE_UINT32;
+                            else if (strcasecmp(tn, "smallint") == 0 || strcasecmp(tn, "int16") == 0)
+                                node->var_type = TYPE_INT16;
+                            else if (strcasecmp(tn, "shortint") == 0 || strcasecmp(tn, "int8") == 0)
+                                node->var_type = TYPE_INT8;
                             else {
                                 node->var_type = arg->var_type;
                                 node->type_def = arg->type_def;
