@@ -412,6 +412,7 @@ AST *newASTNode(ASTNodeType type, Token *token) {
     node->is_inline = false;
     node->is_forward_decl = false;
     node->open_arrays_rebased = false;
+    node->untyped_param = false;
     node->pas_checks = pscalLexerNodeChecks();
     node->is_virtual = false;
     /* Only ever set to true (by the rea/aether parsers, on `export`ed module
@@ -3783,6 +3784,7 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
     newNode->is_inline = node->is_inline;
     newNode->is_forward_decl = node->is_forward_decl;
     newNode->open_arrays_rebased = node->open_arrays_rebased;
+    newNode->untyped_param = node->untyped_param;
     newNode->pas_checks = node->pas_checks;
     newNode->is_virtual = node->is_virtual;
     newNode->i_val = node->i_val;
