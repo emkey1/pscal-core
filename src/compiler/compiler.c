@@ -7763,7 +7763,9 @@ Value evaluateCompileTimeValue(AST* node) {
                     fprintf(stderr, "Compile-time Error: '%s' operands must be integers in constant expressions.\n",
                             op_is_int_div ? "div" : "mod");
                 } else if ((left_is_real && right_is_real) ||
-                           (frontendIsPascal() && (left_is_real || right_is_real) &&
+                           /* Aether too: `const D: Real = RATE * 2;` was the uncoded
+                            * "Mixing real and integer in constant expression". */
+                           ((frontendIsPascal() || frontendIsAether()) && (left_is_real || right_is_real) &&
                             (left_is_real || (IS_INTLIKE(left_val) && left_val.type != TYPE_BOOLEAN &&
                                               left_val.type != TYPE_CHAR)) &&
                             (right_is_real || (IS_INTLIKE(right_val) && right_val.type != TYPE_BOOLEAN &&
