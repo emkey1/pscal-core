@@ -436,6 +436,38 @@ static long long pasExprFactor(PasExpr *e) {
         e->ok = false;
         return 0;
     }
+    if (n == 6 && strncasecmp(name, "sizeof", 6) == 0) {
+        /* SizeOf of a standard type, as SizeOf gives it in the program;
+         * any other is left to the compiler. */
+        const char *arg = NULL;
+        size_t an = 0;
+        if (!pasSym(e, "(") || !(an = pasIdent(e, &arg)) || !pasSym(e, ")")) {
+            e->ok = false;
+            return 0;
+        }
+        static const struct { const char *name; int size; } sizes[] = {
+            {"pointer", 8}, {"codepointer", 8}, {"ptruint", 8}, {"ptrint", 8},
+            {"nativeint", 8}, {"nativeuint", 8}, {"sizeint", 8}, {"sizeuint", 8},
+            {"int64", 8}, {"qword", 8}, {"uint64", 8}, {"double", 8}, {"real", 8},
+            {"currency", 8}, {"comp", 8}, {"pchar", 8},
+            {"integer", 4}, {"longint", 4}, {"longword", 4}, {"cardinal", 4},
+            {"dword", 4}, {"int32", 4}, {"uint32", 4}, {"single", 4},
+            {"smallint", 2}, {"word", 2}, {"int16", 2}, {"uint16", 2}, {"widechar", 2},
+            {"byte", 1}, {"shortint", 1}, {"int8", 1}, {"uint8", 1}, {"char", 1},
+            {"ansichar", 1}, {"boolean", 1}, {"bytebool", 1},
+        };
+        char larg[64];
+        pasLower(larg, arg, an, sizeof(larg));
+        if (pasFind(e->defs->consts, e->defs->const_count, larg)) {
+            e->ok = false; /* the program's own name */
+            return 0;
+        }
+        for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+            if (strcmp(larg, sizes[k].name) == 0) return sizes[k].size;
+        }
+        e->ok = false;
+        return 0;
+    }
     bool isDefined = (n == 7 && strncasecmp(name, "defined", 7) == 0);
     bool isUndefined = (n == 9 && strncasecmp(name, "undefined", 9) == 0);
     bool isDeclared = (n == 8 && strncasecmp(name, "declared", 8) == 0);
@@ -581,6 +613,33 @@ static void pasNoteConstant(PasDefs *d, const char *text, size_t len) {
     }
 }
 
+/* The index of the closing brace or star of the comment opened at `open`
+ * (a `{` or `(*`), or len when it is not closed. Comments nest as the lexer
+ * reads them, so `{ a { b } c }` is one comment, as in Free Pascal's
+ * default mode. */
+static size_t pasCommentEnd(const char *source, size_t len, size_t open, bool brace) {
+    int level = 1;
+    size_t k = open + (brace ? 1 : 2);
+    while (k < len) {
+        if (brace) {
+            if (source[k] == '}') { if (--level == 0) return k; }
+            else if (source[k] == '{') level++;
+            k++;
+        } else {
+            if (source[k] == '*' && k + 1 < len && source[k + 1] == ')') {
+                if (--level == 0) return k;
+                k += 2;
+            } else if (source[k] == '(' && k + 1 < len && source[k + 1] == '*') {
+                level++;
+                k += 2;
+            } else {
+                k++;
+            }
+        }
+    }
+    return len;
+}
+
 char *preprocessPascalDirectives(const char *source) {
     if (!source) return NULL;
     size_t len = strlen(source);
@@ -627,7 +686,10 @@ char *preprocessPascalDirectives(const char *source) {
         if (end >= len || (paren && end + 1 >= len)) break; /* unterminated: the lexer reports it */
         size_t after = end + (brace ? 1 : 2);
         if (body >= end || source[body] != '$') {
-            i = after;
+            /* A comment, nested ones inside it included. */
+            size_t cend = pasCommentEnd(source, len, start, brace);
+            if (cend >= len) break;
+            i = cend + (brace ? 1 : 2);
             continue;
         }
 
@@ -726,6 +788,21 @@ char *preprocessPascalDirectives(const char *source) {
                 if ((source[k] == '{' && k + 1 < len && source[k + 1] == '$') ||
                     (source[k] == '(' && k + 2 < len && source[k + 1] == '*' && source[k + 2] == '$')) {
                     break;
+                }
+                bool cbrace = source[k] == '{';
+                if (cbrace || (source[k] == '(' && k + 1 < len && source[k + 1] == '*')) {
+                    /* A skipped comment, nested ones included: a directive
+                     * inside it is part of the comment, as in Free Pascal. */
+                    size_t cend = pasCommentEnd(source, len, k, cbrace);
+                    size_t stop = cend >= len ? len : cend + (cbrace ? 1 : 2);
+                    for (; k < stop; k++) {
+                        if (source[k] != '\n') out[k] = ' ';
+                    }
+                    continue;
+                }
+                if (source[k] == '/' && k + 1 < len && source[k + 1] == '/') {
+                    while (k < len && source[k] != '\n') { out[k] = ' '; k++; }
+                    continue;
                 }
                 if (source[k] == '\'') {
                     /* a string in skipped text may hold a brace */

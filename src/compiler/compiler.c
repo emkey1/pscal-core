@@ -13584,9 +13584,13 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (!calleeName) {
                 calleeName = "";
             }
-            if (strcasecmp(calleeName, "assignfile") == 0) {
+            /* AssignFile and CloseFile are Assign and Close, unless the
+             * program declares its own (as with Printf, Mutex ... below). */
+            bool ownFileRoutine = frontendIsPascal() &&
+                resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot);
+            if (!ownFileRoutine && strcasecmp(calleeName, "assignfile") == 0) {
                 calleeName = "assign";
-            } else if (strcasecmp(calleeName, "closefile") == 0) {
+            } else if (!ownFileRoutine && strcasecmp(calleeName, "closefile") == 0) {
                 calleeName = "close";
             }
             if (!methodIdentifier) {
@@ -13728,7 +13732,9 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 }
             }
 
-            if (strcasecmp(calleeName, "printf") == 0) {
+            /* A Pascal program's own Printf is called, not the VM's. */
+            if (strcasecmp(calleeName, "printf") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 compilePrintf(node, chunk, line);
                 writeBytecodeChunk(chunk, POP, line);
                 break;
@@ -13754,7 +13760,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 writeBytecodeChunk(chunk, MUTEX_UNLOCK, line);
                 break;
             }
-            if (strcasecmp(calleeName, "destroy") == 0) {
+            if (strcasecmp(calleeName, "destroy") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
 
@@ -13764,14 +13771,16 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 writeBytecodeChunk(chunk, MUTEX_DESTROY, line);
                 break;
             }
-            if (strcasecmp(calleeName, "mutex") == 0) {
+            if (strcasecmp(calleeName, "mutex") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
                 break;
             }
-            if (strcasecmp(calleeName, "rcmutex") == 0) {
+            if (strcasecmp(calleeName, "rcmutex") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
                 }
@@ -16146,12 +16155,14 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 }
             }
 
-            if (strcasecmp(functionName, "printf") == 0) {
+            if (strcasecmp(functionName, "printf") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 compilePrintf(node, chunk, line);
                 break;
             }
 
-            if (strcasecmp(functionName, "createthread") == 0) {
+            if (strcasecmp(functionName, "createthread") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 // New signature: CreateThread(procAddr, argPtr). If only 1 arg, default arg=nil.
                 if (node->child_count < 1 || node->child_count > 2) {
                     fprintf(stderr, "L%d: Compiler Error: CreateThread expects 1 or 2 arguments.\n", line);
@@ -16172,7 +16183,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_THREAD_ADDR, line);
                 break;
             }
-            if (strcasecmp(functionName, "waitforthread") == 0) {
+            if (strcasecmp(functionName, "waitforthread") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 // Expects 1 arg: integer thread id
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: WaitForThread expects 1 argument (thread id).\n", line);
@@ -16183,14 +16195,16 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 writeBytecodeChunk(chunk, (uint8_t)HOST_FN_WAIT_THREAD, line);
                 break;
             }
-            if (strcasecmp(functionName, "mutex") == 0) {
+            if (strcasecmp(functionName, "mutex") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
                 break;
             }
-            if (strcasecmp(functionName, "rcmutex") == 0) {
+            if (strcasecmp(functionName, "rcmutex") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
                 }
@@ -16224,7 +16238,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 break;
             }
 
-            if (strcasecmp(functionName, "destroy") == 0) {
+            if (strcasecmp(functionName, "destroy") == 0 &&
+                !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
                 } else {

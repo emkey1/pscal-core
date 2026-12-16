@@ -1060,9 +1060,11 @@ static VarType typedFieldType(const FieldValue* f, const Value* v) {
  * other field for field. */
 static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long long *size, long long *align);
 
+static bool overlayEncodableAt(const Value *v, AST *type_def, int depth, bool allowPointers);
+
 static bool typedRecordFpcBytes(const Value* rec, long long* out) {
     long long align = 1;
-    return pscalOverlayEncodable(rec, NULL, 0) && pascalValueLayout(rec, NULL, 0, out, &align) && *out > 0;
+    return overlayEncodableAt(rec, NULL, 0, true) && pascalValueLayout(rec, NULL, 0, out, &align) && *out > 0;
 }
 
 static bool typedRecordSize(const Value* rec, long long* out) {
@@ -2230,10 +2232,14 @@ bool pscalOverlayMeasure(const RecordObj *r, int32_t *offsets, int32_t *sizes, l
     return pascalRecordLayoutAt(r, 0, total, &align, offsets, sizes);
 }
 
-bool pscalOverlayEncodable(const Value *v, AST *type_def, int depth) {
+/* allowPointers: a typed file holds a pointer as Free Pascal's 8 bytes,
+ * zero for nil (see typedValueHasLivePointer); a variant overlay never
+ * turns one into bytes. */
+static bool overlayEncodableAt(const Value *v, AST *type_def, int depth, bool allowPointers) {
     if (!v || depth > 16) return false;
     VarType t = VALUE_TYPE(*v);
     if (isIntlikeType(t) && t != TYPE_THREAD) return true;
+    if (allowPointers && (t == TYPE_POINTER || t == TYPE_NIL)) return true;
     if (isRealType(t) || t == TYPE_ENUM) return true;
     switch (t) {
         case TYPE_STRING:
@@ -2248,7 +2254,7 @@ bool pscalOverlayEncodable(const Value *v, AST *type_def, int depth) {
             if (a->is_packed) return true;
             long long total = calculateArrayTotalSize(v);
             if (total <= 0) return false;
-            return pscalOverlayEncodable(&a->elements[0], a->element_type_def, depth + 1);
+            return overlayEncodableAt(&a->elements[0], a->element_type_def, depth + 1, allowPointers);
         }
         case TYPE_RECORD: {
             const RecordObj *r = PSCAL_VALUE_PTR(*v, RecordObj);
@@ -2258,10 +2264,40 @@ bool pscalOverlayEncodable(const Value *v, AST *type_def, int depth) {
             for (uint32_t i = 0; i < r->field_count; i++) {
                 const FieldValue *f = &r->field_block[i];
                 if (f->variant_section != 0) continue;
-                if (!pscalOverlayEncodable(fieldValueStorageConst(f), f->type_def, depth + 1)) return false;
+                if (!overlayEncodableAt(fieldValueStorageConst(f), f->type_def, depth + 1, allowPointers)) return false;
             }
             return true;
         }
+        default:
+            return false;
+    }
+}
+
+bool pscalOverlayEncodable(const Value *v, AST *type_def, int depth) {
+    return overlayEncodableAt(v, type_def, depth, false);
+}
+
+/* True when a record or array to be written to a typed file holds a
+ * pointer other than nil: an address means nothing in a file. */
+static bool typedValueHasLivePointer(const Value *v, int depth) {
+    if (!v || depth > 16) return false;
+    switch (VALUE_TYPE(*v)) {
+        case TYPE_POINTER:
+            return PSCAL_VALUE_PTR(*v, PointerObj) && AS_POINTER(*v) != NULL;
+        case TYPE_ARRAY: {
+            const ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+            if (!a || a->is_dynamic || a->is_packed || !a->elements) return false;
+            long long total = calculateArrayTotalSize(v);
+            for (long long k = 0; k < total; k++) {
+                if (typedValueHasLivePointer(&a->elements[k], depth + 1)) return true;
+            }
+            return false;
+        }
+        case TYPE_RECORD:
+            for (FieldValue *f = AS_RECORD(*v); f; f = f->next) {
+                if (typedValueHasLivePointer(fieldValueStorageConst(f), depth + 1)) return true;
+            }
+            return false;
         default:
             return false;
     }
@@ -2390,6 +2426,11 @@ static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long lo
             if (r) overlayEncodeRecord(r, dst, size, depth);
             return;
         }
+        case TYPE_POINTER:
+        case TYPE_NIL:
+            /* Only a typed file encodes one, and only nil (all zero). */
+            memset(dst, 0, (size_t)size);
+            return;
         default:
             if (isIntlikeType(t) && t != TYPE_THREAD) {
                 overlayPutUInt(dst, size, (uint64_t)AS_INTEGER(*v));
@@ -2556,6 +2597,11 @@ static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long
             overlayReplace(cell, fresh);
             return;
         }
+        case TYPE_POINTER:
+            /* A pointer read from a typed file: a file holds no address
+             * this program can use, so it reads as nil. */
+            if (PSCAL_VALUE_PTR(*cell, PointerObj)) AS_POINTER(*cell) = NULL;
+            return;
         default:
             if (isIntlikeType(t) && t != TYPE_THREAD) {
                 uint64_t bits = overlayGetUInt(src, size);
@@ -15739,6 +15785,20 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
 
     if (binary_file) {
         suppress_spacing = true;
+        if (binary_element_type == TYPE_RECORD || binary_element_type == TYPE_ARRAY) {
+            for (int i = start_index; i < arg_count; i++) {
+                const Value* recVal = &args[i];
+                if (VALUE_TYPE(*recVal) == TYPE_POINTER && AS_POINTER(*recVal)) {
+                    recVal = (const Value*)AS_POINTER(*recVal);
+                }
+                if (typedValueHasLivePointer(recVal, 0)) {
+                    runtimeError(vm, "Write to a typed file: the element holds a pointer other than nil, "
+                                     "and an address means nothing in a file. Set the pointer to nil "
+                                     "before writing it (a nil pointer is written, and read back, as nil).");
+                    return makeVoid();
+                }
+            }
+        }
     }
 
     int print_arg_count = arg_count - start_index;
