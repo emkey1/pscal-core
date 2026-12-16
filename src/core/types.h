@@ -256,6 +256,9 @@ typedef struct ArrayObj {
     struct AST *element_type_def; // AST typedef not yet visible this early in the file
     bool is_packed;
     bool is_dynamic;
+    // A Pascal `bitpacked array`: only its Free Pascal layout differs (SizeOf,
+    // FillChar, typed files), each ordinal element taking its bits.
+    bool is_bitpacked;
     int dimensions;
     int lower_bound;   // single-dim convenience field; see comment above
     int upper_bound;
@@ -1115,7 +1118,7 @@ typedef struct RecordObj {
     uint32_t field_count;
     // A Pascal record's largest field alignment, for SizeOf: 0 for Free
     // Pascal's natural alignment, 1 for a packed record, N under
-    // {$packrecords N} or {$A N}.
+    // {$packrecords N} or {$A N}, PSCAL_PACK_BITS for a bitpacked record.
     uint8_t pack_align;
     // A Pascal record with a variant part: a RecordOverlay (utils.h) follows
     // field_block in the same allocation.

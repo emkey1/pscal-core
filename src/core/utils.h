@@ -190,6 +190,16 @@ static inline long long coerceToI64(const Value* v, VM* vm, const char* who) {
 
 VarType lookupBuiltinPascalTypeName(const char *name);
 int pascalRecordTypePack(struct AST *recordType);
+/* RecordObj.pack_align of a `bitpacked record`: each ordinal field takes
+ * its bits, from any bit (pascalRecordTypePack). */
+#define PSCAL_PACK_BITS 0xFF
+/* True for a `bitpacked array` type (through aliases). */
+bool pascalArrayTypeIsBitpacked(struct AST *arrayType);
+/* The bits a value of an ordinal type takes in a bitpacked record or array
+ * (builtin.c); 0 for another type. */
+int pscalPascalOrdinalBits(const Value *v, struct AST *type_def);
+/* Bytes Free Pascal gives a subrange type (1..5 is 1); 0 for another type. */
+long long pscalPascalSubrangeSize(struct AST *t);
 VarType pascalCastTargetType(const char *name);
 bool pascalIsStringCastName(const char *name);
 const char *builtinPascalTypeName(VarType type);
@@ -390,6 +400,12 @@ bool pscalOverlayMeasure(const RecordObj *r, int32_t *offsets, int32_t *sizes, l
 bool pscalOverlayEncodable(const Value *v, struct AST *type_def, int depth);
 void pscalOverlayEncode(const Value *v, struct AST *type_def, uint8_t *dst, long long size);
 void pscalOverlayDecode(Value *cell, struct AST *type_def, const uint8_t *src, long long size);
+// A field into (or from) its place in record r's overlay bytes; off and size
+// in bits for a bitpacked record (PSCAL_PACK_BITS), else in bytes.
+void pscalOverlayEncodeField(const RecordObj *r, const Value *v, struct AST *type_def, uint8_t *bytes,
+                             long long nbytes, long long off, long long size);
+void pscalOverlayDecodeField(const RecordObj *r, Value *cell, struct AST *type_def, const uint8_t *bytes,
+                             long long nbytes, long long off, long long size);
 
 // A variant arm whose shared storage holds another arm's kind of value is
 // given its own type first, and a field of a variant overlay reads the

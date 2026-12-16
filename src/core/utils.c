@@ -2759,6 +2759,7 @@ int pascalRecordTypePack(AST *recordType) {
     AST *t = resolveTypeAliasForRecord(recordType);
     if (!t || t->type != AST_RECORD_TYPE || !t->token || !t->token->value) return 0;
     const char *v = t->token->value;
+    if (strncasecmp(v, "bitpacked", 9) == 0) return PSCAL_PACK_BITS;
     if (strncasecmp(v, "packed", 6) == 0) return 1;
     const char *slash = strchr(v, '/');
     if (slash) {
@@ -2766,6 +2767,23 @@ int pascalRecordTypePack(AST *recordType) {
         return n > 0 && n <= 64 ? n : 0;
     }
     return 0;
+}
+
+/* The parser spells a bitpacked array type's token "bitpacked array". */
+bool pascalArrayTypeIsBitpacked(AST *arrayType) {
+    AST *t = arrayType;
+    for (int i = 0; t && i < 16; i++) {
+        if (t->type == AST_TYPE_DECL && t->left) { t = t->left; continue; }
+        if (t->type == AST_TYPE_REFERENCE && t->token && t->token->value) {
+            AST *looked = lookupType(t->token->value);
+            if (!looked || looked == t) return false;
+            t = looked;
+            continue;
+        }
+        break;
+    }
+    return t && t->type == AST_ARRAY_TYPE && t->token && t->token->value &&
+           strncasecmp(t->token->value, "bitpacked", 9) == 0;
 }
 
 static const char* getTypeNameForRecord(AST* typeAst) {
@@ -3446,27 +3464,23 @@ RecordOverlay *pscalRecordOverlayFlush(RecordObj *r) {
     if (a >= 0 && (uint32_t)a < r->field_count && (uint32_t)a < ov->nfields) {
         FieldValue *f = &r->field_block[a];
         int32_t off = recordOverlayOffsets(ov)[a], size = recordOverlaySizes(ov)[a];
-        if (off >= 0 && size > 0 && (uint32_t)off + (uint32_t)size <= ov->nbytes) {
-            pscalOverlayEncode(&f->value, f->type_def, recordOverlayBytes(ov) + off, size);
-        }
+        pscalOverlayEncodeField(r, &f->value, f->type_def, recordOverlayBytes(ov), ov->nbytes, off, size);
     }
     ov->active = -1;
     return ov;
 }
 
-static void overlayReadField(RecordOverlay *ov, FieldValue *f, int32_t index) {
+static void overlayReadField(RecordObj *r, RecordOverlay *ov, FieldValue *f, int32_t index) {
     if ((uint32_t)index >= ov->nfields) return;
     int32_t off = recordOverlayOffsets(ov)[index], size = recordOverlaySizes(ov)[index];
-    if (off >= 0 && size > 0 && (uint32_t)off + (uint32_t)size <= ov->nbytes) {
-        pscalOverlayDecode(&f->value, f->type_def, recordOverlayBytes(ov) + off, size);
-    }
+    pscalOverlayDecodeField(r, &f->value, f->type_def, recordOverlayBytes(ov), ov->nbytes, off, size);
 }
 
 void pscalRecordOverlaySync(RecordObj *r) {
     RecordOverlay *ov = pscalRecordOverlayFlush(r);
     if (!ov) return;
     for (uint32_t i = 0; i < r->field_count; i++) {
-        if (r->field_block[i].overlay_index) overlayReadField(ov, &r->field_block[i], (int32_t)i);
+        if (r->field_block[i].overlay_index) overlayReadField(r, ov, &r->field_block[i], (int32_t)i);
     }
 }
 
@@ -3479,7 +3493,7 @@ void pscalVariantArmClaim(FieldValue *field) {
         int32_t index = (int32_t)field->overlay_index - 1;
         if (!ov || ov->active == index) return;
         pscalRecordOverlayFlush(r);
-        overlayReadField(ov, field, index);
+        overlayReadField(r, ov, field, index);
         ov->active = index;
         return;
     }
@@ -4331,6 +4345,7 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
 
                      if (bounds_ok) {
                          v = makeArrayND(dims, lbs, ubs, elemType, elemTypeDefNode);
+                         PSCAL_VALUE_PTR(v, ArrayObj)->is_bitpacked = pascalArrayTypeIsBitpacked(definition_node_for_array);
                      } else {
                          fprintf(stderr, "Error: Failed to initialize array in makeValueForType due to invalid or non-integer bounds.\n");
                          // Still a real (empty) array: every TYPE_ARRAY Value
@@ -6407,6 +6422,7 @@ Value makeCopyOfValue(const Value *src) {
             out->element_type = s->element_type;
             out->element_type_def = s->element_type_def;
             out->is_packed = s->is_packed;
+            out->is_bitpacked = s->is_bitpacked;
             out->is_dynamic = false;
             out->dimensions = s->dimensions;
             out->lower_bound = s->lower_bound;
@@ -7095,6 +7111,7 @@ bool makeDynamicArraySliceValue(const Value *src, int consumed_dims, const int *
     pscalValueSetHeapPtrBits(out, view);
     view->is_dynamic = s->is_dynamic;
     view->is_packed = s->is_packed;
+    view->is_bitpacked = s->is_bitpacked;
     view->dimensions = s->dimensions - consumed_dims;
     view->lower_bounds = s->lower_bounds + consumed_dims;
     view->upper_bounds = s->upper_bounds + consumed_dims;
