@@ -2621,6 +2621,18 @@ resolved_field: ;
                     AST* setSide = leftType == TYPE_SET ? node->left : node->right;
                     if (!node->type_def && setSide && setSide->type_def) node->type_def = setSide->type_def;
                 }
+                else if (frontendIsPascal() && (op == TOKEN_PLUS || op == TOKEN_MINUS) &&
+                         leftType == TYPE_POINTER && isIntegerFamilyType(rightType)) {
+                    /* p + n, p - n: a pointer of p's type (a PChar stays a
+                     * PChar), as Free Pascal types pointer arithmetic. */
+                    node->var_type = TYPE_POINTER;
+                    if (!node->type_def && node->left) node->type_def = node->left->type_def;
+                }
+                else if (frontendIsPascal() && op == TOKEN_PLUS &&
+                         rightType == TYPE_POINTER && isIntegerFamilyType(leftType)) {
+                    node->var_type = TYPE_POINTER;
+                    if (!node->type_def && node->right) node->type_def = node->right->type_def;
+                }
                 else {
                     node->var_type = TYPE_VOID;
                 }
