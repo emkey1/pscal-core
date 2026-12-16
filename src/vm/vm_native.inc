@@ -1413,6 +1413,7 @@ typedef struct {
 // leaves an integer argument the type it came with.
 static PSCAL_THREAD_LOCAL bool sNativeU32 = false;
 static PSCAL_THREAD_LOCAL bool sNativeU64 = false;
+static PSCAL_THREAD_LOCAL bool sNativeLoopHeads = false;
 // Byte locals and Single arithmetic in regions (PSCAL_NATIVE_NO_BYTE_LOCALS,
 // PSCAL_NATIVE_NO_SINGLE turn them off).
 static PSCAL_THREAD_LOCAL bool sNativeU8 = false;
@@ -2306,6 +2307,7 @@ static void ttPropose(TTCtx* c, int sl, uint8_t v) {
     if (v == TT_U8 && ttIsInt(p)) return;
     // A store converts to the slot's type (its first store's).
     if (p == TT_U32 && ttIsExt(v)) return;
+    if (p == TT_U64 && (ttIsExt(v) || v == TT_U8)) return;
     if (p == TT_I64 && (v == TT_U32 || v == TT_N)) return;
     if ((p == TT_I32 && v == TT_DBL) || (p == TT_DBL && v == TT_I32)) { c->prop[sl] = TT_DBL; return; }
     if ((p == TT_I32 && v == TT_I64) || (p == TT_I64 && v == TT_I32)) { c->prop[sl] = TT_I64; return; }
@@ -2828,7 +2830,8 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             if (!(v == T || (op == SET_LOCAL && T == TT_DBL && (v == TT_I32 || v == TT_FLT)) ||
                   (T == TT_U8 && v == TT_I32) || (ttIsInt(T) && v == TT_U8) ||
                   (sNativeU32 && ((T == TT_U32 || T == TT_N) && ttIsExt(v))) ||
-                  (sNativeU32 && T == TT_I64 && ttIsExt(v)))) return false;
+                  (sNativeU32 && T == TT_I64 && ttIsExt(v)) ||
+                  (T == TT_U64 && (ttIsExt(v) || v == TT_U8)))) return false;   // a QWord takes an integer's 64 bits
             // A local not yet set (nil) takes the value's own type.
             if (c->fl && !(s->known & (1ULL << sl)) && v != T) return false;
             o->rd--;
@@ -2868,7 +2871,9 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                 // Two QWords: a QWord. With a Double: a Double. With a Single
                 // in Pascal: a Single, the QWord's bits read as an Int64 first
                 // (asI64, as the VM's Single arithmetic takes an integer).
-                if (a == b) { if (op != ADD && op != SUBTRACT && op != MULTIPLY) return false; r = TT_U64; }
+                // With another integer: a QWord (that integer below zero is
+                // left to the VM).
+                if (a == b || ttIsExt(a) || ttIsExt(b)) { if (op == DIVIDE) return false; r = TT_U64; }
                 else if ((a == TT_DBL || b == TT_DBL) && op != INT_DIV && op != MOD) r = TT_DBL;
                 else if ((a == TT_FLT || b == TT_FLT) && sNativeFlt && op != INT_DIV && op != MOD) r = TT_FLT;
                 else return false;
@@ -2927,6 +2932,14 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         }
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL:
             if (d < 2) return false;
+            if (s->st[d - 2] == TT_U64 || s->st[d - 1] == TT_U64) {
+                // A QWord with a QWord or another integer (vmCompareIntlike).
+                uint8_t o_ = s->st[d - 2] == TT_U64 ? s->st[d - 1] : s->st[d - 2];
+                if (o_ != TT_U64 && o_ != TT_U8 && !ttIsExt(o_)) return false;
+                o->rd--;
+                o->st[d - 2] = TT_BOOL;
+                return true;
+            }
             if (!((s->st[d - 2] == TT_FLT && s->st[d - 1] == TT_DBL) || (s->st[d - 2] == TT_DBL && s->st[d - 1] == TT_FLT)) &&
                 !((s->st[d - 2] == TT_U8 || ttIsExt(s->st[d - 2])) && (s->st[d - 1] == TT_U8 || ttIsExt(s->st[d - 1]))) &&
                 (!ttIsNum(s->st[d - 2]) || !ttIsNum(s->st[d - 1]))) return false;
@@ -3079,6 +3092,7 @@ static void ttRun(TTCtx* c) {
         }
         for (int p = lo; p < hi; p++) if (c->cand[p - lo] && !haspred[p - lo]) c->in[p - lo] = ttHead(c, p);
         bool removed = false, changed = true;
+        for (;;) {
         while (changed && !removed) {
             changed = false;
             for (int p = lo; p < hi && !removed; p++) {
@@ -3109,6 +3123,16 @@ static void ttRun(TTCtx* c) {
                     if (nk != iq->known) { iq->known = nk; changed = true; }
                 }
             }
+        }
+        // A loop held whole has no instruction without a predecessor, so
+        // nothing above reached it: it is entered at its first instruction,
+        // as a head is (nothing taken as known of the stack or the locals).
+        int seed = -1;
+        for (int p = lo; p < hi && !removed && seed < 0 && sNativeLoopHeads; p++)
+            if (c->cand[p - lo] && !c->in[p - lo].set) seed = p;
+        if (seed < 0) break;
+        c->in[seed - lo] = ttHead(c, seed);
+        changed = true;
         }
         if (!removed) break;
     }
@@ -4055,8 +4079,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             if (r == TT_U64) {
                 // vmUInt64Arith on two QWords: past the range the low 64 bits
                 // where Pascal's overflow checks are off, else the VM's error.
-                if (op == SUBTRACT) fprintf(f, "{ uint64_t x_ = (uint64_t)%s, y_ = (uint64_t)%s, r_ = x_ - y_; bool v_ = x_ < y_ && y_ - x_ > (UINT64_C(1) << 63);", A, B);
-                else fprintf(f, "{ uint64_t r_; bool v_ = __builtin_%s_overflow((uint64_t)%s, (uint64_t)%s, &r_);", op == ADD ? "add" : "mul", A, B);
+                if (a != TT_U64 || b != TT_U64) {
+                    fprintf(f, "if (%s < 0) ", a != TT_U64 ? VA : VB);
+                    ttFail(f, c, s, pc);
+                }
+                fprintf(f, " { uint64_t x_ = (uint64_t)%s, y_ = (uint64_t)%s, r_; bool v_;", VA, VB);
+                if (op == SUBTRACT) fprintf(f, " r_ = x_ - y_; v_ = x_ < y_ && y_ - x_ > (UINT64_C(1) << 63);");
+                else fprintf(f, " v_ = __builtin_%s_overflow(x_, y_, &r_);", op == ADD ? "add" : "mul");
                 fprintf(f, " if (__builtin_expect(v_, 0) && %s) ", frontendIsPascal() ? "vm->pascal_overflow_checks" : "1");
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = (int64_t)r_; }", R);
@@ -4112,7 +4141,20 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             uint8_t r = o.st[d - 2];
             ttStackVar(R, sizeof(R), r, d - 2);
             const char* mn = r == TT_I32 ? "INT32_MIN" : "INT64_MIN";
-            if (op == INT_DIV) {
+            if (r == TT_U64) {
+                // Unsigned; zero is left to the VM, and so are another
+                // integer below zero and the one pair the VM's signed test
+                // reads as min div -1.
+                uint8_t a = s->st[d - 2], b = s->st[d - 1];
+                if (a != TT_U64 || b != TT_U64) {
+                    fprintf(f, "if (%s < 0) ", a != TT_U64 ? VA : VB);
+                    ttFail(f, c, s, pc);
+                }
+                fprintf(f, " { uint64_t x_ = (uint64_t)%s, y_ = (uint64_t)%s;"
+                           " if (__builtin_expect(y_ == 0 || (x_ == (UINT64_C(1) << 63) && y_ == UINT64_MAX), 0)) ", VA, VB);
+                ttFail(f, c, s, pc);
+                fprintf(f, " %s = (int64_t)(x_ %c y_); }", R, op == MOD ? '%' : '/');
+            } else if (op == INT_DIV) {
                 fprintf(f, "if (%s == 0 || (%s == %s && %s == -1)) ", B, A, mn, B);
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = %s / %s;", R, A, B);
@@ -4141,7 +4183,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttStackVar(R, sizeof(R), TT_BOOL, d - 2);
             // An Integer is exact as a double, so with a Double it compares
             // as the VM's long double comparison does; an Int64 need not be.
-            if ((a == TT_DBL) != (b == TT_DBL) && (a == TT_I64 || b == TT_I64))
+            if (a == TT_U64 && b == TT_U64)
+                fprintf(f, "%s = (uint64_t)%s %s (uint64_t)%s;", R, VA, ttCmp(op), VB);
+            else if (a == TT_U64)       // b below zero is the smaller
+                fprintf(f, "%s = %s < 0 ? %d : (uint64_t)%s %s (uint64_t)%s;", R, VB, op == NOT_EQUAL || op == GREATER || op == GREATER_EQUAL, VA, ttCmp(op), VB);
+            else if (b == TT_U64)
+                fprintf(f, "%s = %s < 0 ? %d : (uint64_t)%s %s (uint64_t)%s;", R, VA, op == NOT_EQUAL || op == LESS || op == LESS_EQUAL, VA, ttCmp(op), VB);
+            else if ((a == TT_DBL) != (b == TT_DBL) && (a == TT_I64 || b == TT_I64))
                 fprintf(f, "%s = (long double)%s %s (long double)%s;", R, VA, ttCmp(op), VB);
             else
                 fprintf(f, "%s = %s %s %s;", R, VA, ttCmp(op), VB);
@@ -4614,6 +4662,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sTTRecN = 0;
     sNativeU32 = level3 && getenv("PSCAL_NATIVE_NO_U32") == NULL;
     sNativeU64 = level3 && getenv("PSCAL_NATIVE_NO_U64") == NULL;
+    sNativeLoopHeads = getenv("PSCAL_NATIVE_NO_LOOP_HEADS") == NULL;
     sNativeU8 = level3 && getenv("PSCAL_NATIVE_NO_BYTE_LOCALS") == NULL;
     sNativeFlt = level3 && frontendIsPascal() && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL;
     sNativeNested = level3 && getenv("PSCAL_NATIVE_NO_NESTED_RECORDS") == NULL;
