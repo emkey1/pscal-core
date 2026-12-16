@@ -2130,6 +2130,7 @@ StringObj *pscalStringObjCreate(int max_length, VarType owner_type) {
     s->max_length = max_length;
     s->buffer = NULL;
     s->short_tail = NULL;
+    s->short_tail_len = 0;
     atomic_init(&s->pins, 0u);
     return s;
 }
@@ -6634,6 +6635,10 @@ Value makeCopyOfValue(const Value *src) {
                 po->retained_string = src_po->retained_string;
                 po->string_index = src_po->string_index;
                 po->string_index_is_codepoint = src_po->string_index_is_codepoint;
+            } else if (src_po) {
+                // A Pascal s[0] / past-the-length pointer (STRING_LENGTH_SENTINEL)
+                // carries its position here too.
+                po->string_index = src_po->string_index;
             }
             // And a variant field's pointer: each copy holds its own pin.
             pscalPointerCopyOverlay(po, src_po);

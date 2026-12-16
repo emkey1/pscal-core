@@ -1321,6 +1321,7 @@ static void emitBuiltinProcedureCall(BytecodeChunk* chunk, const char* name, uin
 
 static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_approx);
 static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_approx);
+static void pascalEmitAnsiIndexCheck(AST* node, BytecodeChunk* chunk, int line);
 static int getLine(AST* node);
 
 /* Pascal's Move(Source, Dest, Count). A VM variable holds values, not bytes,
@@ -8748,6 +8749,49 @@ static PSCAL_THREAD_LOCAL AST* gShortConcatInProgress = NULL;
 /* Free Pascal refuses Write and WriteLn of a pointer ("Can't read or write
  * variables of this type"); a PChar writes its text. PSCAL printed the
  * pointer's inner form, POINTER(@0x...), which no program means. */
+/* Whether evaluating `n` may call a routine of the program's (or a unit's)
+ * or an I/O function such as IOResult: something whose effects the output
+ * may show. */
+static bool pascalExprCallsRoutine(AST* n, int depth) {
+    if (!n || depth > 64) return false;
+    if (n->type == AST_PROCEDURE_CALL || n->type == AST_VARIABLE) {
+        const char* name = n->token ? n->token->value : NULL;
+        if (name) {
+            char lower[MAX_SYMBOL_LENGTH];
+            size_t len = strlen(name);
+            if (len < sizeof(lower)) {
+                for (size_t i = 0; i <= len; i++) lower[i] = (char)tolower((unsigned char)name[i]);
+                if (lookupProcedure(lower)) return true;
+                if (n->type == AST_PROCEDURE_CALL) {
+                    static const char* const kIoFunctions[] = {
+                        "ioresult", "eof", "eoln", "seekeof", "seekeoln", "readkey", "filepos", "filesize", NULL
+                    };
+                    for (int i = 0; kIoFunctions[i]; i++)
+                        if (strcmp(lower, kIoFunctions[i]) == 0) return true;
+                }
+            }
+        }
+    }
+    if (pascalExprCallsRoutine(n->left, depth + 1) || pascalExprCallsRoutine(n->right, depth + 1) ||
+        pascalExprCallsRoutine(n->extra, depth + 1))
+        return true;
+    for (int i = 0; i < n->child_count; i++)
+        if (pascalExprCallsRoutine(n->children[i], depth + 1)) return true;
+    return false;
+}
+
+/* Free Pascal writes each argument of Write/Writeln before it evaluates the
+ * next, so writeln('a=', f(1)) prints "a=" before anything f prints, and
+ * writeln('io=', IOResult) with an error pending skips the "io=". When an
+ * argument after the first calls a routine, each argument gets a write of
+ * its own, which keeps that order. */
+static bool pascalWriteNeedsArgOrder(AST* node, int payloadStart) {
+    if (!frontendIsPascal() || !node) return false;
+    for (int i = payloadStart + 1; i < node->child_count; i++)
+        if (pascalExprCallsRoutine(node->children[i], 0)) return true;
+    return false;
+}
+
 static void pascalCheckWriteArgs(AST* node, int payloadStart, int line) {
     if (!frontendIsPascal() || !node || payloadStart > 0) return;
     for (int i = payloadStart; i < node->child_count; i++) {
@@ -9376,6 +9420,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 // We need the address of the string variable, then the index.
                 compileLValue(node->left, chunk, getLine(node->left));      // Push address of the string variable
                 compileRValue(node->children[0], chunk, getLine(node->children[0])); // Push the index value
+                pascalEmitAnsiIndexCheck(node, chunk, line);
                 writeBytecodeChunk(chunk, GET_CHAR_ADDRESS, line); // CORRECT: Pops both, pushes address of the character
                 break; // We are done with this case
             } else {
@@ -12356,11 +12401,8 @@ static bool pascalIoCheckedCall(AST* node) {
     if (!node || !frontendIsPascal() || !(node->pas_checks & PSCAL_LEXER_CHECK_IO)) return false;
     switch (node->type) {
         case AST_WRITE: case AST_WRITELN:
-            /* Writes to standard output are not checked: they do not fail
-             * in a way a program could handle, and a check after every
-             * Writeln would cost every program. Writes to a file are. */
-            return node->child_count > 0 && node->children[0] &&
-                   node->children[0]->var_type == TYPE_FILE;
+        /* Writes to standard output too, as in Free Pascal: after
+         * Close(Output) a Writeln is I/O error 103. */
         case AST_READ: case AST_READLN:
             return true;
         case AST_PROCEDURE_CALL: break;
@@ -12370,7 +12412,7 @@ static bool pascalIoCheckedCall(AST* node) {
     static const char* const kIoRoutines[] = {
         "reset", "rewrite", "append", "close", "rename", "erase", "seek",
         "filepos", "filesize", "blockread", "blockwrite", "write", "writeln",
-        "read", "readln", "mkdir", "chdir", "rmdir", NULL
+        "read", "readln", "mkdir", "chdir", "rmdir", "eof", "eoln", "seekeof", "seekeoln", NULL
     };
     const char* name = node->token->value;
     bool listed = false;
@@ -12383,6 +12425,18 @@ static bool pascalIoCheckedCall(AST* node) {
     if (n >= sizeof(lower)) return false;
     for (size_t i = 0; i <= n; i++) lower[i] = (char)tolower((unsigned char)name[i]);
     return !lookupProcedure(lower) && isBuiltin(name);
+}
+
+/* Pascal {$R+} under {$H+}: `string` is an AnsiString, whose characters run
+ * from 1 to its length, so s[0] or s[i] past the length is a range error
+ * (under {$H-} s is a ShortString: s[0] is its length, and positions up to
+ * its size are its buffer). __pas_ansi_index, just before the indexing
+ * instruction, has the VM check that index so. */
+static void pascalEmitAnsiIndexCheck(AST* node, BytecodeChunk* chunk, int line) {
+    if (!node || !frontendIsPascal()) return;
+    const unsigned char want = PSCAL_LEXER_CHECK_RANGE | PSCAL_LEXER_LONG_STRINGS;
+    if ((node->pas_checks & want) != want) return;
+    emitBuiltinProcedureCall(chunk, "__pas_ansi_index", 0, line);
 }
 
 static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_line_approx);
@@ -12610,9 +12664,9 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
         }
         case AST_WRITELN: {
             int argCount = node->child_count;
-            const int kWriteChunk = 12;
             int hasFileArg = (argCount > 0 && node->children[0] && node->children[0]->var_type == TYPE_FILE) ? 1 : 0;
             int payloadStart = hasFileArg ? 1 : 0;
+            const int kWriteChunk = pascalWriteNeedsArgOrder(node, payloadStart) ? 1 : 12;
             int payloadCount = argCount - payloadStart;
             pascalCheckWriteArgs(node, payloadStart, line);
 
@@ -12885,9 +12939,9 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
         }
         case AST_WRITE: {
             int argCount = node->child_count;
-            const int kWriteChunk = 12;
             int hasFileArg = (argCount > 0 && node->children[0] && node->children[0]->var_type == TYPE_FILE) ? 1 : 0;
             int payloadStart = hasFileArg ? 1 : 0;
+            const int kWriteChunk = pascalWriteNeedsArgOrder(node, payloadStart) ? 1 : 12;
             int payloadCount = argCount - payloadStart;
             pascalCheckWriteArgs(node, payloadStart, line);
 
@@ -15300,6 +15354,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (node->left && (isPascalStringType(node->left->var_type) || isPascalCharType(node->left->var_type))) {
                 compileRValue(node->left, chunk, getLine(node->left));      // Push the string or char
                 compileRValue(node->children[0], chunk, getLine(node->children[0])); // Push the index
+                if (isPascalStringType(node->left->var_type)) pascalEmitAnsiIndexCheck(node, chunk, line);
                 writeBytecodeChunk(chunk, GET_CHAR_FROM_STRING, line); // Use the specialized opcode
                 break;
             }
