@@ -11546,6 +11546,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
                 // type here, which may resolve further than what it was
                 // entered with (an enum type defined in the unit).
                 if (prior_define_pc == -1 && !type_def_built && type_def_node) {
+                    if (sym->type != declaredType) pscalNoteTypeTablesChanged(); // dispose's list of pointer globals
                     sym->type = declaredType;
                     sym->type_def = type_def_node;
                 }

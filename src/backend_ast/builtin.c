@@ -13190,6 +13190,43 @@ static void newIntegerBaseInit(void) {
     gNewIntegerBaseNode = baseNode;
 }
 
+// new(p): the program's own type a base type's name stands for, as the last
+// call with that very name found it after the builtin names did not match.
+// Kept until a type or symbol table changes (pscalTypeTablesGeneration); the
+// name is matched by its address and its text.
+#define VM_NEW_TYPE_CACHE 8
+typedef struct {
+    const char* key;
+    uint64_t generation;
+    AST* result;
+    char name[32];
+} VmNewTypeEntry;
+static _Thread_local VmNewTypeEntry t_vmNewType[VM_NEW_TYPE_CACHE];
+
+static VmNewTypeEntry* vmNewUserTypeSlot(const char* name) {
+    uintptr_t h = (uintptr_t)name;
+    h ^= h >> 4;
+    h ^= h >> 9;
+    return &t_vmNewType[h & (VM_NEW_TYPE_CACHE - 1)];
+}
+
+static AST* vmNewUserTypeKnown(const char* name) {
+    if (!name) return NULL;
+    VmNewTypeEntry* e = vmNewUserTypeSlot(name);
+    if (e->key != name || e->generation != pscalTypeTablesGeneration() || strcmp(e->name, name) != 0) return NULL;
+    return e->result;
+}
+
+static void vmNewUserTypeRemember(const char* name, AST* result) {
+    size_t len = strlen(name);
+    VmNewTypeEntry* e = vmNewUserTypeSlot(name);
+    if (len >= sizeof(e->name)) return;
+    memcpy(e->name, name, len + 1);
+    e->key = name;
+    e->generation = pscalTypeTablesGeneration();
+    e->result = result;
+}
+
 Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1 || VALUE_TYPE(args[0]) != TYPE_POINTER) {
         runtimeError(vm, "new() expects a single pointer variable argument.");
@@ -13215,7 +13252,9 @@ Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
 
     if (actualBaseTypeDef && actualBaseTypeDef->type == AST_VARIABLE && actualBaseTypeDef->token) {
         const char* typeName = actualBaseTypeDef->token->value;
-        if (strcasecmp(typeName, "integer")==0) { baseVarType=TYPE_INTEGER; actualBaseTypeDef = NULL; }
+        AST* knownUserType = vmNewUserTypeKnown(typeName);
+        if (knownUserType) { actualBaseTypeDef = knownUserType; baseVarType = knownUserType->var_type; }
+        else if (strcasecmp(typeName, "integer")==0) { baseVarType=TYPE_INTEGER; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "real")==0 || strcasecmp(typeName, "double")==0) { baseVarType=TYPE_DOUBLE; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "float")==0) { baseVarType=TYPE_FLOAT; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "str")==0 ||
@@ -13238,6 +13277,7 @@ Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
                 if (!lookedUpType) { runtimeError(vm, "Cannot resolve base type '%s' in new().", typeName); return makeVoid(); }
                 actualBaseTypeDef = lookedUpType;
                 baseVarType = actualBaseTypeDef->var_type;
+                vmNewUserTypeRemember(typeName, lookedUpType);
             }
         }
     } else if (actualBaseTypeDef) {

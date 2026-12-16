@@ -2721,7 +2721,7 @@ static AST* resolveTypeAliasForRecord(AST* typeNode) {
         last = typeNode;
         if ((typeNode->type == AST_TYPE_REFERENCE || typeNode->type == AST_VARIABLE) &&
             typeNode->token && typeNode->token->value) {
-            AST* looked = lookupType(typeNode->token->value);
+            AST* looked = lookupTypeCached(typeNode->token->value);
             if (!looked || looked == typeNode) {
                 break;
             }
@@ -2959,7 +2959,7 @@ static VarType resolveValueTypeNode(AST **typeNodeRef) {
         } else if (node->type == AST_VARIABLE && node->token && node->token->value) {
             vt = lookupBuiltinPascalTypeName(node->token->value);
             if (vt == TYPE_VOID) {
-                AST *looked = lookupType(node->token->value);
+                AST *looked = lookupTypeCached(node->token->value);
                 if (looked && looked != node) {
                     node = resolveTypeAliasForRecord(looked);
                     if (node) {
@@ -3068,7 +3068,52 @@ typedef struct RecordLayoutField {
     bool overlay;       // a variant field of a fixed-size type: its own Value, kept with the part's bytes
     uint16_t variant_section; // FieldValue's: the variant part and arm it is in
     uint16_t variant_arm;
+    // The field's starting value as makeValueForType gave it the first time
+    // a record was filled from this layout, where every later one is the
+    // same: RECORD_DEFAULT_INLINE, a value with nothing on the heap
+    // (default_value); RECORD_DEFAULT_NIL_POINTER, a nil pointer of base
+    // type default_pointer_base. Written once per kind, the kind last.
+    _Atomic uint8_t default_kind;
+    Value default_value;
+    AST *default_pointer_base;
 } RecordLayoutField;
+
+enum { RECORD_DEFAULT_UNSEEN = 0, RECORD_DEFAULT_MAKE, RECORD_DEFAULT_INLINE, RECORD_DEFAULT_NIL_POINTER };
+
+static bool recordDefaultIsInline(VarType t) {
+    switch (t) {
+        case TYPE_INT32: case TYPE_DOUBLE: case TYPE_BOOLEAN: case TYPE_CHAR: case TYPE_BYTE: case TYPE_WORD:
+        case TYPE_INT8: case TYPE_UINT8: case TYPE_INT16: case TYPE_UINT16: case TYPE_UINT32: case TYPE_INT64:
+        case TYPE_UINT64: case TYPE_FLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Looks at the value makeValueForType just made for a field of a cached
+// layout and notes it where the next record can take it without the call.
+static void recordLayoutNoteDefault(RecordLayoutField *lf, const Value *made) {
+    uint8_t kind = RECORD_DEFAULT_MAKE;
+    if (recordDefaultIsInline(lf->declared_type) && made->type == lf->declared_type) {
+        lf->default_value = *made;
+        kind = RECORD_DEFAULT_INLINE;
+    } else if (lf->declared_type == TYPE_POINTER && made->type == TYPE_POINTER) {
+        PointerObj *po = PSCAL_VALUE_PTR(*made, PointerObj);
+        PointerObj blank;
+        memset(&blank, 0, sizeof(blank));
+        // A nil pointer with nothing but its base type set.
+        if (po && memcmp((const char *)po + sizeof(ObjHeader), (const char *)&blank + sizeof(ObjHeader),
+                         offsetof(PointerObj, base_type_node) - sizeof(ObjHeader)) == 0 &&
+            memcmp((const char *)po + offsetof(PointerObj, base_type_node) + sizeof(po->base_type_node),
+                   (const char *)&blank + offsetof(PointerObj, base_type_node) + sizeof(po->base_type_node),
+                   sizeof(PointerObj) - offsetof(PointerObj, base_type_node) - sizeof(po->base_type_node)) == 0) {
+            lf->default_pointer_base = po->base_type_node;
+            kind = RECORD_DEFAULT_NIL_POINTER;
+        }
+    }
+    atomic_store_explicit(&lf->default_kind, kind, memory_order_release);
+}
 
 typedef struct RecordTypeLayout {
     _Atomic uint32_t refcount;
@@ -3497,7 +3542,21 @@ static void recordFillFieldsFromLayout(RecordObj *r, const RecordTypeLayout *lay
         f->overlay_index = (overlay && lf->overlay) ? (uint16_t)(i + 1) : 0;
         if (lf->owner == i) {
             // Recursively create the default value for this field's type
-            f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);
+            uint8_t kind = lf->is_vtable ? RECORD_DEFAULT_MAKE : atomic_load_explicit(&lf->default_kind, memory_order_acquire);
+            if (kind == RECORD_DEFAULT_INLINE) {
+                f->value = lf->default_value;
+            } else if (kind == RECORD_DEFAULT_NIL_POINTER) {
+                Value v;
+                memset(&v, 0, sizeof(Value));
+                v.type = TYPE_POINTER;
+                PointerObj *po = pscalPointerObjCreate();
+                pscalValueSetHeapPtrBits(&v, po);
+                po->base_type_node = lf->default_pointer_base;
+                f->value = v;
+            } else {
+                f->value = lf->is_vtable ? makeNil() : makeValueForType(lf->declared_type, lf->type_def, NULL);
+                if (kind == RECORD_DEFAULT_UNSEEN && layout->cacheable) recordLayoutNoteDefault((RecordLayoutField *)lf, &f->value);
+            }
             f->storage = &f->value;
             f->owns_storage = true;
         } else {
