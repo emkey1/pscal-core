@@ -15836,13 +15836,23 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             char* text = pascalPCharToCString(vm, &val);
             if (text) writePascalText(output_stream, text, strlen(text));
             free(text);
+        } else if (frontendIsPascal() && VALUE_TYPE(val) == TYPE_POINTER && AS_POINTER(val) &&
+                   (isRealType(VALUE_TYPE(*(Value*)AS_POINTER(val))) ||
+                    (IS_INTLIKE(*(Value*)AS_POINTER(val)) &&
+                     VALUE_TYPE(*(Value*)AS_POINTER(val)) != TYPE_CHAR))) {
+            /* A PChar is text only over a string or an array of Char:
+             * Write(PChar(@q)) of a QWord, which Free Pascal prints as the
+             * number's bytes, printed POINTER(...) here. */
+            runtimeError(vm, "Write of a pointer to a number: a PChar is text only over a string or an array of Char (PChar(@x) of a number has no characters here).");
+            last_io_error = 1;
+            break;
         } else if (suppress_spacing_flag && VALUE_TYPE(val) == TYPE_BOOLEAN) {
             fputs(VAL_INT(val) ? "1" : "0", output_stream);
         } else if (VALUE_TYPE(val) == TYPE_STRING) {
             const char *text = AS_STRING(val) ? AS_STRING(val) : "";
             writePascalText(output_stream, text, strlen(text));
-        } else if (VALUE_TYPE(val) == TYPE_CHAR && pascalStreamTakesRawBytes(output_stream) &&
-                   AS_CHAR(val) >= 0 && AS_CHAR(val) <= 0xFF) {
+        } else if (VALUE_TYPE(val) == TYPE_CHAR && AS_CHAR(val) >= 0x80 && AS_CHAR(val) <= 0xFF &&
+                   pascalStreamTakesRawBytes(output_stream)) {
             fputc(AS_CHAR(val), output_stream);   /* the byte itself */
         } else if (VALUE_TYPE(val) == TYPE_CHAR) {
             char utf8[5];
@@ -15859,7 +15869,7 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             for (int c = 0; c <= high - low; c++) {
                 int code = AS_CHAR(AS_ARRAY(val)[c]);
                 if (code == 0 && low == 0) break;
-                if (pascalStreamTakesRawBytes(output_stream) && code >= 0 && code <= 0xFF) {
+                if (code >= 0x80 && code <= 0xFF && pascalStreamTakesRawBytes(output_stream)) {
                     fputc(code, output_stream);
                     continue;
                 }
