@@ -2783,6 +2783,15 @@ resolved_field: ;
                         node->var_type = pascalCastTargetType(node->token->value);
                     } else if (node->token) {
                          node->var_type = getBuiltinReturnType(node->token->value);
+                         /* Byte(x), Word(x) and the like are also builtins:
+                          * when the builtin's table gives no result type the
+                          * cast's type stands, so `Byte(a) and $0F` is a
+                          * bitwise and rather than a Boolean one. */
+                         if (node->var_type == TYPE_VOID && frontendIsPascal() &&
+                             node->child_count == 1 &&
+                             pascalCastTargetType(node->token->value) != TYPE_VOID) {
+                             node->var_type = pascalCastTargetType(node->token->value);
+                         }
                          /* Free Pascal's UpCase of a string is the string in
                           * capitals (its char form is a char). */
                          if (frontendIsPascal() && node->child_count == 1 && node->children[0] &&

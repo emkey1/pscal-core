@@ -112,6 +112,7 @@ void crtAttributesApply(const CrtAttributes *in);
 extern PSCAL_THREAD_LOCAL int gParamCount;
 extern PSCAL_THREAD_LOCAL char **gParamValues;
 extern PSCAL_THREAD_LOCAL bool gParamValuesOwned;
+extern PSCAL_THREAD_LOCAL const char *gProgramPath;
 // extern AST *globalRoot; // Defined in main.c typically
 
 // Per thread, like Free Pascal's InOutRes: Write/BlockRead/BlockWrite set

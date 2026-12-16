@@ -427,12 +427,22 @@ bool consumeShellIdentifier(const char *text, size_t len, size_t *out_advance, b
     return true;
 }
 
+/* Whether bytes 128..255 written by a Pascal program go out as they are.
+ * Standard output and error draw them through code page 437 (so a DOS-era
+ * program's box characters show, Chr(219) as a block); a file the program
+ * opened gets the bytes it wrote, as Free Pascal writes them, so text
+ * written to a file reads back the same. */
+bool pascalStreamTakesRawBytes(FILE *stream) {
+    if (!stream || !frontendIsPascal()) return false;
+    return stream != stdout && stream != stderr;
+}
+
 void writePascalText(FILE *stream, const char *text, size_t len) {
     if (!stream || !text || len == 0) {
         return;
     }
 
-    if (isValidUtf8Bytes(text, len)) {
+    if (pascalStreamTakesRawBytes(stream) || isValidUtf8Bytes(text, len)) {
         fwrite(text, 1, len, stream);
         return;
     }
@@ -1245,10 +1255,11 @@ char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
     }
     char body[96];
     double dv = is_single ? (double)(float)x : (double)x;
-    if (isnan(dv)) {
-        snprintf(body, sizeof(body), "Nan");
-    } else if (isinf(dv)) {
-        snprintf(body, sizeof(body), dv < 0 ? "-Inf" : "+Inf");
+    if (isnan(dv) || isinf(dv)) {
+        /* Right-justified in the width the number would take with none
+         * given (24 for a double, 16 for a single), as Free Pascal writes. */
+        if (width < 0) width = 5 + max_digits + exp_digits;
+        snprintf(body, sizeof(body), "%s", isnan(dv) ? "Nan" : (dv < 0 ? "-Inf" : "+Inf"));
     } else {
         /* digits+1 significant digits, rounded as fpc rounds them. */
         char dig[48];
@@ -1262,7 +1273,8 @@ char *pscalFormatFpcRealScientific(long double x, bool is_single, int width) {
         for (int k = 1; k <= digits; k++) tmp[t++] = k < nd ? dig[k] : '0';
         tmp[t] = '\0';
         int ex = (dv == 0.0) ? 0 : point - 1;
-        snprintf(body, sizeof(body), "%c%sE%c%0*d", signbit(dv) && dv != 0 ? '-' : ' ',
+        /* -0.0 keeps its sign, as Free Pascal writes it. */
+        snprintf(body, sizeof(body), "%c%sE%c%0*d", signbit(dv) ? '-' : ' ',
                  tmp, ex < 0 ? '-' : '+', exp_digits, ex < 0 ? -ex : ex);
     }
     size_t len = strlen(body);
@@ -6092,6 +6104,10 @@ void printValueToStream(Value v, FILE *stream) {
             break;
         case TYPE_CHAR:
         {
+            if (pascalStreamTakesRawBytes(stream) && AS_CHAR(v) >= 0 && AS_CHAR(v) <= 0xFF) {
+                fputc(AS_CHAR(v), stream);
+                break;
+            }
             char utf8[5];
             size_t len = encodePascalCharUtf8(AS_CHAR(v), utf8);
             fwrite(utf8, 1, len, stream);

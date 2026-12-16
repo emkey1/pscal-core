@@ -520,11 +520,14 @@ static void pasPredefine(PasDefs *d) {
         "FPC", "PSCAL", "VER3", "VER3_2", "VER3_2_2", "ENDIAN_LITTLE", "FPC_LITTLE_ENDIAN",
         "CPU64", "CPUINT64", "UNIX", "FPC_HAS_FEATURE_CONSOLEIO", "FPC_HAS_FEATURE_TEXTIO",
         "FPC_HAS_TYPE_DOUBLE", "FPC_HAS_TYPE_SINGLE",
+        "FPC_HAS_FEATURE_ANSISTRINGS", "FPC_HAS_FEATURE_EXCEPTIONS",
+        "FPC_HAS_FEATURE_DYNARRAYS", "FPC_HAS_FEATURE_FILEIO",
         /* Currency is a 64-bit count of ten-thousandths on every target, as in
          * Free Pascal on arm64. */
         "FPC_CURRENCY_IS_INT64",
 #if defined(__APPLE__)
-        "DARWIN", "BSD",
+        /* Free Pascal's Darwin code is always position independent. */
+        "DARWIN", "BSD", "FPC_PIC",
 #elif defined(__linux__)
         "LINUX",
 #endif

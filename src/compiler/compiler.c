@@ -738,6 +738,7 @@ static int addIntConstant(BytecodeChunk* chunk, long long intValue);
 static void noteLocalSlotUse(FunctionCompilerState* fc, int slot);
 static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool is_ref);
 static int resolveLocal(FunctionCompilerState* fc, const char* name);
+#define PASCAL_SHADOWED_RESULT_LOCAL "__result_of_shadowed_function"
 static AST* resolveTypeAlias(AST* type_node);
 static const char* ensureSerializableTypeName(AST* type_node);
 static void emitDefaultValue(BytecodeChunk* chunk, VarType type, AST* type_node, int line);
@@ -774,7 +775,7 @@ static bool isCurrentFunctionResultIdentifier(const FunctionCompilerState* fc, c
     }
 
     if (fc->name && strcasecmp(name, fc->name) == 0) {
-        return true;
+        return resolveLocal((FunctionCompilerState*)fc, PASCAL_SHADOWED_RESULT_LOCAL) < 0;
     }
 
     if (fc->name) {
@@ -6909,6 +6910,17 @@ static int resolveLocal(FunctionCompilerState* fc, const char* name) {
     return -1;
 }
 
+/* A Pascal function whose parameter has the function's own name
+ * (`function test(var test: longint): longint`): the name means the
+ * parameter inside the body, as in Free Pascal and Turbo Pascal, and the
+ * result slot is kept under this hidden name (Result still reaches it). */
+
+static int resolveFunctionResultLocal(FunctionCompilerState* fc) {
+    if (!fc) return -1;
+    int slot = resolveLocal(fc, PASCAL_SHADOWED_RESULT_LOCAL);
+    return slot >= 0 ? slot : resolveLocal(fc, fc->name);
+}
+
 static void noteLocalSlotUse(FunctionCompilerState* fc, int slot) {
     if (!fc || slot < 0) return;
     int needed = slot + 1;
@@ -7417,6 +7429,15 @@ static bool andOrIsBitwise(AST* node) {
 }
 
 static bool pascalSizeOfTypeArgument(AST* call, const char** out_name);
+/* A number literal, or one with a sign in front. */
+static bool pascalIsNumberLiteral(AST* n) {
+    while (n && n->type == AST_UNARY_OP && n->token &&
+           (n->token->type == TOKEN_MINUS || n->token->type == TOKEN_PLUS)) {
+        n = n->left;
+    }
+    return n && n->type == AST_NUMBER;
+}
+
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
     if (!node) return makeVoid(); // Or some error indicator
@@ -7730,7 +7751,10 @@ Value evaluateCompileTimeValue(AST* node) {
                             result = single ? makeFloat(fa * fb) : makeReal(a * b);
                             break;
                         case TOKEN_SLASH:
-                            if (b == 0.0) {
+                            /* A real divided by zero is the IEEE value in
+                             * Free Pascal (Math's NaN = 0.0/0.0, Infinity =
+                             * 1.0/0.0); other front ends refuse it. */
+                            if (b == 0.0 && !frontendIsPascal()) {
                                 fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else {
                                 result = single ? makeFloat(fa / fb) : makeReal(a / b);
@@ -8676,6 +8700,50 @@ static long long pascalShortStringCap(AST* td) {
     return 0;
 }
 
+/* Whether a Pascal `+` joins only ShortStrings (string[N], ShortString,
+ * plain `string` without {$H+}), string literals and Chars, with at least
+ * one ShortString among them. Free Pascal gives such a concatenation the
+ * ShortString type, so it holds at most 255 characters: in
+ * `writeln('Doors: ' + s)` with a full s, the text is cut at 255. Any long
+ * string operand (an AnsiString, a function result typed so) makes it long. */
+static int pascalShortConcatKind(AST* e) {
+    /* 2: a ShortString operand, 1: a literal or Char, 0: anything else. */
+    if (!e) return 0;
+    if (e->type == AST_STRING || e->var_type == TYPE_CHAR) return 1;
+    if (e->type == AST_BINARY_OP && e->token && e->token->type == TOKEN_PLUS &&
+        isPascalStringType(e->var_type)) {
+        int l = pascalShortConcatKind(e->left), r = pascalShortConcatKind(e->right);
+        if (!l || !r) return 0;
+        return (l == 2 || r == 2) ? 2 : 1;
+    }
+    if ((e->type == AST_VARIABLE || e->type == AST_FIELD_ACCESS || e->type == AST_ARRAY_ACCESS ||
+         e->type == AST_DEREFERENCE) && isPascalStringType(e->var_type)) {
+        long long cap = pascalShortStringCap(e->type_def);
+        if (cap > 0 && cap <= 255) return 2;
+    }
+    return 0;
+}
+
+static PSCAL_THREAD_LOCAL AST* gShortConcatInProgress = NULL;
+
+/* Free Pascal refuses Write and WriteLn of a pointer ("Can't read or write
+ * variables of this type"); a PChar writes its text. PSCAL printed the
+ * pointer's inner form, POINTER(@0x...), which no program means. */
+static void pascalCheckWriteArgs(AST* node, int payloadStart, int line) {
+    if (!frontendIsPascal() || !node || payloadStart > 0) return;
+    for (int i = payloadStart; i < node->child_count; i++) {
+        AST* arg = node->children[i];
+        if (arg && arg->type == AST_FORMATTED_EXPR && arg->left) arg = arg->left;
+        if (!arg || arg->var_type != TYPE_POINTER || pascalIsPCharExpr(arg)) continue;
+        if (arg->type == AST_NIL) continue;
+        fprintf(stderr, "L%d: Compiler Error: Write and WriteLn cannot write a pointer (Free Pascal refuses it too); write what it points to, or PtrUInt(p) for its address.\n",
+                getLine(arg) > 0 ? getLine(arg) : line);
+        compiler_had_error = true;
+        return;
+    }
+}
+
+
 static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, bool is_const,
                                               BytecodeChunk* chunk, int current_line_approx) {
     if (param_type_hint && isEmptyArrayLiteral(node)) {
@@ -9131,7 +9199,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 
             if (current_function_compiler) {
                 if (isCurrentFunctionResultIdentifier(current_function_compiler, varName)) {
-                    local_slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+                    local_slot = resolveFunctionResultLocal(current_function_compiler);
                 } else {
                     local_slot = resolveLocal(current_function_compiler, varName);
                 }
@@ -9487,7 +9555,7 @@ static bool emitDirectStoreForVariable(AST* lvalue, BytecodeChunk* chunk, int li
     if (current_function_compiler) {
         int local_slot = -1;
         if (isCurrentFunctionResultIdentifier(current_function_compiler, varName)) {
-            local_slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+            local_slot = resolveFunctionResultLocal(current_function_compiler);
         } else {
             local_slot = resolveLocal(current_function_compiler, varName);
         }
@@ -11532,7 +11600,8 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
 
     // Step 2: If it's a function, add its name and 'result' as local variables.
     if (func_decl_node->type == AST_FUNCTION_DECL) {
-        addLocal(&fc, func_name, line, false);
+        bool name_is_param = frontendIsPascal() && func_name && resolveLocal(&fc, func_name) >= 0;
+        addLocal(&fc, name_is_param ? PASCAL_SHADOWED_RESULT_LOCAL : func_name, line, false);
         return_value_slot = fc.local_count - 1;
         emitRoutineResultSlotInit(func_decl_node->right, return_value_slot, chunk, line);
 
@@ -12479,6 +12548,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             int hasFileArg = (argCount > 0 && node->children[0] && node->children[0]->var_type == TYPE_FILE) ? 1 : 0;
             int payloadStart = hasFileArg ? 1 : 0;
             int payloadCount = argCount - payloadStart;
+            pascalCheckWriteArgs(node, payloadStart, line);
 
             if (payloadCount <= kWriteChunk) {
                 Value nl = makeInt(1);
@@ -12753,6 +12823,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
             int hasFileArg = (argCount > 0 && node->children[0] && node->children[0]->var_type == TYPE_FILE) ? 1 : 0;
             int payloadStart = hasFileArg ? 1 : 0;
             int payloadCount = argCount - payloadStart;
+            pascalCheckWriteArgs(node, payloadStart, line);
 
             if (payloadCount <= kWriteChunk) {
                 Value nl = makeInt(0);
@@ -12957,7 +13028,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                     lvalue->token && lvalue->token->value &&
                     isCurrentFunctionResultIdentifier(current_function_compiler, lvalue->token->value)) {
 
-                    int return_slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+                    int return_slot = resolveFunctionResultLocal(current_function_compiler);
                     if (return_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, return_slot);
                         writeBytecodeChunk(chunk, SET_LOCAL, line);
@@ -14267,7 +14338,7 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
 
                     int slot = inline_routine_active ? inline_routine_result_slot : -1;
                     if (!inline_routine_active && current_function_compiler) {
-                        slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+                        slot = resolveFunctionResultLocal(current_function_compiler);
                     }
 
                     if (node->child_count == 1) {
@@ -14951,7 +15022,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             if (current_function_compiler) {
                 // Check if it's an assignment to the function name itself
                 if (isCurrentFunctionResultIdentifier(current_function_compiler, varName)) {
-                    local_slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+                    local_slot = resolveFunctionResultLocal(current_function_compiler);
                 } else {
                     local_slot = resolveLocal(current_function_compiler, varName);
                 }
@@ -15276,7 +15347,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     lvalue->token && lvalue->token->value &&
                     isCurrentFunctionResultIdentifier(current_function_compiler, lvalue->token->value)) {
 
-                    int return_slot = resolveLocal(current_function_compiler, current_function_compiler->name);
+                    int return_slot = resolveFunctionResultLocal(current_function_compiler);
                     if (return_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, return_slot);
                         writeBytecodeChunk(chunk, SET_LOCAL, line);
@@ -15297,6 +15368,36 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             break;
         }
         case AST_BINARY_OP: {
+            if (frontendIsPascal() && node_token && node_token->type == TOKEN_SLASH &&
+                pascalIsNumberLiteral(node->left) && pascalIsNumberLiteral(node->right)) {
+                /* A literal divided by a literal is folded, as Free Pascal
+                 * folds it; by zero it is the IEEE value (1.0/0.0 is +Inf),
+                 * where a division at run time raises EZeroDivide. */
+                Value folded = evaluateCompileTimeValue(node);
+                if (isRealType(folded.type)) {
+                    int index = addConstantToChunk(chunk, &folded);
+                    freeValue(&folded);
+                    emitConstant(chunk, index, line);
+                    break;
+                }
+                freeValue(&folded);
+            }
+            if (frontendIsPascal() && node_token && node_token->type == TOKEN_PLUS &&
+                gShortConcatInProgress != node && pascalShortConcatKind(node) == 2) {
+                /* A ShortString concatenation: compile it, then cut the
+                 * result to 255 characters (see pascalShortConcatKind). */
+                AST* saved = gShortConcatInProgress;
+                gShortConcatInProgress = node;
+                compileRValue(node, chunk, line);
+                gShortConcatInProgress = saved;
+                emitConstant(chunk, addIntConstant(chunk, 1), line);
+                emitConstant(chunk, addIntConstant(chunk, 255), line);
+                int nameIndex = ensureBuiltinStringConstants(chunk, "copy", NULL);
+                writeBytecodeChunk(chunk, CALL_BUILTIN, line);
+                emitShort(chunk, (uint16_t)nameIndex, line);
+                writeBytecodeChunk(chunk, 3, line);
+                break;
+            }
             if (node_token && node_token->type == TOKEN_AND) {
                 // Check annotated type to decide between bitwise and logical AND.
                 // An integer left operand makes it bitwise whatever the node
@@ -16647,6 +16748,20 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 }
                 if (target == TYPE_BOOLEAN) {
                     if (from != TYPE_BOOLEAN) {
+                        /* A Boolean is one byte, WordBool two, LongBool four:
+                         * the cast keeps that many low bytes of a wider
+                         * integer, so Boolean(256) is False, as in Free
+                         * Pascal. */
+                        long long mask = 0;
+                        if (strcasecmp(functionName, "wordbool") == 0) mask = 0xFFFF;
+                        else if (strcasecmp(functionName, "longbool") == 0) mask = 0xFFFFFFFFLL;
+                        else if (strcasecmp(functionName, "qwordbool") != 0) mask = 0xFF;
+                        if (mask && isIntegerFamilyType(from) && from != TYPE_BYTE &&
+                            from != TYPE_INT8 && from != TYPE_UINT8 &&
+                            !(mask >= 0xFFFF && (from == TYPE_WORD || from == TYPE_INT16 || from == TYPE_UINT16))) {
+                            emitConstant(chunk, addIntConstant(chunk, mask), line);
+                            writeBytecodeChunk(chunk, AND, line);
+                        }
                         emitConstant(chunk, addIntConstant(chunk, 0), line);
                         writeBytecodeChunk(chunk, NOT_EQUAL, line);
                     }

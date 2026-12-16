@@ -695,6 +695,7 @@ bool isShellIdentifierStartCodepoint(uint32_t codepoint);
 bool isShellIdentifierContinueCodepoint(uint32_t codepoint, bool allow_hash);
 bool consumeShellIdentifier(const char *text, size_t len, size_t *out_advance, bool allow_hash);
 void writePascalText(FILE *stream, const char *text, size_t len);
+bool pascalStreamTakesRawBytes(FILE *stream);
 int calculateArrayTotalSize(const Value* array_val);
 
 // Unit Stuff
