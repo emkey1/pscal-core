@@ -1231,6 +1231,23 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             }
             break;
 
+        /* ShortInt and SmallInt (a typed constant that Inc or an
+         * assignment changes): the value wraps to the type's width, as the
+         * unsigned cases below wrap. */
+        case TYPE_INT8:
+        case TYPE_INT16:
+            if (isIntlikeType(VALUE_TYPE(val))) {
+                long long tmp = asI64(val);
+                long long wrapped = sym->type == TYPE_INT8 ? (long long)(int8_t)tmp
+                                                           : (long long)(int16_t)tmp;
+                if (wrapped != tmp) {
+                    fprintf(stderr, "Runtime warning: Assignment to %s variable '%s' out of range. Value %lld will be truncated.\n",
+                            varTypeToString(sym->type), name, tmp);
+                }
+                SET_INT_VALUE(sym->value, wrapped);
+            }
+            break;
+
         case TYPE_REAL:
             if (isRealType(VALUE_TYPE(val)) || isIntlikeType(VALUE_TYPE(val))) {
                 SET_REAL_VALUE(sym->value, asLd(val));

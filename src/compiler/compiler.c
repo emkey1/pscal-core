@@ -2550,6 +2550,10 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
     return true;
 }
 
+static bool pascalIsCharPointerType(AST* t);
+static bool pascalIsPCharSource(AST* n);
+static void emitPascalToPChar(BytecodeChunk* chunk, AST* arg, int line);
+
 static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
                                        AST* actual_type_def_node,
                                        BytecodeChunk* chunk) {
@@ -2610,6 +2614,12 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
             bool set_global_guard = (current_function_compiler == NULL && initializer->type == AST_NEW);
             if (set_global_guard) compiling_global_var_init = true;
             compileRValue(initializer, chunk, getLine(initializer));
+            /* const P: PChar = 'text': P points at the text, as an
+             * assignment p := 'text' makes it. */
+            if (frontendIsPascal() && var_decl->var_type == TYPE_POINTER && actual_type_def_node &&
+                pascalIsCharPointerType(actual_type_def_node) && pascalIsPCharSource(initializer)) {
+                emitPascalToPChar(chunk, initializer, getLine(initializer));
+            }
             maybeAutoBoxInterfaceForType(actual_type_def_node, initializer, chunk, getLine(initializer), true, false);
             if (set_global_guard) compiling_global_var_init = prev_global_init;
         // A source-ordered initializer needs no end-of-declarations vtable
@@ -2648,6 +2658,15 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
     }
 
     int name_idx_set = addStringConstant(chunk, topLevelBlockSlotName(varNameNode->token->value, varNameNode));
+    if (frontendIsPascal() && var_decl->var_type == TYPE_POINTER) {
+        /* A pointer is stored as an assignment stores it (SET_INDIRECT
+         * keeps what a PChar holds on to, the string it points into;
+         * SET_GSLOT copies only the address). */
+        emitGlobalNameIdx(chunk, GET_GSLOT_ADDRESS, GET_GSLOT_ADDRESS, name_idx_set, getLine(varNameNode));
+        writeBytecodeChunk(chunk, SWAP, getLine(varNameNode));
+        writeBytecodeChunk(chunk, SET_INDIRECT, getLine(varNameNode));
+        return;
+    }
     emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, name_idx_set, getLine(varNameNode));
 }
 
@@ -14268,6 +14287,8 @@ static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_a
                         (strcasecmp(calleeName, "str") == 0 && param_index == 1) ||
                         (strcasecmp(calleeName, "dosgetdate") == 0) ||
                         (strcasecmp(calleeName, "dosgettime") == 0) ||
+                        /* Dos' GetFAttr(F, Attr): the file and the result by reference. */
+                        (strcasecmp(calleeName, "getfattr") == 0 && node->child_count == 2) ||
                         (strcasecmp(calleeName, "getdate") == 0) ||
                         (strcasecmp(calleeName, "gettime") == 0) ||
                         ((strcasecmp(calleeName, "mandelbrotrow") == 0 ||

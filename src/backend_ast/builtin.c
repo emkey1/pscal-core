@@ -6829,6 +6829,14 @@ Value vmBuiltinPascalPointerValue(VM* vm, int arg_count, Value* args) {
             unsigned long long n = 0;
             const void *address = AS_POINTER(args[0]);
             if (vmAddressIsInteger(address, &n)) return makeUInt64(n);
+            /* A PChar into an array of Char (StrAlloc's buffer, a
+             * char array): one VM cell holds each character, so the address
+             * is the array's plus the character's index, and two such
+             * addresses differ by characters, as Free Pascal's bytes do. */
+            PascalPCharView v;
+            if (address && pascalPCharOpen(&args[0], &v) && !v.str && v.cells) {
+                return makeUInt64((unsigned long long)(uintptr_t)v.cells + (unsigned long long)v.pos);
+            }
             return makeUInt64((unsigned long long)(uintptr_t)address);
         }
     }
@@ -16263,7 +16271,8 @@ Value vmBuiltinDosChdir(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
     errno = 0;
-    int err = (path[0] != '\0' && chdir(path) == 0) ? 0 : (errno ? errno : ENOENT);
+    /* ChDir('') does nothing and reports no error, as in Free Pascal. */
+    int err = (path[0] == '\0' || chdir(path) == 0) ? 0 : (errno ? errno : ENOENT);
     /* A missing directory is "path not found", 3, as Free Pascal reports it. */
     if (err == ENOENT || err == ENOTDIR) err = 3;
     last_io_error = err;
@@ -16315,7 +16324,34 @@ Value vmBuiltinDosFindnext(VM* vm, int arg_count, Value* args) {
     return makeString("");
 }
 
+static void dosStoreTimeField(Value* arg, long long value);
+
 Value vmBuiltinDosGetfattr(VM* vm, int arg_count, Value* args) {
+    /* Dos' GetFAttr(F, Attr): F a file variable with a name assigned, Attr
+     * a Word that gets the attributes (0 for a name that is not there, as
+     * Free Pascal gives). */
+    if (arg_count == 2 && VALUE_TYPE(args[0]) == TYPE_POINTER && VALUE_TYPE(args[1]) == TYPE_POINTER) {
+        Value* f = (Value*)AS_POINTER(args[0]);
+        int attr = 0;
+        if (f && VALUE_TYPE(*f) == TYPE_FILE && FILE_FILENAME(*f) && FILE_FILENAME(*f)[0]) {
+            struct stat st;
+            if (stat(FILE_FILENAME(*f), &st) == 0) {
+                /* Free Pascal's Unix rules: Directory, ReadOnly when it
+                 * cannot be written, Hidden for a name starting with a dot
+                 * (no Archive bit). */
+                const char *base = strrchr(FILE_FILENAME(*f), '/');
+                base = base ? base + 1 : FILE_FILENAME(*f);
+                attr = S_ISDIR(st.st_mode) ? 16 : 0;
+                if (access(FILE_FILENAME(*f), W_OK) != 0) attr |= 1;
+                if (base[0] == '.' && strcmp(base, ".") != 0 && strcmp(base, "..") != 0) attr |= 2;
+            }
+        } else if (!f || VALUE_TYPE(*f) != TYPE_FILE) {
+            runtimeError(vm, "GetFAttr expects a file variable and a Word variable.");
+            return makeVoid();
+        }
+        dosStoreTimeField(&args[1], attr);
+        return makeVoid();
+    }
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
         runtimeError(vm, "dosGetfattr expects 1 string argument.");
         return makeInt(0);
