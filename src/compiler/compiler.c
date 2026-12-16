@@ -7795,7 +7795,8 @@ Value evaluateCompileTimeValue(AST* node) {
                              * Free Pascal (Math's NaN = 0.0/0.0, Infinity =
                              * 1.0/0.0); other front ends refuse it. */
                             if (b == 0.0 && !frontendIsPascal()) {
-                                fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
+                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else {
                                 result = single ? makeFloat(fa / fb) : makeReal(a / b);
                             }
@@ -7820,7 +7821,8 @@ Value evaluateCompileTimeValue(AST* node) {
                             break;
                         case TOKEN_SLASH:
                             if (b == 0) {
-                                fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
+                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else if (frontendIsPascal()) {
                                 /* Pascal's / is real division: const Half = 1 / 2 is 0.5. */
                                 result = makeReal((double)a / (double)b);
@@ -7830,14 +7832,16 @@ Value evaluateCompileTimeValue(AST* node) {
                             break;
                         case TOKEN_INT_DIV:
                             if (b == 0) {
-                                fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
+                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else {
                                 result = pscalIntResultLike2(left_val, right_val, a / b);
                             }
                             break;
                         case TOKEN_MOD:
                             if (b == 0) {
-                                fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
+                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
                             } else {
                                 result = pscalIntResultLike2(left_val, right_val, a % b);
                             }
@@ -7849,7 +7853,32 @@ Value evaluateCompileTimeValue(AST* node) {
                         case TOKEN_AND:
                         case TOKEN_OR:
                         case TOKEN_XOR:
-                            if (frontendIsPascal() && isIntegerFamilyType(VALUE_TYPE(left_val)) &&
+                            /* Aether: `const S: Int = 1 << 3;` and `6 & 3` were
+                             * SYN-001 "cannot call a function or read a variable"
+                             * (an Aether test campaign, 2026-12-16). As at run time:
+                             * `<<` drops bits past 63, `>>` keeps the sign, and a
+                             * negative count is left to stop when it runs. */
+                            if (frontendIsAether() && left_val.type != TYPE_BOOLEAN &&
+                                right_val.type != TYPE_BOOLEAN && left_val.type != TYPE_CHAR &&
+                                right_val.type != TYPE_CHAR) {
+                                unsigned long long ua = (unsigned long long)a;
+                                long long r = 0;
+                                bool folded = true;
+                                switch (node->token->type) {
+                                    case TOKEN_SHL:
+                                        if (b < 0) folded = false;
+                                        else r = b > 63 ? 0 : (long long)(ua << b);
+                                        break;
+                                    case TOKEN_SHR:
+                                        if (b < 0) folded = false;
+                                        else r = b > 63 ? (a < 0 ? -1 : 0) : (a >> b);
+                                        break;
+                                    case TOKEN_AND: r = a & b; break;
+                                    case TOKEN_OR:  r = a | b; break;
+                                    default:        r = a ^ b; break;
+                                }
+                                if (folded) result = makeInt(r);
+                            } else if (frontendIsPascal() && isIntegerFamilyType(VALUE_TYPE(left_val)) &&
                                 isIntegerFamilyType(VALUE_TYPE(right_val))) {
                                 unsigned long long ua = (unsigned long long)a;
                                 long long r = 0;
