@@ -544,7 +544,13 @@ cleanup:
 
 static Value vmBuiltinYyjsonGetIndex(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
-        runtimeError(vm, "[AETH-RUNTIME-TOON-GET-INDEX-ARITY] YyjsonGetIndex expects (value_handle:int, index:int).");
+        /* Aether names the builtin as written (it named YyjsonGetIndex; an
+         * Aether test campaign, 2026-12-16). */
+        if (frontendIsAether())
+            runtimeError(vm, "[AETH-RUNTIME-TOON-GET-INDEX-ARITY] toon_at takes a ToonNode and an Int index: "
+                             "`toon_at(node, 1)`.");
+        else
+            runtimeError(vm, "[AETH-RUNTIME-TOON-GET-INDEX-ARITY] YyjsonGetIndex expects (value_handle:int, index:int).");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
     int handle = (int)AS_INTEGER(args[0]);
@@ -621,7 +627,11 @@ static Value vmBuiltinYyjsonHasKey(struct VM_s *vm, int arg_count, Value *args) 
 
 static Value vmBuiltinYyjsonHasIndex(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) {
-        runtimeError(vm, "[AETH-RUNTIME-TOON-HAS-INDEX-ARITY] YyjsonHasIndex expects (value_handle:int, index:int).");
+        if (frontendIsAether())
+            runtimeError(vm, "[AETH-RUNTIME-TOON-HAS-INDEX-ARITY] toon_has_at takes a ToonNode and an Int index: "
+                             "`toon_has_at(node, 1)`.");
+        else
+            runtimeError(vm, "[AETH-RUNTIME-TOON-HAS-INDEX-ARITY] YyjsonHasIndex expects (value_handle:int, index:int).");
         return makeInt(0);
     }
     int handle = (int)AS_INTEGER(args[0]);
@@ -692,7 +702,14 @@ static Value vmBuiltinYyjsonGetLength(struct VM_s *vm, int arg_count, Value *arg
         goto cleanup;
     }
 
-    runtimeError(vm, "YyjsonGetLength requires an array or object value handle.");
+    /* toon_len of a number, a Text or a Bool node stopped with no code (an
+     * Aether test campaign, 2026-12-16). */
+    if (frontendIsAether())
+        runtimeError(vm, "[AETH-RUNTIME-LEN] toon_len counts a TOON array or object, and this node holds one "
+                         "value.\nhint: read it with toon_int_value, toon_text_value or toon_bool_value, or test "
+                         "toon_is_arr(node) first.");
+    else
+        runtimeError(vm, "YyjsonGetLength requires an array or object value handle.");
 
 cleanup:
     jsonReleaseValue(handle);
