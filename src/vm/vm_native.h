@@ -81,6 +81,10 @@ void pscalNativeRecMake(VM* vm, Value* out, int name_idx, int nf, const char* co
 Value* pscalNativeRefCell(Value* pv);
 void pscalNativeRefSave(Value* dst, Value* c);
 void pscalNativeArrSave(Value* dst, const Value* a);
+bool pscalNativeIncDecOk(VM* vm, uint32_t call_pc);
+void pscalNativeLocalArrMakeBytes(VM* vm, Value* dst, int lb, int n, int nm, const uint8_t* src);
+void pscalNativeFlLeft(int routine, int pc);
+Value* pscalNativeLocalArrMake(VM* vm, Value* dst, int lb, int n, int vt, int nm);
 
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
 int pscalNativeStoreThroughLocal(VM* vm, uint8_t slot, uint32_t pc);

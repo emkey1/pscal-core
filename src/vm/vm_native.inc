@@ -467,6 +467,14 @@ bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc) {
     return vmIncDecValueFast(&vm->frames[vm->frameCount - 1].slots[slot], NULL, kind < 0);
 }
 
+// Whether the CALL_BUILTIN_PROC at call_pc is the VM's own Inc or Dec, as
+// its shortcut would run it now (vmFuseLocalIncDec's test).
+bool pscalNativeIncDecOk(VM* vm, uint32_t call_pc) {
+    const uint8_t* at = vm->chunk->code + call_pc;
+    if (vm->opt_disabled || gVmBuiltinProfileEnabled) return false;
+    return vmIncDecBuiltinKind(vm, (uint16_t)((at[1] << 8) | at[2]), (uint16_t)((at[3] << 8) | at[4])) != 0;
+}
+
 // Whether builtin calls are being counted (--profile-builtins): typed
 // regions, which do some builtins inline, then leave them to the VM.
 bool pscalNativeBuiltinProfiling(void) {
@@ -703,6 +711,45 @@ void pscalNativeRefSave(Value* dst, Value* c) {
 // The same for an array parameter by value: a is the Value holding it.
 void pscalNativeArrSave(Value* dst, const Value* a) {
     if (a != dst) *dst = copyValueForStack(a);
+}
+
+// A frameless routine's local array for the VM: as INIT_LOCAL_ARRAY makes it
+// (one dimension lb..lb+n-1, elements of type vt, the type named by constant
+// nm). Its elements, for the caller to fill; NULL if they are not Values of
+// that type.
+Value* pscalNativeLocalArrMake(VM* vm, Value* dst, int lb, int n, int vt, int nm) {
+    AST* def = NULL;
+    if (nm >= 0 && nm < vm->chunk->constants_count) {
+        Value v = vm->chunk->constants[nm];
+        if (VALUE_TYPE(v) == TYPE_STRING && AS_STRING(v) && AS_STRING(v)[0] != '\0') def = vmLookupType(AS_STRING(v));
+    }
+    int lo = lb, hi = lb + n - 1;
+    *dst = makeArrayND(1, &lo, &hi, (VarType)vt, def);
+    if (VALUE_TYPE(*dst) != TYPE_ARRAY) return NULL;
+    ArrayObj* a = PSCAL_VALUE_PTR(*dst, ArrayObj);
+    if (!a || a->dimensions != 1 || a->is_packed || !a->elements) return NULL;
+    for (int i = 0; i < n; i++) if (VALUE_TYPE(a->elements[i]) != (VarType)vt) return NULL;
+    return a->elements;
+}
+
+void pscalNativeFlLeft(int routine, int pc) {
+    fprintf(stderr, "fl: routine at %d left at %d\n", routine, pc);
+}
+
+// The same for an array of Byte, filled from src: packed, or Values.
+void pscalNativeLocalArrMakeBytes(VM* vm, Value* dst, int lb, int n, int nm, const uint8_t* src) {
+    AST* def = NULL;
+    if (nm >= 0 && nm < vm->chunk->constants_count) {
+        Value v = vm->chunk->constants[nm];
+        if (VALUE_TYPE(v) == TYPE_STRING && AS_STRING(v) && AS_STRING(v)[0] != '\0') def = vmLookupType(AS_STRING(v));
+    }
+    int lo = lb, hi = lb + n - 1;
+    *dst = makeArrayND(1, &lo, &hi, TYPE_BYTE, def);
+    if (VALUE_TYPE(*dst) != TYPE_ARRAY) return;
+    ArrayObj* a = PSCAL_VALUE_PTR(*dst, ArrayObj);
+    if (!a || a->dimensions != 1 || !a->elements) return;
+    if (a->is_packed) { memcpy(a->raw, src, (size_t)n); return; }
+    for (int i = 0; i < n; i++) if (VALUE_TYPE(a->elements[i]) == TYPE_BYTE) SET_INT_VALUE(&a->elements[i], src[i]);
 }
 
 _Thread_local char* pscal_native_stack_base = NULL;
@@ -1402,6 +1449,10 @@ typedef struct {
     const uint8_t* ftype;     // per constant, a record field of that name's type (TT_)
     uint64_t addr;            // frameless: scalar locals whose address is passed to a var parameter
     uint64_t maybe;           // frameless: locals set on some paths only somewhere (ms_ in the C says which are set)
+    // Frameless: a local array that is a C array (lc<slot>), see flLocalArr:
+    // its length (0: not one), lower bound, INIT_LOCAL_ARRAY and that
+    // instruction's element type and type name.
+    int lan[TT_MAXL], lalb[TT_MAXL], lainit[TT_MAXL], lavt[TT_MAXL], lanm[TT_MAXL];
 } TTCtx;
 
 // Cardinal (TYPE_UINT32) in regions: TT_U32 where the Value's type is known
@@ -2655,6 +2706,9 @@ static int ttBuiltinKind(const TTCtx* c, int pc, long long* k) {
     // 9: __pas_value_array of a flat record in a frameless routine, a copy
     // of the value (its C struct already is one).
     if (strcmp(name, "__pas_value_array") == 0) { *k = 0; return c->fl && code[pc + 3] == 1 ? 9 : 0; }
+    // 10: byte(x) of an integer in a frameless routine (vmBuiltinToByte: its
+    // low eight bits, a Byte).
+    if (strcmp(name, "byte") == 0) { *k = 0; return c->fl && sNativeU8 && sNativeArrRefs && code[pc + 3] == 1 ? 10 : 0; }
     int kind = strcmp(name, "__pascal_to_ordinal") == 0 ? 1 : strcmp(name, "__pas_shift") == 0 ? 2 : 0;
     if (!kind || code[pc + 3] != (kind == 1 ? 2 : 3)) return 0;
     if (pc >= 2 && c->start[pc - 2] && code[pc - 2] == PUSH_IMMEDIATE_INT8) {
@@ -2698,10 +2752,61 @@ static bool ttArrElem(const TTCtx* c, int pc, int* slot) {
 
 // Frameless: GET_LOCAL_ADDRESS s as an argument for a var parameter (no
 // store, field or element follows it).
+// Frameless: the CALL_BUILTIN_PROC at pc when it names Inc (1) or Dec (-1)
+// with one or two arguments (whether it is the VM's own is asked as the
+// routine runs, pscalNativeIncDecOk).
+static int flIncDecCall(const TTCtx* c, int pc) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (!c->fl || !sNativeArrRefs || pc + 5 >= ch->count || code[pc] != CALL_BUILTIN_PROC || (code[pc + 5] != 1 && code[pc + 5] != 2)) return 0;
+    int nm = (code[pc + 3] << 8) | code[pc + 4];
+    if (nm >= ch->constants_count || VALUE_TYPE(ch->constants[nm]) != TYPE_STRING || !AS_STRING(ch->constants[nm])) return 0;
+    const char* name = AS_STRING(ch->constants[nm]);
+    return strcasecmp(name, "inc") == 0 ? 1 : strcasecmp(name, "dec") == 0 ? -1 : 0;
+}
+// Inc(a[i]) or Dec(a[i]) on a local array kept as a C array: GET_LOCAL_ADDRESS
+// a, GET_ELEMENT_ADDRESS 1, the call with one argument (the index is below).
+// With a constant index (GET_ELEMENT_ADDRESS_CONST): *flat is its offset, -1
+// otherwise; *call is where the call is. An amount, as the VM's own shortcut
+// takes one (a small constant, or an integer local): sTTIncAmt is 1 with
+// the constant in sTTIncVal, 2 with the local's slot there, 0 for none.
+static PSCAL_THREAD_LOCAL int sTTIncAmt = 0;
+static PSCAL_THREAD_LOCAL long long sTTIncVal = 0;
+static int flElemIncDecAt(const TTCtx* c, int pc, long long* flat, int* call) {
+    uint8_t* code = c->chunk->code;
+    *flat = -1;
+    sTTIncAmt = 0;
+    if (!c->fl || pc + 15 >= c->chunk->count || code[pc] != GET_LOCAL_ADDRESS || code[pc + 1] >= TT_MAXL || !c->lan[code[pc + 1]]) return 0;
+    if (code[pc + 2] == GET_ELEMENT_ADDRESS && code[pc + 3] == 1) *call = pc + 4;
+    else if (code[pc + 2] == GET_ELEMENT_ADDRESS_CONST) {
+        *flat = (long long)(((uint32_t)code[pc + 3] << 24) | ((uint32_t)code[pc + 4] << 16) | ((uint32_t)code[pc + 5] << 8) | code[pc + 6]);
+        *call = pc + 7;
+    } else return 0;
+    if (c->jt[pc + 2] || c->jt[*call]) return 0;
+    if (code[*call] == PUSH_IMMEDIATE_INT8) { uint8_t raw = code[*call + 1]; sTTIncAmt = 1; sTTIncVal = raw <= 0x7F ? (long long)raw : (long long)raw - 0x100LL; *call += 2; }
+    else if (code[*call] == CONST_1) { sTTIncAmt = 1; sTTIncVal = 1; *call += 1; }
+    else if (code[*call] == GET_LOCAL) {
+        int t = code[*call + 1];
+        if (t >= TT_MAXL || (c->ltype[t] != TT_I32 && c->ltype[t] != TT_I64)) return 0;
+        sTTIncAmt = 2; sTTIncVal = t; *call += 2;
+    }
+    if (sTTIncAmt && c->jt[*call]) return 0;
+    if (code[*call] != CALL_BUILTIN_PROC || code[*call + 5] != (sTTIncAmt ? 2 : 1)) return 0;
+    uint8_t t = (uint8_t)(c->ltype[code[pc + 1]] - TT_SAR);
+    if (t != TT_I32 && t != TT_I64) return 0;
+    return flIncDecCall(c, *call);
+}
+static int flElemIncDec(const TTCtx* c, int pc) {
+    long long flat;
+    int call;
+    return flElemIncDecAt(c, pc, &flat, &call);
+}
+
 static bool ttAddrArg(const TTCtx* c, int pc) {
     uint8_t* code = c->chunk->code;
     int n = c->chunk->count;
     if (!c->fl || !sNativeRefs || code[pc] != GET_LOCAL_ADDRESS) return false;
+    if (flElemIncDec(c, pc)) return false;
     if (pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) return false;
     int eb, es, el, ef;
     bool est;
@@ -2754,6 +2859,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         int rl, as;
         if (ttRefOp(c, pc, &rl)) { *len = rl; return true; }
         if (ttArrElem(c, pc, &as)) { *len = 4; return true; }
+        { long long fl_; int call_; if (flElemIncDecAt(c, pc, &fl_, &call_)) { *len = call_ + 6 - pc; return true; } }
         if (ttAddrArg(c, pc)) return true;
         if (ttGAddrArg(c, pc)) return true;
     }
@@ -2766,6 +2872,10 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         case NEGATE: case NOT: case DUP: case POP: case RESET_LOCAL: case TO_BOOL:
         case INC_LOCAL: case DEC_LOCAL:
             return true;
+        case INIT_LOCAL_ARRAY:
+            return c->fl && code[pc + 1] < TT_MAXL && c->lan[code[pc + 1]] && c->lainit[code[pc + 1]] == pc;
+        case CALL_BUILTIN_PROC:
+            return flIncDecCall(c, pc) != 0;
         case GET_LOCAL_ADDRESS:
             if (pc + 3 >= n || code[pc + 2] != SWAP || code[pc + 3] != SET_INDIRECT) return false;
             *len = 4;
@@ -2822,9 +2932,19 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             // array parameter's by reference.
             if (c->fl && eb != 2 &&
                 !(eb == 1 && ef < 0 && es < TT_MAXL && ttIsRef(c->ltype[es]) && ttIsSar(ttRefOf(c->ltype[es])) && (s->known & (1ULL << es))) &&
-                !(eb == 0 && ef < 0 && !est && es < TT_MAXL && ttIsSar(c->ltype[es]) && (s->known & (1ULL << es)))) return false;
-            if (est && T == TT_U8) return false; // a Byte store converts and checks its range
+                !(eb == 0 && ef < 0 && es < TT_MAXL && (!est || c->lan[es]) && ttIsSar(c->ltype[es]) && (s->known & (1ULL << es)))) return false;
             long long cf = sTTElemFlat;          // a constant index: none on the stack
+            if (est && T == TT_U8) {
+                // A Byte store converts and checks its range: only into a
+                // frameless routine's C array, an integer in 0..255.
+                if (!c->fl || eb != 0 || es >= TT_MAXL || !c->lan[es]) return false;
+                int k = cf >= 0 ? 1 : 2;
+                if (d < k || (cf < 0 && !ttIsInt(s->st[d - 1]))) return false;
+                uint8_t v = s->st[d - k];
+                if (v != TT_U8 && v != TT_I32 && v != TT_I64) return false;
+                o->rd -= k;
+                return true;
+            }
             if (!est && cf >= 0) {
                 if (d >= TT_MAXD) return false;
                 o->st[d] = T;
@@ -2836,12 +2956,15 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                 o->st[d - 1] = T;
                 return true;
             }
+            // Into a frameless routine's C array an Integer also goes to an
+            // Int64 or a Double element (the VM's store converts it).
+            bool lca = c->fl && eb == 0 && ef < 0 && es < TT_MAXL && c->lan[es];
             if (cf >= 0) {
-                if (d < 1 || s->st[d - 1] != T) return false;
+                if (d < 1 || (s->st[d - 1] != T && !(lca && s->st[d - 1] == TT_I32 && (T == TT_I64 || T == TT_DBL)))) return false;
                 o->rd -= 1;
                 return true;
             }
-            if (d < 2 || !ttIsInt(s->st[d - 1]) || s->st[d - 2] != T) return false;
+            if (d < 2 || !ttIsInt(s->st[d - 1]) || (s->st[d - 2] != T && !(lca && s->st[d - 2] == TT_I32 && (T == TT_I64 || T == TT_DBL)))) return false;
             o->rd -= 2;
             return true;
         }
@@ -2884,6 +3007,17 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             TT_PUSH(TT_GADDR);
             return true;
         }
+        if (flElemIncDec(c, pc)) {
+            int sl = code[pc + 1], call;
+            long long flat;
+            flElemIncDecAt(c, pc, &flat, &call);
+            if (!(s->known & (1ULL << sl))) return false;
+            if (sTTIncAmt == 2 && !(s->known & (1ULL << sTTIncVal))) return false;
+            if (flat >= 0) return true;
+            if (d < 1 || !(s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_I64)) return false;
+            o->rd -= 1;
+            return true;
+        }
         if (ttAddrArg(c, pc)) {
             // The address of a local that is set, of a type a reference may be to.
             int sl = code[pc + 1];
@@ -2910,10 +3044,27 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             TT_PUSH(t);
             return true;
         }
+        case CALL_BUILTIN_PROC: {
+            // Frameless: Inc or Dec of an Integer or Int64 var parameter, by
+            // one or by an integer.
+            int na = code[pc + 5];
+            if (d < na) return false;
+            uint8_t tt = s->st[d - na];
+            if (!ttIsRef(tt) || (ttRefOf(tt) != TT_I32 && ttRefOf(tt) != TT_I64)) return false;
+            if (na == 2 && s->st[d - 1] != TT_I32 && s->st[d - 1] != TT_I64) return false;
+            o->rd -= na;
+            return true;
+        }
+        case INIT_LOCAL_ARRAY:
+            // Frameless: a local array kept as a C array, zeroed here.
+            o->known |= 1ULL << code[pc + 1];
+            o->may |= 1ULL << code[pc + 1];
+            return true;
         case GET_LOCAL: {
             int sl = code[pc + 1];
             if (sl >= TT_MAXL || !c->ltype[sl]) return false;
             if (c->fl && !(s->known & (1ULL << sl))) return false;
+            if (c->fl && c->lan[sl]) return false;     // the whole array: the VM's
             TT_PUSH(c->ltype[sl]);
             o->known |= 1ULL << sl;
             return true;
@@ -3136,6 +3287,14 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             long long k = 0;
             int kind = ttBuiltinKind(c, pc, &k);
             if (kind == 9) return d >= 1 && ttIsRec(s->st[d - 1]);
+            if (kind == 10) {
+                if (d < 1 || !(s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_I64 || s->st[d - 1] == TT_U8)) return false;
+                o->st[d - 1] = TT_U8;
+                return true;
+            }
+            // Frameless: abs of an Integer or Int64, of its type (the most
+            // negative has none there: the VM's).
+            if (kind == 8 && c->fl && sNativeArrRefs && d >= 1 && (s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_I64)) return true;
             if (kind >= 3) {
                 if (d < 1 || !(s->st[d - 1] == TT_DBL || (s->st[d - 1] == TT_I32 && kind != 8))) return false;
                 o->st[d - 1] = TT_DBL;
@@ -3492,6 +3651,8 @@ static bool flRun(TTCtx* c, uint64_t params) {
 // A frameless routine's flat record slots: its parameters of such a type,
 // and each local whose only stores of a default are of one such type
 // (PUSH_TYPE_DEFAULT; SET_LOCAL). Slots the scalar analysis typed keep it.
+static bool flLocalArr(const TTCtx* c, int pc, int* sl, int* lb, int* n, uint8_t* t, int* vt, int* nm);
+static int flLocalArrBytes(uint8_t t);
 static void flRecLtypes(TTCtx* c, Symbol* rs) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
@@ -3510,7 +3671,51 @@ static void flRecLtypes(TTCtx* c, Symbol* rs) {
         seen[sl] = (seen[sl] == 0 || seen[sl] == t) ? t : TT_CONFLICT;
     }
     for (int sl = rs->arity; sl < TT_MAXL; sl++) if (!c->ltype[sl] && ttIsRec(seen[sl])) c->ltype[sl] = seen[sl];
+    // Local arrays as C arrays: one INIT_LOCAL_ARRAY each, 16 KB in all (1 KB
+    // in a routine that calls another: it may be called again while it runs).
+    int cnt[TT_MAXL] = { 0 }, bytes = 0;
+    uint8_t at[TT_MAXL] = { 0 };
+    bool calls = false;
+    for (int pc = c->lo; pc < c->hi; pc += getInstructionLength(ch, pc)) {
+        if (code[pc] == CALL_USER_PROC) calls = true;
+        if (code[pc] != INIT_LOCAL_ARRAY || code[pc + 1] >= TT_MAXL) continue;
+        int sl, lb, n, vt, nm;
+        uint8_t t;
+        cnt[code[pc + 1]]++;
+        if (flLocalArr(c, pc, &sl, &lb, &n, &t, &vt, &nm)) { at[sl] = t; bytes += n * flLocalArrBytes(t); }
+        else at[code[pc + 1]] = TT_NONE;
+    }
+    if (bytes <= (calls ? 1024 : 16384))
+        for (int sl = rs->arity; sl < TT_MAXL; sl++) if (!c->ltype[sl] && cnt[sl] == 1 && at[sl]) c->ltype[sl] = (uint8_t)(TT_SAR + at[sl]);
 }
+
+// INIT_LOCAL_ARRAY at pc as a frameless routine can hold it in a C array: one
+// dimension with constant bounds, elements an Integer, Int64, Double or
+// Boolean that take the plain same-type store.
+static bool flLocalArr(const TTCtx* c, int pc, int* sl, int* lb, int* n, uint8_t* t, int* vt, int* nm) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (!sNativeArrRefs || getenv("PSCAL_NATIVE_NO_LOCAL_ARRAYS") || code[pc] != INIT_LOCAL_ARRAY || code[pc + 2] != 1) return false;
+    *sl = code[pc + 1];
+    int li = (code[pc + 3] << 8) | code[pc + 4], ui = (code[pc + 5] << 8) | code[pc + 6];
+    if (*sl >= TT_MAXL || li == 0xFFFF || ui == 0xFFFF || li >= ch->constants_count || ui >= ch->constants_count) return false;
+    Value lv = ch->constants[li], uv = ch->constants[ui];
+    if (!isIntlikeType(VALUE_TYPE(lv)) || !isIntlikeType(VALUE_TYPE(uv))) return false;
+    long long l = asI64(lv), u = asI64(uv);
+    if (l < -1000000 || u > 1000000 || u < l || u - l + 1 > 2048) return false;
+    VarType et = (VarType)code[pc + 7];
+    *t = et == TYPE_INT32 ? TT_I32 : et == TYPE_INT64 ? TT_I64 : et == TYPE_DOUBLE ? TT_DBL : et == TYPE_BOOLEAN ? TT_BOOL : et == TYPE_BYTE ? TT_U8 : TT_NONE;
+    if (!*t) return false;
+    *nm = (code[pc + 8] << 8) | code[pc + 9];
+    if (*nm >= ch->constants_count) return false;
+    Value nv = ch->constants[*nm];
+    AST* def = NULL;
+    if (VALUE_TYPE(nv) == TYPE_STRING && AS_STRING(nv) && AS_STRING(nv)[0] != '\0') def = vmLookupType(AS_STRING(nv));
+    if (!pscalNativeElemStoreOk(def, (int)et)) return false;
+    *lb = (int)l; *n = (int)(u - l + 1); *vt = (int)et;
+    return true;
+}
+static int flLocalArrBytes(uint8_t t) { return t == TT_I32 ? 4 : t == TT_BOOL || t == TT_U8 ? 1 : 8; }
 
 // A frameless routine's array slots as the element and field shapes look
 // them up: each array parameter's element type, from its slot's type.
@@ -3521,6 +3726,13 @@ static void flArrTypes(TTCtx* c) {
         uint8_t t = c->ltype[sl], b = ttIsRef(t) ? ttRefOf(t) : t;
         if (ttIsSar(b)) c->aet[sl] = (uint8_t)(b - TT_SAR);
         if (ttIsArr(b) && (ttIsRef(t) || t == b)) c->aer[sl] = (uint8_t)(TT_REC + (b - TT_ARR));
+    }
+    memset(c->lan, 0, sizeof(c->lan));
+    for (int pc = c->lo; pc < c->hi; pc += getInstructionLength(c->chunk, pc)) {
+        int sl, lb, n, vt, nm;
+        uint8_t t;
+        if (c->chunk->code[pc] != INIT_LOCAL_ARRAY || !flLocalArr(c, pc, &sl, &lb, &n, &t, &vt, &nm) || c->ltype[sl] != TT_SAR + t) continue;
+        c->lan[sl] = n; c->lalb[sl] = lb; c->lainit[sl] = pc; c->lavt[sl] = vt; c->lanm[sl] = nm;
     }
 }
 
@@ -3610,6 +3822,9 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
         if (sl < TT_MAXL && (s->known & (1ULL << sl)) && c->ltype[sl]) {
             ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
             if (ttIsRef(c->ltype[sl])) fprintf(f, "pscalNativeRefSave(&base[%d], %s.c); ", sl, v);
+            else if (c->lan[sl] && c->ltype[sl] == TT_SAR + TT_U8) fprintf(f, "pscalNativeLocalArrMakeBytes(vm, &base[%d], %d, %d, %d, lc%d); ", sl, c->lalb[sl], c->lan[sl], c->lanm[sl], sl);
+            else if (c->lan[sl]) fprintf(f, "{ Value* e_ = pscalNativeLocalArrMake(vm, &base[%d], %d, %d, %d, %d); if (e_) for (int i_ = 0; i_ < %d; i_++) e_[i_].bits = TT_TG_%s(lc%d[i_]); } ",
+                                 sl, c->lalb[sl], c->lan[sl], c->lavt[sl], c->lanm[sl], c->lan[sl], ttSuffix((uint8_t)(c->ltype[sl] - TT_SAR)), sl);
             else if (ttIsArrVal(c->ltype[sl])) fprintf(f, "pscalNativeArrSave(&base[%d], %s); ", sl, v);
             else if (ttIsRec(c->ltype[sl])) fprintf(f, "rt%d_box(vm, &base[%d], %s); ", c->ltype[sl] - TT_REC, sl, v);
             else { char bx[96]; ttBoxExpr(bx, sizeof(bx), c->ltype[sl], v); fprintf(f, "base[%d] = %s; ", sl, bx); }
@@ -3639,6 +3854,8 @@ static void flSave(FILE* f, const TTCtx* c, const TTState* s, int nops) {
 // Frameless: leave at pc, the VM to go on there with this state.
 static void flBail(FILE* f, const TTCtx* c, const TTState* s, int pc) {
     fprintf(f, "{ ");
+    // PSCAL_NATIVE_FL_TRACE (when the C is written): each way out is named.
+    if (getenv("PSCAL_NATIVE_FL_TRACE")) fprintf(f, "pscalNativeFlLeft(%d, %d); ", c->lo, pc);
     flSave(f, c, s, s->rd);
     fprintf(f, "vm->ip = vm->lastInstruction = vm->chunk->code + %d; SP = base + %d; FL_RET(1); }", pc, c->nslots + s->rd);
 }
@@ -3825,6 +4042,59 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             fprintf(f, "\n      Value* e_ = &a_->elements[i_%s];\n      if (VALUE_TYPE(*e_) != %s) ", cf >= 0 ? "" : " - a_->lower_bounds[0]", ttVarTypeName(T));
             ttFail(f, c, s, pc);
             fprintf(f, "\n      %s = TT_UN_%s(*e_); }\n    ", R, ttSuffix(T));
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+        }
+        if (flElemIncDec(c, pc) || (op == CALL_BUILTIN_PROC && flIncDecCall(c, pc))) {
+            // Inc/Dec where the VM's own would run it and the result is in
+            // the target's type; anything else is the VM's.
+            bool el_ = op != CALL_BUILTIN_PROC;
+            int call = pc;
+            long long flat = -1;
+            if (el_) flElemIncDecAt(c, pc, &flat, &call);
+            int kind = flIncDecCall(c, call), na = code[call + 5];
+            uint8_t TT = el_ ? (uint8_t)(c->ltype[code[pc + 1]] - TT_SAR) : ttRefOf(s->st[d - na]);
+            fprintf(f, "{ if (idk_ < 0) idk_ = pscalNativeIncDecOk(vm, %d);\n      ", call);
+            if (el_ && flat >= 0) fprintf(f, "uint64_t x_ = %lldull; if (!idk_ || x_ >= %dull) ", flat, c->lan[code[pc + 1]]);
+            else if (el_) fprintf(f, "uint64_t x_ = (uint64_t)(%s - %dLL); if (!idk_ || x_ >= %dull) ", B, c->lalb[code[pc + 1]], c->lan[code[pc + 1]]);
+            else fprintf(f, "Value* p_ = (Value*)tf%d.p; if (!idk_) ", d - na);
+            ttFail(f, c, s, pc);
+            char cur[48], amt[24];
+            if (el_) snprintf(cur, sizeof(cur), "(int64_t)lc%d[x_]", code[pc + 1]);
+            else snprintf(cur, sizeof(cur), "TT_UN_%s(*p_)", ttSuffix(TT));
+            if (el_ && sTTIncAmt == 1) snprintf(amt, sizeof(amt), "%lldLL", sTTIncVal);
+            else if (el_ && sTTIncAmt == 2) snprintf(amt, sizeof(amt), "li%d", (int)sTTIncVal);
+            else snprintf(amt, sizeof(amt), "%s", !el_ && na == 2 ? B : "(int64_t)1");
+            fprintf(f, "\n      int64_t r_; if (__builtin_%s_overflow(%s, (int64_t)%s, &r_)%s) ", kind > 0 ? "add" : "sub", cur, amt,
+                    TT == TT_I32 ? " || r_ < INT32_MIN || r_ > INT32_MAX" : "");
+            ttFail(f, c, s, pc);
+            if (el_) fprintf(f, "\n      lc%d[x_] = r_; }\n    ", code[pc + 1]);
+            else fprintf(f, "\n      p_->bits = TT_TG_%s(r_); }\n    ", ttSuffix(TT));
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+        }
+        if (op == INIT_LOCAL_ARRAY) {
+            fprintf(f, "memset(lc%d, 0, sizeof(lc%d));\n    ", code[pc + 1], code[pc + 1]);
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+        }
+        if (ttElem(c, pc, &eb, &es, &est, &el, &ef, &T) && c->fl && eb == 0 && ef < 0 && es < TT_MAXL && c->lan[es]) {
+            // A local array that is a C array: the index in range (as the
+            // VM's access, a store not with an address one past pending).
+            long long cf = sTTElemFlat;
+            const char* SV = cf >= 0 ? B : A;
+            char OFF[64];
+            if (cf >= 0) snprintf(OFF, sizeof(OFF), "%lldLL", cf);
+            else snprintf(OFF, sizeof(OFF), "(uint64_t)(%s - %dLL)", B, c->lalb[es]);
+            fprintf(f, "if (%s >= %dull%s", OFF, c->lan[es], est ? " || vm->pascal_addr_one_past" : "");
+            if (est && T == TT_U8) fprintf(f, " || (uint64_t)%s > 255u", SV);
+            fprintf(f, ") ");
+            ttFail(f, c, s, pc);
+            if (est) fprintf(f, "\n    lc%d[%s] = %s;\n    ", es, OFF, SV);
+            else { ttStackVar(R, sizeof(R), T, cf >= 0 ? d : d - 1); fprintf(f, "\n    %s = lc%d[%s];\n    ", R, es, OFF); }
             ttGoto(f, c, &o, pc, pc + len);
             fprintf(f, "\n");
             return;
@@ -4398,6 +4668,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             int kind = ttBuiltinKind(c, pc, &k);
             if (kind == 9) {
                 // The struct on the stack is the copy.
+            } else if (kind == 10) {
+                ttStackVar(R, sizeof(R), TT_U8, d - 1);
+                fprintf(f, "%s = (int64_t)(uint8_t)%s;", R, VB);
+            } else if (kind == 8 && (s->st[d - 1] == TT_I32 || s->st[d - 1] == TT_I64)) {
+                fprintf(f, "if (%s == %s) ", B, s->st[d - 1] == TT_I32 ? "INT32_MIN" : "INT64_MIN");
+                ttFail(f, c, s, pc);
+                fprintf(f, " if (%s < 0) %s = -%s;", B, B, B);
             } else if (kind >= 3) {
                 static const char* const fn[] = { "sqrt", "sin", "cos", "exp", "log", "fabs" };
                 char X[16];
@@ -4594,7 +4871,7 @@ static void flEmitFn(FILE* f, TTCtx* c) {
     flResultType(rtn, sizeof(rtn), c->ret);
     fprintf(f, "\n#define FL_RESULT %s\n", rtn);
     flProto(f, c);
-    fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n    int tk_ = 0, lkf_ = -1; uint64_t ms_ = 0; (void)tk_; (void)lkf_; (void)ms_;\n");
+    fprintf(f, " {\n    Value* K = vm->chunk->constants; (void)K;\n    static Symbol* flsym_ = NULL;\n    int tk_ = 0, lkf_ = -1, idk_ = -1; uint64_t ms_ = 0; (void)tk_; (void)lkf_; (void)ms_; (void)idk_;\n");
     fprintf(f, "    int64_t ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7; double td0, td1, td2, td3, td4, td5, td6, td7;\n");
     if (sNativeU32) fprintf(f, "    TN tn0, tn1, tn2, tn3, tn4, tn5, tn6, tn7;\n");
     if (sNativeRefs) fprintf(f, "    Value *tg0 = NULL, *tg1 = NULL, *tg2 = NULL, *tg3 = NULL, *tg4 = NULL, *tg5 = NULL, *tg6 = NULL, *tg7 = NULL;\n"
@@ -4627,7 +4904,11 @@ static void flEmitFn(FILE* f, TTCtx* c) {
         char v[16], ct[16];
         ttLocalVar(v, sizeof(v), c->ltype[sl], sl);
         ttCType(ct, sizeof(ct), c->ltype[sl]);
-        if (sl < c->arity) fprintf(f, "    %s %s = a%d;\n", ct, v, sl);
+        if (c->lan[sl]) {
+            uint8_t et = (uint8_t)(c->ltype[sl] - TT_SAR);
+            fprintf(f, "    %s lc%d[%d]; (void)lc%d;\n", et == TT_I32 ? "int32_t" : et == TT_DBL ? "double" : et == TT_BOOL || et == TT_U8 ? "uint8_t" : "int64_t", sl, c->lan[sl], sl);
+        }
+        else if (sl < c->arity) fprintf(f, "    %s %s = a%d;\n", ct, v, sl);
         else if (ttIsRec(c->ltype[sl])) fprintf(f, "    %s %s; memset(&%s, 0, sizeof(%s));\n", ct, v, v, v);
         else if (c->ltype[sl] == TT_N) fprintf(f, "    %s %s = TT_MKN(0, TYPE_INT32);\n", ct, v);
         else fprintf(f, "    %s %s = 0;\n", ct, v);
