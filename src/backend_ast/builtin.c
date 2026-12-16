@@ -726,8 +726,12 @@ static int gSdlReadKeyBufferCount = 0;
 
 #endif
 
+/* Free Pascal's Crt writes no control sequences when its output is not a
+ * terminal: a program's GotoXY, ClrScr or TextColor leave a pipe or a file
+ * holding only the text. Pascal programs do the same; the other front ends
+ * keep writing them. */
 static bool vmShouldBypassTerminalControl(void) {
-    return false;
+    return frontendIsPascal() && !pscalRuntimeStdoutIsInteractive();
 }
 
 static const Value* resolveStringPointerBuiltin(const Value* value) {
@@ -1166,9 +1170,124 @@ static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
 /* The bytes one element of a typed file takes, or 0 when its element type
  * has no binary layout here; a file of records learns its size from a value
  * of the record type, then keeps it. */
+/* An element of a typed file of an array (`file of array[1..4] of Byte`)
+ * takes Free Pascal's layout, the bytes SizeOf counts. */
+static bool typedWriteFixed(FILE* stream, const Value* v, Value* file, int* outErrno) {
+    long long n = 0;
+    if (!v || VALUE_TYPE(*v) != TYPE_ARRAY || !typedRecordFpcBytes(v, &n)) {
+        if (outErrno) *outErrno = 1;
+        return false;
+    }
+    uint8_t* buf = (uint8_t*)calloc((size_t)n, 1);
+    if (!buf) { if (outErrno) *outErrno = 1; return false; }
+    pscalOverlayEncode(v, NULL, buf, n);
+    errno = 0;
+    bool ok = fwrite(buf, 1, (size_t)n, stream) == (size_t)n;
+    if (!ok && outErrno) *outErrno = errno ? errno : 101; /* Disk write error */
+    free(buf);
+    if (ok && file && !FILE_RECORD_SIZE_EXPLICIT(*file) && n <= INT_MAX) {
+        FILE_RECORD_SIZE(*file) = (int)n;
+        FILE_RECORD_SIZE_EXPLICIT(*file) = true;
+    }
+    return ok;
+}
+
+static bool typedReadFixed(FILE* stream, Value* dst, int* outErrno) {
+    long long n = 0;
+    if (!dst || VALUE_TYPE(*dst) != TYPE_ARRAY || !typedRecordFpcBytes(dst, &n)) {
+        if (outErrno) *outErrno = 1;
+        return false;
+    }
+    uint8_t* buf = (uint8_t*)calloc((size_t)n, 1);
+    if (!buf) { if (outErrno) *outErrno = 1; return false; }
+    errno = 0;
+    bool ok = fread(buf, 1, (size_t)n, stream) == (size_t)n;
+    if (ok) {
+        pscalOverlayDecode(dst, NULL, buf, n);
+    } else if (outErrno) {
+        *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
+    }
+    free(buf);
+    return ok;
+}
+
+/* A typed file of strings (`file of string[N]`, `file of ShortString`)
+ * holds each element as Free Pascal lays out a ShortString: a length byte
+ * and N characters, zero padded. Returns N (255 for a plain string), or 0
+ * for a file of anything else; records N + 1 as the file's record size. */
+static int typedFileStringCap(Value* file) {
+    if (!file || VALUE_TYPE(*file) != TYPE_FILE || !frontendIsPascal() ||
+        FILE_ELEMENT_TYPE(*file) != TYPE_STRING) {
+        return 0;
+    }
+    int cap = 255;
+    AST* d = FILE_ELEMENT_TYPE_DEF(*file);
+    for (int hops = 0; d && hops < 16; hops++) {
+        if (d->type == AST_TYPE_DECL && d->left) d = d->left;
+        else if (d->type == AST_TYPE_REFERENCE && d->right && d->right != d) d = d->right;
+        else break;
+    }
+    if (d && d->right && d->right->type == AST_NUMBER && d->right->token && d->right->token->value) {
+        int n = atoi(d->right->token->value);
+        if (n >= 1 && n <= 255) cap = n;
+    }
+    FILE_RECORD_SIZE(*file) = cap + 1;
+    FILE_RECORD_SIZE_EXPLICIT(*file) = true;
+    return cap;
+}
+
+static bool typedWriteString(FILE* stream, const Value* v, int cap, int* outErrno) {
+    unsigned char buf[256];
+    memset(buf, 0, sizeof(buf));
+    const char* text = (v && isPascalStringType(VALUE_TYPE(*v)) && AS_STRING(*v)) ? AS_STRING(*v) : "";
+    char one[2] = {0, 0};
+    if (v && VALUE_TYPE(*v) == TYPE_CHAR) { one[0] = (char)AS_CHAR(*v); text = one; }
+    size_t len = strlen(text);
+    if (len > (size_t)cap) len = (size_t)cap;
+    buf[0] = (unsigned char)len;
+    memcpy(buf + 1, text, len);
+    errno = 0;
+    if (fwrite(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+        if (outErrno) *outErrno = errno ? errno : 101; /* Disk write error */
+        return false;
+    }
+    return true;
+}
+
+static bool typedReadString(FILE* stream, Value* dst, int cap, int* outErrno) {
+    unsigned char buf[256];
+    errno = 0;
+    if (fread(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+        if (outErrno) *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
+        return false;
+    }
+    size_t len = buf[0];
+    if (len > (size_t)cap) len = (size_t)cap;
+    if (VALUE_TYPE(*dst) == TYPE_NIL) {
+        SET_VALUE_TYPE(dst, TYPE_STRING);
+        pscalStringEnsureObj(dst);
+        AS_STRING(*dst) = NULL;
+    }
+    return builtinRebindStringValue(dst, (const char*)buf + 1, len);
+}
+
 static long long typedFileElementBytes(Value* file) {
     if (!file || VALUE_TYPE(*file) != TYPE_FILE) return 0;
     VarType et = FILE_ELEMENT_TYPE(*file);
+    int scap = typedFileStringCap(file);
+    if (scap > 0) return scap + 1;
+    if (et == TYPE_ARRAY && frontendIsPascal()) {
+        if (FILE_RECORD_SIZE_EXPLICIT(*file) && FILE_RECORD_SIZE(*file) > 0) return FILE_RECORD_SIZE(*file);
+        if (!FILE_ELEMENT_TYPE_DEF(*file)) return 0;
+        Value probe = makeValueForType(TYPE_ARRAY, FILE_ELEMENT_TYPE_DEF(*file), NULL);
+        long long n = 0;
+        bool ok = VALUE_TYPE(probe) == TYPE_ARRAY && typedRecordFpcBytes(&probe, &n) && n > 0 && n <= INT_MAX;
+        freeValue(&probe);
+        if (!ok) return 0;
+        FILE_RECORD_SIZE(*file) = (int)n;
+        FILE_RECORD_SIZE_EXPLICIT(*file) = true;
+        return n;
+    }
     if (et == TYPE_RECORD && FILE_ELEMENT_TYPE_DEF(*file)) {
         if (FILE_RECORD_SIZE_EXPLICIT(*file) && FILE_RECORD_SIZE(*file) > 0) return FILE_RECORD_SIZE(*file);
         Value probe = makeValueForType(TYPE_RECORD, FILE_ELEMENT_TYPE_DEF(*file), NULL);
@@ -3619,6 +3738,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_mt_random", vmBuiltinPascalMtRandom},
     {"__pas_mt_random_real", vmBuiltinPascalMtRandomReal},
     {"__pas_open_array_value", vmBuiltinPascalOpenArrayValue},
+    {"chdir", vmBuiltinDosChdir},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -4219,7 +4339,7 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"taskcancel", FX_PROC},
     /* filesystem + file-handle I/O */
     {"fileexists", FX_IO}, {"getcurrentdir", FX_IO}, {"mkdir", FX_IO},
-    {"rmdir", FX_IO}, {"rename", FX_IO}, {"erase", FX_IO}, {"findfirst", FX_IO},
+    {"rmdir", FX_IO}, {"chdir", FX_IO}, {"rename", FX_IO}, {"erase", FX_IO}, {"findfirst", FX_IO},
     {"findnext", FX_IO}, {"getfattr", FX_IO}, {"fopen", FX_IO}, {"fclose", FX_IO},
     {"fflush", FX_IO}, {"filesize", FX_IO}, {"blockread", FX_IO},
     {"blockwrite", FX_IO}, {"ioresult", FX_IO}, {"eof", FX_IO}, {"eoln", FX_IO},
@@ -4897,6 +5017,20 @@ Value vmBuiltinPos(VM* vm, int arg_count, Value* args) {
     if (arg_count != 2) { // Changed this to a general error
         runtimeError(vm, "Pos expects 2 arguments.");
         return makeInt(0);
+    }
+    /* A static array of Char stands for its text (Free Pascal). */
+    if (frontendIsPascal() && (VALUE_TYPE(args[0]) == TYPE_ARRAY || VALUE_TYPE(args[1]) == TYPE_ARRAY)) {
+        Value conv[2] = { args[0], args[1] };
+        bool made[2] = { false, false };
+        for (int k = 0; k < 2; k++) {
+            char *text = pascalCharArrayText(&args[k]);
+            if (text) { conv[k] = makeString(text); made[k] = true; free(text); }
+        }
+        if (made[0] || made[1]) {
+            Value r = vmBuiltinPos(vm, 2, conv);
+            for (int k = 0; k < 2; k++) if (made[k]) freeValue(&conv[k]);
+            return r;
+        }
     }
     // Allow the first argument to be a char
     if (!isPascalStringType(VALUE_TYPE(args[0])) && !isPascalCharType(VALUE_TYPE(args[0]))) {
@@ -7205,8 +7339,45 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
  * Pascal's zeroed memory reads back. False, with the error raised, for a
  * value that has no byte layout here (any other byte in a string, a pointer
  * or an enumeration). */
+/* FillChar over the first `count` bytes of a ShortString (capacity cap):
+ * byte 0 is its length, as in Free Pascal, so FillChar(s, SizeOf(s), ' ')
+ * makes s 32 spaces (a string[10] holds at most 10). */
+static bool pascalFillShortString(VM *vm, Value *v, int cap, long long count, unsigned char b) {
+    unsigned char buf[256];
+    memset(buf, 0, sizeof(buf));
+    const char *old = AS_STRING(*v) ? AS_STRING(*v) : "";
+    size_t len = strlen(old);
+    if (len > (size_t)cap) len = (size_t)cap;
+    buf[0] = (unsigned char)len;
+    memcpy(buf + 1, old, len);
+    if (count > cap + 1) count = cap + 1;
+    memset(buf, b, (size_t)count);
+    size_t newLen = buf[0] > cap ? (size_t)cap : buf[0];
+    for (size_t i = 1; i <= newLen; i++) {
+        if (buf[i] == 0) {
+            runtimeError(vm, "FillChar: the string would hold #0, which PSCAL strings cannot hold.");
+            return false;
+        }
+    }
+    if (!builtinRebindStringValue(v, (const char *)buf + 1, newLen)) {
+        runtimeError(vm, "FillChar: out of memory.");
+        return false;
+    }
+    return true;
+}
+
+static int pascalShortStringValueCap(const Value *v) {
+    if (!v || !isPascalStringType(VALUE_TYPE(*v))) return 0;
+    int cap = STRING_MAX_LENGTH(*v);
+    return (cap >= 1 && cap <= 255) ? cap : 0;
+}
+
 static bool pascalFillValue(VM *vm, Value *v, unsigned char b) {
     VarType t = VALUE_TYPE(*v);
+    if (b != 0 && pascalShortStringValueCap(v) > 0) {
+        int cap = pascalShortStringValueCap(v);
+        return pascalFillShortString(vm, v, cap, cap + 1, b);
+    }
     if (b == 0 && isPascalStringType(t)) {
         if (!builtinRebindStringValue(v, "", 0)) {
             runtimeError(vm, "FillChar: out of memory.");
@@ -7304,6 +7475,18 @@ Value vmBuiltinPascalFillChar(VM* vm, int arg_count, Value* args) {
         Value *whole = (Value *)AS_POINTER(args[0]);
         if (whole && VALUE_TYPE(*whole) == TYPE_SET) {
             pascalFillValue(vm, whole, b);   /* FillChar(aSet, SizeOf(aSet), 0) */
+            return makeVoid();
+        }
+    }
+    if (VALUE_TYPE(args[0]) == TYPE_POINTER && VALUE_TYPE(args[1]) == TYPE_NIL) {
+        Value *whole = (Value *)AS_POINTER(args[0]);
+        int cap = pascalShortStringValueCap(whole);
+        if (cap > 0) {
+            if (count > cap + 1) {
+                runtimeError(vm, "FillChar: %lld bytes run past the end of a string[%d] (%d bytes).", count, cap, cap + 1);
+                return makeVoid();
+            }
+            pascalFillShortString(vm, whole, cap, count, b);
             return makeVoid();
         }
     }
@@ -9133,8 +9316,8 @@ Value vmBuiltinParamstr(VM* vm, int arg_count, Value* args) {
          return makeString("");
     }
     if (idx == 0) {
-        // ParamStr(0) returns the program name, which we don't store yet.
-        return makeString("");
+        /* The program's own path, as Free Pascal gives its executable's. */
+        return makeString(gProgramPath ? gProgramPath : "");
     }
     return makeString(gParamValues[idx -1]);
 }
@@ -11696,8 +11879,10 @@ Value vmBuiltinNormvideo(VM* vm, int arg_count, Value* args) {
     gCurrentBgIsExt = false;
     gCurrentTextUnderline = false;
     gCurrentTextBlink = false;
-    printf("\x1B[0m");
-    fflush(stdout);
+    if (!vmShouldBypassTerminalControl()) {
+        printf("\x1B[0m");
+        fflush(stdout);
+    }
 
     markTextAttrDirty();
 
@@ -11747,6 +11932,9 @@ Value vmBuiltinHidecursor(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "HideCursor expects no arguments.");
         return makeVoid();
     }
+    if (vmShouldBypassTerminalControl()) {
+        return makeVoid();
+    }
     printf("\x1B[?25l");
     fflush(stdout);
     return makeVoid();
@@ -11756,6 +11944,9 @@ Value vmBuiltinShowcursor(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
         runtimeError(vm, "ShowCursor expects no arguments.");
+        return makeVoid();
+    }
+    if (vmShouldBypassTerminalControl()) {
         return makeVoid();
     }
     printf("\x1B[?25h");
@@ -11777,6 +11968,9 @@ Value vmBuiltinDeline(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "DelLine expects no arguments.");
         return makeVoid();
     }
+    if (vmShouldBypassTerminalControl()) {
+        return makeVoid();
+    }
     printf("\x1B[M");
     fflush(stdout);
     return makeVoid();
@@ -11788,6 +11982,9 @@ Value vmBuiltinInsline(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "InsLine expects no arguments.");
         return makeVoid();
     }
+    if (vmShouldBypassTerminalControl()) {
+        return makeVoid();
+    }
     printf("\x1B[L");
     fflush(stdout);
     return makeVoid();
@@ -11797,6 +11994,9 @@ Value vmBuiltinInvertcolors(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
         runtimeError(vm, "InvertColors expects no arguments.");
+        return makeVoid();
+    }
+    if (vmShouldBypassTerminalControl()) {
         return makeVoid();
     }
     printf("\x1B[7m");
@@ -11817,8 +12017,10 @@ Value vmBuiltinNormalcolors(VM* vm, int arg_count, Value* args) {
     gCurrentBgIsExt = false;
     gCurrentTextUnderline = false;
     gCurrentTextBlink = false;
-    printf("\x1B[0m");
-    fflush(stdout);
+    if (!vmShouldBypassTerminalControl()) {
+        printf("\x1B[0m");
+        fflush(stdout);
+    }
 
     markTextAttrDirty();
 
@@ -11843,6 +12045,9 @@ Value vmBuiltinSavecursor(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "SaveCursor expects no arguments.");
         return makeVoid();
     }
+    if (vmShouldBypassTerminalControl()) {
+        return makeVoid();
+    }
     printf("\x1B[s");
     fflush(stdout);
     return makeVoid();
@@ -11852,6 +12057,9 @@ Value vmBuiltinRestorecursor(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
         runtimeError(vm, "RestoreCursor expects no arguments.");
+        return makeVoid();
+    }
+    if (vmShouldBypassTerminalControl()) {
         return makeVoid();
     }
     printf("\x1B[u");
@@ -11917,6 +12125,9 @@ Value vmBuiltinWindow(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "Window expects 4 integer arguments.");
         return makeVoid();
     }
+    if (vmShouldBypassTerminalControl()) {
+        return makeVoid();
+    }
     int screen_rows = 24, screen_cols = 80;
     getTerminalSize(&screen_rows, &screen_cols);
 
@@ -11938,6 +12149,20 @@ Value vmBuiltinWindow(VM* vm, int arg_count, Value* args) {
     return makeVoid();
 }
 
+/* Assign(F, '') names the standard streams, as in Free Pascal: a text file
+ * so assigned reads standard input after Reset and writes standard output
+ * after Rewrite or Append. Returns true when that applied. */
+static bool vmOpenStandardTextFile(Value *fileVarLValue, bool for_reading) {
+    const char *name = FILE_FILENAME(*fileVarLValue);
+    if (!name || name[0] != '\0' || FILE_ELEMENT_TYPE(*fileVarLValue) != TYPE_VOID ||
+        FILE_RECORD_SIZE_EXPLICIT(*fileVarLValue)) {
+        return false;
+    }
+    AS_FILE(*fileVarLValue) = for_reading ? stdin : stdout;
+    last_io_error = 0;
+    return true;
+}
+
 Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1 || arg_count > 2) {
         runtimeError(vm, "Rewrite requires 1 or 2 arguments.");
@@ -11953,6 +12178,7 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Rewrite must be a file variable."); return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Rewrite."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
+    if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
 
     bool has_record_size_arg = (arg_count == 2);
     int new_record_size = FILE_RECORD_SIZE(*fileVarLValue);
@@ -12544,6 +12770,16 @@ Value vmBuiltinInc(VM* vm, int arg_count, Value* args) {
             pascalStepPointer(vm, target, delta, "Inc");
             break;
 
+        case TYPE_BOOLEAN: {
+            /* Boolean is an ordinal, False = 0, True = 1 (Free Pascal). */
+            long long next = (AS_BOOLEAN(*target) ? 1 : 0) + delta;
+            if (next < 0 || next > 1) {
+                runtimeWarning(vm, "Warning: Range check error incrementing BOOLEAN to %lld.", next);
+            }
+            SET_INT_VALUE(target, (next & 0xFF) != 0);
+            break;
+        }
+
         default:
             runtimeError(vm, "Cannot Inc a non-ordinal type.");
             break;
@@ -12657,6 +12893,16 @@ Value vmBuiltinDec(VM* vm, int arg_count, Value* args) {
         case TYPE_POINTER:
             pascalStepPointer(vm, target, -delta, "Dec");
             break;
+
+        case TYPE_BOOLEAN: {
+            /* Boolean is an ordinal, False = 0, True = 1 (Free Pascal). */
+            long long next = (AS_BOOLEAN(*target) ? 1 : 0) - delta;
+            if (next < 0 || next > 1) {
+                runtimeWarning(vm, "Warning: Range check error decrementing BOOLEAN to %lld.", next);
+            }
+            SET_INT_VALUE(target, (next & 0xFF) != 0);
+            break;
+        }
 
         default:
             runtimeError(vm, "Cannot Dec a non-ordinal type.");
@@ -13150,6 +13396,7 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Reset must be a file variable."); return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Reset."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
+    if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, true)) return makeVoid();
 
     bool has_record_size_arg = (arg_count == 2);
     int new_record_size = FILE_RECORD_SIZE(*fileVarLValue);
@@ -13205,6 +13452,7 @@ Value vmBuiltinAppend(VM* vm, int arg_count, Value* args) {
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Append must be a file variable."); return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Append."); return makeVoid(); }
     vmMaybeCloseFileValue(fileVarLValue);
+    if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
 
     FILE* f = fopen(FILE_FILENAME(*fileVarLValue), "a");
     if (f == NULL) {
@@ -13226,6 +13474,12 @@ Value vmBuiltinClose(VM* vm, int arg_count, Value* args) {
     Value* fileVarLValue = (Value*)AS_POINTER(args[0]); // Dereference the pointer
 
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Close must be a file variable."); return makeVoid(); }
+    if (frontendIsPascal() && !AS_FILE(*fileVarLValue)) {
+        /* Closing a file that is not open is I/O error 103, "File not
+         * open", as in Free Pascal (an exception under {$I+} with SysUtils). */
+        last_io_error = 103;
+        return makeVoid();
+    }
     vmMaybeCloseFileValue(fileVarLValue);
     // Standard Pascal does not de-assign the filename on Close.
     return makeVoid();
@@ -14578,7 +14832,15 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
             var_start_index = 1;
             // A typed file of a scalar type holds its elements in the binary
             // layout Write gives them (same test as Write's).
-            if (FILE_ELEMENT_TYPE(*a0) != TYPE_VOID && FILE_ELEMENT_TYPE(*a0) != TYPE_UNKNOWN &&
+            int string_cap = typedFileStringCap((Value*)a0);
+            if (string_cap > 0) {
+                binary_file = true;
+                binary_element_type = TYPE_STRING;
+                binary_element_size = (size_t)string_cap;
+            } else if (FILE_ELEMENT_TYPE(*a0) == TYPE_ARRAY && frontendIsPascal()) {
+                binary_file = true;
+                binary_element_type = TYPE_ARRAY;
+            } else if (FILE_ELEMENT_TYPE(*a0) != TYPE_VOID && FILE_ELEMENT_TYPE(*a0) != TYPE_UNKNOWN &&
                 (FILE_RECORD_SIZE_EXPLICIT(*a0) || FILE_ELEMENT_TYPE_DEF(*a0) != NULL)) {
                 long long size_bytes = 0;
                 if (builtinSizeForVarType(FILE_ELEMENT_TYPE(*a0), &size_bytes) && size_bytes > 0 &&
@@ -14618,7 +14880,11 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
 
         if (binary_file) {
             int read_error = 0;
-            bool got = binary_element_type == TYPE_RECORD
+            bool got = binary_element_type == TYPE_STRING
+                ? typedReadString(input_stream, dst, (int)binary_element_size, &read_error)
+                : binary_element_type == TYPE_ARRAY
+                ? typedReadFixed(input_stream, dst, &read_error)
+                : binary_element_type == TYPE_RECORD
                 ? (VALUE_TYPE(*dst) == TYPE_RECORD && typedReadRecord(input_stream, dst, &read_error))
                 : readBinaryElement(input_stream, dst, binary_element_type, binary_element_size, &read_error);
             if (!got) {
@@ -14686,6 +14952,15 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
             break;
         }
 
+        /* Pascal: only blanks before the end of the line or file give a
+         * number 0 and no error, as Free Pascal reads them. */
+        if (frontendIsPascal() && buffer_len == 0 &&
+            (isIntlikeType(VALUE_TYPE(*dst)) || isRealType(VALUE_TYPE(*dst))) &&
+            VALUE_TYPE(*dst) != TYPE_CHAR && VALUE_TYPE(*dst) != TYPE_BOOLEAN) {
+            free(buffer);
+            pascalReadEofValue(dst);
+            continue;
+        }
         // A number is the whole token: "12x" is not 12.
         switch (VALUE_TYPE(*dst)) {
             case TYPE_INT8:
@@ -14861,6 +15136,15 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
             SET_VALUE_TYPE(dst, TYPE_STRING);
             pscalStringEnsureObj(dst); // was TYPE_NIL, no wrapper yet
             AS_STRING(*dst) = NULL;
+        }
+
+        /* Pascal: a number with nothing but blanks left on the line is 0
+         * and no error, as Free Pascal reads it. */
+        if (frontendIsPascal() && *p == '\0' &&
+            (isIntlikeType(VALUE_TYPE(*dst)) || isRealType(VALUE_TYPE(*dst))) &&
+            VALUE_TYPE(*dst) != TYPE_CHAR && VALUE_TYPE(*dst) != TYPE_BOOLEAN) {
+            pascalReadEofValue(dst);
+            continue;
         }
 
         switch (VALUE_TYPE(*dst)) {
@@ -15218,7 +15502,15 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             file_value = first;
             if (FILE_ELEMENT_TYPE(*file_value) != TYPE_VOID && FILE_ELEMENT_TYPE(*file_value) != TYPE_UNKNOWN) {
                 bool has_typed_metadata = FILE_RECORD_SIZE_EXPLICIT(*file_value) || FILE_ELEMENT_TYPE_DEF(*file_value) != NULL;
-                if (has_typed_metadata) {
+                int string_cap = typedFileStringCap((Value*)file_value);
+                if (string_cap > 0) {
+                    binary_file = true;
+                    binary_element_type = TYPE_STRING;
+                    binary_element_size = (size_t)string_cap;
+                } else if (FILE_ELEMENT_TYPE(*file_value) == TYPE_ARRAY && frontendIsPascal()) {
+                    binary_file = true;
+                    binary_element_type = TYPE_ARRAY;
+                } else if (has_typed_metadata) {
                     long long size_bytes = 0;
                     if (builtinSizeForVarType(FILE_ELEMENT_TYPE(*file_value), &size_bytes) && size_bytes > 0 &&
                         (size_t)size_bytes <= sizeof(long double)) {
@@ -15257,7 +15549,7 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
     pthread_cleanup_push(vmWriteUnlockStream, output_stream);
 #endif
     bool color_was_applied = false;
-    if (output_stream == stdout) {
+    if (output_stream == stdout && !vmShouldBypassTerminalControl()) {
         color_was_applied = applyCurrentTextAttributes(output_stream);
     }
 
@@ -15269,7 +15561,11 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             int write_error = 0;
             const Value* recVal = &val;
             if (VALUE_TYPE(*recVal) == TYPE_POINTER && AS_POINTER(*recVal)) recVal = (const Value*)AS_POINTER(*recVal);
-            bool wrote = binary_element_type == TYPE_RECORD
+            bool wrote = binary_element_type == TYPE_STRING
+                ? typedWriteString(output_stream, recVal, (int)binary_element_size, &write_error)
+                : binary_element_type == TYPE_ARRAY
+                ? typedWriteFixed(output_stream, recVal, (Value*)file_value, &write_error)
+                : binary_element_type == TYPE_RECORD
                 ? (VALUE_TYPE(*recVal) == TYPE_RECORD && typedWriteRecord(output_stream, recVal, &write_error))
                 : writeBinaryElement(output_stream, &val, binary_element_type, binary_element_size, &write_error);
             if (!wrote) {
@@ -15334,6 +15630,9 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         } else if (VALUE_TYPE(val) == TYPE_STRING) {
             const char *text = AS_STRING(val) ? AS_STRING(val) : "";
             writePascalText(output_stream, text, strlen(text));
+        } else if (VALUE_TYPE(val) == TYPE_CHAR && pascalStreamTakesRawBytes(output_stream) &&
+                   AS_CHAR(val) >= 0 && AS_CHAR(val) <= 0xFF) {
+            fputc(AS_CHAR(val), output_stream);   /* the byte itself */
         } else if (VALUE_TYPE(val) == TYPE_CHAR) {
             char utf8[5];
             size_t utf8_len = encodePascalCharUtf8(AS_CHAR(val), utf8);
@@ -15349,6 +15648,10 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
             for (int c = 0; c <= high - low; c++) {
                 int code = AS_CHAR(AS_ARRAY(val)[c]);
                 if (code == 0 && low == 0) break;
+                if (pascalStreamTakesRawBytes(output_stream) && code >= 0 && code <= 0xFF) {
+                    fputc(code, output_stream);
+                    continue;
+                }
                 char utf8[5];
                 size_t utf8_len = encodePascalCharUtf8(code, utf8);
                 fwrite(utf8, 1, utf8_len, output_stream);
@@ -15476,6 +15779,12 @@ Value vmBuiltinRandom(VM* vm, int arg_count, Value* args) {
     }
     if (arg_count == 1 && IS_INTLIKE(args[0])) {
         long long n = AS_INTEGER(args[0]);
+        /* Free Pascal: Random(0) is 0 and Random(n), n < 0, is -Random(-n). */
+        if (n == 0 && frontendIsPascal()) return pscalIntResultNarrow(0);
+        if (n < 0 && frontendIsPascal()) {
+            randEnsureSeeded();
+            return pscalIntResultNarrow(-(long long)randUniformBelow((unsigned long long)(-n)));
+        }
         if (n <= 0) { runtimeError(vm, "Random argument must be > 0."); return makeInt(0); }
         randEnsureSeeded();
         return pscalIntResultNarrow((long long)randUniformBelow((unsigned long long)n));
@@ -15738,6 +16047,33 @@ Value vmBuiltinVal(VM* vm, int arg_count, Value* args) {
             /* Free Pascal leaves 0 in the variable when the text is not a number. */
             SET_INT_VALUE(dst, 0);
         }
+    } else if (VALUE_TYPE(*dst) == TYPE_ENUM && frontendIsPascal()) {
+        /* Val into an enumerated variable (Free Pascal): the name of one of
+         * its values, case ignored, after leading spaces. Otherwise the
+         * variable takes ordinal 0 and Code is one past the longest start
+         * of the text that begins some value's name. */
+        EnumObj *eo = PSCAL_VALUE_PTR(*dst, EnumObj);
+        AST *enum_ast = eo ? eo->enum_type_def : NULL;
+        if (!enum_ast && eo && eo->enum_name) enum_ast = lookupType(eo->enum_name);
+        while (enum_ast && enum_ast->type == AST_TYPE_DECL && enum_ast->left) enum_ast = enum_ast->left;
+        size_t skip = 0;
+        while (s[skip] == ' ' || s[skip] == '\t') skip++;
+        const char *text = s + skip;
+        size_t best = 0;
+        int found = -1;
+        for (int k = 0; enum_ast && enum_ast->type == AST_ENUM_TYPE && k < enum_ast->child_count; k++) {
+            AST *m = enum_ast->children[k];
+            const char *name = (m && m->token) ? m->token->value : NULL;
+            if (!name) continue;
+            size_t p = 0;
+            while (name[p] && text[p] && tolower((unsigned char)name[p]) == tolower((unsigned char)text[p])) p++;
+            if (!name[p] && !text[p]) { found = k; break; }
+            if (p > best) best = p;
+        }
+        valueEnsureUnique(dst);
+        eo = PSCAL_VALUE_PTR(*dst, EnumObj);
+        if (eo) eo->ordinal = found >= 0 ? found : 0;
+        status = found >= 0 ? 0 : (long long)(skip + best + 1);
     } else {
         runtimeError(vm, "Val expects a numeric variable, got %s.", varTypeToString(VALUE_TYPE(*dst)));
         return makeVoid();
@@ -15910,6 +16246,28 @@ Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
     }
     last_io_error = last_err; /* Pascal's MkDir reports through IOResult */
     return makeInt(last_err);
+}
+
+/* ChDir(Dir), Pascal's: the current directory becomes Dir; a failure is
+ * reported through IOResult. */
+Value vmBuiltinDosChdir(VM* vm, int arg_count, Value* args) {
+    char one[2] = {0, 0};
+    const char *path = NULL;
+    if (arg_count == 1 && VALUE_TYPE(args[0]) == TYPE_CHAR) {
+        one[0] = (char)AS_CHAR(args[0]);
+        path = one;
+    } else if (arg_count == 1 && isPascalStringType(VALUE_TYPE(args[0]))) {
+        path = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
+    } else {
+        runtimeError(vm, "ChDir expects 1 string argument.");
+        return makeVoid();
+    }
+    errno = 0;
+    int err = (path[0] != '\0' && chdir(path) == 0) ? 0 : (errno ? errno : ENOENT);
+    /* A missing directory is "path not found", 3, as Free Pascal reports it. */
+    if (err == ENOENT || err == ENOTDIR) err = 3;
+    last_io_error = err;
+    return makeVoid();
 }
 
 Value vmBuiltinDosRmdir(VM* vm, int arg_count, Value* args) {
@@ -18560,6 +18918,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("__pas_mt_random", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_mt_random_real", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_open_array_value", AST_FUNCTION_DECL, NULL);
+    registerBuiltinFunctionUnlocked("ChDir", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_to_pchar", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("__pas_pchar_to_string", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("strpas", AST_FUNCTION_DECL, NULL);

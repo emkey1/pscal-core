@@ -1192,6 +1192,24 @@ static inline size_t vmStringLenForIndex(VM* vm, const char* str, long long raw_
     return strlen(str);
 }
 
+/* Reading s[i] of a Pascal ShortString past its length but inside its
+ * capacity reads the string's own buffer, as in Free Pascal: a character
+ * cut off by s[0] := Chr(n) (kept in short_tail), else #0, the byte a
+ * string never written that far holds. `while s[1] = ',' do` on an empty
+ * string is such a read. False when i is not such a position. */
+static bool vmShortStringByteAt(const Value* sv, long long raw_index, char* out) {
+    if (!frontendIsPascal() || !sv || VALUE_TYPE(*sv) != TYPE_STRING || raw_index < 1) return false;
+    const StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
+    if (!so || so->max_length <= 0 || so->max_length > 255 || raw_index > so->max_length) return false;
+    const char* cur = so->buffer ? so->buffer : "";
+    size_t len = strlen(cur);
+    if ((size_t)raw_index <= len) return false;
+    size_t past = (size_t)raw_index - len - 1;
+    size_t tail_len = so->short_tail ? strlen(so->short_tail) : 0;
+    *out = past < tail_len ? so->short_tail[past] : '\0';
+    return true;
+}
+
 static bool vmResolveStringIndex(VM* vm, long long raw_index, size_t len, size_t* out_offset,
                                  bool allow_length_query, bool* out_length_query);
 
@@ -13577,6 +13595,12 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                 size_t len = AS_STRING(*base_val) ? vmStringLenForIndex(vm, AS_STRING(*base_val), pscal_index) : 0;
                 size_t char_offset = 0;
                 bool wants_length = false;
+                char past_ch = 0;
+                if ((size_t)pscal_index > len && vmShortStringByteAt(base_val, pscal_index, &past_ch)) {
+                    push(vm, makeChar(past_ch));
+                    freeValue(&operand);
+                    break;
+                }
                 if (!vmResolveStringIndex(vm,
                                           pscal_index,
                                           len,
@@ -17960,12 +17984,17 @@ comparison_error_label:
                      size_t len = vmStringLenForIndex(vm, str, pscal_index);
                      size_t char_offset = 0;
                      bool wants_length = false;
+                     char past_ch = 0;
+                     if (pscal_index > 0 && (size_t)pscal_index > len && vmShortStringByteAt(&base_val, pscal_index, &past_ch)) {
+                         result_char = past_ch;
+                     } else {
                      if (!vmResolveStringIndex(vm, pscal_index, len, &char_offset, frontendIsPascal(), &wants_length)) {
                          freeValue(&index_val); freeValue(&base_val);
                          return INTERPRET_RUNTIME_ERROR;
                      }
                      /* Pascal's s[0] is the length byte, a Char. */
                      result_char = wants_length ? (char)(len & 0xFF) : str[char_offset];
+                     }
                      } else if (VALUE_TYPE(base_val) == TYPE_CHAR) {
                     long long expected_index = frontendIsZeroBasedStrings() ? 0 : 1;
                     if (pscal_index != expected_index) {

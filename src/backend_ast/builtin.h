@@ -651,6 +651,7 @@ Value vmBuiltinGetenv(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosExec(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosMkdir(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosRmdir(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinDosChdir(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosFindfirst(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosFindnext(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinDosGetdate(struct VM_s* vm, int arg_count, Value* args);
