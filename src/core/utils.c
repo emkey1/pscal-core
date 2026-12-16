@@ -429,13 +429,16 @@ bool consumeShellIdentifier(const char *text, size_t len, size_t *out_advance, b
 }
 
 /* Whether bytes 128..255 written by a Pascal program go out as they are.
- * Standard output and error draw them through code page 437 (so a DOS-era
- * program's box characters show, Chr(219) as a block); a file the program
- * opened gets the bytes it wrote, as Free Pascal writes them, so text
- * written to a file reads back the same. */
+ * Standard output and error on a terminal draw them through code page 437
+ * (so a DOS-era program's box characters show, Chr(219) as a block); a file
+ * the program opened, and standard output or error sent to a pipe or a
+ * file, get the bytes it wrote, as Free Pascal writes them, so the text
+ * reads back the same. Only asked about a byte past 127. */
 bool pascalStreamTakesRawBytes(FILE *stream) {
     if (!stream || !frontendIsPascal()) return false;
-    return stream != stdout && stream != stderr;
+    if (stream == stdout) return !pscalRuntimeStdoutIsInteractive();
+    if (stream == stderr) return !pscalRuntimeStderrIsInteractive();
+    return true;
 }
 
 void writePascalText(FILE *stream, const char *text, size_t len) {
@@ -443,7 +446,7 @@ void writePascalText(FILE *stream, const char *text, size_t len) {
         return;
     }
 
-    if (pascalStreamTakesRawBytes(stream) || isValidUtf8Bytes(text, len)) {
+    if (isValidUtf8Bytes(text, len) || pascalStreamTakesRawBytes(stream)) {
         fwrite(text, 1, len, stream);
         return;
     }
@@ -6245,7 +6248,7 @@ void printValueToStream(Value v, FILE *stream) {
             break;
         case TYPE_CHAR:
         {
-            if (pascalStreamTakesRawBytes(stream) && AS_CHAR(v) >= 0 && AS_CHAR(v) <= 0xFF) {
+            if (AS_CHAR(v) >= 0 && AS_CHAR(v) <= 0xFF && (AS_CHAR(v) < 0x80 || pascalStreamTakesRawBytes(stream))) {
                 fputc(AS_CHAR(v), stream);
                 break;
             }

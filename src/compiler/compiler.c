@@ -7965,6 +7965,35 @@ static PSCAL_THREAD_LOCAL bool compiling_call_target = false;
  * conversion routine, measured as a pointer (8), a program's own type as an
  * undeclared variable -- so the size is folded here, while the compiler knows
  * the type. A local or global variable of that name is measured as itself. */
+/* The size Free Pascal gives an untyped integer constant: the smallest of
+ * ShortInt, Byte, SmallInt, Word, LongInt, Cardinal and Int64 (QWord past
+ * that) that holds its value. 0 when name is not an untyped integer
+ * constant (a variable, a typed constant, another kind of constant). */
+static long long pascalUntypedIntConstSize(const char* name) {
+    if (!name || !*name) return 0;
+    Symbol* sym = NULL;
+    if (current_function_compiler) {
+        if (resolveLocal(current_function_compiler, name) != -1) return 0;
+        sym = lookupLocalSymbol(name);
+    }
+    if (!sym) {
+        if (globalVariableExists(name)) return 0;
+        sym = lookupGlobalSymbol(name);
+    }
+    if (!sym || !sym->is_const || sym->type_def || !sym->value) return 0;
+    VarType t = VALUE_TYPE(*sym->value);
+    if (!IS_INTLIKE(*sym->value) || t == TYPE_BOOLEAN || t == TYPE_CHAR || t == TYPE_ENUM) return 0;
+    if (t == TYPE_UINT64) {
+        unsigned long long u = (unsigned long long)AS_INTEGER(*sym->value);
+        return u <= 0xFFull ? 1 : u <= 0xFFFFull ? 2 : u <= 0xFFFFFFFFull ? 4 : 8;
+    }
+    long long v = AS_INTEGER(*sym->value);
+    if (v >= -128 && v <= 255) return 1;
+    if (v >= -32768 && v <= 65535) return 2;
+    if (v >= -2147483648LL && v <= 4294967295LL) return 4;
+    return 8;
+}
+
 static bool pascalSizeOfTypeArgument(AST* call, const char** out_name) {
     if (!frontendIsPascal() || !call || call->left || call->child_count != 1 ||
         !call->token || !call->token->value || strcasecmp(call->token->value, "sizeof") != 0) {
@@ -15804,6 +15833,31 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 long long set_bytes = 0;
                 if (set_td && pascalSetTypeSize(set_td, &set_bytes)) {
                     Value sz = makeInt64(set_bytes);
+                    emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
+                    freeValue(&sz);
+                    break;
+                }
+            }
+            /* SizeOf of an untyped integer constant: the smallest of
+             * ShortInt, Byte, SmallInt, Word, LongInt, Cardinal and Int64
+             * that holds it, as in Free Pascal (SizeOf(8008) is 2). */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && strcasecmp(node->token->value, "sizeof") == 0 &&
+                node->children[0] && node->children[0]->type == AST_VARIABLE &&
+                node->children[0]->token && node->children[0]->token->value) {
+                long long const_bytes = pascalUntypedIntConstSize(node->children[0]->token->value);
+                /* A variable or typed constant of a sized integer type: that
+                 * type's size (a typed constant `T: Byte = 7` held its value
+                 * as a LongInt and measured 4). */
+                if (const_bytes == 0) {
+                    switch (node->children[0]->var_type) {
+                        case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: const_bytes = 1; break;
+                        case TYPE_INT16: case TYPE_UINT16: case TYPE_WORD: const_bytes = 2; break;
+                        default: break;
+                    }
+                }
+                if (const_bytes > 0) {
+                    Value sz = makeInt64(const_bytes);
                     emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
                     freeValue(&sz);
                     break;
