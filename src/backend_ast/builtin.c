@@ -1909,6 +1909,10 @@ static long long pascalSubrangeSize(AST *t) {
          : (lo >= INT32_MIN && hi <= INT32_MAX) ? 4 : 8;
 }
 
+long long pscalPascalSubrangeSize(AST *t) {
+    return pascalSubrangeSize(t);
+}
+
 static bool computeSizeFromTypeName(const char *type_name, long long *out_bytes) {
     if (!type_name || !*type_name || !out_bytes) {
         return false;
@@ -2015,6 +2019,118 @@ static long long pascalEnumSize(const Value *v) {
     return need > least ? need : least;
 }
 
+/* ---- Bitpacked records and arrays ----
+ * Free Pascal gives each field or element of an ordinal type (Boolean,
+ * Char, an enumeration, a subrange, an integer type) only the bits its
+ * values need, from any bit, low bit first: a subrange the bits of its high
+ * bound (two's complement when it goes below zero), an enumeration those of
+ * its last ordinal, an integer type its full width. Any other type takes its
+ * bytes from the next byte boundary, and so does a variant part. A
+ * bitpacked record or array is a whole number of bytes, aligned on 1; each
+ * row of a multi-dimensional bitpacked array starts on a byte. Below, a
+ * bitpacked record's offsets and sizes are in bits (pscalOverlayMeasure). */
+static int pascalBitsForValue(unsigned long long hi) {
+    int n = 1;
+    while (n < 64 && (hi >> n) != 0) n++;
+    return n;
+}
+
+/* The bits an ordinal value takes in a bitpacked record or array (with
+ * *is_signed when they are two's complement); 0 for a type that is not
+ * ordinal. */
+static int pascalOrdinalBits(const Value *v, AST *type_def, bool *is_signed) {
+    *is_signed = false;
+    if (!v) return 0;
+    VarType t = VALUE_TYPE(*v);
+    if (t == TYPE_BOOLEAN) return 1;
+    if (t == TYPE_WIDECHAR) return 16;
+    if (t != TYPE_ENUM && t != TYPE_CHAR && (!isIntegerFamilyType(t))) return 0;
+    long long lo = 0, hi = 0;
+    if (type_def && pascalOrdinalTypeRange(type_def, &lo, &hi, 0) && lo <= hi) {
+        if (lo >= 0) return pascalBitsForValue((unsigned long long)hi);
+        *is_signed = true;
+        int n = 1;
+        while (n < 64 && !(lo >= -(1LL << (n - 1)) && hi <= (1LL << (n - 1)) - 1)) n++;
+        return n;
+    }
+    switch (t) {
+        case TYPE_CHAR: return 8;
+        case TYPE_ENUM: {
+            long long count = 0;
+            AST *def = AS_ENUM(*v).enum_type_def;
+            if (def && pascalOrdinalTypeRange(def, &lo, &hi, 0) && hi >= 0) return pascalBitsForValue((unsigned long long)hi);
+            count = pascalEnumSize(v) * 8;   /* no definition: its bytes */
+            return (int)count;
+        }
+        case TYPE_INT8: *is_signed = true; return 8;
+        case TYPE_UINT8: case TYPE_BYTE: return 8;
+        case TYPE_INT16: *is_signed = true; return 16;
+        case TYPE_UINT16: case TYPE_WORD: return 16;
+        case TYPE_INT32: *is_signed = true; return 32;
+        case TYPE_UINT32: return 32;
+        case TYPE_INT64: *is_signed = true; return 64;
+        case TYPE_UINT64: return 64;
+        default: return 0;
+    }
+}
+
+int pscalPascalOrdinalBits(const Value *v, AST *type_def) {
+    bool sgn = false;
+    return pascalOrdinalBits(v, type_def, &sgn);
+}
+
+/* A field's or element's place in a bitpacked record or array, in bits: an
+ * ordinal type its bits on any bit (align 1), another type its bytes on a
+ * byte (align 8). */
+static bool pascalBitpackedItem(const Value *v, AST *type_def, int depth, long long *bits, long long *align) {
+    bool sgn = false;
+    int ob = pascalOrdinalBits(v, type_def, &sgn);
+    if (ob > 0) {
+        *bits = ob;
+        *align = 1;
+        return true;
+    }
+    long long size = 0, a = 1;
+    if (!pascalValueLayout(v, type_def, depth, &size, &a)) return false;
+    *bits = size * 8;
+    *align = 8;
+    return true;
+}
+
+static bool pascalFieldBitLayout(const FieldValue *f, int depth, long long *bits, long long *align) {
+    const Value *stored = fieldValueStorageConst(f);
+    if (f->variant_section != 0 || f->variant_shared || !stored) {
+        Value temp = makeValueForType(f->declared_type, f->type_def, NULL);
+        bool ok = pascalBitpackedItem(&temp, f->type_def, depth + 1, bits, align);
+        freeValue(&temp);
+        return ok;
+    }
+    return pascalBitpackedItem(stored, f->type_def, depth + 1, bits, align);
+}
+
+/* A bitpacked array's element place (bits, align 1 or 8) and its rows: the
+ * last dimension's length and the bytes each row takes. */
+static bool pascalBitpackedArrayShape(const Value *v, int depth, long long *elem_bits, long long *elem_align,
+                                      long long *row_len, long long *row_bytes) {
+    const ArrayObj *a = PSCAL_VALUE_PTR(*v, ArrayObj);
+    long long total = calculateArrayTotalSize(v);
+    if (!a || a->is_dynamic || total <= 0) return false;
+    if (a->is_packed) {
+        *elem_bits = 8;
+        *elem_align = 8;
+    } else if (!pascalBitpackedItem(&a->elements[0], a->element_type_def, depth + 1, elem_bits, elem_align)) {
+        return false;
+    }
+    long long len = total;
+    if (a->dimensions > 1 && a->lower_bounds && a->upper_bounds) {
+        len = (long long)a->upper_bounds[a->dimensions - 1] - a->lower_bounds[a->dimensions - 1] + 1;
+        if (len <= 0 || total % len != 0) return false;
+    }
+    *row_len = len;
+    *row_bytes = (len * *elem_bits + 7) / 8;
+    return true;
+}
+
 static bool pascalFieldLayout(const FieldValue *f, int depth, long long *size, long long *align) {
     const Value *stored = fieldValueStorageConst(f);
     /* A variant field's storage may hold another arm's value: measure the
@@ -2046,12 +2162,12 @@ static bool pascalRecordLayout(const RecordObj *r, int depth, long long *size, l
 static long long pascalVariantPartLayout(const FieldValue *fields, uint32_t n, uint32_t i, long long offset,
                                          const long long *fsz, const long long *fal,
                                          uint16_t *open, int depth, uint32_t *end, long long *part_align,
-                                         int32_t *offsets, int32_t *sizes) {
+                                         int32_t *offsets, int32_t *sizes, long long min_align) {
     if (depth >= 32) return -1;
     uint16_t section = fields[i].variant_section;
     open[depth] = section;
     uint32_t j = i;
-    long long palign = 1;
+    long long palign = min_align;
     while (j < n) {
         uint16_t sec = fields[j].variant_section;
         bool enclosing = sec == 0;
@@ -2077,7 +2193,7 @@ static long long pascalVariantPartLayout(const FieldValue *fields, uint32_t n, u
             uint32_t nested_end = k;
             long long nested_align = 1;
             long long e = pascalVariantPartLayout(fields, j, k, arm_off, fsz, fal, open, depth + 1,
-                                                  &nested_end, &nested_align, offsets, sizes);
+                                                  &nested_end, &nested_align, offsets, sizes, min_align);
             if (e < 0 || nested_end <= k) return -1;
             arm_off = e;
             k = nested_end;
@@ -2091,7 +2207,9 @@ static long long pascalVariantPartLayout(const FieldValue *fields, uint32_t n, u
 
 static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size, long long *align,
                                  int32_t *offsets, int32_t *sizes) {
-    long long cap = r->pack_align > 0 ? r->pack_align : 1 << 30;
+    /* A bitpacked record is measured in bits (see above). */
+    bool bits = r->pack_align == PSCAL_PACK_BITS;
+    long long cap = (r->pack_align > 0 && !bits) ? r->pack_align : 1 << 30;
     long long offset = 0, ralign = 1;
     uint32_t n = r->field_count;
     const FieldValue *fields = r->field_block;
@@ -2106,7 +2224,8 @@ static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size,
     }
     for (uint32_t i = 0; i < n; i++) {
         long long fs = 0, fa = 1;
-        if (!pascalFieldLayout(&fields[i], depth, &fs, &fa)) { free(heap); return false; }
+        if (bits ? !pascalFieldBitLayout(&fields[i], depth, &fs, &fa)
+                 : !pascalFieldLayout(&fields[i], depth, &fs, &fa)) { free(heap); return false; }
         if (fa > cap) fa = cap;
         fsz[i] = fs;
         fal[i] = fa;
@@ -2126,7 +2245,7 @@ static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size,
         uint32_t end = i;
         long long part_align = 1;
         long long e = pascalVariantPartLayout(fields, n, i, offset, fsz, fal, open, 0, &end, &part_align,
-                                              offsets, sizes);
+                                              offsets, sizes, bits ? 8 : 1);
         if (e < 0 || end <= i) { ok = false; break; }
         offset = e;
         if (part_align > ralign) ralign = part_align;
@@ -2134,6 +2253,11 @@ static bool pascalRecordLayoutAt(const RecordObj *r, int depth, long long *size,
     }
     free(heap);
     if (!ok) return false;
+    if (bits) {
+        *size = (offset + 7) / 8;
+        *align = 1;
+        return true;
+    }
     *size = layoutAlignUp(offset, ralign);
     *align = ralign;
     return true;
@@ -2180,6 +2304,13 @@ static bool pascalValueLayout(const Value *v, AST *type_def, int depth, long lon
             }
             long long total = calculateArrayTotalSize(v);
             if (total < 0) total = 0;
+            if (a->is_bitpacked && total > 0) {
+                long long eb = 0, eal = 1, row_len = 0, row_bytes = 0;
+                if (!pascalBitpackedArrayShape(v, depth, &eb, &eal, &row_len, &row_bytes)) return false;
+                *size = (total / row_len) * row_bytes;
+                *align = 1;
+                return true;
+            }
             long long es = 0, ea = 1;
             if (a->is_packed) {
                 es = ea = 1;
@@ -2322,6 +2453,54 @@ static bool overlaySignedType(VarType t) {
 }
 
 static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long long size, int depth);
+static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long long size, int depth);
+
+/* n bits from src (from bit soff) to dst (from bit doff), low bit first. */
+static void overlayBitCopy(uint8_t *dst, long long doff, const uint8_t *src, long long soff, long long n) {
+    for (long long k = 0; k < n; k++) {
+        long long sb = soff + k, db = doff + k;
+        uint8_t mask = (uint8_t)(1u << (db & 7));
+        if (src[sb >> 3] & (1u << (sb & 7))) dst[db >> 3] |= mask;
+        else dst[db >> 3] &= (uint8_t)~mask;
+    }
+}
+
+/* A value into `bits` bits of dst from bit `bitoff` (a bitpacked record's
+ * field or array's element): an ordinal value's low bits, any other value's
+ * bytes (on a byte boundary there). */
+static void overlayEncodeBitsAt(const Value *v, AST *type_def, uint8_t *dst, long long bitoff, long long bits,
+                                int depth) {
+    if (!v || bits <= 0) return;
+    bool sgn = false;
+    if (pascalOrdinalBits(v, type_def, &sgn) > 0 && bits <= 64) {
+        uint8_t tmp[8] = {0};
+        overlayEncodeAt(v, type_def, tmp, 8, depth);
+        overlayBitCopy(dst, bitoff, tmp, 0, bits);
+        return;
+    }
+    if ((bitoff & 7) == 0 && (bits & 7) == 0) overlayEncodeAt(v, type_def, dst + bitoff / 8, bits / 8, depth);
+}
+
+static void overlayDecodeBitsAt(Value *cell, AST *type_def, const uint8_t *src, long long bitoff, long long bits,
+                                int depth) {
+    if (!cell || bits <= 0) return;
+    bool sgn = false;
+    if (pascalOrdinalBits(cell, type_def, &sgn) > 0 && bits <= 64) {
+        uint8_t tmp[8] = {0};
+        overlayBitCopy(tmp, 0, src, bitoff, bits);
+        uint64_t raw = overlayGetUInt(tmp, 8);
+        if (sgn && bits < 64 && (raw >> (bits - 1)) & 1u) raw |= ~0ULL << bits;
+        if (VALUE_TYPE(*cell) == TYPE_ENUM) {
+            uint8_t ord[4];
+            overlayPutUInt(ord, 4, raw);
+            overlayDecodeAt(cell, type_def, ord, 4, depth);
+        } else {
+            SET_INT_VALUE(cell, (long long)raw);
+        }
+        return;
+    }
+    if ((bitoff & 7) == 0 && (bits & 7) == 0) overlayDecodeAt(cell, type_def, src + bitoff / 8, bits / 8, depth);
+}
 
 static void overlayEncodeRecord(RecordObj *r, uint8_t *dst, long long size, int depth) {
     uint32_t n = r->field_count;
@@ -2343,14 +2522,17 @@ static void overlayEncodeRecord(RecordObj *r, uint8_t *dst, long long size, int 
         }
         if (!pscalOverlayMeasure(r, offsets, sizes, &total)) { free(heap); return; }
     }
+    bool bits = r->pack_align == PSCAL_PACK_BITS;   /* offsets and sizes in bits */
     for (uint32_t i = 0; i < n; i++) {
         const FieldValue *f = &r->field_block[i];
         long long off = offsets[i], fs = sizes[i];
-        if (off < 0 || fs <= 0 || off + fs > size) continue;
+        if (off < 0 || fs <= 0 || off + fs > (bits ? size * 8 : size)) continue;
         if (f->overlay_index && ov) {
-            memcpy(dst + off, recordOverlayBytes(ov) + off, (size_t)fs);
+            if (bits) overlayBitCopy(dst, off, recordOverlayBytes(ov), off, fs);
+            else memcpy(dst + off, recordOverlayBytes(ov) + off, (size_t)fs);
         } else if (f->variant_section == 0) {
-            overlayEncodeAt(fieldValueStorageConst(f), f->type_def, dst + off, fs, depth + 1);
+            if (bits) overlayEncodeBitsAt(fieldValueStorageConst(f), f->type_def, dst, off, fs, depth + 1);
+            else overlayEncodeAt(fieldValueStorageConst(f), f->type_def, dst + off, fs, depth + 1);
         }
     }
     free(heap);
@@ -2416,6 +2598,16 @@ static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long lo
                 memcpy(dst, a->raw, (size_t)(total < size ? total : size));
                 return;
             }
+            long long eb = 0, eal = 1, row_len = 0, row_bytes = 0;
+            if (a->is_bitpacked && pascalBitpackedArrayShape(v, depth, &eb, &eal, &row_len, &row_bytes) &&
+                eal == 1) {
+                if ((total / row_len) * row_bytes > size) return;
+                for (long long k = 0; k < total; k++) {
+                    long long at = (k / row_len) * row_bytes * 8 + (k % row_len) * eb;
+                    overlayEncodeBitsAt(&a->elements[k], a->element_type_def, dst, at, eb, depth + 1);
+                }
+                return;
+            }
             long long es = size / total;
             for (long long k = 0; k < total && es > 0; k++) {
                 overlayEncodeAt(&a->elements[k], a->element_type_def, dst + k * es, es, depth + 1);
@@ -2476,14 +2668,18 @@ static void overlayDecodeRecord(RecordObj *r, const uint8_t *src, long long size
         }
         if (!pscalOverlayMeasure(r, offsets, sizes, &total)) { free(heap); return; }
     }
+    bool bits = r->pack_align == PSCAL_PACK_BITS;   /* offsets and sizes in bits */
     for (uint32_t i = 0; i < n; i++) {
         FieldValue *f = &r->field_block[i];
         long long off = offsets[i], fs = sizes[i];
-        if (off < 0 || fs <= 0 || off + fs > size) continue;
+        if (off < 0 || fs <= 0 || off + fs > (bits ? size * 8 : size)) continue;
         if (f->overlay_index && ov) {
-            memcpy(recordOverlayBytes(ov) + off, src + off, (size_t)fs);
+            if (bits) overlayBitCopy(recordOverlayBytes(ov), off, src, off, fs);
+            else memcpy(recordOverlayBytes(ov) + off, src + off, (size_t)fs);
         } else if (f->variant_section == 0) {
-            overlayDecodeAt(f->storage ? f->storage : &f->value, f->type_def, src + off, fs, depth + 1);
+            Value *cell = f->storage ? f->storage : &f->value;
+            if (bits) overlayDecodeBitsAt(cell, f->type_def, src, off, fs, depth + 1);
+            else overlayDecodeAt(cell, f->type_def, src + off, fs, depth + 1);
         }
     }
     if (ov) ov->active = -1; /* every arm reads the new bytes */
@@ -2572,8 +2768,17 @@ static void overlayDecodeAt(Value *cell, AST *type_def, const uint8_t *src, long
             Value fresh = in_place ? *cell : makeCopyOfValue(cell);
             ArrayObj *b = PSCAL_VALUE_PTR(fresh, ArrayObj);
             if (!b || (!in_place && b == a)) { if (!in_place) freeValue(&fresh); return; }
+            long long eb = 0, eal = 1, row_len = 0, row_bytes = 0;
             if (b->is_packed) {
                 memcpy(b->raw, src, (size_t)(total < size ? total : size));
+            } else if (b->is_bitpacked && pascalBitpackedArrayShape(&fresh, depth, &eb, &eal, &row_len, &row_bytes) &&
+                       eal == 1) {
+                if ((total / row_len) * row_bytes <= size) {
+                    for (long long k = 0; k < total; k++) {
+                        long long at = (k / row_len) * row_bytes * 8 + (k % row_len) * eb;
+                        overlayDecodeBitsAt(&b->elements[k], b->element_type_def, src, at, eb, depth + 1);
+                    }
+                }
             } else {
                 long long es = size / total;
                 for (long long k = 0; k < total && es > 0; k++) {
@@ -2621,6 +2826,29 @@ void pscalOverlayDecode(Value *cell, AST *type_def, const uint8_t *src, long lon
     overlayDecodeAt(cell, type_def, src, size, 0);
 }
 
+/* A field of record r into (or from) its place in r's overlay bytes
+ * (nbytes long): off and size as pscalOverlayMeasure gives them, bits for
+ * a bitpacked record and bytes otherwise. */
+void pscalOverlayEncodeField(const RecordObj *r, const Value *v, AST *type_def, uint8_t *bytes, long long nbytes,
+                             long long off, long long size) {
+    if (!r || off < 0 || size <= 0) return;
+    if (r->pack_align == PSCAL_PACK_BITS) {
+        if (off + size <= nbytes * 8) overlayEncodeBitsAt(v, type_def, bytes, off, size, 0);
+    } else if (off + size <= nbytes) {
+        overlayEncodeAt(v, type_def, bytes + off, size, 0);
+    }
+}
+
+void pscalOverlayDecodeField(const RecordObj *r, Value *cell, AST *type_def, const uint8_t *bytes, long long nbytes,
+                             long long off, long long size) {
+    if (!r || off < 0 || size <= 0) return;
+    if (r->pack_align == PSCAL_PACK_BITS) {
+        if (off + size <= nbytes * 8) overlayDecodeBitsAt(cell, type_def, bytes, off, size, 0);
+    } else if (off + size <= nbytes) {
+        overlayDecodeAt(cell, type_def, bytes + off, size, 0);
+    }
+}
+
 static bool computeValueSizeBytesInternal(const Value *value, long long *out_bytes, int depth) {
     if (!value || !out_bytes || depth > 16) {
         return false;
@@ -2630,7 +2858,12 @@ static bool computeValueSizeBytesInternal(const Value *value, long long *out_byt
         if (vt == TYPE_RECORD || vt == TYPE_ENUM ||
             (vt == TYPE_ARRAY && PSCAL_VALUE_PTR(*value, ArrayObj) && PSCAL_VALUE_PTR(*value, ArrayObj)->is_dynamic) ||
             (vt == TYPE_ARRAY && PSCAL_VALUE_PTR(*value, ArrayObj) &&
-             PSCAL_VALUE_PTR(*value, ArrayObj)->element_type == TYPE_RECORD)) {
+             (PSCAL_VALUE_PTR(*value, ArrayObj)->element_type == TYPE_RECORD ||
+              PSCAL_VALUE_PTR(*value, ArrayObj)->is_bitpacked ||
+              /* elements of a subrange type take its size (1..5: 1 byte) */
+              (isIntlikeType(PSCAL_VALUE_PTR(*value, ArrayObj)->element_type) &&
+               !PSCAL_VALUE_PTR(*value, ArrayObj)->is_packed &&
+               pascalSubrangeSize(PSCAL_VALUE_PTR(*value, ArrayObj)->element_type_def) > 0)))) {
             long long a = 1;
             return pascalValueLayout(value, NULL, depth, out_bytes, &a);
         }
@@ -7481,8 +7714,45 @@ static int pascalShortStringValueCap(const Value *v) {
     return (cap >= 1 && cap <= 255) ? cap : 0;
 }
 
+/* FillChar over the first `count` bytes (-1: all) of a bitpacked record or
+ * array: its Free Pascal bytes (pscalOverlayEncode), those set to b, read
+ * back. 1 when done, -1 after a runtime error, 0 for any other value. */
+static int pascalFillBitpacked(VM *vm, Value *v, long long count, unsigned char b) {
+    VarType t = VALUE_TYPE(*v);
+    bool bitpacked = (t == TYPE_RECORD && PSCAL_VALUE_PTR(*v, RecordObj) &&
+                      PSCAL_VALUE_PTR(*v, RecordObj)->pack_align == PSCAL_PACK_BITS) ||
+                     (t == TYPE_ARRAY && PSCAL_VALUE_PTR(*v, ArrayObj) && PSCAL_VALUE_PTR(*v, ArrayObj)->is_bitpacked);
+    long long size = 0, align = 1;
+    if (!bitpacked || !pscalOverlayEncodable(v, NULL, 0) || !pascalValueLayout(v, NULL, 0, &size, &align) ||
+        size <= 0 || size > (1LL << 24)) {
+        return 0;
+    }
+    if (count < 0) count = size;
+    if (count > size) {
+        runtimeError(vm, "FillChar: %lld bytes run past the end of the variable (%lld bytes).", count, size);
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)calloc((size_t)size, 1);
+    if (!buf) {
+        runtimeError(vm, "FillChar: out of memory.");
+        return -1;
+    }
+    valueEnsureUnique(v);
+    if (t == TYPE_RECORD) pscalRecordOverlayFlush(PSCAL_VALUE_PTR(*v, RecordObj));
+    if (count < size) overlayEncodeAt(v, NULL, buf, size, 0);
+    memset(buf, b, (size_t)count);
+    overlayDecodeAt(v, NULL, buf, size, 0);
+    free(buf);
+    return 1;
+}
+
 static bool pascalFillValue(VM *vm, Value *v, unsigned char b) {
     VarType t = VALUE_TYPE(*v);
+    /* A bitpacked record or array: its Free Pascal bytes all b, read back
+     * field by field (FillChar(r, SizeOf(r), $FF) makes a 0..5 field 7, as
+     * there). */
+    int bp = pascalFillBitpacked(vm, v, -1, b);
+    if (bp != 0) return bp > 0;
     if (b != 0 && pascalShortStringValueCap(v) > 0) {
         int cap = pascalShortStringValueCap(v);
         return pascalFillShortString(vm, v, cap, cap + 1, b);
@@ -7627,6 +7897,10 @@ Value vmBuiltinPascalFillChar(VM* vm, int arg_count, Value* args) {
         if (!builtinRebindStringValue(dst.cell, text, len)) runtimeError(vm, "FillChar: out of memory.");
         free(text);
         return makeVoid();
+    }
+    /* A whole bitpacked record or array: its bytes, not its elements. */
+    if (!dst.via_pointer && dst.start == 0 && (!dst.is_array || (dst.arr && dst.arr->is_bitpacked))) {
+        if (pascalFillBitpacked(vm, dst.cell, count, b) != 0) return makeVoid();
     }
     if (count % dst.elem_size != 0) {
         runtimeError(vm, "FillChar: %lld bytes is not a whole number of %lld-byte elements.", count, dst.elem_size);
@@ -14062,7 +14336,13 @@ static bool blockIoTypedCells(const Value* ptrArg, Value* target, Value** cells,
     Value* first;
     AST* type_def;
     size_t n;
-    if (VALUE_TYPE(*target) == TYPE_ARRAY) {
+    if (VALUE_TYPE(*target) == TYPE_ARRAY && PSCAL_VALUE_PTR(*target, ArrayObj) &&
+        PSCAL_VALUE_PTR(*target, ArrayObj)->is_bitpacked && !ARRAY_IS_PACKED(*target)) {
+        /* A bitpacked array's elements share bytes: the array is one cell. */
+        first = target;
+        type_def = NULL;
+        n = 1;
+    } else if (VALUE_TYPE(*target) == TYPE_ARRAY) {
         const ArrayObj* a = PSCAL_VALUE_PTR(*target, ArrayObj);
         if (!a || ARRAY_IS_PACKED(*target) || !AS_ARRAY(*target)) return false;
         int total = calculateArrayTotalSize(target);

@@ -1343,7 +1343,9 @@ static bool writeValue(ByteBuf* out, const Value* v) {
             ArrayObj *array_obj = PSCAL_VALUE_PTR(*v, ArrayObj);
             int32_t dims = array_obj ? ARRAY_DIMENSIONS(*v) : 0;
             bufI32LE(out, dims);
-            bufU32LE(out, (uint32_t)(array_obj ? ARRAY_ELEMENT_TYPE(*v) : TYPE_VOID));
+            /* Bit 16 marks a Pascal bitpacked array (its layout only). */
+            bufU32LE(out, (uint32_t)(array_obj ? ARRAY_ELEMENT_TYPE(*v) : TYPE_VOID) |
+                              (array_obj && array_obj->is_bitpacked ? 0x10000u : 0u));
             int *lb_arr = array_obj ? ARRAY_LOWER_BOUNDS(*v) : NULL;
             int *ub_arr = array_obj ? ARRAY_UPPER_BOUNDS(*v) : NULL;
             for (int i = 0; i < dims; i++) {
@@ -2455,8 +2457,10 @@ static bool readValueNested(Cursor* in, Value* out) {
             pscalArrayEnsureObj(out);
             ArrayObj *a = PSCAL_VALUE_PTR(*out, ArrayObj);
             a->dimensions = dims;
-            a->element_type = (VarType)curU32LE(in);
+            uint32_t elem_word = curU32LE(in);
             if (in->error) return false;
+            a->element_type = (VarType)(elem_word & 0xFFFFu);
+            a->is_bitpacked = (elem_word & 0x10000u) != 0;
             a->is_packed = isPackedByteElementType(a->element_type);
             a->is_dynamic = false;
             if (dims > 0) {

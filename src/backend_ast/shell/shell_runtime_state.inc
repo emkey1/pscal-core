@@ -3905,6 +3905,7 @@ void shellVmRelease(VM *vm) {
     pscalRuntimeVmFlushOutput();
     vmResetExecutionState(vm);
     vm->frontendContext = NULL;
+    vm->threadOwner = vm;
     for (size_t i = 0; i < SHELL_VM_POOL_SIZE; ++i) {
         VM *empty = NULL;
         if (atomic_compare_exchange_strong_explicit(&gShellVmPool[i], &empty, vm, memory_order_release,

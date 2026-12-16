@@ -741,6 +741,7 @@ static int resolveLocal(FunctionCompilerState* fc, const char* name);
 #define PASCAL_SHADOWED_RESULT_LOCAL "__result_of_shadowed_function"
 static AST* resolveTypeAlias(AST* type_node);
 static const char* ensureSerializableTypeName(AST* type_node);
+static int addArrayElemTypeNameConstant(BytecodeChunk* chunk, AST* arrayType, AST* elemType);
 static void emitDefaultValue(BytecodeChunk* chunk, VarType type, AST* type_node, int line);
 static void recordInlineRoutineExitJump(int jump_opcode_offset);
 
@@ -895,8 +896,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
         /* An anonymous element type (`array of array of Real`) gets a name
          * the VM can look up, as a local variable's does, so SetLength on
          * Result knows what its rows hold. */
-        const char* elem_type_name = elem_type ? ensureSerializableTypeName(elem_type) : NULL;
-        emitConstantIndex16(chunk, addStringConstant(chunk, elem_type_name ? elem_type_name : ""), line);
+        emitConstantIndex16(chunk, addArrayElemTypeNameConstant(chunk, actual_type_def_node, elem_type), line);
         return;
     }
 
@@ -2463,6 +2463,7 @@ static bool buildPascalArrayLiteral(AST* arrayType, AST* literal, int line, Valu
         freeValue(&v);
         return false; /* packed byte arrays keep the existing path */
     }
+    PSCAL_VALUE_PTR(v, ArrayObj)->is_bitpacked = pascalArrayTypeIsBitpacked(at);
     int flat = 0;
     if (!pascalFillStaticLiteral(literal, 0, dims, lb, ub, elemType, &v, &flat, line)) {
         freeValue(&v);
@@ -2743,8 +2744,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
 
         AST* elem_type = actual_type_def_node ? actual_type_def_node->right : NULL;
         writeBytecodeChunk(chunk, (uint8_t)(elem_type ? elem_type->var_type : TYPE_VOID), line);
-        const char* elem_type_name = ensureSerializableTypeName(elem_type);
-        emitConstantIndex16(chunk, addStringConstant(chunk, elem_type_name), line);
+        emitConstantIndex16(chunk, addArrayElemTypeNameConstant(chunk, actual_type_def_node, elem_type), line);
     } else {
         const char* type_name = "";
         if (var_decl->var_type == TYPE_POINTER) {
@@ -3215,6 +3215,25 @@ static const char* ensureSerializableTypeName(AST* type_node) {
     insertType(generated, actual);
     TypeEntry* entry = findTypeEntry(generated);
     return (entry && entry->name) ? entry->name : "";
+}
+
+/* The element type name an array-making instruction carries (as a string
+ * constant). "bitpacked " before it marks a Pascal bitpacked array, whose
+ * Free Pascal layout gives each ordinal element only its bits; the VM takes
+ * the mark off (vmArrayElemTypeName). */
+static int addArrayElemTypeNameConstant(BytecodeChunk* chunk, AST* arrayType, AST* elemType) {
+    const char* name = elemType ? ensureSerializableTypeName(elemType) : "";
+    if (!name) name = "";
+    if (!frontendIsPascal() || !pascalArrayTypeIsBitpacked(arrayType)) {
+        return addStringConstant(chunk, name);
+    }
+    size_t len = strlen(name) + sizeof("bitpacked ");
+    char* marked = (char*)malloc(len);
+    if (!marked) return addStringConstant(chunk, name);
+    snprintf(marked, len, "bitpacked %s", name);
+    int idx = addStringConstant(chunk, marked);
+    free(marked);
+    return idx;
 }
 
 static const char* getSerializablePointerBaseTypeName(AST* type_node) {
@@ -4849,8 +4868,7 @@ static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, in
                 AST* elem_type = actual_type->right;
                 VarType elem_var_type = elem_type->var_type;
                 writeBytecodeChunk(chunk, (uint8_t)elem_var_type, line);
-                const char* elem_name = ensureSerializableTypeName(elem_type);
-                emitConstantIndex16(chunk, addStringConstant(chunk, elem_name), line);
+                emitConstantIndex16(chunk, addArrayElemTypeNameConstant(chunk, actual_type, elem_type), line);
             }
         }
     }
@@ -7994,6 +8012,24 @@ static long long pascalUntypedIntConstSize(const char* name) {
     return 8;
 }
 
+/* The bits a field of a bitpacked record or an element of a bitpacked
+ * array takes, when its type is ordinal; 0 otherwise (BitSizeOf). */
+static long long pascalBitpackedMemberBits(AST* member) {
+    if (!member || !member->left) return 0;
+    AST* container = member->left->type_def;
+    bool bitpacked = false;
+    if (member->type == AST_FIELD_ACCESS) {
+        bitpacked = container && pascalRecordTypePack(container) == PSCAL_PACK_BITS;
+    } else if (member->type == AST_ARRAY_ACCESS) {
+        bitpacked = container && pascalArrayTypeIsBitpacked(container);
+    }
+    if (!bitpacked || !member->type_def) return 0;
+    Value temp = makeValueForType(member->var_type, member->type_def, NULL);
+    long long bits = pscalPascalOrdinalBits(&temp, member->type_def);
+    freeValue(&temp);
+    return bits;
+}
+
 static bool pascalSizeOfTypeArgument(AST* call, const char** out_name) {
     if (!frontendIsPascal() || !call || call->left || call->child_count != 1 ||
         !call->token || !call->token->value || strcasecmp(call->token->value, "sizeof") != 0) {
@@ -10829,9 +10865,8 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
 
                         AST* elem_type = actual_type_def_node->right;
                         writeBytecodeChunk(chunk, (uint8_t)elem_type->var_type, getLine(varNameNode));
-                        const char* elem_type_name = ensureSerializableTypeName(elem_type);
                         emitConstantIndex16(chunk,
-                                            addStringConstant(chunk, elem_type_name),
+                                            addArrayElemTypeNameConstant(chunk, actual_type_def_node, elem_type),
                                             getLine(varNameNode));
                     } else if (is_record_type) {
                         emitDefaultValue(chunk, TYPE_RECORD, resolved_local_type, getLine(varNameNode));
@@ -15540,6 +15575,19 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             break;
         }
         case AST_BINARY_OP: {
+            if (frontendIsPascal() && node->i_val == 1 && node->right &&
+                node->right->type == AST_PROCEDURE_CALL && node->right->child_count == 1) {
+                /* BitSizeOf (the parser's 8 * SizeOf(x)) of a field of a
+                 * bitpacked record or an element of a bitpacked array: the
+                 * member's own bits, as in Free Pascal. */
+                long long bits = pascalBitpackedMemberBits(node->right->children[0]);
+                if (bits > 0) {
+                    Value bv = makeInt64(bits);
+                    emitConstant(chunk, addConstantToChunk(chunk, &bv), line);
+                    freeValue(&bv);
+                    break;
+                }
+            }
             if (frontendIsPascal() && node_token && node_token->type == TOKEN_SLASH &&
                 pascalIsNumberLiteral(node->left) && pascalIsNumberLiteral(node->right)) {
                 /* A literal divided by a literal is folded, as Free Pascal
@@ -15867,6 +15915,23 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 }
                 if (const_bytes > 0) {
                     Value sz = makeInt64(const_bytes);
+                    emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
+                    freeValue(&sz);
+                    break;
+                }
+            }
+            /* SizeOf of a variable, field or element of an integer or Char
+             * subrange type: the subrange's size (1..5 is 1 byte), which
+             * the value alone (held as a wider integer) does not tell. */
+            if (frontendIsPascal() && !node->left && node->child_count == 1 && node->token &&
+                node->token->value && strcasecmp(node->token->value, "sizeof") == 0 &&
+                node->children[0] && node->children[0]->type_def &&
+                (node->children[0]->type == AST_VARIABLE || node->children[0]->type == AST_FIELD_ACCESS ||
+                 node->children[0]->type == AST_ARRAY_ACCESS) &&
+                (isIntegerFamilyType(node->children[0]->var_type) || node->children[0]->var_type == TYPE_CHAR)) {
+                long long sub_bytes = pscalPascalSubrangeSize(node->children[0]->type_def);
+                if (sub_bytes > 0) {
+                    Value sz = makeInt64(sub_bytes);
                     emitConstant(chunk, addConstantToChunk(chunk, &sz), line);
                     freeValue(&sz);
                     break;

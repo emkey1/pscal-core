@@ -2399,6 +2399,10 @@ static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
         goto invoke_cleanup;
     }
     invoke_vm->frontendContext = vm ? vm->frontendContext : NULL;
+    /* The body is the shell's own code: it starts and waits for threads in the
+     * shell's pool. Its own pool held none, so WaitForThread in a function
+     * called any thread the script had started an invalid id. */
+    invoke_vm->threadOwner = (vm && vm->threadOwner) ? vm->threadOwner : (vm ? vm : invoke_vm);
 
     char *function_source = shellFunctionSourceCopy(name);
     bool frame_ok = shellRuntimePushCallFrame(name, function_source, cmd->line, true);

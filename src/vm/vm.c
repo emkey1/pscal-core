@@ -1871,6 +1871,19 @@ static inline AST* vmLookupType(const char* name) {
     return gPscalOptDisabled ? lookupType(name) : lookupTypeCached(name);
 }
 
+/* An array-making instruction's element type name: "bitpacked " before it
+ * marks a Pascal bitpacked array (compiler.c addArrayElemTypeNameConstant). */
+static AST* vmArrayElemType(const Value* nameVal, bool* bitpacked) {
+    *bitpacked = false;
+    if (VALUE_TYPE(*nameVal) != TYPE_STRING || !AS_STRING(*nameVal)) return NULL;
+    const char* name = AS_STRING(*nameVal);
+    if (strncmp(name, "bitpacked ", 10) == 0) {
+        *bitpacked = true;
+        name += 10;
+    }
+    return name[0] ? vmLookupType(name) : NULL;
+}
+
 static AST* vmResolveTypeAlias(AST* type_node) {
     AST* last = NULL;
     while (type_node && type_node != last) {
@@ -11454,15 +11467,14 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
             return INTERPRET_RUNTIME_ERROR;
         }
         Value elem_name_val = vm->chunk->constants[elem_name_idx];
-        AST* elem_type_def = NULL;
-        if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-            elem_type_def = vmLookupType(AS_STRING(elem_name_val));
-        }
+        bool elem_bitpacked = false;
+        AST* elem_type_def = vmArrayElemType(&elem_name_val, &elem_bitpacked);
 
         Value array_value;
         if (dimension_count > 0) {
             array_value = makeArrayND(dimension_count, lower_bounds, upper_bounds,
                                     elem_var_type, elem_type_def);
+            if (elem_bitpacked) PSCAL_VALUE_PTR(array_value, ArrayObj)->is_bitpacked = true;
         } else {
             array_value = makeEmptyArray(elem_var_type, elem_type_def);
         }
@@ -18687,10 +18699,8 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 Value elem_name_val = vm->chunk->constants[elem_name_idx];
-                AST* elem_type_def = NULL;
-                if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-                    elem_type_def = vmLookupType(AS_STRING(elem_name_val));
-                }
+                bool elem_bitpacked = false;
+                AST* elem_type_def = vmArrayElemType(&elem_name_val, &elem_bitpacked);
 
                 Value array_value;
                 if (dimension_count > 0) {
@@ -18749,6 +18759,7 @@ comparison_error_label:
                     }
 
                     array_value = makeArrayND(dimension_count, lower_bounds, upper_bounds, elem_var_type, elem_type_def);
+                    if (elem_bitpacked) PSCAL_VALUE_PTR(array_value, ArrayObj)->is_bitpacked = true;
                     free(lower_bounds);
                     free(upper_bounds);
                 } else {
@@ -18806,10 +18817,8 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 Value elem_name_val = vm->chunk->constants[elem_name_idx];
-                AST* elem_type_def = NULL;
-                if (VALUE_TYPE(elem_name_val) == TYPE_STRING && AS_STRING(elem_name_val) && AS_STRING(elem_name_val)[0] != '\0') {
-                    elem_type_def = vmLookupType(AS_STRING(elem_name_val));
-                }
+                bool elem_bitpacked = false;
+                AST* elem_type_def = vmArrayElemType(&elem_name_val, &elem_bitpacked);
 
                 Value array_value;
                 if (dimension_count > 0) {
@@ -18868,6 +18877,7 @@ comparison_error_label:
                     }
 
                     array_value = makeArrayND(dimension_count, lower_bounds, upper_bounds, elem_var_type, elem_type_def);
+                    if (elem_bitpacked) PSCAL_VALUE_PTR(array_value, ArrayObj)->is_bitpacked = true;
                     free(lower_bounds);
                     free(upper_bounds);
                 } else {
