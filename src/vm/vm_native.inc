@@ -600,6 +600,16 @@ bool pscalNativeSetHasTop(VM* vm) {
     return true;
 }
 
+// Include(S, x) with S a set local (S := S + [x] stored through S's
+// address): true where x is already a member, which leaves S as it is, as
+// setUnion gives S itself back and the store puts it where it was. False,
+// with nothing done, for the VM's own code to run.
+bool pscalNativeSetHasCell(const Value* cell, long long ord) {
+    if (VALUE_TYPE(*cell) != TYPE_SET || ord < 0 || ord > 255) return false;
+    SetObj* so = PSCAL_VALUE_PTR(*cell, SetObj);
+    return so && pscalSetBitsState(so) == 1 && pscalSetHasOrdinal(so, ord);
+}
+
 // IN with a set on the right: its answer in place of the two operands.
 bool pscalNativeIn(VM* vm) {
     if (VALUE_TYPE(vm->stackTop[-1]) != TYPE_SET) return false;
@@ -1648,7 +1658,8 @@ static bool ttIsRef(uint8_t t) { return (t & 0xC0) == TT_REF; }
 // On a frameless routine's stack only: a global's cell (GET_GSLOT_ADDRESS as
 // an argument for a var parameter), a `Value*`. The call gives it its type.
 #define TT_GADDR 0x80
-#define TT_GREC 0x81      // a region's stack: a record global's cell, to be read into a by-value parameter's C struct
+#define TT_GREC 0x81
+#define TT_SETL 0x82      // a region's stack: a set local's cell where GET_INDIRECT pushed a copy (Include)      // a region's stack: a record global's cell, to be read into a by-value parameter's C struct
 static uint8_t ttRefOf(uint8_t t) { return (uint8_t)(t & 0x3F); }
 // TT_REF | (TT_ARR + k) and TT_REF | (TT_SAR + t): a var or const parameter
 // that is an array of one dimension of flat records k, or of scalars t (a TT_
@@ -2868,6 +2879,8 @@ static int ttBuiltinKind(const TTCtx* c, int pc, long long* k) {
         if (strcmp(name, "round") == 0) return frontendIsPascal() ? 15 : 0;
         if (strcmp(name, "trunc") == 0) return 16;
         if (strcmp(name, "sqr") == 0) return 17;
+        // 18: the char(x) cast of an integer or a Char (vmBuiltinToChar): its low eight bits.
+        if (strcmp(name, "char") == 0 && !getenv("PSCAL_NATIVE_NO_CHAR_CAST")) return 18;
     }
     int kind = strcmp(name, "__pascal_to_ordinal") == 0 ? 1 : strcmp(name, "__pas_shift") == 0 ? 2 : 0;
     if (!kind || code[pc + 3] != (kind == 1 ? 2 : 3)) return 0;
@@ -2899,6 +2912,78 @@ static int ttInConst(const TTCtx* c, int pc) {
     if (q >= ch->count || code[q] != IN || c->jt[q]) return -1;
     if (idx >= ch->constants_count || VALUE_TYPE(ch->constants[idx]) != TYPE_SET) return -1;
     return idx;
+}
+
+// x in S with S a global, or a local of framed code that no C variable holds:
+// GET_GSLOT g; IN or GET_LOCAL s; IN. The set is read where it stands (the
+// VM copies it to the stack) and the test is pscalSetHasOrdinal's; a cell
+// that holds no set is the VM's to report. 1: a global, 2: a local; 0: none.
+static int ttInVar(const TTCtx* c, int pc) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (!sNativeSmall || getenv("PSCAL_NATIVE_NO_IN_VARS")) return 0;
+    if (code[pc] == GET_GSLOT && pc + 3 < ch->count && code[pc + 3] == IN && !c->jt[pc + 3]) {
+        int g = (code[pc + 1] << 8) | code[pc + 2];
+        if (g >= ch->global_slot_count || g == ch->global_myself_slot || vmNativeIsPasExcSlot(ch, g)) return 0;
+        return 1;
+    }
+    if (code[pc] == GET_LOCAL && !c->fl && pc + 2 < ch->count && code[pc + 2] == IN && !c->jt[pc + 2]) {
+        int sl = code[pc + 1];
+        if (sl >= TT_MAXL || c->ltype[sl] || (c->lstr & (1ULL << sl))) return 0;
+        return 2;
+    }
+    return 0;
+}
+
+// A set operand read where it stands: GET_GSLOT g (1), GET_LOCAL s of framed
+// code with no C variable (2), a set CONSTANT (3). Its length in *len and its
+// slot or constant in *id; 0 where q is none of them.
+static int ttSetOperand(const TTCtx* c, int q, int* len, int* id) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (q >= ch->count) return 0;
+    if (code[q] == GET_GSLOT && q + 2 < ch->count) {
+        int g = (code[q + 1] << 8) | code[q + 2];
+        if (g >= ch->global_slot_count || g == ch->global_myself_slot || vmNativeIsPasExcSlot(ch, g)) return 0;
+        *len = 3; *id = g; return 1;
+    }
+    if (code[q] == GET_LOCAL && !c->fl && q + 1 < ch->count) {
+        int sl = code[q + 1];
+        if (sl >= TT_MAXL || c->ltype[sl] || (c->lstr & (1ULL << sl))) return 0;
+        *len = 2; *id = sl; return 2;
+    }
+    if ((code[q] == CONSTANT || code[q] == CONSTANT16) && q + 2 < ch->count) {
+        int idx = code[q] == CONSTANT ? code[q + 1] : ((code[q + 1] << 8) | code[q + 2]);
+        if (idx >= ch->constants_count || VALUE_TYPE(ch->constants[idx]) != TYPE_SET) return 0;
+        *len = code[q] == CONSTANT ? 2 : 3; *id = idx; return 3;
+    }
+    return 0;
+}
+// x in (A op B) with A and B set operands and op +, - or *: x's membership
+// in A and in B, as the set the VM would build has it (a union's members
+// are both sets', a difference's A's less B's, an intersection's those in
+// both). Its length (the IN included), or 0.
+static int ttInExpr(const TTCtx* c, int pc, int* ka, int* ia, int* kb, int* ib, uint8_t* op) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (!sNativeSmall || getenv("PSCAL_NATIVE_NO_IN_EXPR")) return 0;
+    int la, lb;
+    *ka = ttSetOperand(c, pc, &la, ia);
+    if (!*ka) return 0;
+    int q = pc + la;
+    if (q >= ch->count || c->jt[q]) return 0;
+    *kb = ttSetOperand(c, q, &lb, ib);
+    if (!*kb) return 0;
+    q += lb;
+    if (q + 1 >= ch->count || c->jt[q] || c->jt[q + 1] || code[q + 1] != IN) return 0;
+    if (code[q] != ADD && code[q] != SUBTRACT && code[q] != MULTIPLY) return 0;
+    *op = code[q];
+    return q + 2 - pc;
+}
+static void ttSetCellExpr(FILE* f, const char* name, int k, int id) {
+    if (k == 1) fprintf(f, "const Value* %s = vm->chunk->global_slots[%d].symbol ? vm->chunk->global_slots[%d].symbol->value : NULL; ", name, id, id);
+    else if (k == 2) fprintf(f, "const Value* %s = &slots[%d]; ", name, id);
+    else fprintf(f, "const Value* %s = &K[%d]; ", name, id);
 }
 
 // Low(a) or High(a) of a local that holds an array (an open array parameter's
@@ -3009,6 +3094,29 @@ static int ttGIncDec(const TTCtx* c, int pc, int* call, long long* amt) {
     *call = q;
     return strcasecmp(name, "inc") == 0 ? 1 : strcasecmp(name, "dec") == 0 ? -1 : 0;
 }
+// In a region of framed code: Inc(x) or Dec(x) of a typed local (Integer,
+// Int64 or QWord) by one, by a small constant or by an Integer local:
+// GET_LOCAL_ADDRESS x, [the amount], the call. As ttGIncDec: *call, *amt
+// (the constant), *byloc (the amount's local, or -1); 1 Inc, -1 Dec, 0 none.
+static int ttLIncDec(const TTCtx* c, int pc, int* call, long long* amt, int* byloc) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    if (c->fl || !sNativeSmall || pc + 8 >= ch->count || code[pc] != GET_LOCAL_ADDRESS || getenv("PSCAL_NATIVE_NO_LOCAL_INC")) return 0;
+    int sl = code[pc + 1];
+    if (sl >= TT_MAXL || (c->ltype[sl] != TT_I32 && c->ltype[sl] != TT_I64 && c->ltype[sl] != TT_U64)) return 0;
+    int q = pc + 2, na = 1;
+    *amt = 1; *byloc = -1;
+    if (code[q] == PUSH_IMMEDIATE_INT8) { uint8_t raw = code[q + 1]; *amt = raw <= 0x7F ? (long long)raw : (long long)raw - 0x100LL; q += 2; na = 2; }
+    else if (code[q] == CONST_1) { q += 1; na = 2; }
+    else if (code[q] == GET_LOCAL && code[q + 1] < TT_MAXL && c->ltype[code[q + 1]] == TT_I32) { *byloc = code[q + 1]; q += 2; na = 2; }
+    if (q + 5 >= ch->count || code[q] != CALL_BUILTIN_PROC || code[q + 5] != na) return 0;
+    for (int i = pc + 1; i <= q; i++) if (c->jt[i]) return 0;
+    int nm = (code[q + 3] << 8) | code[q + 4];
+    if (nm >= ch->constants_count || VALUE_TYPE(ch->constants[nm]) != TYPE_STRING || !AS_STRING(ch->constants[nm])) return 0;
+    const char* name = AS_STRING(ch->constants[nm]);
+    *call = q;
+    return strcasecmp(name, "inc") == 0 ? 1 : strcasecmp(name, "dec") == 0 ? -1 : 0;
+}
 static int flElemIncDec(const TTCtx* c, int pc) {
     long long flat;
     int call;
@@ -3060,6 +3168,40 @@ static bool ttGRecArg(const TTCtx* c, int pc, uint8_t* k) {
     }
     return false;
 }
+// Include(S, x) with S a set local of framed code: GET_LOCAL_ADDRESS s;
+// GET_INDIRECT (1: the head, its set left where it stands), then x pushed
+// by plain instructions, then MAKE_SET_SINGLETON; ADD; GET_LOCAL_ADDRESS s;
+// SWAP; SET_INDIRECT (2: the tail). The head is taken only where its own
+// tail follows with nothing jumping in between, so the tail finds the set
+// its head left. 0: neither.
+static int ttSetIncl(const TTCtx* c, int pc) {
+    BytecodeChunk* ch = c->chunk;
+    uint8_t* code = ch->code;
+    int n = ch->count;
+    if (c->fl || !sNativeSmall || getenv("PSCAL_NATIVE_NO_SET_INCLUDE")) return 0;
+    if (code[pc] == MAKE_SET_SINGLETON && pc + 5 < n && code[pc + 1] == ADD && code[pc + 2] == GET_LOCAL_ADDRESS &&
+        code[pc + 4] == SWAP && code[pc + 5] == SET_INDIRECT && !c->jt[pc + 1] && !c->jt[pc + 2] && !c->jt[pc + 4] && !c->jt[pc + 5])
+        return 2;
+    if (code[pc] != GET_LOCAL_ADDRESS || pc + 2 >= n || code[pc + 2] != GET_INDIRECT || c->jt[pc + 2]) return 0;
+    int sl = code[pc + 1];
+    if (sl >= TT_MAXL || c->ltype[sl] || (c->lstr & (1ULL << sl))) return 0;
+    int depth = 0;
+    for (int q = pc + 3, steps = 0; q < n && q < c->hi && steps < 12; q += getInstructionLength(ch, q), steps++) {
+        if (c->jt[q]) return 0;
+        switch (code[q]) {
+            case GET_LOCAL: case GET_GSLOT: case CONSTANT: case CONSTANT16: case PUSH_IMMEDIATE_INT8: case CONST_0: case CONST_1:
+                depth++; break;
+            case ADD: case SUBTRACT: case MULTIPLY: case INT_DIV: case MOD: case AND: case OR: case XOR: case GET_CHAR_FROM_STRING:
+                if (depth < 2) return 0;
+                depth--; break;
+            case MAKE_SET_SINGLETON:
+                return depth == 1 && q + 5 < n && code[q + 2] == GET_LOCAL_ADDRESS && code[q + 3] == sl && ttSetIncl(c, q) == 2 ? 1 : 0;
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
 // The scalar types a reference may be to.
 // Frameless: GET_GSLOT_ADDRESS g as an argument for a var parameter (no
 // store, field or element follows it).
@@ -3106,7 +3248,10 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         if (ttArrElem(c, pc, &as)) { *len = 4; return true; }
         { long long fl_; int call_; if (flElemIncDecAt(c, pc, &fl_, &call_)) { *len = call_ + 6 - pc; return true; } }
         { long long am_; int call_; if (ttGIncDec(c, pc, &call_, &am_)) { *len = call_ + 6 - pc; return true; } }
-        if (ttInConst(c, pc) >= 0) { *len += 1; return true; }
+        { long long am_; int call_, bl_; if (ttLIncDec(c, pc, &call_, &am_, &bl_)) { *len = call_ + 6 - pc; return true; } }
+        if (ttInConst(c, pc) >= 0 || ttInVar(c, pc)) { *len += 1; return true; }
+        { int si_ = ttSetIncl(c, pc); if (si_) { *len = si_ == 1 ? 3 : 6; return true; } }
+        { int ka_, ia_, kb_, ib_; uint8_t op_; int l_ = ttInExpr(c, pc, &ka_, &ia_, &kb_, &ib_, &op_); if (l_) { *len = l_; return true; } }
         if (ttLowHigh(c, pc)) { *len = 6; return true; }
         if (ttAddrArg(c, pc)) return true;
         if (ttGAddrArg(c, pc)) return true;
@@ -3317,12 +3462,31 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         }
         { uint8_t gk_; if (ttGRecArg(c, pc, &gk_)) { if (d >= 8) return false; TT_PUSH(TT_GREC); return true; } }
         { long long am_; int call_; if (ttGIncDec(c, pc, &call_, &am_)) return true; }
+        { long long am_; int call_, bl_;
+          if (ttLIncDec(c, pc, &call_, &am_, &bl_)) {
+              // A local not known here is read from its slot first.
+              int sl_ = code[pc + 1];
+              if (bl_ >= 0 && !(s->known & (1ULL << bl_))) return false;
+              o->known |= 1ULL << sl_;
+              o->may |= 1ULL << sl_;
+              return true;
+          } }
         if (ttLowHigh(c, pc)) {
             if (c->fl && !(s->known & (1ULL << code[pc + 1]))) return false;
             TT_PUSH(TT_I32);
             return true;
         }
-        if (ttInConst(c, pc) >= 0) {
+        { int si_ = ttSetIncl(c, pc);
+          if (si_ == 1) { TT_PUSH(TT_SETL); return true; }
+          if (si_ == 2) {
+              if (d < 2 || s->st[d - 2] != TT_SETL) return false;
+              uint8_t v = s->st[d - 1];
+              if (!(v == TT_CHR || ttIsInt(v) || ttIsSmall(v) || v == TT_U32)) return false;
+              o->rd = (uint8_t)(d - 2);
+              return true;
+          } }
+        int ka_, ia_, kb_, ib_; uint8_t op_;
+        if (ttInConst(c, pc) >= 0 || ttInVar(c, pc) || ttInExpr(c, pc, &ka_, &ia_, &kb_, &ib_, &op_)) {
             uint8_t v = d >= 1 ? s->st[d - 1] : TT_NONE;
             if (!(v == TT_CHR || ttIsInt(v) || ttIsSmall(v) || v == TT_U32)) return false;
             o->st[d - 1] = TT_BOOL;
@@ -3359,6 +3523,9 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
         case CONSTANT: case CONSTANT16: {
             int idx = op == CONSTANT ? code[pc + 1] : ((code[pc + 1] << 8) | code[pc + 2]);
             if (idx >= ch->constants_count) return false;
+            // A string constant indexed or measured: read where it stands.
+            if (!c->fl && sNativeChr && sNativeSmall && VALUE_TYPE(ch->constants[idx]) == TYPE_STRING &&
+                !getenv("PSCAL_NATIVE_NO_CONST_STRINGS") && ttStrUse(c, pc + (op == CONSTANT ? 2 : 3))) { TT_PUSH(TT_STR); return true; }
             uint8_t t = VALUE_TYPE(ch->constants[idx]) == TYPE_FLOAT ? TT_FLT :
                         sNativeU8 && ttSmallFromVarType(VALUE_TYPE(ch->constants[idx])) ? ttSmallFromVarType(VALUE_TYPE(ch->constants[idx])) :
                         ttFromVarType(VALUE_TYPE(ch->constants[idx]));
@@ -3674,6 +3841,11 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             }
             if (kind == 15 || kind == 16) { if (d < 1 || s->st[d - 1] != TT_DBL) return false; o->st[d - 1] = TT_I32; return true; }
             if (kind == 17) return d >= 1 && ttIsInt(s->st[d - 1]);
+            if (kind == 18) {
+                if (d < 1 || !(ttIsInt(s->st[d - 1]) || ttIsSmall(s->st[d - 1]) || s->st[d - 1] == TT_U32 || s->st[d - 1] == TT_CHR)) return false;
+                o->st[d - 1] = TT_CHR;
+                return true;
+            }
             if (kind >= 3) {
                 if (d < 1 || !(s->st[d - 1] == TT_DBL || (s->st[d - 1] == TT_I32 && kind != 8))) return false;
                 o->st[d - 1] = TT_DBL;
@@ -4192,7 +4364,7 @@ static void ttStackVar(char* b, size_t n, uint8_t t, int i) {
     if (ttIsRef(t)) snprintf(b, n, "tf%d", i);
     else if (t == TT_STR) snprintf(b, n, "ts%d", i);
     else if (t == TT_GADDR) snprintf(b, n, "tg%d", i);
-    else if (t == TT_GREC) snprintf(b, n, "tq%d", i);
+    else if (t == TT_GREC || t == TT_SETL) snprintf(b, n, "tq%d", i);
     else if (ttIsArrVal(t)) snprintf(b, n, "ta%d", i);
     else if (ttIsRec(t)) snprintf(b, n, "tr%d_%d", t - TT_REC, i);
     else snprintf(b, n, "%s%d", t == TT_N ? "tn" : t == TT_DBL || t == TT_FLT ? "td" : "ti", i);
@@ -4206,7 +4378,7 @@ static void ttLocalVar(char* b, size_t n, uint8_t t, int s) {
 // A whole Value from the C variable v of type t.
 static void ttBoxExpr(char* b, size_t n, uint8_t t, const char* v) {
     if (t == TT_N) snprintf(b, n, "TT_BOX((VarType)%s.t, TT_TG_N(%s))", v, v);
-    else if (t == TT_STR || t == TT_GREC) snprintf(b, n, "pscalNativeCopyCell((Value*)%s)", v);   // what GET_LOCAL or GET_GSLOT would have pushed
+    else if (t == TT_STR || t == TT_GREC || t == TT_SETL) snprintf(b, n, "pscalNativeCopyCell((Value*)%s)", v);   // what GET_LOCAL or GET_GSLOT would have pushed
     else snprintf(b, n, "TT_BOX(%s, TT_TG_%s(%s))", ttVarTypeName(t), ttSuffix(t), v);
 }
 // The test that the Value e is not (is) of type t.
@@ -4323,7 +4495,7 @@ static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
     for (int i = 0; i < s->rd; i++) {
         // A string read in place is only ever pushed inside the region: the
         // VM's stack holds a copy here, and its ordinary code goes on.
-        if (s->st[i] == TT_STR || s->st[i] == TT_GREC) { fprintf(f, "    goto G%d;\n", pc); return; }
+        if (s->st[i] == TT_STR || s->st[i] == TT_GREC || s->st[i] == TT_SETL) { fprintf(f, "    goto G%d;\n", pc); return; }
     }
     fprintf(f, "    if (__builtin_expect((size_t)(SP - vm->stack) + %d >= vm->stackCommittedValues, 0)) goto G%d;\n", TT_MAXD, pc);
     if (c->has_builtin) fprintf(f, "    if (pscalNativeBuiltinProfiling()) goto G%d;\n", pc);
@@ -4513,6 +4685,83 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
             ttStackVar(R, sizeof(R), TT_BOOL, d - 1);
             fprintf(f, "%s = pscalSetHasOrdinal(PSCAL_VALUE_PTR(K[%d], SetObj), (long long)%s);\n    ", R, ic_, X);
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
+          int si_ = ttSetIncl(c, pc);
+          if (si_ == 1) {
+            fprintf(f, "tq%d = &slots[%d]; if (VALUE_TYPE(*tq%d) != TYPE_SET || %s) ", d, code[pc + 1], d, LK);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n    ");
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
+          if (si_ == 2) {
+            char X[16];
+            ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
+            fprintf(f, "if (%s || !pscalNativeSetHasCell(tq%d, (long long)%s)) ", LK, d - 2, X);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n    ");
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
+          int ka_, ia_, kb_, ib_; uint8_t op_;
+          if (ttInExpr(c, pc, &ka_, &ia_, &kb_, &ib_, &op_)) {
+            char X[16];
+            ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
+            ttStackVar(R, sizeof(R), TT_BOOL, d - 1);
+            fprintf(f, "{ ");
+            ttSetCellExpr(f, "sa_", ka_, ia_);
+            ttSetCellExpr(f, "sb_", kb_, ib_);
+            fprintf(f, "\n      if (!sa_ || !sb_ || VALUE_TYPE(*sa_) != TYPE_SET || VALUE_TYPE(*sb_) != TYPE_SET || %s) ", LK);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n      bool a_ = pscalSetHasOrdinal(PSCAL_VALUE_PTR(*sa_, SetObj), (long long)%s), b_ = pscalSetHasOrdinal(PSCAL_VALUE_PTR(*sb_, SetObj), (long long)%s);\n"
+                       "      %s = %s; }\n    ", X, X, R, op_ == ADD ? "a_ || b_" : op_ == SUBTRACT ? "a_ && !b_" : "a_ && b_");
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
+          int iv_ = ttInVar(c, pc);
+          if (iv_) {
+            char X[16];
+            ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
+            ttStackVar(R, sizeof(R), TT_BOOL, d - 1);
+            if (iv_ == 1) fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; const Value* sc_ = s_ ? s_->value : NULL;\n"
+                                     "      if (!sc_ || VALUE_TYPE(*sc_) != TYPE_SET || %s) ", (code[pc + 1] << 8) | code[pc + 2], LK);
+            else fprintf(f, "{ const Value* sc_ = &slots[%d];\n      if (VALUE_TYPE(*sc_) != TYPE_SET || %s) ", code[pc + 1], LK);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n      %s = pscalSetHasOrdinal(PSCAL_VALUE_PTR(*sc_, SetObj), (long long)%s); }\n    ", R, X);
+            ttGoto(f, c, &o, pc, pc + len);
+            fprintf(f, "\n");
+            return;
+          }
+        }
+        { long long am_; int call_, bl_, kind_ = ttLIncDec(c, pc, &call_, &am_, &bl_);
+          if (kind_) {
+            // The local plus or minus the amount where the VM's own Inc would
+            // run it (vmIncDecValueInline): a QWord wraps, as SET_INT_VALUE
+            // leaves it; an Integer or Int64 outside its type is the VM's.
+            int sl = code[pc + 1];
+            uint8_t T = c->ltype[sl];
+            char Lv[16], A[40];
+            ttLocalVar(Lv, sizeof(Lv), T, sl);
+            if (bl_ >= 0) { char Bv[16]; ttLocalVar(Bv, sizeof(Bv), TT_I32, bl_); snprintf(A, sizeof(A), "(int64_t)%s", Bv); }
+            else snprintf(A, sizeof(A), "(int64_t)%lldLL", am_);
+            fprintf(f, "{ if (idk_ < 0) idk_ = pscalNativeIncDecOk(vm, %d);\n      if (!idk_ || VALUE_TYPE(slots[%d]) != %s) ", call_, sl, ttVarTypeName(T));
+            ttFail(f, c, s, pc);
+            if (!(s->known & (1ULL << sl))) fprintf(f, "\n      %s = TT_UN_%s(slots[%d]);", Lv, ttSuffix(T), sl);
+            if (T == TT_U64)
+                fprintf(f, "\n      %s = (int64_t)((uint64_t)%s %c (uint64_t)%s);", Lv, Lv, kind_ > 0 ? '+' : '-', A);
+            else {
+                fprintf(f, "\n      int64_t r_; if (__builtin_%s_overflow(%s, %s, &r_)%s) ", kind_ > 0 ? "add" : "sub", Lv, A,
+                        T == TT_I32 ? " || r_ < INT32_MIN || r_ > INT32_MAX" : "");
+                ttFail(f, c, s, pc);
+                fprintf(f, "\n      %s = r_;", Lv);
+            }
+            fprintf(f, " slots[%d].bits = TT_TG_%s(%s); }\n    ", sl, ttSuffix(T), Lv);
             ttGoto(f, c, &o, pc, pc + len);
             fprintf(f, "\n");
             return;
@@ -4968,7 +5217,8 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             uint8_t t = o.st[d];
             char v[16];
             ttStackVar(v, sizeof(v), t, d);
-            fprintf(f, "%s = TT_UN_%s(K[%d]);", v, ttSuffix(t), idx);
+            if (t == TT_STR) fprintf(f, "%s = &K[%d];", v, idx);
+            else fprintf(f, "%s = TT_UN_%s(K[%d]);", v, ttSuffix(t), idx);
             break;
         }
         case GET_LOCAL: {
@@ -5327,6 +5577,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 fprintf(f, "if ((uint64_t)%s > 0x10FFFFu) ", VB);
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = %s & 0xFF;", R, VB);
+            } else if (kind == 18) {
+                ttStackVar(R, sizeof(R), TT_CHR, d - 1);
+                fprintf(f, "%s = (int64_t)(unsigned char)%s;", R, VB);
             } else if (kind == 13) {
                 // Ord of a Char: its byte, an Integer (the variable already holds it).
             } else if (kind == 14) {
