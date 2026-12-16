@@ -5471,8 +5471,7 @@ static void pascalWarnConstantArgRange(AST* param_type, AST* arg, int line) {
 }
 
 /* The type a value argument must be converted to on the way into a narrower
- * integer parameter, or TYPE_VOID when it passes as it is (the same type, a
- * widening, or a constant that fits). */
+ * integer parameter, or TYPE_VOID when it passes as it is (the same type). */
 static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
     if (!frontendIsPascal() || !param_type || !arg) return TYPE_VOID;
     AST* actual = resolveTypeAlias(param_type);
@@ -5496,9 +5495,11 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
      * routine, so `a := a * a` does not wrap at 8 bits. */
     if (ar < pr) return pvt;
     if (pr == 64) return TYPE_VOID;
+    /* A constant that fits is converted as well: the parameter is a variable
+     * of its own type inside the routine, so after P(5) for P(D: DWord),
+     * `D := D + 4000000000` is 4000000005 and not a wrapped Integer. */
     bool narrowing = ar > pr || (ar == pr && isUnsignedIntVarType(pvt) != isUnsignedIntVarType(avt));
-    if (!narrowing || constantFitsInIntType(arg, pvt)) return TYPE_VOID;
-    return pvt;
+    return narrowing ? pvt : TYPE_VOID;
 }
 
 /* Aether: an argument of a call that stands alone as a statement, whose annotation
