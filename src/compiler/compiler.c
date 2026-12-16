@@ -7347,6 +7347,44 @@ static bool foldConstantSetLiteral(AST* node, Value* out) {
     return true;
 }
 
+/* Pascal: A + B, A - B and A * B of constant sets (const HexDigits =
+ * Digits + ['a'..'f']). False when the operator is not one of those. */
+static bool foldConstantSetOp(TokenType op, const Value* a, const Value* b, Value* out) {
+    if (op != TOKEN_PLUS && op != TOKEN_MINUS && op != TOKEN_MUL) return false;
+    SetObj* sa = PSCAL_VALUE_PTR(*a, SetObj);
+    SetObj* sb = PSCAL_VALUE_PTR(*b, SetObj);
+    int na = sa ? sa->set_size : 0, nb = sb ? sb->set_size : 0;
+    long long* ords = (long long*)malloc(sizeof(long long) * (size_t)(na + nb + 1));
+    if (!ords) return false;
+    int count = 0;
+    for (int i = 0; i < na; i++) {
+        long long v = sa->set_values[i];
+        bool inB = false;
+        for (int k = 0; k < nb; k++) if (sb->set_values[k] == v) { inB = true; break; }
+        if (op == TOKEN_PLUS || (op == TOKEN_MINUS && !inB) || (op == TOKEN_MUL && inB)) ords[count++] = v;
+    }
+    if (op == TOKEN_PLUS) {
+        for (int k = 0; k < nb; k++) {
+            long long v = sb->set_values[k];
+            bool seen = false;
+            for (int i = 0; i < count; i++) if (ords[i] == v) { seen = true; break; }
+            if (!seen) ords[count++] = v;
+        }
+    }
+    Value set = makeValueForType(TYPE_SET, NULL, NULL);
+    SetObj* so = PSCAL_VALUE_PTR(set, SetObj);
+    if (!so) { free(ords); freeValue(&set); return false; }
+    if (count > 0) {
+        so->set_values = ords;
+        so->set_size = count;
+        so->capacity = count;
+    } else {
+        free(ords);
+    }
+    *out = set;
+    return true;
+}
+
 /* `and` / `or` work on bits when the node is not a truth value and its left
  * operand is an integer, and also, in Pascal, whenever the left operand is a
  * plain integer (not Boolean or Char) and the right one is not Boolean. */
@@ -7655,7 +7693,10 @@ Value evaluateCompileTimeValue(AST* node) {
                 bool op_is_mod = (node->token->type == TOKEN_MOD);
                 bool op_requires_int = op_is_int_div || op_is_mod;
 
-                if (node->token->type == TOKEN_PLUS &&
+                if (frontendIsPascal() && left_val.type == TYPE_SET && right_val.type == TYPE_SET &&
+                    foldConstantSetOp(node->token->type, &left_val, &right_val, &result)) {
+                    /* a constant set expression */
+                } else if (node->token->type == TOKEN_PLUS &&
                     (isPascalStringType(left_val.type) || isPascalStringType(right_val.type) ||
                      isPascalCharType(left_val.type) || isPascalCharType(right_val.type))) {
                     result = foldCompileTimeStringConcat(&left_val, &right_val);
@@ -10840,6 +10881,26 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 }
             } else {
                 const_val = evaluateCompileTimeValue(node->left);
+            }
+
+            /* Pascal: a typed constant has its declared type, so
+             * const BigP: QWord = 9223372036854775783 is unsigned in BigP - 1. */
+            if (frontendIsPascal() && actual_type_def_node && IS_INTLIKE(const_val) &&
+                VALUE_TYPE(const_val) != TYPE_BOOLEAN && VALUE_TYPE(const_val) != TYPE_CHAR &&
+                VALUE_TYPE(const_val) != TYPE_ENUM) {
+                AST* ctd = resolveTypeAlias(actual_type_def_node);
+                if (!ctd) ctd = actual_type_def_node;   /* a built-in name (qword) */
+                VarType want = ctd ? ctd->var_type : TYPE_UNKNOWN;
+                if (want == TYPE_UINT64 && VALUE_TYPE(const_val) != TYPE_UINT64) {
+                    unsigned long long u = (unsigned long long)AS_INTEGER(const_val);
+                    freeValue(&const_val);
+                    const_val = makeUInt64(u);
+                } else if (want == TYPE_INT64 && VALUE_TYPE(const_val) != TYPE_INT64 &&
+                           VALUE_TYPE(const_val) != TYPE_UINT64) {
+                    long long v = AS_INTEGER(const_val);
+                    freeValue(&const_val);
+                    const_val = makeInt64(v);
+                }
             }
 
             if (VALUE_TYPE(const_val) == TYPE_VOID || VALUE_TYPE(const_val) == TYPE_UNKNOWN) {
