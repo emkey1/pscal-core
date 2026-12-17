@@ -4638,7 +4638,7 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"yyjsonreadfile", FX_IO}, /* canonical lowering of toon_parse_file */
     /* environment / process / CLI */
     {"getenv", FX_IO}, {"getenvint", FX_IO}, {"paramstr", FX_IO},
-    {"paramcount", FX_IO}, {"getpid", FX_PROC}, {"exec", FX_PROC}, {"beep", FX_IO},
+    {"paramcount", FX_IO}, {"getpid", FX_PROC}, {"systeminfo", FX_PROC}, {"exec", FX_PROC}, {"beep", FX_IO},
     {"dosexec", FX_PROC}, {"dosgetenv", FX_IO}, {"dosfindfirst", FX_IO},
     {"dosfindnext", FX_IO}, {"dosgetdate", FX_CLOCK}, {"dosgettime", FX_CLOCK},
     {"dosgetfattr", FX_IO}, {"dosmkdir", FX_IO}, {"dosrmdir", FX_IO},

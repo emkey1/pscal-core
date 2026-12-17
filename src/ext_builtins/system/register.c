@@ -6,6 +6,7 @@ void registerGetCurrentDirBuiltin(void);
 void registerGetPidBuiltin(void);
 void registerRealTimeClockBuiltin(void);
 void registerSwapBuiltin(void);
+void registerSystemInfoBuiltin(void);
 
 void registerSystemBuiltins(void) {
   const char *category = "system";
@@ -14,15 +15,18 @@ void registerSystemBuiltins(void) {
   extBuiltinRegisterGroup(category, "process");
   extBuiltinRegisterGroup(category, "timing");
   extBuiltinRegisterGroup(category, "utility");
+  extBuiltinRegisterGroup(category, "hardware");
   extBuiltinRegisterFunction(category, "filesystem", "FileExists");
   extBuiltinRegisterFunction(category, "filesystem", "GetCurrentDir");
   extBuiltinRegisterFunction(category, "process", "GetPid");
   extBuiltinRegisterFunction(category, "timing", "RealTimeClock");
   extBuiltinRegisterFunction(category, "utility", "Swap");
+  extBuiltinRegisterFunction(category, "hardware", "SystemInfo");
 
   registerFileExistsBuiltin();
   registerGetCurrentDirBuiltin();
   registerGetPidBuiltin();
   registerRealTimeClockBuiltin();
   registerSwapBuiltin();
+  registerSystemInfoBuiltin();
 }
