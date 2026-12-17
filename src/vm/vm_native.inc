@@ -1551,7 +1551,7 @@ typedef struct {
     uint64_t lstr;            // locals that are strings (a string parameter by value, INIT_LOCAL_STRING)
     int mainlo;               // framed code: past the segment's last RETURN (the main program after the last routine), or 0; calls
                               // from there with no local held are region calls whatever the routine before it does with addresses
-    uint64_t lsgl;            // locals declared Single (framed code only): a parameter, the result, RESET_LOCAL; a Single zero; SET_LOCAL
+    uint64_t lsgl;            // locals declared Single (frameless code too unless PSCAL_NATIVE_NO_FL_SINGLE): a parameter, the result, RESET_LOCAL; a Single zero; SET_LOCAL
     const int* fused_run;     // the VM's fused runs (sNativeFusedRun)
     const uint8_t* gaet;      // per global slot, an array's element type (TT_)
     uint8_t aet[TT_MAXL];     // per local slot, an array's element type (TT_)
@@ -1634,6 +1634,7 @@ static PSCAL_THREAD_LOCAL bool sTTRecMemo = false;
 // as the double its float is; a store converts as SET_REAL_VALUE does (a
 // real's (float), an integer's by way of long double).
 static PSCAL_THREAD_LOCAL bool sNativeSingle = false;
+static PSCAL_THREAD_LOCAL bool sNativeFlSingle = false;
 static bool ttSingleTakes(uint8_t T, uint8_t v) { return sNativeSingle && T == TT_FLT && (v == TT_DBL || v == TT_I32 || v == TT_I64); }
 static const char* ttSingleConv(uint8_t T, uint8_t v) {
     return T != TT_FLT ? "" : v == TT_I32 || v == TT_I64 ? "(double)(float)(long double)" : "(double)(float)";
@@ -1882,6 +1883,8 @@ static uint8_t ttParamType(Symbol* rs, int i) {
     }
     uint8_t t = ttFromVarType(pa->var_type);
     if (t == TT_U32) return TT_N;
+    // A Single by value: a double holding a Single's value (PSCAL_NATIVE_NO_FL_SINGLE).
+    if (!t && pa->var_type == TYPE_FLOAT && sNativeFlSingle) return TT_FLT;
     if (!t && pa->var_type == TYPE_ARRAY && sNativeRefs) {
         // An array of one dimension of flat records, by value.
         for (int w = 0; w < 2; w++) {
@@ -1909,6 +1912,7 @@ static uint8_t ttParamType(Symbol* rs, int i) {
 static uint8_t ttRetType(Symbol* rs) {
     if (!rs) return TT_NONE;
     uint8_t t = ttFromVarType(rs->type);
+    if (!t && rs->type == TYPE_FLOAT && sNativeFlSingle) return TT_FLT;
     if (t || rs->type != TYPE_RECORD || !rs->type_def) return t;
     return ttRecOfAst(rs->type_def->right);
 }
@@ -1918,11 +1922,11 @@ static void ttCType(char* b, size_t n, uint8_t t) {
     if (ttIsRef(t)) snprintf(b, n, "RF");
     else if (ttIsArrVal(t)) snprintf(b, n, "const Value*");
     else if (ttIsRec(t)) snprintf(b, n, "RT%d", t - TT_REC);
-    else snprintf(b, n, "%s", t == TT_N ? "TN" : t == TT_DBL ? "double" : "int64_t");
+    else snprintf(b, n, "%s", t == TT_N ? "TN" : t == TT_DBL || t == TT_FLT ? "double" : "int64_t");
 }
 static void flResultType(char* b, size_t n, uint8_t t) {
     if (ttIsRec(t)) snprintf(b, n, "FLR%d", t - TT_REC);
-    else snprintf(b, n, "%s", t == TT_DBL ? "FLRd" : "FLRi");
+    else snprintf(b, n, "%s", t == TT_DBL || t == TT_FLT ? "FLRd" : "FLRi");
 }
 
 // Each flat record type's struct, result type and its moves to and from the
@@ -2299,6 +2303,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                         else if (ttIsArrVal(pt)) fprintf(f, " && VALUE_TYPE(b_[%d]) == TYPE_ARRAY", i);
                         else if (ttIsRec(pt)) fprintf(f, " && rt%d_get(&b_[%d], &ra%d_)", pt - TT_REC, i, i);
                         else if (pt == TT_N) fprintf(f, " && TT_ISN(VALUE_TYPE(b_[%d]))", i);
+                        else if (pt == TT_FLT) fprintf(f, " && (VALUE_TYPE(b_[%d]) == TYPE_FLOAT || VALUE_TYPE(b_[%d]) == TYPE_DOUBLE)", i, i);
                         else fprintf(f, " && VALUE_TYPE(b_[%d]) == %s", i, ttVarTypeName(pt));
                     }
                     fprintf(f, " &&\n        (size_t)vm->frameCount + 2 < vm->frameCapacity && (size_t)(SP - vm->stack) + %d < vm->stackCommittedValues && !ATTN() && !NATIVE_DEEP()) {\n", ns + TT_MAXD + 2);
@@ -2310,6 +2315,8 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
                         else if (ttIsRef(pt)) fprintf(f, ", (RF){ rc%d_, (Value*)((uintptr_t)&b_[%d] | 1u) }", i, i);
                         else if (ttIsArrVal(pt)) fprintf(f, ", &b_[%d]", i);
                         else if (ttIsRec(pt)) fprintf(f, ", ra%d_", i);
+                        // A Double for a Single parameter: rounded, as the VM's call does.
+                        else if (pt == TT_FLT) fprintf(f, ", (VALUE_TYPE(b_[%d]) == TYPE_FLOAT ? TT_UN_FLT(b_[%d]) : (double)(float)TT_UN_DBL(b_[%d]))", i, i, i);
                         else fprintf(f, ", TT_UN_%s(b_[%d])", ttSuffix(pt), i);
                     }
                     fprintf(f, ");\n");
@@ -3716,7 +3723,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                   (sNativeU32 && ((T == TT_U32 || T == TT_N) && ttIsExt(v))) ||
                   (sNativeU32 && T == TT_I64 && ttIsExt(v)) ||
                   (T == TT_U64 && (ttIsExt(v) || ttIsSmall(v))) ||   // a QWord takes an integer's 64 bits
-                  (!c->fl && ttSingleTakes(T, v)))) return false;   // SET_REAL_VALUE either way; a slot not yet set is the VM's
+                  ((!c->fl || sNativeFlSingle) && ttSingleTakes(T, v)))) return false;   // SET_REAL_VALUE either way; a slot not yet set is the VM's
             // A local not yet set (nil) takes the value's own type.
             if (c->fl && !(s->known & (1ULL << sl)) && v != T) return false;
             o->rd--;
@@ -3910,7 +3917,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                     uint8_t pt = ttParamType(cs, i), at = s->st[d - ar + i];
                     if (at == TT_GREC && ttIsRec(pt)) continue;   // ttGRecArg matched this call's parameter
                     if (!pt || pt >= TT_REC || pt == TT_N || at == TT_N) return false;
-                    if (!(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)))) return false;
+                    if (!(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)) || (pt == TT_FLT && (at == TT_DBL || ttIsInt(at))))) return false;
                 }
                 o->rd = (uint8_t)(d - ar);
                 if (cs->type != TYPE_VOID) {
@@ -3933,7 +3940,9 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                     if (!ttIsRec(ttRefOf(pt)) && !ttRefScalar(ttRefOf(pt)) && !ttIsArrRef(pt)) return false;
                     continue;
                 }
-                if (!pt || !(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)) || (pt == TT_N && ttIsExt(at)))) return false;
+                // A Double or an Integer for a Single parameter: rounded to a Single.
+                if (!pt || !(at == pt || (pt == TT_DBL && (ttIsInt(at) || at == TT_FLT)) || (pt == TT_FLT && (at == TT_DBL || ttIsInt(at))) ||
+                             (pt == TT_N && ttIsExt(at)))) return false;
             }
             o->rd = (uint8_t)(d - ar);
             if (cs->type != TYPE_VOID) {
@@ -4233,14 +4242,14 @@ static void ttAnalyzeSeg(TTCtx* c) {
         for (int i = 0; i < rs->arity && i < TT_MAXL && i < rs->type_def->child_count; i++) {
             AST* pa = rs->type_def->children[i];
             if (pa && !pa->by_ref) { c->ltype[i] = ttFromVarType(pa->var_type); if (c->ltype[i] == TT_U32) c->ltype[i] = TT_N; }
-            if (pa && !pa->by_ref && pa->var_type == TYPE_FLOAT && sNativeSingle && !c->fl && i < 64) { c->ltype[i] = TT_FLT; c->lsgl |= 1ULL << i; }
+            if (pa && !pa->by_ref && pa->var_type == TYPE_FLOAT && sNativeSingle && (!c->fl || sNativeFlSingle) && i < 64) { c->ltype[i] = TT_FLT; c->lsgl |= 1ULL << i; }
         }
         // A Single function's result (the slot after its parameters).
-        if (rs->type == TYPE_FLOAT && sNativeSingle && !c->fl && rs->arity < TT_MAXL && rs->arity < 64) { c->ltype[rs->arity] = TT_FLT; c->lsgl |= 1ULL << rs->arity; }
+        if (rs->type == TYPE_FLOAT && sNativeSingle && (!c->fl || sNativeFlSingle) && rs->arity < TT_MAXL && rs->arity < 64) { c->ltype[rs->arity] = TT_FLT; c->lsgl |= 1ULL << rs->arity; }
     }
     // The locals declared Single: RESET_LOCAL s; a Single zero; SET_LOCAL s
     // (a declaration's own store, which leaves the slot a Single).
-    for (int pc = c->lo; sNativeSingle && !c->fl && pc + 5 < c->hi; pc += getInstructionLength(c->chunk, pc)) {
+    for (int pc = c->lo; sNativeSingle && (!c->fl || sNativeFlSingle) && pc + 5 < c->hi; pc += getInstructionLength(c->chunk, pc)) {
         uint8_t* code = c->chunk->code;
         if (code[pc] != RESET_LOCAL || code[pc + 2] != CONSTANT || code[pc + 4] != SET_LOCAL || code[pc + 5] != code[pc + 1]) continue;
         int sl = code[pc + 1], ci = code[pc + 3];
@@ -5898,7 +5907,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                     uint8_t pt = ttParamType(cs, i), at = s->st[below + i];
                     ttStackVar(v, sizeof(v), at, below + i);
                     if (at == TT_GREC) snprintf(v, sizeof(v), "ga%d_", i);
-                    fprintf(f, ", %s%s", pt == TT_DBL && at != TT_DBL ? "(double)" : "", v);
+                    fprintf(f, ", %s%s", pt == TT_DBL && at != TT_DBL ? "(double)" : pt == TT_FLT && at != TT_FLT ? ttSingleConv(pt, at) : "", v);
                 }
                 fprintf(f, ");\n      if (__builtin_expect(r_.b != 0, 0)) { ");
                 for (int i = 0; i < below; i++) {
@@ -5958,6 +5967,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 if (at == TT_GADDR && ttIsRec(ttRefOf(pt))) fprintf(f, ", (RF){ &gr%d_, %s }", i, v);
                 else if (at == TT_GADDR) fprintf(f, ", (RF){ %s, %s }", v, v);
                 else if (pt == TT_DBL && at != TT_DBL) fprintf(f, ", (double)%s", v);
+                else if (pt == TT_FLT && at != TT_FLT) fprintf(f, ", %s%s", ttSingleConv(pt, at), v);
                 else if (pt == TT_N && at != TT_N) fprintf(f, ", TT_MKN(%s, %s)", v, ttVarTypeName(at));
                 else fprintf(f, ", %s", v);
             }
@@ -6118,6 +6128,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeRecMemo = getenv("PSCAL_NATIVE_NO_REC_MEMO") == NULL;
     sNativeNilTest = getenv("PSCAL_NATIVE_NO_NIL_TEST") == NULL;
     sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
+    sNativeFlSingle = sNativeSingle && getenv("PSCAL_NATIVE_NO_FL_SINGLE") == NULL;
     int n = chunk->count;
     uint8_t* code = chunk->code;
     bool exc = chunk->global_pas_exc_pending_slot >= 0;
