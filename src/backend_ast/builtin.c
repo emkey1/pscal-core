@@ -12909,6 +12909,9 @@ Value vmBuiltinTanh(VM* vm, int arg_count, Value* args) {
 
 Value vmBuiltinMax(VM* vm, int arg_count, Value* args) {
     if (arg_count != 2) { runtimeError(vm, "max expects 2 arguments."); return makeInt(0); }
+    /* Aether (D145): max of two Bools is a Bool; it printed 1 or 0. */
+    if (frontendIsAether() && VALUE_TYPE(args[0]) == TYPE_BOOLEAN && VALUE_TYPE(args[1]) == TYPE_BOOLEAN)
+        return makeBoolean(AS_BOOLEAN(args[0]) || AS_BOOLEAN(args[1]));
 
     bool aInt = IS_INTLIKE(args[0]);
     bool bInt = IS_INTLIKE(args[1]);
@@ -12926,6 +12929,9 @@ Value vmBuiltinMax(VM* vm, int arg_count, Value* args) {
 
 Value vmBuiltinMin(VM* vm, int arg_count, Value* args) {
     if (arg_count != 2) { runtimeError(vm, "min expects 2 arguments."); return makeInt(0); }
+    /* Aether (D145): min of two Bools is a Bool; it printed 1 or 0. */
+    if (frontendIsAether() && VALUE_TYPE(args[0]) == TYPE_BOOLEAN && VALUE_TYPE(args[1]) == TYPE_BOOLEAN)
+        return makeBoolean(AS_BOOLEAN(args[0]) && AS_BOOLEAN(args[1]));
 
     bool aInt = IS_INTLIKE(args[0]);
     bool bInt = IS_INTLIKE(args[1]);
@@ -12943,6 +12949,12 @@ Value vmBuiltinMin(VM* vm, int arg_count, Value* args) {
 
 Value vmBuiltinClamp(VM* vm, int arg_count, Value* args) {
     if (arg_count != 3) { runtimeError(vm, "clamp expects 3 arguments (value, lo, hi)."); return makeInt(0); }
+    /* Aether (D145): clamp of three Bools is a Bool; it printed 1 or 0. */
+    if (frontendIsAether() && VALUE_TYPE(args[0]) == TYPE_BOOLEAN && VALUE_TYPE(args[1]) == TYPE_BOOLEAN &&
+        VALUE_TYPE(args[2]) == TYPE_BOOLEAN) {
+        int x = AS_BOOLEAN(args[0]), lo = AS_BOOLEAN(args[1]), hi = AS_BOOLEAN(args[2]);
+        return makeBoolean((x < lo) ? lo : (x > hi) ? hi : x);
+    }
     if (IS_INTLIKE(args[0]) && IS_INTLIKE(args[1]) && IS_INTLIKE(args[2])) {
         long long x = AS_INTEGER(args[0]);
         long long lo = AS_INTEGER(args[1]);
