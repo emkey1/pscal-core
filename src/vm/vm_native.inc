@@ -7040,8 +7040,12 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
     }
     size_t at = 0;
     for (int i = 0; i < jobs; i++) {
-        at += (size_t)snprintf(cmd + at, cmdlen - at, "%s -O2 -std=gnu11 -fPIC -w %s -c '%s' -o '%s.o'%s & p%d=$!; ",
-                               cc, flags, src[i], src[i], quiet, i);
+        // -fno-math-errno: the generated C reads no errno (a negative sqrt
+        // or non-positive ln is checked before the call), so gcc may use the
+        // bare instruction (clang on Apple already does);
+        // PSCAL_NATIVE_MATH_ERRNO keeps errno.
+        at += (size_t)snprintf(cmd + at, cmdlen - at, "%s -O2 -std=gnu11 -fPIC -w%s %s -c '%s' -o '%s.o'%s & p%d=$!; ",
+                               cc, getenv("PSCAL_NATIVE_MATH_ERRNO") ? "" : " -fno-math-errno", flags, src[i], src[i], quiet, i);
     }
     for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, "wait $p%d; r%d=$?; ", i, i);
     for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, "[ $r%d = 0 ] && ", i);
