@@ -7826,8 +7826,10 @@ Value evaluateCompileTimeValue(AST* node) {
                             if (b == 0) {
                                 /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
                                 if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
-                            } else if (frontendIsPascal()) {
-                                /* Pascal's / is real division: const Half = 1 / 2 is 0.5. */
+                            } else if (frontendIsPascal() || frontendIsAether()) {
+                                /* Pascal's / is real division: const Half = 1 / 2 is 0.5.
+                                 * So is Aether's (D4), in a const too since D140: it
+                                 * kept the Int part, `const H: Real = 10 / 4;` was 2. */
                                 result = makeReal((double)a / (double)b);
                             } else {
                                 result = pscalIntResultLike2(left_val, right_val, a / b);
