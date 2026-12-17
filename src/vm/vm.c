@@ -11830,6 +11830,8 @@ void vmReportFxDenied(VM* vm, const char* builtin_name, EffectMask fx_mask, Effe
         {FX_CLOCK, "clock", "reading the clock and sleeping", NULL},
         {FX_RANDOM, "random", "random numbers", NULL},
         {FX_EXT, "ext", "native plugins", NULL},
+        {FX_SYS, "sys", "reading the machine's hardware",
+         "\nhint: `has_builtin(\"system\", \"system_info\")` is false in such a run; check it first and plan without the hardware."},
     };
     const char *flag = "?", *what = "it", *hint = NULL;
     for (size_t i = 0; i < sizeof(kClasses) / sizeof(kClasses[0]); i++) {

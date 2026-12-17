@@ -25,7 +25,11 @@ typedef uint32_t EffectMask;
  * (arbitrary native code in-process, not sandboxed by any other FX_* bit),
  * so it gets denied by `--deny all` too. */
 #define FX_EXT    ((EffectMask)(1u << 5))
+/* Facts about the machine (SystemInfo: its CPUs, memory and GPUs). Nothing is
+ * changed, but a program run for someone else learns what it runs on, so an
+ * agent's or a web page's runner denies it with the network. */
+#define FX_SYS    ((EffectMask)(1u << 6))
 
-#define FX_ALL_KNOWN (FX_IO | FX_NET | FX_PROC | FX_CLOCK | FX_RANDOM | FX_EXT)
+#define FX_ALL_KNOWN (FX_IO | FX_NET | FX_PROC | FX_CLOCK | FX_RANDOM | FX_EXT | FX_SYS)
 
 #endif /* PSCAL_EFFECT_MASK_H */
