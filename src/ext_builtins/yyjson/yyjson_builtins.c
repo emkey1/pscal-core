@@ -488,6 +488,19 @@ static yyjson_val *jsonResolveKeyPath(yyjson_val *val, const char *key) {
     if (!key) {
         key = "";
     }
+    if (strchr(key, '.') != NULL && frontendIsAether()) {
+        /* Aether (D146): each dot separates a segment, an empty one naming the
+         * key "" (`"a..b"` read as `a.b`, `".x"` and `"x."` as `x`). */
+        const char *seg = key;
+        for (;;) {
+            const char *dot = strchr(seg, '.');
+            size_t n = dot ? (size_t)(dot - seg) : strlen(seg);
+            child = (child != NULL && yyjson_is_obj(child)) ? yyjson_obj_getn(child, seg, n) : NULL;
+            if (dot == NULL || child == NULL) break;
+            seg = dot + 1;
+        }
+        return child;
+    }
     if (strchr(key, '.') != NULL) {
         char *path = strdup(key);
         if (path == NULL) {
