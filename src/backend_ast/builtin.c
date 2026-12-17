@@ -11210,7 +11210,16 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
     line->data[0] = '\0';
     char *buffer = line->data;
     int fd = fileno(stream);
+#if defined(PSCAL_TARGET_IOS)
     bool is_stdin_stream = vmStreamTargetsSharedStdin(stream);
+#else
+    /* Whether the stream reads standard input matters here only for a
+     * stream with no descriptor and for the interruptible read, which is
+     * for a terminal: asked only then, as comparing the two files costs two
+     * fstat calls, once a line. */
+    bool stdin_interactive = pscalRuntimeStdinIsInteractive();
+    bool is_stdin_stream = (stream == stdin || fd < 0 || stdin_interactive) && vmStreamTargetsSharedStdin(stream);
+#endif
 #if defined(PSCAL_TARGET_IOS)
     /* Not the session's input: that is the terminal, and `prog < file` must not wait
      * for the keyboard. */
@@ -11234,7 +11243,11 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
 
     size_t len = 0;
     vmEnsureSigintPipe();
+#if defined(PSCAL_TARGET_IOS)
     bool use_interruptible = (is_stdin_stream && pscalRuntimeStdinIsInteractive());
+#else
+    bool use_interruptible = (is_stdin_stream && stdin_interactive);
+#endif
 #if defined(PSCAL_TARGET_IOS)
     if (is_stdin_stream) {
         use_interruptible = true;
