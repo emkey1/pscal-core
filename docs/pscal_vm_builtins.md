@@ -250,6 +250,10 @@ the name is `system_info`, and it needs an `fx` block; in exsh it is
 `builtin SystemInfo [key]`. In Pascal, hold the whole text in an `AnsiString`: it is
 longer than a `string`'s 255 characters.
 
+Its effect class is `sys`, its own: `--deny sys` (or `PSCAL_VM_DENY=sys`, or `all`)
+refuses it, so a runner of code someone else sent need not tell the program what it
+runs on. `--deny proc` does not refuse it.
+
 | Key | Meaning |
 | --- | ------- |
 | `os` | `macos`, `ios` or `linux` |

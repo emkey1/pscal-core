@@ -6,6 +6,7 @@
 #include "common/frontend_kind.h"
 #include "common/runtime_tty.h"
 #include "vm/vm.h"
+#include "vm/vm_fx_policy.h"
 
 /* In the shell, a builtin that fails reports it and fails that command, and the
  * script goes on, as under bash. runtimeError stops the VM, which is what the

@@ -14,7 +14,7 @@
 
 struct VM_s;
 
-/* Parses a comma-separated deny list ("net,proc", "io", "all") into a mask.
+/* Parses a comma-separated deny list ("net,proc", "io", "sys", "all") into a mask.
  * Unknown tokens are rejected (returns false) so a typo in --deny fails
  * loudly at startup instead of silently under-enforcing. */
 bool pscalFxParseDenyList(const char *csv, EffectMask *out_mask);

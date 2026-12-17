@@ -969,5 +969,5 @@ static Value vmBuiltinSystemInfo(struct VM_s *vm, int arg_count, Value *args) {
 
 void registerSystemInfoBuiltin(void) {
     registerVmBuiltin("systeminfo", vmBuiltinSystemInfo,
-                      BUILTIN_TYPE_FUNCTION, "SystemInfo", FX_PROC);
+                      BUILTIN_TYPE_FUNCTION, "SystemInfo", FX_SYS);
 }
