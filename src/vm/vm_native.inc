@@ -207,7 +207,11 @@ static int pscalNativePtrCellFieldStore(VM* vm, Value* local, uint32_t field_pc)
     if (!fv || fv->overlay_index || (fv->type_def && isPointerSentinel(fv->type_def))) return 0;
     vm->lastInstruction = (uint8_t*)at + (wide ? 4 : 3); // SET_INDIRECT
     Value v = pop(vm);
-    bool stored = vmStoreThroughAddress(vm, fieldValueStorage(fv), fv->type_def, &v);
+    // The field's declared type resolved once per type node (the fused
+    // element store's memo), not looked up by name on every store.
+    bool stored = fv->type_def
+        ? vmStoreThroughAddressImpl(vm, fieldValueStorage(fv), fv->type_def, true, vmResolveTypeAliasMemo(fv->type_def), &v)
+        : vmStoreThroughAddress(vm, fieldValueStorage(fv), fv->type_def, &v);
     freeValue(&v);
     return stored ? 1 : -1;
 }
