@@ -11195,7 +11195,13 @@ static bool vmReadRedirectedLine(VM *vm, FILE *stream, VmLineBuf *line) {
         line->data[0] = '\0';
         return false;
     }
-    line->len = strcspn(line->data, "\r");
+    if (frontendIsAether()) {
+        /* D143: only a CRLF line's `\r` goes; a lone `\r` is data. */
+        line->len = len;
+        if (len > 0 && line->data[len - 1] == '\r') line->len = len - 1;
+    } else {
+        line->len = strcspn(line->data, "\r");
+    }
     line->data[line->len] = '\0';
     return true;
 }
@@ -11749,7 +11755,16 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
         if (line->data) line->data[0] = '\0';
         return false;
     }
-    line->len = strcspn(line->data, "\r\n");
+    if (frontendIsAether()) {
+        /* D143: Aether drops only the line's end, `\n` or `\r\n`. A lone `\r`
+         * cut the rest of the line off: `10%\r100%\n` read as `10%`. */
+        size_t n = (size_t)got;
+        if (n > 0 && line->data[n - 1] == '\n') n--;
+        if (n > 0 && line->data[n - 1] == '\r') n--;
+        line->len = n;
+    } else {
+        line->len = strcspn(line->data, "\r\n");
+    }
     line->data[line->len] = '\0';
     return true;
 }
