@@ -238,6 +238,48 @@ Numeric builtins preserve integer types when all inputs are integral. In particu
 | dosGetdate / getdate | (var Year, Month, Day, Dow: Word) | void | Retrieve system date components. |
 | dosGettime / gettime | (var Hour, Minute, Second, Sec100: Word) | void | Retrieve system time components. |
 | dosGetfattr / getfattr | (path: String) | Integer | Get file attributes. |
+| SystemInfo | ([key: String]) | String | The machine's CPUs, memory, NUMA nodes and GPUs, one `key=value` a line with no line break after the last; with a key, that value alone (`''` for an unknown key). See below. |
+
+### SystemInfo
+
+`SystemInfo()` describes the hardware so a program can size its work: how many
+threads to start, how much memory to take, whether to use the GPU. The hardware is read
+once per process; `memory.available.mb` is read at every call.
+`SystemInfo('cpu.performance')` returns one value without parsing the rest. In Aether
+the name is `system_info`, and it needs an `fx` block; in exsh it is
+`builtin SystemInfo [key]`. In Pascal, hold the whole text in an `AnsiString`: it is
+longer than a `string`'s 255 characters.
+
+| Key | Meaning |
+| --- | ------- |
+| `os` | `macos`, `ios` or `linux` |
+| `arch` | `arm64`, `x86_64`, ... |
+| `cpu.model` | The processor's name; on Arm Linux, which has none, its kinds of core (`4x Cortex-A76 + 4x Cortex-A55`). Absent when unknown. |
+| `cpu.logical` | CPUs the system schedules on (hardware threads) |
+| `cpu.physical` | Cores |
+| `cpu.performance` | Performance cores |
+| `cpu.efficiency` | Efficiency cores: those Apple names so, Intel's E-cores, and on Arm every kind slower than the fastest. 0 on a machine with one kind. |
+| `cpu.types` | How many kinds of core; each has `cpu.type.N.name`, `.class` (`performance` or `efficiency`), `.cores`, `.threads` and `.mhz` (0 when unknown, as on Apple), fastest kind first |
+| `memory.mb` | The machine's memory |
+| `memory.available.mb` | Memory a program could take now without the system paging (Linux's `MemAvailable`; on macOS free plus what the system gives up at once). In the iOS app it is the app's own allowance. Read at every call, so it changes. |
+| `numa.nodes` | NUMA nodes; each has `numa.N.cpus` (the CPU numbers, as Linux lists them: `0-15,32-47`) and `numa.N.memory.mb`. A machine without NUMA, every Apple system among them, has one node holding every CPU and all the memory. |
+| `gpu.count` | GPUs found; each has `gpu.N.name` and `gpu.N.vendor` (when known), `gpu.N.cores`, `gpu.N.memory.mb`, `gpu.N.shared.mb`, `gpu.N.unified` and `gpu.N.numa` |
+| `gpu.N.memory.mb` | The GPU's own memory; for a GPU on the system's memory (`gpu.N.unified=1`: Apple's GPUs, integrated NVIDIA ones), the system memory it shares. 0 when unknown. |
+| `gpu.N.shared.mb` | System memory a GPU with memory of its own can also map (AMD on Linux); 0 when unknown |
+| `gpu.N.numa` | The NUMA node the GPU is attached to; -1 when the system does not say (several NVIDIA GPUs on a NUMA machine) |
+
+Counts are always present and are 0 when the system does not say. `gpu.N.cores` is
+what the vendor calls cores: Apple's GPU cores (macOS), AMD's compute units (Linux),
+NVIDIA's CUDA cores (Linux, from the driver's NVML library). It is 0 on iOS and for
+other GPUs. A program that wants one worker per fast core reads one value:
+
+```pascal
+Val(SystemInfo('cpu.performance'), workers, code);
+```
+
+Apple names each kind of core itself, and not always "Performance" and "Efficiency": a
+chip whose two kinds are both fast reports two performance kinds and no efficiency
+cores.
 
 ## Networking
 

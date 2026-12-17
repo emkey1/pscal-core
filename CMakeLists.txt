@@ -135,7 +135,7 @@ set(PSCAL_CORE_SOURCES
     ${SRC}/ext_builtins/strings/parse.c ${SRC}/ext_builtins/strings/stdlib.c
     ${SRC}/ext_builtins/system/fileexists.c ${SRC}/ext_builtins/system/getcurrentdir.c
     ${SRC}/ext_builtins/system/getpid.c ${SRC}/ext_builtins/system/realtimeclock.c
-    ${SRC}/ext_builtins/system/swap.c ${SRC}/ext_builtins/system/register.c
+    ${SRC}/ext_builtins/system/swap.c ${SRC}/ext_builtins/system/systeminfo.c ${SRC}/ext_builtins/system/register.c
     ${SRC}/ext_builtins/yyjson/yyjson_builtins.c ${SRC}/ext_builtins/yyjson/register.c
     ${SRC}/ext_builtins/user/register.c ${SRC}/ext_builtins/user/landscape.c
     ${SRC}/ext_builtins/user/sierpinski_threads.c
