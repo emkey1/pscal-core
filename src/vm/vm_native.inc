@@ -1560,6 +1560,11 @@ static bool ttIsExt(uint8_t t) { return t == TT_I32 || t == TT_I64 || t == TT_U3
 // integer into one is done only when the value is in its range (outside it
 // the VM's store decides).
 static PSCAL_THREAD_LOCAL bool sNativeSmall = false;
+// An Integer times a constant past 16 bits (a hash, a generator): its
+// product usually leaves Integer's range, where the VM gives an Int64, so it
+// is a TN in a region rather than an Integer that falls back to the VM on
+// each such product (PSCAL_NATIVE_NO_WIDE_MUL turns it off).
+static PSCAL_THREAD_LOCAL bool sNativeWideMul = false;
 // Single globals (PSCAL_NATIVE_NO_SINGLE_VARS turns them off): a TT_FLT, read
 // as the double its float is; a store converts as SET_REAL_VALUE does (a
 // real's (float), an integer's by way of long double).
@@ -3223,6 +3228,26 @@ static bool ttGAddrArg(const TTCtx* c, int pc) {
 }
 static bool ttRefScalar(uint8_t t) { return t == TT_I32 || t == TT_I64 || t == TT_DBL || t == TT_BOOL || t == TT_U64; }
 
+// Whether one of the two instructions before the MULTIPLY at pc pushes an
+// Integer constant of magnitude 65536 or more.
+static bool ttWideMulConst(const TTCtx* c, int pc) {
+    const BytecodeChunk* ch = c->chunk;
+    int p1 = -1, p2 = -1;
+    for (int q = c->lo; q < pc; q += getInstructionLength((BytecodeChunk*)ch, q)) { p2 = p1; p1 = q; }
+    int ps[2] = { p1, p2 };
+    for (int k = 0; k < 2; k++) {
+        int q = ps[k];
+        if (q < 0) continue;
+        uint8_t op = ch->code[q];
+        if (op != CONSTANT && op != CONSTANT16) continue;
+        int idx = op == CONSTANT ? ch->code[q + 1] : ((ch->code[q + 1] << 8) | ch->code[q + 2]);
+        if (idx >= ch->constants_count || VALUE_TYPE(ch->constants[idx]) != TYPE_INT32) continue;
+        long long v = AS_INTEGER(ch->constants[idx]);
+        if (v >= 65536 || v <= -65536) return true;
+    }
+    return false;
+}
+
 // Where an instruction can go, from its bytes alone: its length (a store
 // idiom's three instructions as one), a jump's target, whether it falls
 // through. False for an instruction regions never hold.
@@ -3667,6 +3692,7 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
                 if (op == INT_DIV || op == MOD) return false;
                 r = TT_DBL;
             } else r = (a == TT_I64 || b == TT_I64) ? TT_I64 : TT_I32;
+            if (r == TT_I32 && op == MULTIPLY && sNativeWideMul && sNativeU32 && !c->fl && ttWideMulConst(c, pc)) r = TT_N;
             o->rd--;
             o->st[d - 2] = r;
             return true;
@@ -5404,6 +5430,10 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 ttFail(f, c, s, pc);
                 if (r == TT_N) fprintf(f, " %s = TT_MKN(r_, (%s | %s | (r_ != (int32_t)r_)) ? TYPE_INT64 : TYPE_INT32); }", R, WA, WB);
                 else fprintf(f, " %s = r_; }", R);
+            } else if (r == TT_N && a == TT_I32 && b == TT_I32) {
+                // Two Integers' product, exact in 64 bits: an Integer where it
+                // fits, else an Int64 (pscalIntResultNarrow).
+                fprintf(f, "{ int64_t r_ = (int64_t)%s %c (int64_t)%s; %s = TT_MKN(r_, r_ != (int32_t)r_ ? TYPE_INT64 : TYPE_INT32); }", A, sym, B, R);
             } else if (r == TT_I32) {
                 fprintf(f, "{ int64_t r_ = %s %c %s; if (r_ < INT32_MIN || r_ > INT32_MAX) ", A, sym, B);
                 ttFail(f, c, s, pc);
@@ -5930,6 +5960,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeCallMemoGen++;   // nothing kept from another program's names
     sNativeChr = getenv("PSCAL_NATIVE_NO_CHARS") == NULL;
     sNativeSmall = getenv("PSCAL_NATIVE_NO_SMALL_INTS") == NULL;
+    sNativeWideMul = getenv("PSCAL_NATIVE_NO_WIDE_MUL") == NULL;
     sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
     int n = chunk->count;
     uint8_t* code = chunk->code;

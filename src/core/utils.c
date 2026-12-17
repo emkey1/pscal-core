@@ -3233,6 +3233,7 @@ typedef struct RecordTypeLayout {
     _Atomic uint32_t refcount;
     bool cacheable;     // built without printing a diagnostic
     bool has_overlay_fields;
+    uint8_t pack_align; // pascalRecordTypePack of the type, for RecordObj.pack_align
     // Free Pascal's offsets and sizes of the fields (2 * field_count, NULL
     // until measured) and the record's size, for a RecordOverlay; set once,
     // under g_record_layout_lock.
@@ -3496,6 +3497,7 @@ static RecordTypeLayout *recordTypeLayoutBuild(AST *recordType) {
     layout->has_overlay_fields = false;
     layout->overlay_layout = NULL;
     layout->overlay_nbytes = 0;
+    layout->pack_align = (uint8_t)pascalRecordTypePack(recordType);
     for (int i = 0; i < b.count; i++) {
         if (b.fields[i].overlay) layout->has_overlay_fields = true;
     }
@@ -3741,7 +3743,7 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
     uint32_t n = (uint32_t)layout->field_count;
     size_t extra = overlay_layout ? recordOverlayAllocSize(n, overlay_bytes) : 0;
     RecordObj *r = recordObjAllocateExtra(n, extra);
-    r->pack_align = (uint8_t)pascalRecordTypePack(recordType);
+    r->pack_align = layout->pack_align;
     if (overlay_layout) {
         r->has_overlay = 1;
         RecordOverlay *ov = recordOverlayOf(r);
