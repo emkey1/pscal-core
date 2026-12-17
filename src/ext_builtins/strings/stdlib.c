@@ -1811,8 +1811,17 @@ static Value vmBuiltinStdMapOf(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "a map literal needs key: value pairs.");
         return makeMap(TYPE_UNKNOWN);
     }
-    VarType vt = IS_INTLIKE(args[0]) ? (VarType)asI64(args[0]) : TYPE_UNKNOWN;
-    Value out = makeMap(vt);
+    Value out;
+    if (VALUE_TYPE(args[0]) == TYPE_MAP) {
+        /* Aether (D147): a literal past 127 entries is built in pieces, each
+         * piece adding to the map the one before built (a call carries 255
+         * values, so one call kept only the last `n mod 128` entries). */
+        out = args[0];
+        args[0] = makeNil();
+    } else {
+        VarType vt = IS_INTLIKE(args[0]) ? (VarType)asI64(args[0]) : TYPE_UNKNOWN;
+        out = makeMap(vt);
+    }
     MapObj *m = PSCAL_VALUE_PTR(out, MapObj);
     for (int i = 1; i + 1 < arg_count; i += 2) {
         char kb[STD_MAP_KEY_SCRATCH];

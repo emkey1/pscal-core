@@ -15898,6 +15898,27 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             int line = getLine(node);
             if (line <= 0) line = current_line_approx;
 
+            /* Aether (D147): a map literal is aether_map_of(code, k1, v1, ...), and a
+             * call carries at most 255 values, so a literal of 128 entries or more
+             * kept only the last `n mod 128`. Build it in pieces: each call after
+             * the first adds its pairs to the map the one before returned. */
+            if (frontendIsAether() && node->token && node->token->value && !node->left &&
+                strcmp(node->token->value, "aether_map_of") == 0 && node->child_count > 255) {
+                int nameIndex = ensureBuiltinStringConstants(chunk, "aether_map_of", NULL);
+                int n = node->child_count;
+                int i = 0;
+                int take = 255;
+                while (i < n) {
+                    for (int j = 0; j < take; j++) compileRValue(node->children[i + j], chunk, line);
+                    writeBytecodeChunk(chunk, CALL_BUILTIN, line);
+                    emitShort(chunk, (uint16_t)nameIndex, line);
+                    writeBytecodeChunk(chunk, (uint8_t)(i == 0 ? take : take + 1), line);
+                    i += take;
+                    take = n - i < 254 ? n - i : 254;
+                }
+                break;
+            }
+
             const char* reaStrMethod = reaStringMethodBuiltin(node);
             if (reaStrMethod) {
                 fprintf(stderr,
