@@ -2700,8 +2700,18 @@ static pthread_key_t g_pointer_obj_cache_key;
 static pthread_once_t g_pointer_obj_cache_key_once = PTHREAD_ONCE_INIT;
 static _Atomic bool g_pointer_obj_cache_ready = false;
 
+#if defined(__linux__)
+// glibc runs the key destructors before it frees the thread's TLS, so the
+// cache's address can be kept in a _Thread_local beside the key and the
+// lookup skip pthread_getspecific; the destructor clears it.
+static _Thread_local PointerObjCache *tl_pointer_obj_cache = NULL;
+#endif
+
 static void pointerObjCacheThreadExit(void *arg) {
     PointerObjCache *cache = (PointerObjCache *)arg;
+#if defined(__linux__)
+    if (tl_pointer_obj_cache == cache) tl_pointer_obj_cache = NULL;
+#endif
     while (cache->head) {
         PointerObj *po = cache->head;
         cache->head = (PointerObj *)po->address;
@@ -2718,6 +2728,9 @@ static void pointerObjCacheKeyInit(void) {
 
 // This thread's cache, or NULL when it cannot have one.
 static PointerObjCache *pointerObjCacheForThread(void) {
+#if defined(__linux__)
+    if (__builtin_expect(tl_pointer_obj_cache != NULL, 1)) return tl_pointer_obj_cache;
+#endif
     if (!atomic_load_explicit(&g_pointer_obj_cache_ready, memory_order_acquire)) {
         pthread_once(&g_pointer_obj_cache_key_once, pointerObjCacheKeyInit);
         if (!atomic_load_explicit(&g_pointer_obj_cache_ready, memory_order_acquire)) {
@@ -2732,6 +2745,9 @@ static PointerObjCache *pointerObjCacheForThread(void) {
             cache = NULL;
         }
     }
+#if defined(__linux__)
+    tl_pointer_obj_cache = cache;
+#endif
     return cache;
 }
 #endif
