@@ -7988,6 +7988,12 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
                  "[AETH-RUNTIME-FILE] toon_parse_file: the file cannot be opened.\n"
                  "hint: file_exists(path) tests first, and try_toon_parse_file(path) returns "
                  "ok = false instead of stopping.");
+    } else if (aetherMessageStartsWith(message, "read_lines: '") && strstr(message, "' has too many lines.")) {
+        /* It had no code (an Aether test campaign, 2026-12-17). */
+        snprintf(coded, sizeof(coded),
+                 "[AETH-RUNTIME-TOO-LARGE] %.*s has more than 2,000,000 lines.\n"
+                 "hint: read_file(path) and split(text, \"\\n\") have no such limit.",
+                 (int)(strstr(message, " has too many lines.") - message), message);
     } else if (aetherMessageStartsWith(message, "toon_parse_file failed at position ")) {
         /* The file's text is not JSON: it stopped with no code where
          * toon_parse of the same text is coded (an Aether test campaign,
