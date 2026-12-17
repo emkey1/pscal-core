@@ -16936,6 +16936,13 @@ Value vmBuiltinDosMkdir(VM* vm, int arg_count, Value* args) {
         } else {
             rc = mkdir(path, 0777);
         }
+        /* D142: Aether's mkdir of a path that is there succeeds for a
+         * directory only; a file there is EEXIST (it returned 0). */
+        if (rc != 0 && errno == EEXIST && frontendIsAether()) {
+            struct stat existing;
+            if (stat(path, &existing) != 0 || !S_ISDIR(existing.st_mode)) last_err = EEXIST;
+            continue;
+        }
         /* Pascal's MkDir of a directory that is there fails (5), as in
          * Free Pascal; mkdir -p's does not. */
         if (rc != 0 && (errno != EEXIST || (frontendIsPascal() && !parents))) {
