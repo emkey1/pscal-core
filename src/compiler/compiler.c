@@ -11563,7 +11563,12 @@ static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, i
     bool any = false;
     for (int l = 0; l < first_boxable_end && l < fc->local_count && l < 256; l++) {
         CompilerLocal* local = &fc->locals[l];
-        if (!local->name || local->is_ref || l == result_slot || strcasecmp(local->name, "result") == 0) continue;
+        if (!local->name || l == result_slot || strcasecmp(local->name, "result") == 0) continue;
+        /* A VAR (or by-reference const) parameter is not boxed: its slot
+         * already holds the referent's address. Marked, it makes escaping
+         * closures bind the referent itself (addUpvalue), as a boxed local's
+         * cell, instead of the slot, which vmCloseCaptures moves into a cell
+         * when the routine returns while a worker may be reading it. */
         if (boxNameListHas(&names, local->name)) {
             local->boxed = true;
             any = true;

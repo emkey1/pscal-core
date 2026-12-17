@@ -98,6 +98,7 @@ typedef uint32_t PscalExtEffectMask;
 #define PSCAL_EXT_FX_PROC   ((PscalExtEffectMask)(1u << 2))
 #define PSCAL_EXT_FX_CLOCK  ((PscalExtEffectMask)(1u << 3))
 #define PSCAL_EXT_FX_RANDOM ((PscalExtEffectMask)(1u << 4))
+#define PSCAL_EXT_FX_SYS    ((PscalExtEffectMask)(1u << 6))
 
 // ---------------------------------------------------------------------------
 // Generic handle table. sqlite_builtins.c and yyjson_builtins.c each hand-

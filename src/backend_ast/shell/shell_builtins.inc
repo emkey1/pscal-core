@@ -14515,6 +14515,33 @@ Value vmBuiltinShellPs(VM *vm, int arg_count, Value *args) {
 
 #endif
 
+/* `builtin NAME` calls a VM builtin's handler itself, past the dispatch gate that
+ * applies --deny to a program's calls, so it checks the list here: `exsh --deny
+ * net` still ran `builtin DnsLookup` and `--deny sys` `builtin SystemInfo`. A
+ * refusal fails the command, as an unknown builtin does, and the script goes on. */
+static bool shellBuiltinDeniedByPolicy(VM *vm, const char *name) {
+    if (!pscalFxPolicyActive()) return false;
+    EffectMask mask = pscalBuiltinNameEffectMaskLive(name);
+    EffectMask denied = pscalFxEffectiveDeniedMask();
+    if (!(mask & denied)) return false;
+    int id = getVmBuiltinID(name);
+    const char *canonical = id >= 0 ? getVmBuiltinNameById(id) : name;
+    if (pscalFxBuiltinIsDenyExempt(canonical)) return false;
+    static const struct { EffectMask bit; const char *flag; } kClasses[] = {
+        {FX_IO, "io"}, {FX_NET, "net"}, {FX_PROC, "proc"}, {FX_CLOCK, "clock"},
+        {FX_RANDOM, "random"}, {FX_EXT, "ext"}, {FX_SYS, "sys"},
+    };
+    const char *flag = "?";
+    for (size_t i = 0; i < sizeof(kClasses) / sizeof(kClasses[0]); i++) {
+        if (mask & denied & kClasses[i].bit) {
+            flag = kClasses[i].flag;
+            break;
+        }
+    }
+    runtimeError(vm, "builtin: %s denied by --deny %s in this run", name, flag);
+    return true;
+}
+
 Value vmBuiltinShellBuiltin(VM *vm, int arg_count, Value *args) {
     if (arg_count < 1 || VALUE_TYPE(args[0]) != TYPE_STRING || !AS_STRING(args[0]) || AS_STRING(args[0])[0] == '\0') {
         runtimeError(vm, "builtin: expected VM builtin name");
@@ -14533,6 +14560,10 @@ Value vmBuiltinShellBuiltin(VM *vm, int arg_count, Value *args) {
     VmBuiltinFn handler = getVmBuiltinHandler(is_bracket ? "test" : name);
     if (!handler) {
         runtimeError(vm, "builtin: unknown VM builtin '%s'", name);
+        shellUpdateStatus(1);
+        return makeVoid();
+    }
+    if (shellBuiltinDeniedByPolicy(vm, is_bracket ? "test" : name)) {
         shellUpdateStatus(1);
         return makeVoid();
     }
