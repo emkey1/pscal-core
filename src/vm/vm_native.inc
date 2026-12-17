@@ -6203,7 +6203,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "#define TT_UN_DBL(v) pscalUnboxDouble((v).bits)\n#define TT_UN_FLT(v) ((double)pscalUntagFloat((v).bits))\n#define TT_TG_FLT(x) pscalTagFloat((float)(x))\n#define TT_UN_BOOL(v) ((int64_t)pscalUntagBoolean((v).bits))\n"
                "#define TT_TG_I32(x) pscalTagInt32((int32_t)(x))\n#define TT_TG_I64(x) ((uint64_t)(int64_t)(x))\n"
                "#define TT_TG_DBL(x) pscalBoxDouble((double)(x))\n#define TT_UN_U8(v) ((int64_t)pscalUntagByte((v).bits))\n#define TT_TG_U8(x) pscalTagByte((uint8_t)(x))\n#define TT_TG_BOOL(x) pscalTagBoolean((x) != 0)\n"
-               "static inline Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n"
+               "#define TT_AI %s\n"
+               "static inline TT_AI Value TT_BOX(VarType t, uint64_t bits) { Value v; memset(&v, 0, sizeof(v)); v.type = t; v.bits = bits; return v; }\n"
+               "static inline TT_AI Value TT_NIL(void) { Value v; memset(&v, 0, sizeof(v)); v.type = TYPE_NIL; v.bits = pscalTagNil(); return v; }\n"
+               "#define makeNil() TT_NIL()\n"
                "#define TT_UN_U32(v) ((int64_t)pscalUntagUInt32((v).bits))\n#define TT_TG_U32(x) pscalTagUInt32((uint32_t)(x))\n"
                "#define TT_UN_U64(v) ((int64_t)(v).bits)\n#define TT_TG_U64(x) ((uint64_t)(x))\n"
                "#define TT_UN_U16(v) ((int64_t)pscalUntagWord((v).bits))\n#define TT_TG_U16(x) pscalTagWord((uint16_t)(x))\n"
@@ -6214,7 +6217,10 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                "#define TT_ISN(t) ((t) == TYPE_INT32 || (t) == TYPE_INT64 || (t) == TYPE_UINT32)\n"
                "#define TT_TG_N(x) ((x).t == TYPE_INT64 ? (uint64_t)(x).v : (x).t == TYPE_UINT32 ? pscalTagUInt32((uint32_t)(x).v) : pscalTagInt32((int32_t)(x).v))\n"
                "static inline TN TT_UN_N(Value v) { TN n; n.t = (int)VALUE_TYPE(v); n.v = n.t == TYPE_INT64 ? (int64_t)v.bits : n.t == TYPE_UINT32 ? (int64_t)pscalUntagUInt32(v.bits) : (int64_t)pscalUntagInt32(v.bits); return n; }\n"
-               "static inline TN TT_MKN(int64_t v, int t) { TN n; n.v = v; n.t = t; return n; }\n");
+               "static inline TN TT_MKN(int64_t v, int t) { TN n; n.v = v; n.t = t; return n; }\n",
+            // Always inlined: gcc stops inlining these into a routine as large as
+            // a program's main block, and called they cost more than their body.
+            getenv("PSCAL_NATIVE_NO_FORCE_INLINE") ? "" : "__attribute__((always_inline))");
     // A Pascal exception pending (the VM's global stores are skipped then).
     if (chunk->global_pas_exc_pending_slot >= 0)
         fprintf(f, "#define TT_EXC_PENDING() (VALUE_TYPE(vm->pasExc[0]) == TYPE_BOOLEAN && pscalUntagBoolean(vm->pasExc[0].bits))\n");
