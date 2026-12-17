@@ -2342,6 +2342,80 @@ uint64_t pscalTypeTablesGeneration(void) {
     return atomic_load_explicit(&g_type_tables_generation, memory_order_acquire);
 }
 
+// Records of up to RECORD_OBJ_CACHE_FIELDS fields (a list or tree node from
+// New, a small record copied by value) come and go in pairs, so each thread
+// keeps up to RECORD_OBJ_CACHE_MAX released ones per field count to hand out
+// again instead of calloc and free; the same scheme as the PointerObj cache
+// below (a pthread key, on Linux also a _Thread_local), and likewise not
+// under AddressSanitizer or ThreadSanitizer. PSCAL_NO_RECORD_CACHE turns it
+// off. A cached record is linked through `fields`.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PSCAL_RECORD_OBJ_CACHE 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define PSCAL_RECORD_OBJ_CACHE 0
+#endif
+#endif
+#ifndef PSCAL_RECORD_OBJ_CACHE
+#define PSCAL_RECORD_OBJ_CACHE 1
+#endif
+#if PSCAL_RECORD_OBJ_CACHE
+#define RECORD_OBJ_CACHE_FIELDS 8u
+#define RECORD_OBJ_CACHE_MAX 32u
+typedef struct RecordObjCache {
+    RecordObj *head[RECORD_OBJ_CACHE_FIELDS + 1];
+    unsigned count[RECORD_OBJ_CACHE_FIELDS + 1];
+} RecordObjCache;
+static pthread_key_t g_record_obj_cache_key;
+static pthread_once_t g_record_obj_cache_key_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_record_obj_cache_state = 0; // 0 unknown, 1 on, -1 off
+#if defined(__linux__)
+static _Thread_local RecordObjCache *tl_record_obj_cache = NULL;
+#endif
+static void recordObjCacheThreadExit(void *arg) {
+    RecordObjCache *cache = (RecordObjCache *)arg;
+#if defined(__linux__)
+    if (tl_record_obj_cache == cache) tl_record_obj_cache = NULL;
+#endif
+    for (unsigned n = 0; n <= RECORD_OBJ_CACHE_FIELDS; n++) {
+        while (cache->head[n]) {
+            RecordObj *r = cache->head[n];
+            cache->head[n] = (RecordObj *)r->fields;
+            free(r);
+        }
+    }
+    free(cache);
+}
+static void recordObjCacheKeyInit(void) {
+    int state = -1;
+    if (!getenv("PSCAL_NO_RECORD_CACHE") && pthread_key_create(&g_record_obj_cache_key, recordObjCacheThreadExit) == 0) state = 1;
+    atomic_store_explicit(&g_record_obj_cache_state, state, memory_order_release);
+}
+static RecordObjCache *recordObjCacheForThread(void) {
+#if defined(__linux__)
+    if (__builtin_expect(tl_record_obj_cache != NULL, 1)) return tl_record_obj_cache;
+#endif
+    int state = atomic_load_explicit(&g_record_obj_cache_state, memory_order_acquire);
+    if (state == 0) {
+        pthread_once(&g_record_obj_cache_key_once, recordObjCacheKeyInit);
+        state = atomic_load_explicit(&g_record_obj_cache_state, memory_order_acquire);
+    }
+    if (state != 1) return NULL;
+    RecordObjCache *cache = (RecordObjCache *)pthread_getspecific(g_record_obj_cache_key);
+    if (!cache) {
+        cache = calloc(1, sizeof(RecordObjCache));
+        if (cache && pthread_setspecific(g_record_obj_cache_key, cache) != 0) {
+            free(cache);
+            cache = NULL;
+        }
+    }
+#if defined(__linux__)
+    tl_record_obj_cache = cache;
+#endif
+    return cache;
+}
+#endif
+
 static void recordObjDestroy(ObjHeader *header) {
     RecordObj *r = (RecordObj *)header;
     for (uint32_t i = 0; i < r->field_count; i++) {
@@ -2350,6 +2424,19 @@ static void recordObjDestroy(ObjHeader *header) {
             freeValue(f->storage ? f->storage : &f->value);
         }
     }
+#if PSCAL_RECORD_OBJ_CACHE
+    // Only a record with no overlay block after its fields: its size is
+    // known from its field count.
+    if (!r->has_overlay && r->field_count <= RECORD_OBJ_CACHE_FIELDS) {
+        RecordObjCache *cache = recordObjCacheForThread();
+        if (cache && cache->count[r->field_count] < RECORD_OBJ_CACHE_MAX) {
+            r->fields = (FieldValue *)cache->head[r->field_count];
+            cache->head[r->field_count] = r;
+            cache->count[r->field_count]++;
+            return;
+        }
+    }
+#endif
     free(r);
 }
 
@@ -2368,7 +2455,19 @@ static RecordObj *recordObjAllocateExtra(uint32_t count, size_t extra) {
         fprintf(stderr, "FATAL: Record of %u fields is too large\n", (unsigned)count);
         EXIT_FAILURE_HANDLER();
     }
-    RecordObj *r = calloc(1, sizeof(RecordObj) + (size_t)count * sizeof(FieldValue) + extra);
+    RecordObj *r = NULL;
+#if PSCAL_RECORD_OBJ_CACHE
+    if (extra == 0 && count <= RECORD_OBJ_CACHE_FIELDS) {
+        RecordObjCache *cache = recordObjCacheForThread();
+        if (cache && cache->head[count]) {
+            r = cache->head[count];
+            cache->head[count] = (RecordObj *)r->fields;
+            cache->count[count]--;
+            memset(r, 0, sizeof(RecordObj) + (size_t)count * sizeof(FieldValue));
+        }
+    }
+#endif
+    if (!r) r = calloc(1, sizeof(RecordObj) + (size_t)count * sizeof(FieldValue) + extra);
     if (!r) {
         fprintf(stderr, "FATAL: Memory allocation failed in pscalRecordObjCreate\n");
         EXIT_FAILURE_HANDLER();
