@@ -1611,6 +1611,10 @@ static PSCAL_THREAD_LOCAL bool sNativeWideMul = false;
 // s[i] := c on a string local inside a region (ttCharStore);
 // PSCAL_NATIVE_NO_CHAR_STORE turns it off.
 static PSCAL_THREAD_LOCAL bool sNativeCharStore = false;
+// The element record checks remember what passed (rt<k>_chkm), in a
+// function with element caches; PSCAL_NATIVE_NO_REC_MEMO turns it off.
+static PSCAL_THREAD_LOCAL bool sNativeRecMemo = false;
+static PSCAL_THREAD_LOCAL bool sTTRecMemo = false;
 // Single globals (PSCAL_NATIVE_NO_SINGLE_VARS turns them off): a TT_FLT, read
 // as the double its float is; a store converts as SET_REAL_VALUE does (a
 // real's (float), an integer's by way of long double).
@@ -1942,6 +1946,14 @@ static void ttRecEmitDefs(FILE* f) {
             fprintf(f, "    f_ = &ro->field_block[%d]; if (f_->name != RN%d[%d] || f_->variant_shared || f_->overlay_index || (f_->storage && f_->storage != &f_->value) || VALUE_TYPE(f_->value) != %s) return false;\n",
                     j, k, j, ttIsRec(r->ft[j]) ? "TYPE_RECORD" : ttVarTypeName(r->ft[j]));
         fprintf(f, "    return true;\n}\n");
+        // rt<k>_chkm: rt<k>_chk, remembering the last four records that
+        // passed (m, cleared where the element caches em<k>_ are): a loop
+        // over a few elements, two at a time (Sys[I], Sys[J]), checks each
+        // once rather than at every change of index.
+        fprintf(f, "static inline bool rt%d_chkm(const Value* v, RecordObj** m, unsigned* mi) {\n"
+                   "    RecordObj* p_ = VALUE_TYPE(*v) == TYPE_RECORD ? PSCAL_VALUE_PTR(*v, RecordObj) : NULL;\n"
+                   "    if (p_ && (p_ == m[0] || p_ == m[1] || p_ == m[2] || p_ == m[3])) return true;\n"
+                   "    if (!rt%d_chk(v)) return false;\n    m[(*mi)++ & 3u] = p_; return true;\n}\n", k, k);
         // rt<k>_pok: whether SET_LOCAL's in-place record assignment
         // (valueAssignAggregateInPlace) can write a record of this shape held
         // only by the cell; rt<k>_pw: that write; rt<k>_put: both (false,
@@ -4676,6 +4688,7 @@ static void ttEmitStub(FILE* f, const TTCtx* c, int pc) {
         free(work);
         for (int k = 0; k < sTTFKeyN; k++) if (used[k]) fprintf(f, " fm%d_ = false; fc%d_ = NULL; fx%d_ = 0;", k, k, k);
         for (int k = 0; k < sTTRKeyN; k++) if (rused[k]) fprintf(f, " em%d_ = ew%d_ = false; er%d_ = NULL; ex%d_ = 0;", k, k, k, k);
+        for (int k = 0; sTTRecMemo && k < sTTRecN; k++) fprintf(f, " rv%d_[0] = rv%d_[1] = rv%d_[2] = rv%d_[3] = NULL;", k, k, k, k);
     }
     fprintf(f, "\n    goto R%d;\n", pc);
 }
@@ -5205,7 +5218,9 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             else fprintf(f, "Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;", fd.slot);
             fprintf(f, " ArrayObj* a_ = NULL;\n        if (!c_ || %s || VALUE_TYPE(*c_) != TYPE_ARRAY || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions != 1 || !a_->lower_bounds ||\n"
                        "            !a_->upper_bounds || a_->is_packed || !a_->elements || %s < a_->lower_bounds[0] || %s > a_->upper_bounds[0] ||\n"
-                       "            !rt%d_chk(&a_->elements[%s - a_->lower_bounds[0]])) ", LK, I, I, kt, I);
+                       "            !", LK, I, I);
+            if (sTTRecMemo) fprintf(f, "rt%d_chkm(&a_->elements[%s - a_->lower_bounds[0]], rv%d_, &rvi%d_)) ", kt, I, kt, kt);
+            else fprintf(f, "rt%d_chk(&a_->elements[%s - a_->lower_bounds[0]])) ", kt, I);
             ttFail(f, c, s, pc);
             fprintf(f, "\n        e_ = PSCAL_VALUE_PTR(a_->elements[%s - a_->lower_bounds[0]], RecordObj);\n"
                        "        w_ = atomic_load_explicit(&a_->header.refcount, memory_order_relaxed) <= 1u && atomic_load_explicit(&e_->header.refcount, memory_order_relaxed) <= 1u;\n", I);
@@ -5874,6 +5889,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 for (int k = 0; k < sTTAKeyN; k++) fprintf(f, " am%d_ = as%d_ = apk%d_ = false;", k, k, k);
                 for (int k = 0; k < sTTFKeyN; k++) fprintf(f, " fm%d_ = false;", k);
                 for (int k = 0; k < sTTRKeyN; k++) fprintf(f, " em%d_ = false;", k);
+                for (int k = 0; sTTRecMemo && k < sTTRecN; k++) fprintf(f, " rv%d_[0] = rv%d_[1] = rv%d_[2] = rv%d_[3] = NULL;", k, k, k, k);
                 fprintf(f, " }\n    ");
                 ttGoto(f, c, &o, pc, pc + len);
                 fprintf(f, "\n");
@@ -6037,7 +6053,7 @@ static void flEmitFn(FILE* f, TTCtx* c) {
     sTTAKeyN = 0;
     sTTGKeyN = 0;
     sTTFKeyN = 0;
-    sTTRKeyN = 0;
+    sTTRKeyN = 0; sTTRecMemo = false;
     if (sNativeArrRefs) {
         for (int q = c->lo; q < c->hi; q++) {
             if (!c->cand[q - c->lo]) continue;
@@ -6052,6 +6068,9 @@ static void flEmitFn(FILE* f, TTCtx* c) {
         }
         for (int k = 0; k < sTTRKeyN; k++)
             fprintf(f, "    bool em%d_ = false, ew%d_ = false; RecordObj* er%d_ = NULL; int64_t ex%d_ = 0; (void)em%d_; (void)ew%d_; (void)er%d_; (void)ex%d_;\n", k, k, k, k, k, k, k, k);
+        sTTRecMemo = sNativeRecMemo && sTTRKeyN > 0;
+        for (int k = 0; sTTRecMemo && k < sTTRecN; k++)
+            fprintf(f, "    RecordObj* rv%d_[4] = { NULL, NULL, NULL, NULL }; unsigned rvi%d_ = 0; (void)rv%d_; (void)rvi%d_;\n", k, k, k, k);
         for (int k = 0; k < sTTAKeyN; k++)
             fprintf(f, "    bool am%d_ = false, as%d_ = false; ArrayObj* aa%d_ = NULL; RecordObj* ar%d_ = NULL; Value* ae%d_ = NULL; long long alb%d_ = 0, aub%d_ = 0, bl%d_ = 0, bu%d_ = 0; bool apk%d_ = false;\n"
                        "    (void)am%d_; (void)as%d_; (void)aa%d_; (void)ar%d_; (void)ae%d_; (void)alb%d_; (void)aub%d_; (void)bl%d_; (void)bu%d_; (void)apk%d_;\n",
@@ -6070,6 +6089,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeSmall = getenv("PSCAL_NATIVE_NO_SMALL_INTS") == NULL;
     sNativeWideMul = getenv("PSCAL_NATIVE_NO_WIDE_MUL") == NULL;
     sNativeCharStore = getenv("PSCAL_NATIVE_NO_CHAR_STORE") == NULL;
+    sNativeRecMemo = getenv("PSCAL_NATIVE_NO_REC_MEMO") == NULL;
     sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
     int n = chunk->count;
     uint8_t* code = chunk->code;
@@ -6524,7 +6544,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
                 fprintf(f, "    %s gv%d_ = 0; Value* gc%d_ = NULL; (void)gv%d_; (void)gc%d_;\n", T == TT_DBL || T == TT_FLT ? "double" : "int64_t", k, k, k, k);
             }
             sTTFKeyN = 0;
-            sTTRKeyN = 0;
+            sTTRKeyN = 0; sTTRecMemo = false;
             if (getenv("PSCAL_NATIVE_NO_FIELD_CACHE") == NULL) {
                 for (int q = lo; q < hi; q++) {
                     if (!start[q] || !live[q]) continue;
@@ -6541,6 +6561,9 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             }
             for (int k = 0; k < sTTRKeyN; k++)
                 fprintf(f, "    bool em%d_ = false, ew%d_ = false; RecordObj* er%d_ = NULL; int64_t ex%d_ = 0; (void)em%d_; (void)ew%d_; (void)er%d_; (void)ex%d_;\n", k, k, k, k, k, k, k, k);
+            sTTRecMemo = sNativeRecMemo && sTTRKeyN > 0;
+            for (int k = 0; sTTRecMemo && k < sTTRecN; k++)
+                fprintf(f, "    RecordObj* rv%d_[4] = { NULL, NULL, NULL, NULL }; unsigned rvi%d_ = 0; (void)rv%d_; (void)rvi%d_;\n", k, k, k, k);
             for (int k = 0; k < sTTFKeyN; k++)
                 fprintf(f, "    bool fm%d_ = false; Value* fc%d_ = NULL; int64_t fx%d_ = 0; (void)fm%d_; (void)fc%d_; (void)fx%d_;\n", k, k, k, k, k, k);
             // One variable each, not arrays: clang kept arrays in memory and
