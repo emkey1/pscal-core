@@ -8003,6 +8003,12 @@ static void aetherCodeRuntimeError(char *message, size_t size) {
     }
 }
 
+/* A --deny refusal reads as one line in every frontend: Pascal's crash context and stack dump
+ * describe a fault in the program, and this is the run's policy. */
+bool vmRunWasDenied(const VM* vm) {
+    return vm && vm->ended_by_fx_denial;
+}
+
 /* Whether Ctrl-C or a kill ended the run, rather than its end or an error. On a host the
  * unwind halts with INTERPRET_OK and the abort flag cleared, so the mark carries it. */
 bool vmRunWasInterrupted(const VM* vm) {
@@ -8106,7 +8112,7 @@ void runtimeError(VM* vm, const char* format, ...) {
         write(STDERR_FILENO, "\n", 1);
     }
 
-    if (s_vmVerboseErrors && vm) {
+    if (s_vmVerboseErrors && vm && !vm->ended_by_fx_denial) {
         fprintf(stderr, "\n--- VM Crash Context ---\n");
         fprintf(stderr, "Instruction Pointer (IP): %p\n", (void*)vm->ip);
         fprintf(stderr, "Code Base: %p\n", vm->chunk ? (void*)vm->chunk->code : (void*)NULL);
@@ -11838,6 +11844,7 @@ static BuiltinRoutineType vmBuiltinTypeCached(int builtin_id, const char* fallba
  * reading it took a sandbox refusal for a compiler bug. "denied by --deny"
  * stays in both forms: the benchmark's sandbox probe looks for it. */
 void vmReportFxDenied(VM* vm, const char* builtin_name, EffectMask fx_mask, EffectMask denied) {
+    if (vm) vm->ended_by_fx_denial = true;
     if (!frontendIsAether()) {
         runtimeError(vm, "VM Error: builtin '%s' denied by --deny/PSCAL_VM_DENY policy (effect mask 0x%x intersects denied 0x%x).",
                      builtin_name ? builtin_name : "?", (unsigned)fx_mask, (unsigned)denied);

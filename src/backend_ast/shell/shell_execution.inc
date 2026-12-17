@@ -518,6 +518,16 @@ static bool shellFileLooksBinary(const char *path) {
     return false;
 }
 
+/* `--deny proc` is the shell's "builtins only": its own commands, functions and control flow
+ * still run, and starting a program is what it refuses, as the other frontends refuse exec.
+ * Every command used to be class proc, so `exsh --deny proc` could run nothing at all. */
+static bool shellProgramDeniedByPolicy(VM *vm, const char *name) {
+    if (!pscalFxPolicyActive() || !(pscalFxEffectiveDeniedMask() & FX_PROC)) return false;
+    runtimeError(vm, "%s: running a program is denied by --deny proc in this run", name ? name : "?");
+    shellUpdateStatus(126);
+    return true;
+}
+
 #if !defined(PSCAL_TARGET_IOS)
 /* execvp hands what the kernel will not run to /bin/sh, which is not this shell and takes a program
  * for some other system for a script as well. A path goes to the kernel, and ENOEXEC comes back
@@ -4868,7 +4878,6 @@ static int __attribute__((unused)) shellPipelineCreateSpoolFile(void) {
 
 #if defined(PSCAL_TARGET_IOS)
 static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
-    (void)vm;
     if (!cmd || !cmd->argv || !cmd->argv[0] || cmd->argc <= 0) {
         return false;
     }
@@ -4878,6 +4887,10 @@ static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
     const SmallclueApplet *applet = smallclueFindApplet(cmd_name);
     if (!applet) {
         return false;
+    }
+    /* An applet is a program on any other system. */
+    if (shellProgramDeniedByPolicy(vm, cmd_name)) {
+        return true;
     }
 
     int argc = cmd->argc;
@@ -5096,6 +5109,11 @@ static int shellRunBuiltinInProcess(VM *vm,
         cmd->redir_count = applied_redir_count;
     }
 #if defined(PSCAL_TARGET_IOS)
+    /* Past the builtins, everything here is a program on any other system: a frontend, a
+     * shebang script, an applet or a script read in-process. */
+    if (!builtin_ran && shellProgramDeniedByPolicy(vm, cmd && cmd->argv ? cmd->argv[0] : NULL)) {
+        builtin_ran = true;
+    }
     if (!builtin_ran) {
         builtin_ran = shellDispatchIOSFrontendBuiltin(vm, cmd);
     }
@@ -6644,6 +6662,13 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         return true;
     }
 
+    if (shellProgramDeniedByPolicy(vm, argv[0])) {
+        shellRestoreExecRedirections(backups, backup_count);
+        shellFreeExecRedirBackups(backups, backup_count);
+        shellUpdateStatus(126);
+        return true;
+    }
+
 #if defined(PSCAL_TARGET_IOS)
     /* The program runs as a call, and when it is done so is this shell, as if it had been
      * replaced: no EXIT trap. */
@@ -7305,6 +7330,23 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
         if (cmd->background) {
             ctx->background = true;
         }
+    }
+
+    /* A compound stage (cmd->body) is this shell's own code running apart, not a program. */
+    if (!cmd->body && shellProgramDeniedByPolicy(vm, cmd->argv ? cmd->argv[0] : NULL)) {
+        if (assignments_applied) {
+            shellFinishAssignments(cmd, assignment_backups, assignment_backup_count);
+            assignments_applied = false;
+            assignment_backups = NULL;
+            assignment_backup_count = 0;
+        }
+        if (ctx->active) {
+            shellAbortPipeline();
+        }
+        shellFreeCommand(cmd);
+        shellUpdateStatus(126);
+        shellScalarCacheInvalidate();
+        return makeVoid();
     }
 
     pid_t child = -1;

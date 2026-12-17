@@ -16365,7 +16365,9 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
         }
         if (!suppress_spacing && has_prev) {
             bool add_space = true;
-            const char *no_space_after = "=,.;:?!-)]}>)\"'";
+            /* Nor after an opening bracket: "[", x, "]" is "[x]", and "[]" for an empty x, not
+             * "[ x]" and "[ ]". */
+            const char *no_space_after = "=,.;:?!-)]}>)\"'([{";
             if (VALUE_TYPE(prev) == TYPE_STRING && AS_STRING(prev)) {
                 size_t len = strlen(AS_STRING(prev));
                 if (len == 0) {

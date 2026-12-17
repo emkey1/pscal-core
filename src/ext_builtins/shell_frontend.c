@@ -1,5 +1,6 @@
 #include "backend_ast/builtin.h"
 #include "ext_builtins/registry.h"
+#include <string.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -8,14 +9,30 @@
 #define PSCAL_MOBILE_PLATFORM 1
 #endif
 
+/* What starts, signals or waits on a process or thread, or runs another frontend or shell. */
+static const char *const kShellProcBuiltins[] = {
+    "kill", "fg", "bg", "wait", "disown", "WaitForThread", "ThreadSpawnBuiltin",
+    "ThreadGetResult", "ThreadGetStatus", "ps-threads", "ps", "lps",
+    "pascal", "dascal", "clike", "rea", "aether", "exsh", "pscalvm", "pscaljson2bc",
+    "pscald", "pscalasm", "sh",
+};
+
 static void registerShellBuiltin(const char *category, const char *group,
                                  const char *name, VmBuiltinFn handler) {
-    /* Shell builtins are process/OS-facing almost without exception (cd, exec,
-     * kill, jobs, trap, env mutation, ...); a handful of true no-ops (":",
-     * "true", "false") exist, but classifying this whole surface as
-     * FX_PROC|FX_IO is the conservative call Docs/pscal_vm2_plan.md §6.3 asks
-     * for rather than auditing each of the ~80 shell commands individually. */
-    registerShellVmBuiltin(name, handler, BUILTIN_TYPE_PROCEDURE, NULL, FX_PROC | FX_IO);
+    /* Every shell builtin was FX_PROC|FX_IO, the plumbing of `if`, `&&` and
+     * pipelines included, so `exsh --deny proc` refused every command. The
+     * shell's own commands and control flow are FX_IO; the ones above are
+     * FX_PROC as well; and starting a program (a command that is not a
+     * builtin or a function, or `exec prog`) is checked where it starts, in
+     * shellProgramDeniedByPolicy. */
+    EffectMask mask = FX_IO;
+    for (size_t i = 0; i < sizeof(kShellProcBuiltins) / sizeof(kShellProcBuiltins[0]); i++) {
+        if (strcmp(kShellProcBuiltins[i], name) == 0) {
+            mask |= FX_PROC;
+            break;
+        }
+    }
+    registerShellVmBuiltin(name, handler, BUILTIN_TYPE_PROCEDURE, NULL, mask);
     extBuiltinRegisterFunction(category, group, name);
 }
 

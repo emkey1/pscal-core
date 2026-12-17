@@ -410,6 +410,7 @@ typedef struct VM_s {
     bool runtime_error_raised; // Set by runtimeError(); while abort_requested stays set, the dispatch loop stops with INTERPRET_RUNTIME_ERROR
     bool suspend_unwind_requested; // Keep unwinding frames for cooperative Ctrl-Z requests
     bool ended_by_interrupt;  // Ctrl-C (SIGINT) ended the run; outlives the unwind, which clears abort_requested
+    bool ended_by_fx_denial;  // A --deny policy refused a builtin: a refusal, not a crash, so no crash dump
     const char* current_builtin_name; // Tracks the name of the builtin currently executing (for diagnostics)
     Value threadMyself;       // Per-VM receiver context for Pascal record methods
     Value pasExc[3];          // Per-VM Pascal exception state: __pas_exc_pending, _message, _class
@@ -537,6 +538,7 @@ typedef struct VM_s {
 // --- Public VM Interface ---
 void initVM(VM* vm);    // Initialize a new VM instance
 void freeVM(VM* vm);
+bool vmRunWasDenied(const VM* vm);         // A --deny policy refused a builtin, rather than a crash
 /* After interpretBytecode: true when the run was stopped (Ctrl-C, a kill) rather than ended
  * by a runtime error. A frontend then reports nothing and ends with 128 + SIGINT. */
 bool vmRunWasInterrupted(const VM* vm);    // Free resources associated with a VM instance
