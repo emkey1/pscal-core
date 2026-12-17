@@ -170,8 +170,8 @@ typedef struct MapObj {
 // `.set_values` call sites keep working unchanged once AS_SET dereferences
 // a SetObj* instead of returning the embedded struct by value. `capacity`
 // is new -- previously this codebase borrowed the unrelated
-// `Value.max_length` field (via STRING_MAX_LENGTH) for set growth capacity
-// (see vmAddOrdinalToSet in vm.c), which stops working once
+// `Value.max_length` field (via STRING_MAX_LENGTH) for set growth capacity,
+// which stops working once
 // STRING_MAX_LENGTH is redefined to reach into StringObj instead; sets now
 // get a proper field of their own via SET_CAPACITY.
 typedef struct SetObj {
@@ -179,6 +179,29 @@ typedef struct SetObj {
     int set_size;
     int capacity;
     long long *set_values;
+    // A bit per member in 0..255 (every set of Char or Byte), built from the
+    // list the first time it is asked for (pscalSetBitsState in utils.h) and
+    // good while the list is the one it was built from: bits_for and bits_n
+    // are that list and its length. bits_state: 0 not built; 1 every member
+    // is in 0..255 and none is listed twice; 2 otherwise (the bits then hold
+    // the members in range). The list stays what a set is; code that writes
+    // it need not know of the bits, except to clear bits_state when it
+    // replaces a list with another of the same length.
+    _Atomic uint64_t bits[4];
+    _Atomic(const long long *) bits_for;
+    _Atomic int bits_n;
+    _Atomic unsigned char bits_state;
+    // The list is in the SetObj's own block, after it (pscalSetObjCreateSized):
+    // not freed or grown by realloc (pscalSetReserve moves it out).
+    unsigned char values_inline;
+    // bits_state 3: the set is the union ('+'), difference ('-') or
+    // intersection ('*') of lazy_a and lazy_b (both held, both with a list),
+    // known so far by its bits alone: no list yet, set_size 0. Whatever
+    // needs the list asks pscalSetList first, which builds it as the
+    // operation always has (A's members in A's order, then for a union B's
+    // that A lacks) and lets the two go; 4 while one thread does that.
+    struct SetObj *lazy_a, *lazy_b;
+    char lazy_op;
 } SetObj;
 
 // VM 2.0 Phase 4c: StringObj replaces the pre-4c pair of independent

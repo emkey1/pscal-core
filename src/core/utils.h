@@ -364,6 +364,65 @@ MStream *createMStream(void);
 void retainMStream(MStream* ms);
 void releaseMStream(MStream* ms);
 SetObj *pscalSetObjCreate(void); // VM 2.0 Phase 4c: refcount=1, empty
+SetObj *pscalSetObjCreateSized(int capacity); // empty, with room for capacity members in its own block
+bool pscalSetReserve(SetObj *s, int capacity); // room for capacity members; false when out of memory
+
+// A set's membership bits (SetObj in types.h), built if they are not: 1 when
+// every member is in 0..255 and none is listed twice, 2 otherwise. Sets are
+// shared between threads once built; two threads building the same set's
+// bits store the same words.
+void pscalSetMaterialize(SetObj *s);
+
+// s with its list built, if it was known by its bits alone. Call before
+// reading set_values or set_size of a set that an operation may have made.
+static inline SetObj *pscalSetList(SetObj *s) {
+    if (s && atomic_load_explicit(&s->bits_state, memory_order_acquire) >= 3) pscalSetMaterialize(s);
+    return s;
+}
+
+static inline int pscalSetBitsState(SetObj *s) {
+    int st = atomic_load_explicit(&s->bits_state, memory_order_acquire);
+    if (st >= 3) return 1;   // an operation's result: its bits are all of it
+    const long long *vals = s->set_values;
+    int n = vals ? s->set_size : 0;
+    if (st && atomic_load_explicit(&s->bits_for, memory_order_relaxed) == vals &&
+        atomic_load_explicit(&s->bits_n, memory_order_relaxed) == n) {
+        return st;
+    }
+    uint64_t w[4] = { 0, 0, 0, 0 };
+    st = 1;
+    for (int i = 0; i < n; i++) {
+        long long o = vals[i];
+        if (o < 0 || o > 255) { st = 2; continue; }
+        uint64_t m = (uint64_t)1 << (o & 63);
+        if (w[o >> 6] & m) st = 2;
+        w[o >> 6] |= m;
+    }
+    atomic_store_explicit(&s->bits_n, -1, memory_order_relaxed);
+    for (int i = 0; i < 4; i++) atomic_store_explicit(&s->bits[i], w[i], memory_order_relaxed);
+    atomic_store_explicit(&s->bits_for, vals, memory_order_relaxed);
+    atomic_store_explicit(&s->bits_state, (unsigned char)st, memory_order_relaxed);
+    atomic_store_explicit(&s->bits_n, n, memory_order_relaxed);
+    return st;
+}
+
+// Whether ordinal is a member of s.
+static inline bool pscalSetHasOrdinal(SetObj *s, long long ordinal) {
+    if (!s) return false;
+    if (atomic_load_explicit(&s->bits_state, memory_order_acquire) >= 3) {
+        return ordinal >= 0 && ordinal <= 255 &&
+               ((atomic_load_explicit(&s->bits[ordinal >> 6], memory_order_relaxed) >> (ordinal & 63)) & 1u);
+    }
+    if (!s->set_values || s->set_size <= 0) return false;
+    if (s->set_size > 4) {
+        int st = pscalSetBitsState(s);
+        if (ordinal >= 0 && ordinal <= 255)
+            return (atomic_load_explicit(&s->bits[ordinal >> 6], memory_order_relaxed) >> (ordinal & 63)) & 1u;
+        if (st == 1) return false;
+    }
+    for (int i = 0; i < s->set_size; i++) if (s->set_values[i] == ordinal) return true;
+    return false;
+}
 // Frees a builder list that never became a record (values and nodes; names
 // are interned and stay).
 void freeFieldValue(FieldValue *fv);

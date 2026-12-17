@@ -2583,6 +2583,7 @@ static void overlayEncodeAt(const Value *v, AST *type_def, uint8_t *dst, long lo
             if (!pascalSetTypeShape(type_def, &bytes, &base)) return;
             if (bytes > size) bytes = size;
             memset(dst, 0, (size_t)bytes);
+            pscalSetList((SetObj *)so);
             for (int k = 0; so && k < so->set_size; k++) {
                 long long bit = so->set_values[k] - base;
                 if (bit >= 0 && bit < bytes * 8) dst[bit / 8] |= (uint8_t)(1u << (bit % 8));
@@ -11225,7 +11226,16 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
     line->data[0] = '\0';
     char *buffer = line->data;
     int fd = fileno(stream);
+#if defined(PSCAL_TARGET_IOS)
     bool is_stdin_stream = vmStreamTargetsSharedStdin(stream);
+#else
+    /* Whether the stream reads standard input matters here only for a
+     * stream with no descriptor and for the interruptible read, which is
+     * for a terminal: asked only then, as comparing the two files costs two
+     * fstat calls, once a line. */
+    bool stdin_interactive = pscalRuntimeStdinIsInteractive();
+    bool is_stdin_stream = (stream == stdin || fd < 0 || stdin_interactive) && vmStreamTargetsSharedStdin(stream);
+#endif
 #if defined(PSCAL_TARGET_IOS)
     /* Not the session's input: that is the terminal, and `prog < file` must not wait
      * for the keyboard. */
@@ -11249,7 +11259,11 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
 
     size_t len = 0;
     vmEnsureSigintPipe();
+#if defined(PSCAL_TARGET_IOS)
     bool use_interruptible = (is_stdin_stream && pscalRuntimeStdinIsInteractive());
+#else
+    bool use_interruptible = (is_stdin_stream && stdin_interactive);
+#endif
 #if defined(PSCAL_TARGET_IOS)
     if (is_stdin_stream) {
         use_interruptible = true;
@@ -13725,6 +13739,43 @@ static void newIntegerBaseInit(void) {
     gNewIntegerBaseNode = baseNode;
 }
 
+// new(p): the program's own type a base type's name stands for, as the last
+// call with that very name found it after the builtin names did not match.
+// Kept until a type or symbol table changes (pscalTypeTablesGeneration); the
+// name is matched by its address and its text.
+#define VM_NEW_TYPE_CACHE 8
+typedef struct {
+    const char* key;
+    uint64_t generation;
+    AST* result;
+    char name[32];
+} VmNewTypeEntry;
+static _Thread_local VmNewTypeEntry t_vmNewType[VM_NEW_TYPE_CACHE];
+
+static VmNewTypeEntry* vmNewUserTypeSlot(const char* name) {
+    uintptr_t h = (uintptr_t)name;
+    h ^= h >> 4;
+    h ^= h >> 9;
+    return &t_vmNewType[h & (VM_NEW_TYPE_CACHE - 1)];
+}
+
+static AST* vmNewUserTypeKnown(const char* name) {
+    if (!name) return NULL;
+    VmNewTypeEntry* e = vmNewUserTypeSlot(name);
+    if (e->key != name || e->generation != pscalTypeTablesGeneration() || strcmp(e->name, name) != 0) return NULL;
+    return e->result;
+}
+
+static void vmNewUserTypeRemember(const char* name, AST* result) {
+    size_t len = strlen(name);
+    VmNewTypeEntry* e = vmNewUserTypeSlot(name);
+    if (len >= sizeof(e->name)) return;
+    memcpy(e->name, name, len + 1);
+    e->key = name;
+    e->generation = pscalTypeTablesGeneration();
+    e->result = result;
+}
+
 Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1 || VALUE_TYPE(args[0]) != TYPE_POINTER) {
         runtimeError(vm, "new() expects a single pointer variable argument.");
@@ -13750,7 +13801,9 @@ Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
 
     if (actualBaseTypeDef && actualBaseTypeDef->type == AST_VARIABLE && actualBaseTypeDef->token) {
         const char* typeName = actualBaseTypeDef->token->value;
-        if (strcasecmp(typeName, "integer")==0) { baseVarType=TYPE_INTEGER; actualBaseTypeDef = NULL; }
+        AST* knownUserType = vmNewUserTypeKnown(typeName);
+        if (knownUserType) { actualBaseTypeDef = knownUserType; baseVarType = knownUserType->var_type; }
+        else if (strcasecmp(typeName, "integer")==0) { baseVarType=TYPE_INTEGER; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "real")==0 || strcasecmp(typeName, "double")==0) { baseVarType=TYPE_DOUBLE; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "float")==0) { baseVarType=TYPE_FLOAT; actualBaseTypeDef = NULL; }
         else if (strcasecmp(typeName, "str")==0 ||
@@ -13773,6 +13826,7 @@ Value vmBuiltinNew(VM* vm, int arg_count, Value* args) {
                 if (!lookedUpType) { runtimeError(vm, "Cannot resolve base type '%s' in new().", typeName); return makeVoid(); }
                 actualBaseTypeDef = lookedUpType;
                 baseVarType = actualBaseTypeDef->var_type;
+                vmNewUserTypeRemember(typeName, lookedUpType);
             }
         }
     } else if (actualBaseTypeDef) {
@@ -16090,6 +16144,22 @@ static Value vmBuiltinReadAllStdin(VM *vm, int arg_count, Value *args) {
 }
 #endif
 
+/* Whether Write may leave its bytes in the buffer of `stream`, the file of
+ * the file variable `file_value`: a file opened by its name, not a device
+ * (/dev/tty, /dev/stderr) or one of the standard streams. In the app, where a
+ * program ends without the process exiting, every Write still flushes. */
+static bool vmWriteFileKeepsBuffer(const Value* file_value, FILE* stream) {
+#if defined(PSCAL_TARGET_IOS)
+    (void)file_value; (void)stream;
+    return false;
+#else
+    if (!file_value || !stream || stream == stderr || stream == stdin) return false;
+    const char* name = FILE_FILENAME(*file_value);
+    if (!name || !*name || strncmp(name, "/dev/", 5) == 0) return false;
+    return !pscalRuntimeVmIsSharedFileStream(stream);
+#endif
+}
+
 Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
     if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1) {
@@ -16350,8 +16420,10 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
      * fully buffered on a terminal so that a screen drawn with GotoXY and Write goes out in a
      * few writes rather than one per escape sequence, and a program that wrote and then
      * computed or waited showed nothing until it read input or ended; Rea's and Aether's
-     * print waited for a newline. A pipe or a file keeps its buffer, as fpc's does. */
-    if (output_stream != stdout || vmStdoutFlushEachWrite()) {
+     * print waited for a newline. A pipe or a file keeps its buffer, as fpc's does. A file
+     * opened by name keeps its buffer too, as fpc's text and typed files do: its bytes are
+     * written when the buffer fills, at Flush or Close, and when the program ends. */
+    if (output_stream == stdout ? vmStdoutFlushEachWrite() : !vmWriteFileKeepsBuffer(file_value, output_stream)) {
         fflush(output_stream);
     }
 #if defined(_WIN32) && !defined(__CYGWIN__)

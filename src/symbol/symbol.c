@@ -182,6 +182,7 @@ void freeHashTable(HashTable *table) {
     }
     // Free the HashTable structure itself
     free(table);
+    pscalNoteTypeTablesChanged();          // lists of this table's symbols are stale
 }
 /**
  * Simple hash function for symbol names.
@@ -1024,30 +1025,61 @@ void dumpSymbolTable(void) {
 
     printf("--- End of Symbol Table Dump ---\n");
 }
-// --- Modified Pointer Alias Nullification ---
-// Modify nullifyPointerAliasesByAddrValue to iterate over HashTable buckets
+// --- Pointer Alias Nullification ---
+// dispose(p) sets to nil each global that still holds p's address. The
+// globals of pointer type are found once and kept until a symbol table
+// changes (pscalTypeTablesGeneration: every hashTableInsert and
+// freeHashTable moves it), so a dispose looks at those alone and not at
+// every global. The list is per thread on every target.
+static _Thread_local HashTable* s_ptrAliasTable = NULL;
+static _Thread_local uint64_t s_ptrAliasGeneration = 0;
+static _Thread_local Symbol** s_ptrAliasSyms = NULL;
+static _Thread_local int s_ptrAliasCount = 0;
+static _Thread_local int s_ptrAliasCap = 0;
+
 void nullifyPointerAliasesByAddrValue(HashTable* table, uintptr_t disposedAddrValue) {
     if (!table) return;
-
-    // Iterate through each bucket
-    for (int i = 0; i < HASHTABLE_SIZE; ++i) {
-        // Traverse the linked list in the current bucket
-        Symbol* current = table->buckets[i];
-        while (current) {
-            // Compare the stored pointer address (cast to integer) with the disposed address value
-            // The value's own type, not only the symbol's: a procedure
-            // variable is declared as a pointer and can hold a closure,
-            // which AS_POINTER would read as a pointer object.
-            if (current->value && current->type == TYPE_POINTER &&
-                VALUE_TYPE(*current->value) == TYPE_POINTER &&
-                ((uintptr_t)AS_POINTER(*current->value)) == disposedAddrValue) {
-                #ifdef DEBUG
-                fprintf(stderr, "[DEBUG DISPOSE] Nullifying alias '%s' in bucket %d which pointed to disposed memory address 0x%lx.\n",
-                        current->name ? current->name : "?", i, disposedAddrValue);
-                #endif
-                AS_POINTER(*current->value) = NULL; // Set the alias pointer to nil
+    uint64_t generation = pscalTypeTablesGeneration();
+    if (table != s_ptrAliasTable || generation != s_ptrAliasGeneration) {
+        s_ptrAliasCount = 0;
+        bool whole = true;
+        for (int i = 0; i < HASHTABLE_SIZE && whole; ++i) {
+            for (Symbol* current = table->buckets[i]; current; current = current->next) {
+                if (current->type != TYPE_POINTER) continue;
+                if (s_ptrAliasCount == s_ptrAliasCap) {
+                    int cap = s_ptrAliasCap ? s_ptrAliasCap * 2 : 32;
+                    Symbol** grown = realloc(s_ptrAliasSyms, (size_t)cap * sizeof(Symbol*));
+                    if (!grown) { whole = false; break; }
+                    s_ptrAliasSyms = grown;
+                    s_ptrAliasCap = cap;
+                }
+                s_ptrAliasSyms[s_ptrAliasCount++] = current;
             }
-            current = current->next;
+        }
+        if (!whole) {
+            // No memory for the list: look at every global this time.
+            s_ptrAliasTable = NULL;
+            for (int i = 0; i < HASHTABLE_SIZE; ++i) {
+                for (Symbol* current = table->buckets[i]; current; current = current->next) {
+                    if (current->value && current->type == TYPE_POINTER && VALUE_TYPE(*current->value) == TYPE_POINTER &&
+                        ((uintptr_t)AS_POINTER(*current->value)) == disposedAddrValue) {
+                        AS_POINTER(*current->value) = NULL;
+                    }
+                }
+            }
+            return;
+        }
+        s_ptrAliasTable = table;
+        s_ptrAliasGeneration = generation;
+    }
+    for (int i = 0; i < s_ptrAliasCount; ++i) {
+        Symbol* current = s_ptrAliasSyms[i];
+        // The value's own type, not only the symbol's: a procedure variable
+        // is declared as a pointer and can hold a closure, which AS_POINTER
+        // would read as a pointer object.
+        if (current->value && VALUE_TYPE(*current->value) == TYPE_POINTER &&
+            ((uintptr_t)AS_POINTER(*current->value)) == disposedAddrValue) {
+            AS_POINTER(*current->value) = NULL; // Set the alias pointer to nil
         }
     }
 }

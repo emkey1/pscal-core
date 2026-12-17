@@ -146,7 +146,7 @@ AST *lookupType(const char *name) {
  * _Thread_local, not PSCAL_THREAD_LOCAL: on desktop builds type_table is one
  * list for every thread but this cache must still be per thread, since entries
  * are written without a lock. Small on purpose (it is per thread). */
-#define TYPE_LOOKUP_CACHE_SIZE 32
+#define TYPE_LOOKUP_CACHE_SIZE 256
 #define TYPE_LOOKUP_CACHE_NAME 24
 
 typedef struct {

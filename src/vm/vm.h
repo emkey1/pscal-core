@@ -529,6 +529,9 @@ typedef struct VM_s {
     // Translated code's calls between frameless routines until the next
     // full test for a signal, an abort or a pause (ATTN_CALL).
     int native_attn_tick;
+    // The lowest address translated code's C stack may reach on the thread
+    // running this VM (pscal_native_main sets it for its run).
+    char* native_stack_limit;
 } VM;
 
 // --- Public VM Interface ---
