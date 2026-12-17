@@ -3086,17 +3086,24 @@ static void ttSetCellExpr(FILE* f, const char* name, int k, int id) {
 // element access is a[i + Low(a)]): GET_LOCAL a; CALL_BUILTIN low|high with
 // one argument. The first dimension's bound, an Integer, read where the
 // array stands (resolveFirstDimBounds copies it). 1 for low, 2 for high.
+// In a frameless routine also through a var parameter holding an array:
+// GET_LOCAL a; GET_INDIRECT; CALL_BUILTIN low|high, 3 and 4
+// (PSCAL_NATIVE_NO_REF_LOW_HIGH turns these off).
 static int ttLowHigh(const TTCtx* c, int pc) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
     if (!sNativeSmall || getenv("PSCAL_NATIVE_NO_LOW_HIGH") || code[pc] != GET_LOCAL || pc + 5 >= ch->count) return 0;
-    int sl = code[pc + 1];
-    if (sl >= TT_MAXL || code[pc + 2] != CALL_BUILTIN || code[pc + 5] != 1 || c->jt[pc + 2]) return 0;
-    if (c->fl ? !ttIsSar(c->ltype[sl]) : (!c->aet[sl] || c->ltype[sl])) return 0;
-    int ni = (code[pc + 3] << 8) | code[pc + 4];
+    int sl = code[pc + 1], q = pc + 2;
+    if (sl >= TT_MAXL) return 0;
+    bool ref = c->fl && ttIsArrRef(c->ltype[sl]) && code[q] == GET_INDIRECT && !c->jt[q] && !getenv("PSCAL_NATIVE_NO_REF_LOW_HIGH");
+    if (ref) q++;
+    if (q + 3 >= ch->count || code[q] != CALL_BUILTIN || code[q + 3] != 1 || c->jt[q]) return 0;
+    if (!ref && (c->fl ? !ttIsSar(c->ltype[sl]) : (!c->aet[sl] || c->ltype[sl]))) return 0;
+    int ni = (code[q + 1] << 8) | code[q + 2];
     if (ni >= ch->constants_count || VALUE_TYPE(ch->constants[ni]) != TYPE_STRING || !AS_STRING(ch->constants[ni])) return 0;
     const char* name = AS_STRING(ch->constants[ni]);
-    return strcmp(name, "low") == 0 ? 1 : strcmp(name, "high") == 0 ? 2 : 0;
+    int k = strcmp(name, "low") == 0 ? 1 : strcmp(name, "high") == 0 ? 2 : 0;
+    return k && ref ? k + 2 : k;
 }
 
 // Frameless, through a var parameter p: GET_LOCAL p; GET_INDIRECT (1, its
@@ -3386,7 +3393,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         if (ttInConst(c, pc) >= 0 || ttInVar(c, pc)) { *len += 1; return true; }
         { int si_ = ttSetIncl(c, pc); if (si_) { *len = si_ == 1 ? 3 : 6; return true; } }
         { int ka_, ia_, kb_, ib_; uint8_t op_; int l_ = ttInExpr(c, pc, &ka_, &ia_, &kb_, &ib_, &op_); if (l_) { *len = l_; return true; } }
-        if (ttLowHigh(c, pc)) { *len = 6; return true; }
+        { int lh_ = ttLowHigh(c, pc); if (lh_) { *len = lh_ > 2 ? 7 : 6; return true; } }
         if (ttAddrArg(c, pc)) return true;
         if (ttGAddrArg(c, pc)) return true;
     }
@@ -4815,12 +4822,14 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         if (ttLowHigh(c, pc)) {
             int sl = code[pc + 1];
             ttStackVar(R, sizeof(R), TT_I32, d);
-            if (c->fl) fprintf(f, "{ Value* c_ = (Value*)la%d; ", sl);
+            int lh = ttLowHigh(c, pc);
+            if (lh > 2) fprintf(f, "{ Value* c_ = (Value*)lf%d.p; ", sl);
+            else if (c->fl) fprintf(f, "{ Value* c_ = (Value*)la%d; ", sl);
             else fprintf(f, "{ Value* c_ = &slots[%d]; ", sl);
             fprintf(f, "ArrayObj* a_ = NULL;\n      if (!c_ || VALUE_TYPE(*c_) != TYPE_ARRAY || %s || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions < 1 ||\n"
                        "          !a_->lower_bounds || !a_->upper_bounds) ", LK);
             ttFail(f, c, s, pc);
-            fprintf(f, "\n      %s = (int64_t)a_->%s_bounds[0]; }\n    ", R, ttLowHigh(c, pc) == 1 ? "lower" : "upper");
+            fprintf(f, "\n      %s = (int64_t)a_->%s_bounds[0]; }\n    ", R, lh == 1 || lh == 3 ? "lower" : "upper");
             ttGoto(f, c, &o, pc, pc + len);
             fprintf(f, "\n");
             return;
@@ -6462,6 +6471,15 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             ttAnalyzeSeg(&tc);
             tc.fl = true;
             flRecLtypes(&tc, flSymbol(procedures, lo));
+            // A slot the analysis left untyped whose store is Low or High of a
+            // var parameter's array (a for loop's limit): an Integer, as that
+            // op gives (ordinary code does not take the op, so it could not
+            // tell). Any other store of another type keeps the routine framed.
+            for (int pc = lo; pc + 7 < hi; pc++) {
+                if (!start[pc] || ttLowHigh(&tc, pc) <= 2 || code[pc + 7] != SET_LOCAL) continue;
+                int sl = code[pc + 8];
+                if (sl < TT_MAXL && !tc.ltype[sl]) tc.ltype[sl] = TT_I32;
+            }
             memcpy(fl_ltype[k], tc.ltype, TT_MAXL);
             flok[lo] = true;
             free(tc.cand); free(tc.in); free(tc.livein);
