@@ -7,6 +7,7 @@
 #include <unistd.h>   // For sysconf(_SC_PAGESIZE)
 
 #include "compiler/bytecode.h"
+#include <math.h>
 #include "core/types.h"
 #include "core/utils.h"    // For freeValue, varTypeToString
 #include "symbol/symbol.h" // For Symbol struct, HashTable, lookupSymbolIn
@@ -309,7 +310,11 @@ int addConstantToChunk(BytecodeChunk* chunk, const Value* value) {
         Value* existing = &chunk->constants[i];
         if (VALUE_TYPE(*existing) == VALUE_TYPE(*value)) {
             if (VALUE_TYPE(*existing) == TYPE_INTEGER && VAL_INT(*existing) == VAL_INT(*value)) return i;
-            if (isRealType(VALUE_TYPE(*existing)) && AS_REAL(*existing) == AS_REAL(*value)) return i;
+            /* -0.0 == 0.0, but they print apart: one slot for both printed the
+             * first one's sign for the other (Aether D144). */
+            if (isRealType(VALUE_TYPE(*existing)) && AS_REAL(*existing) == AS_REAL(*value) &&
+                signbit(AS_REAL(*existing)) == signbit(AS_REAL(*value)))
+                return i;
             if (VALUE_TYPE(*existing) == TYPE_STRING && AS_STRING(*existing) && AS_STRING(*value) && strcmp(AS_STRING(*existing), AS_STRING(*value)) == 0) return i;
             if (VALUE_TYPE(*existing) == TYPE_CHAR && AS_CHAR(*existing) == AS_CHAR(*value)) return i;
         }
