@@ -234,6 +234,20 @@ static Value* pscalNativePlainTarget(const Value* p) {
     return target;
 }
 
+// GET_LOCAL p [GET_INDIRECT]; CONSTANT nil; EQUAL or NOT_EQUAL (p = nil,
+// or p^ = nil with p a var parameter holding a pointer): whether the
+// pointer is nil, as the comparison's pointer case decides it, without the
+// copy of the pointer GET_LOCAL or GET_INDIRECT would push. 1 or 0, or -1
+// for anything else, which the VM runs.
+int pscalNativeLocalNilTest(VM* vm, uint8_t slot, bool deref) {
+    if (vm->opt_disabled) return -1;
+    const Value* v = &vm->frames[vm->frameCount - 1].slots[slot];
+    if (deref && !(v = pscalNativePlainTarget(v))) return -1;
+    if (VALUE_TYPE(*v) == TYPE_NIL) return 1;
+    if (VALUE_TYPE(*v) != TYPE_POINTER) return -1;
+    return AS_POINTER(*v) == NULL ? 1 : 0;
+}
+
 // <v> GET_LOCAL p; SWAP; SET_INDIRECT at pc (p^ := v, p a var parameter or
 // pointer local): for a plain pointer, SET_INDIRECT's own store through it,
 // without copying the pointer to the stack. 0 when done, 1 after an error,
@@ -1613,6 +1627,7 @@ static PSCAL_THREAD_LOCAL bool sNativeWideMul = false;
 static PSCAL_THREAD_LOCAL bool sNativeCharStore = false;
 // The element record checks remember what passed (rt<k>_chkm), in a
 // function with element caches; PSCAL_NATIVE_NO_REC_MEMO turns it off.
+static PSCAL_THREAD_LOCAL bool sNativeNilTest = true;
 static PSCAL_THREAD_LOCAL bool sNativeRecMemo = false;
 static PSCAL_THREAD_LOCAL bool sTTRecMemo = false;
 // Single globals (PSCAL_NATIVE_NO_SINGLE_VARS turns them off): a TT_FLT, read
@@ -2135,6 +2150,17 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
         case GET_LOCAL: {
             int s = code[pc + 1];
             uint8_t nop = next < n ? code[next] : 0;
+            if (sNativeNilTest) {
+                int cpc = nop == GET_INDIRECT ? next + 1 : next;
+                uint8_t cop = cpc < n ? code[cpc] : 0;
+                int k = cop == CONSTANT && cpc + 1 < n ? code[cpc + 1] : cop == CONSTANT16 && cpc + 2 < n ? (code[cpc + 1] << 8) | code[cpc + 2] : -1;
+                int epc = k >= 0 ? cpc + getInstructionLength(chunk, cpc) : n;
+                if (k >= 0 && k < chunk->constants_count && VALUE_TYPE(chunk->constants[k]) == TYPE_NIL && epc < n &&
+                    (code[epc] == EQUAL || code[epc] == NOT_EQUAL)) {
+                    fprintf(f, "    { int z_ = pscalNativeLocalNilTest(vm, %d, %d); if (z_ >= 0) { ROOM(%d); *SP++ = makeBoolean(z_ %s 1); goto L%d; } }\n",
+                            s, nop == GET_INDIRECT, pc, code[epc] == EQUAL ? "==" : "!=", epc + 1);
+                }
+            }
             if (!exc && pc + 3 < n && code[pc + 2] == SWAP && code[pc + 3] == SET_INDIRECT) {
                 fprintf(f, "    { int r_ = pscalNativeStoreThroughLocal(vm, %d, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 0) goto L%d; }\n", s, pc, pc + 4);
             }
@@ -6090,6 +6116,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeWideMul = getenv("PSCAL_NATIVE_NO_WIDE_MUL") == NULL;
     sNativeCharStore = getenv("PSCAL_NATIVE_NO_CHAR_STORE") == NULL;
     sNativeRecMemo = getenv("PSCAL_NATIVE_NO_REC_MEMO") == NULL;
+    sNativeNilTest = getenv("PSCAL_NATIVE_NO_NIL_TEST") == NULL;
     sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
     int n = chunk->count;
     uint8_t* code = chunk->code;

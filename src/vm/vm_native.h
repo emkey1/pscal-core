@@ -52,6 +52,7 @@ bool pscalNativeInlineScalar(VarType t);
 bool pscalNativeElemLoadLocal(VM* vm, uint8_t slot);
 bool pscalNativeElemLoadLocalConst(VM* vm, uint8_t slot, uint32_t flat);
 bool pscalNativeGetLocal(VM* vm, uint8_t slot, bool ptr_ok);
+int pscalNativeLocalNilTest(VM* vm, uint8_t slot, bool deref);
 bool pscalNativeLocalPtrField(VM* vm, uint8_t slot, uint32_t field_pc);
 void pscalNativeInitLocalPointer(VM* vm, uint8_t slot, uint16_t type_name_idx);
 int pscalNativeLocalPtrFieldStore(VM* vm, uint8_t slot, uint32_t field_pc);
