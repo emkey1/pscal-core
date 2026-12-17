@@ -16094,6 +16094,22 @@ static Value vmBuiltinReadAllStdin(VM *vm, int arg_count, Value *args) {
 }
 #endif
 
+/* Whether Write may leave its bytes in the buffer of `stream`, the file of
+ * the file variable `file_value`: a file opened by its name, not a device
+ * (/dev/tty, /dev/stderr) or one of the standard streams. In the app, where a
+ * program ends without the process exiting, every Write still flushes. */
+static bool vmWriteFileKeepsBuffer(const Value* file_value, FILE* stream) {
+#if defined(PSCAL_TARGET_IOS)
+    (void)file_value; (void)stream;
+    return false;
+#else
+    if (!file_value || !stream || stream == stderr || stream == stdin) return false;
+    const char* name = FILE_FILENAME(*file_value);
+    if (!name || !*name || strncmp(name, "/dev/", 5) == 0) return false;
+    return !pscalRuntimeVmIsSharedFileStream(stream);
+#endif
+}
+
 Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
     if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1) {
@@ -16354,8 +16370,10 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
      * fully buffered on a terminal so that a screen drawn with GotoXY and Write goes out in a
      * few writes rather than one per escape sequence, and a program that wrote and then
      * computed or waited showed nothing until it read input or ended; Rea's and Aether's
-     * print waited for a newline. A pipe or a file keeps its buffer, as fpc's does. */
-    if (output_stream != stdout || vmStdoutFlushEachWrite()) {
+     * print waited for a newline. A pipe or a file keeps its buffer, as fpc's does. A file
+     * opened by name keeps its buffer too, as fpc's text and typed files do: its bytes are
+     * written when the buffer fills, at Flush or Close, and when the program ends. */
+    if (output_stream == stdout ? vmStdoutFlushEachWrite() : !vmWriteFileKeepsBuffer(file_value, output_stream)) {
         fflush(output_stream);
     }
 #if defined(_WIN32) && !defined(__CYGWIN__)
