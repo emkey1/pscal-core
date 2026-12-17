@@ -3610,7 +3610,8 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "hexstr")    == 0 ||
         strcasecmp(name, "concat")    == 0 ||
         strcasecmp(name, "binstr")    == 0 ||
-        strcasecmp(name, "mstreambuffer") == 0) {
+        strcasecmp(name, "mstreambuffer") == 0 ||
+        strcasecmp(name, "systeminfo") == 0) {
         return TYPE_STRING;
     }
 
