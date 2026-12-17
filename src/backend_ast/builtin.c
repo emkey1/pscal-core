@@ -7616,6 +7616,71 @@ static bool pascalMoveBytes(VM *vm, PascalMoveSide *src, PascalMoveSide *dst, lo
  * of elements of the same size on both sides, and the copy stays inside both
  * arrays (an overlap is copied as memmove would). The compiler passes each
  * side as (variable or array, start index or nil). */
+/* Move between values of different kinds (a LongInt into a byte buffer, a
+ * record into an array of Word), or of part of an element: as Free Pascal
+ * moves bytes. Each side's whole variable is taken as its Free Pascal bytes
+ * (pscalOverlayEncode: the layout SizeOf and typed files use), count bytes
+ * are copied from the source's offset to the destination's, and the
+ * destination reads its bytes back. 1 when done, -1 after a runtime error,
+ * 0 when a side has no fixed bytes (a long string, a pointer, a class). */
+static int pascalMoveByBytes(VM *vm, PascalMoveSide *src, PascalMoveSide *dst, long long count) {
+    if (src->via_pointer || dst->via_pointer || src->is_string || dst->is_string) return 0;
+    long long ssize = 0, dsize = 0, align = 1;
+    if (!pscalOverlayEncodable(src->cell, NULL, 0) || !pscalOverlayEncodable(dst->cell, NULL, 0) ||
+        !pascalValueLayout(src->cell, NULL, 0, &ssize, &align) ||
+        !pascalValueLayout(dst->cell, NULL, 0, &dsize, &align) || ssize <= 0 || dsize <= 0 ||
+        ssize > (1LL << 26) || dsize > (1LL << 26)) {
+        return 0;
+    }
+    long long soff = src->is_array ? src->start * src->elem_size : 0;
+    long long doff = dst->is_array ? dst->start * dst->elem_size : 0;
+    if (soff + count > ssize || doff + count > dsize) {
+        runtimeError(vm, "Move: %lld bytes run past the end of the %s (%lld bytes from there).", count,
+                     soff + count > ssize ? "source" : "destination",
+                     soff + count > ssize ? ssize - soff : dsize - doff);
+        return -1;
+    }
+    uint8_t *sbuf = (uint8_t *)calloc((size_t)ssize, 1);
+    uint8_t *dbuf = (uint8_t *)calloc((size_t)dsize, 1);
+    if (!sbuf || !dbuf) {
+        free(sbuf);
+        free(dbuf);
+        runtimeError(vm, "Move: out of memory.");
+        return -1;
+    }
+    if (VALUE_TYPE(*src->cell) == TYPE_RECORD) pscalRecordOverlayFlush(PSCAL_VALUE_PTR(*src->cell, RecordObj));
+    if (VALUE_TYPE(*dst->cell) == TYPE_RECORD) pscalRecordOverlayFlush(PSCAL_VALUE_PTR(*dst->cell, RecordObj));
+    overlayEncodeAt(src->cell, NULL, sbuf, ssize, 0);
+    overlayEncodeAt(dst->cell, NULL, dbuf, dsize, 0);
+    memmove(dbuf + doff, sbuf + soff, (size_t)count);
+    valueEnsureUnique(dst->cell);
+    overlayDecodeAt(dst->cell, NULL, dbuf, dsize, 0);
+    free(sbuf);
+    free(dbuf);
+    return 1;
+}
+
+/* Whether a Move between two sides can copy values as they are: the same
+ * kind of value (a record with the same fields, an array with the same
+ * element type). Otherwise it moves bytes (pascalMoveByBytes). */
+static bool pascalMoveSameKind(const PascalMoveSide *a, const PascalMoveSide *b) {
+    if (a->is_array && b->is_array) {
+        return a->arr && b->arr && a->arr->element_type == b->arr->element_type;
+    }
+    if (a->is_array || b->is_array) return false;
+    VarType ta = VALUE_TYPE(*a->cell), tb = VALUE_TYPE(*b->cell);
+    if (ta != tb) return false;
+    if (ta == TYPE_RECORD) {
+        const RecordObj *ra = PSCAL_VALUE_PTR(*a->cell, RecordObj);
+        const RecordObj *rb = PSCAL_VALUE_PTR(*b->cell, RecordObj);
+        if (!ra || !rb || ra->field_count != rb->field_count || ra->pack_align != rb->pack_align) return false;
+        for (uint32_t i = 0; i < ra->field_count; i++) {
+            if (ra->field_block[i].declared_type != rb->field_block[i].declared_type) return false;
+        }
+    }
+    return true;
+}
+
 Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
     if (arg_count != 5 || !IS_INTLIKE(args[4])) {
         runtimeError(vm, "Move expects (source, var dest, Integer).");
@@ -7631,6 +7696,12 @@ Value vmBuiltinPascalMove(VM* vm, int arg_count, Value* args) {
     if (src.is_string || dst.is_string) {
         if (!pascalMoveBytes(vm, &src, &dst, count)) return makeVoid();
         return makeVoid();
+    }
+    if (src.elem_size != dst.elem_size || src.is_array != dst.is_array || src.packed != dst.packed ||
+        count % src.elem_size != 0 || !pascalMoveSameKind(&src, &dst) ||
+        (src.is_array && src.arr && src.arr->is_bitpacked) || (dst.is_array && dst.arr && dst.arr->is_bitpacked)) {
+        int done = pascalMoveByBytes(vm, &src, &dst, count);
+        if (done != 0) return makeVoid();
     }
     if (src.elem_size != dst.elem_size || src.is_array != dst.is_array || src.packed != dst.packed) {
         runtimeError(vm, "Move: the source and destination hold different kinds of element.");

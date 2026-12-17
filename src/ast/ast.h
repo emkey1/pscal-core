@@ -37,6 +37,13 @@ typedef struct AST {
     // 0 (compiler.c, pascalRebaseOpenArrayParams), so a second compile of it
     // (an inline routine's, another tab's) does not rebase them again.
     bool open_arrays_rebased;
+    // A Pascal untyped parameter (`var x`, `const x`, `out x` with no type):
+    // the parser declares it a Pointer to the caller's variable and the
+    // semantic pass passes `@arg` and reads it through casts (semantic.c).
+    bool untyped_param;
+    // A Pascal `v: T absolute other` variable: extra holds the AST_VARIABLE
+    // naming `other`; the semantic pass rewrites v's uses (semantic.c).
+    bool is_absolute;
     // Pascal: the {$Q}/{$R} switches where the parser made this node
     // (PSCAL_LEXER_CHECK_* in lexer/lexer.h). Arithmetic, assignments and
     // calls read them; nodes made after the parse have none.

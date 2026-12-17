@@ -1430,6 +1430,20 @@ static uint8_t* vmViewBytes(VM* vm, const Value* p, int width, bool for_write) {
         }
         return at;
     }
+    /* A pointer to a whole byte array (LongInt(buf) for an untyped
+     * parameter, PLongInt(@buf)^): its first bytes. */
+    if (po && po->address && !isPointerSentinel(po->base_type_node) && VALUE_TYPE(*po->address) == TYPE_ARRAY) {
+        ArrayObj* a = PSCAL_VALUE_PTR(*po->address, ArrayObj);
+        if (a && a->is_packed && a->raw) {
+            long long total = vmArrayElementTotal(a);
+            if (total < width) {
+                runtimeError(vm, "Runtime Error: %s %d bytes goes past the end of a %lld-byte array.",
+                             for_write ? "writing" : "reading", width, total);
+                return NULL;
+            }
+            return a->raw;
+        }
+    }
     runtimeError(vm, "Runtime Error: a pointer cast to %d-byte values can be read or written only over a string's characters "
                      "or a byte array; PSCAL keeps other values as values, not raw bytes.", width);
     return NULL;
@@ -2180,7 +2194,8 @@ static bool pushFieldValueByName(VM* vm, Value* base_val_ptr, const char* field_
         return true;
     }
 
-    runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+    runtimeError(vm, "Runtime Error: this record has no field '%s': it is not the record type it was cast to "
+                     "(a typecast between different record types is refused; PSCAL keeps values as values).", field_name);
     return false;
 }
 
@@ -13679,7 +13694,8 @@ static InterpretResult vmGetFieldAddressOp(VM* vm, uint8_t field_name_idx) {
         return INTERPRET_OK;
     }
 
-    runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+    runtimeError(vm, "Runtime Error: this record has no field '%s': it is not the record type it was cast to "
+                     "(a typecast between different record types is refused; PSCAL keeps values as values).", field_name);
     return INTERPRET_RUNTIME_ERROR;
 }
 
@@ -16702,7 +16718,8 @@ comparison_error_label:
                     goto next_instruction;
                 }
 
-                runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+                runtimeError(vm, "Runtime Error: this record has no field '%s': it is not the record type it was cast to "
+                     "(a typecast between different record types is refused; PSCAL keeps values as values).", field_name);
                 return INTERPRET_RUNTIME_ERROR;
             }
             case GET_FIELD_ADDRESS_KEEP: {
@@ -16744,7 +16761,8 @@ comparison_error_label:
                     goto next_instruction;
                 }
 
-                runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+                runtimeError(vm, "Runtime Error: this record has no field '%s': it is not the record type it was cast to "
+                     "(a typecast between different record types is refused; PSCAL keeps values as values).", field_name);
                 return INTERPRET_RUNTIME_ERROR;
             }
             case GET_FIELD_ADDRESS_KEEP16: {
@@ -16786,7 +16804,8 @@ comparison_error_label:
                     goto next_instruction;
                 }
 
-                runtimeError(vm, "VM Error: Field '%s' not found in record.", field_name);
+                runtimeError(vm, "Runtime Error: this record has no field '%s': it is not the record type it was cast to "
+                     "(a typecast between different record types is refused; PSCAL keeps values as values).", field_name);
                 return INTERPRET_RUNTIME_ERROR;
             }
             case LOAD_FIELD_VALUE_BY_NAME: {
