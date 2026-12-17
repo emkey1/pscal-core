@@ -381,7 +381,9 @@ bool pscalNativeCharFromString(VM* vm) {
 // place after the string is made unique, as the VM's character address and
 // store come to. False, with nothing done, for anything else.
 bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
-    if (vm->opt_disabled || vm->stackTop <= vm->stack || VALUE_TYPE(vm->stackTop[-1]) != TYPE_CHAR) return false;
+    // #0 is the VM's: a string cannot hold it, and the VM says so.
+    if (vm->opt_disabled || vm->stackTop <= vm->stack || VALUE_TYPE(vm->stackTop[-1]) != TYPE_CHAR ||
+        AS_CHAR(vm->stackTop[-1]) == 0) return false;
     Value* slots = vm->frames[vm->frameCount - 1].slots;
     Value* str_val = &slots[s_slot];
     if (VALUE_TYPE(*str_val) != TYPE_STRING || !AS_STRING(*str_val)) return false;
@@ -394,6 +396,18 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
     AS_STRING(*str_val)[off] = (char)AS_CHAR(vm->stackTop[-1]);
     vm->stackTop--;
     return true;
+}
+
+// A region's s[i] := c: the bytes of the byte string in `cell`, made its
+// own (as the VM's character address makes it) to be written in place, or
+// NULL where they cannot be (the VM then runs the store).
+char* pscalNativeStrWritable(VM* vm, Value* cell) {
+    if (vm->opt_disabled || vmPasExceptionPending(vm)) return NULL;
+    if (VALUE_TYPE(*cell) != TYPE_STRING || !AS_STRING(*cell)) return NULL;
+    valueEnsureUnique(cell);
+    aetherTextCell(cell);
+    if (VALUE_TYPE(*cell) != TYPE_STRING || !AS_STRING(*cell)) return NULL;
+    return AS_STRING(*cell);
 }
 
 // ADD, SUBTRACT, MULTIPLY or DIVIDE at pc for operands translated code has
@@ -612,6 +626,31 @@ bool pscalNativeSetHasCell(const Value* cell, long long ord) {
     if (VALUE_TYPE(*cell) != TYPE_SET || ord < 0 || ord > 255) return false;
     SetObj* so = PSCAL_VALUE_PTR(*cell, SetObj);
     return so && pscalSetBitsState(so) == 1 && pscalSetHasOrdinal(so, ord);
+}
+
+// Include(S, x) as pscalNativeSetHasCell, and also where x is not yet a
+// member and S's set is S's alone: x appended to its list, as the union
+// S + [x] lists S's members and then x, its bits kept with it. False, with
+// nothing done, for the VM's own code to run.
+bool pscalNativeSetInclude(Value* cell, long long ord) {
+    if (VALUE_TYPE(*cell) != TYPE_SET || ord < 0 || ord > 255) return false;
+    SetObj* so = PSCAL_VALUE_PTR(*cell, SetObj);
+    if (!so || pscalSetBitsState(so) != 1) return false;
+    if (pscalSetHasOrdinal(so, ord)) return true;
+    if (atomic_load_explicit(&so->header.refcount, memory_order_acquire) != 1) return false;
+    // An operation's result known by its bits: its list built first, as
+    // any reader of the list builds it.
+    pscalSetList(so);
+    if (atomic_load_explicit(&so->bits_state, memory_order_acquire) >= 3 || pscalSetBitsState(so) != 1 ||
+        so->set_size >= INT_MAX / 2) return false;
+    if (so->set_size >= so->capacity && !pscalSetReserve(so, so->capacity < 8 ? 8 : so->capacity * 2)) return false;
+    so->set_values[so->set_size++] = ord;
+    uint64_t w = atomic_load_explicit(&so->bits[ord >> 6], memory_order_relaxed) | ((uint64_t)1 << (ord & 63));
+    atomic_store_explicit(&so->bits_n, -1, memory_order_relaxed);
+    atomic_store_explicit(&so->bits[ord >> 6], w, memory_order_relaxed);
+    atomic_store_explicit(&so->bits_for, (const long long*)so->set_values, memory_order_relaxed);
+    atomic_store_explicit(&so->bits_n, so->set_size, memory_order_relaxed);
+    return true;
 }
 
 // IN with a set on the right: its answer in place of the two operands.
@@ -1569,6 +1608,9 @@ static PSCAL_THREAD_LOCAL bool sNativeSmall = false;
 // is a TN in a region rather than an Integer that falls back to the VM on
 // each such product (PSCAL_NATIVE_NO_WIDE_MUL turns it off).
 static PSCAL_THREAD_LOCAL bool sNativeWideMul = false;
+// s[i] := c on a string local inside a region (ttCharStore);
+// PSCAL_NATIVE_NO_CHAR_STORE turns it off.
+static PSCAL_THREAD_LOCAL bool sNativeCharStore = false;
 // Single globals (PSCAL_NATIVE_NO_SINGLE_VARS turns them off): a TT_FLT, read
 // as the double its float is; a store converts as SET_REAL_VALUE does (a
 // real's (float), an integer's by way of long double).
@@ -3255,6 +3297,24 @@ static bool ttWideMulConst(const TTCtx* c, int pc) {
 // Where an instruction can go, from its bytes alone: its length (a store
 // idiom's three instructions as one), a jump's target, whether it falls
 // through. False for an instruction regions never hold.
+// [c] GET_LOCAL_ADDRESS s; GET_LOCAL i; GET_CHAR_ADDRESS; SWAP; SET_INDIRECT
+// at pc: s[i] := c for a string local s and an Integer local i, written in
+// the string's bytes within its length, as pscalNativeLocalCharStore does
+// outside regions. The region's knowledge of s's length (sk_, sv_, sn_)
+// stays with it, so a loop writing s[i] and reading strings is one region
+// and measures each string once, not once per character.
+static bool ttCharStore(const TTCtx* c, int pc) {
+    const BytecodeChunk* ch = c->chunk;
+    const uint8_t* code = ch->code;
+    if (!sNativeChr || !sNativeCharStore || c->fl || ch->global_pas_exc_pending_slot >= 0) return false;
+    if (pc + 6 >= ch->count || code[pc] != GET_LOCAL_ADDRESS || code[pc + 2] != GET_LOCAL ||
+        code[pc + 4] != GET_CHAR_ADDRESS || code[pc + 5] != SWAP || code[pc + 6] != SET_INDIRECT) return false;
+    for (int q = pc + 1; q <= pc + 6; q++) if (c->jt && c->jt[q]) return false;
+    int sl = code[pc + 1], il = code[pc + 3];
+    if (sl >= TT_MAXL || il >= TT_MAXL || c->ltype[sl] || !(c->lstr & (1ULL << sl))) return false;
+    return ttIsInt(c->ltype[il]);
+}
+
 static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
     BytecodeChunk* ch = c->chunk;
     uint8_t* code = ch->code;
@@ -3304,6 +3364,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         case CALL_BUILTIN_PROC:
             return flIncDecCall(c, pc) != 0;
         case GET_LOCAL_ADDRESS:
+            if (ttCharStore(c, pc)) { *len = 7; return true; }
             if (pc + 3 >= n || code[pc + 2] != SWAP || code[pc + 3] != SET_INDIRECT) return false;
             *len = 4;
             return true;
@@ -3541,6 +3602,13 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             TT_PUSH(TT_REF | T);
             return true;
         }
+    }
+    if (op == GET_LOCAL_ADDRESS && ttCharStore(c, pc)) {
+        // s[i] := c (ttCharStore): the Char comes off the stack.
+        if (d < 1 || s->st[d - 1] != TT_CHR) return false;
+        o->rd--;
+        o->known |= 1ULL << code[pc + 3];
+        return true;
     }
     switch (op) {
         case CONST_0: case CONST_1: case PUSH_IMMEDIATE_INT8:
@@ -4731,7 +4799,8 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
           if (si_ == 2) {
             char X[16];
             ttStackVar(X, sizeof(X), s->st[d - 1], d - 1);
-            fprintf(f, "if (%s || !pscalNativeSetHasCell(tq%d, (long long)%s)) ", LK, d - 2, X);
+            if (getenv("PSCAL_NATIVE_NO_SET_APPEND")) fprintf(f, "if (%s || !pscalNativeSetHasCell(tq%d, (long long)%s)) ", LK, d - 2, X);
+            else fprintf(f, "if (%s || !pscalNativeSetInclude((Value*)tq%d, (long long)%s)) ", LK, d - 2, X);
             ttFail(f, c, s, pc);
             fprintf(f, "\n    ");
             ttGoto(f, c, &o, pc, pc + len);
@@ -5235,6 +5304,41 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             fprintf(f, "\n");
             return;
         }
+    }
+    if (op == GET_LOCAL_ADDRESS && ttCharStore(c, pc)) {
+        // s[i] := c in place: s's bytes made its own, the offset inside its
+        // length (measured as S[I] measures it), and the byte written; #0
+        // is the VM's (a string cannot hold it). Its length is unchanged,
+        // so what the region knows of it stays true.
+        int sl = code[pc + 1], il = code[pc + 3];
+        uint8_t T = c->ltype[il];
+        ttLocalVar(Lv, sizeof(Lv), T, il);
+        if (!(s->known & (1ULL << il))) {
+            char e[32], nt[96];
+            snprintf(e, sizeof(e), "slots[%d]", il);
+            ttNotType(nt, sizeof(nt), T, e);
+            fprintf(f, "if (%s) ", nt);
+            ttFail(f, c, s, pc);
+            fprintf(f, "\n    %s = TT_UN_%s(slots[%d]);\n    ", Lv, ttSuffix(T), il);
+        }
+        fprintf(f, "{ Value* c_ = &slots[%d]; unsigned h_ = (unsigned)(((uintptr_t)c_ / sizeof(Value)) & 7u);\n"
+                   "      if (VALUE_TYPE(*c_) != TYPE_STRING || %s) ", sl, LK);
+        ttFail(f, c, s, pc);
+        fprintf(f, "\n      if (sk_[h_] != c_) { StringObj* so_ = PSCAL_VALUE_PTR(*c_, StringObj); if (!so_ || !so_->buffer) ");
+        ttFail(f, c, s, pc);
+        fprintf(f, "\n        sp_[h_] = so_->buffer; sn_[h_] = (size_t)-1; sv_[h_] = 0; sk_[h_] = c_; }\n"
+                   "      uint64_t o_ = (uint64_t)((int64_t)%s - (vm->zeroBasedIndexing ? 0 : 1));\n"
+                   "      if (o_ >= (uint64_t)sv_[h_] && o_ <= 0x7fffffffu && sn_[h_] == (size_t)-1) {\n"
+                   "        const char* z_ = memchr(sp_[h_] + sv_[h_], 0, (size_t)o_ + 1 - sv_[h_]);\n"
+                   "        if (z_) sn_[h_] = sv_[h_] = (size_t)(z_ - sp_[h_]); else sv_[h_] = (size_t)o_ + 1; }\n"
+                   "      if (o_ >= (uint64_t)sv_[h_] || !%s) ", Lv, B);
+        ttFail(f, c, s, pc);
+        fprintf(f, "\n      char* w_ = pscalNativeStrWritable(vm, c_); if (!w_) { sk_[h_] = NULL; ");
+        ttFail(f, c, s, pc);
+        fprintf(f, " }\n      sp_[h_] = w_; w_[o_] = (char)%s; }\n    ", B);
+        ttGoto(f, c, &o, pc, pc + len);
+        fprintf(f, "\n");
+        return;
     }
     switch (op) {
         case CONST_0: case CONST_1:
@@ -5965,6 +6069,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeChr = getenv("PSCAL_NATIVE_NO_CHARS") == NULL;
     sNativeSmall = getenv("PSCAL_NATIVE_NO_SMALL_INTS") == NULL;
     sNativeWideMul = getenv("PSCAL_NATIVE_NO_WIDE_MUL") == NULL;
+    sNativeCharStore = getenv("PSCAL_NATIVE_NO_CHAR_STORE") == NULL;
     sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
     int n = chunk->count;
     uint8_t* code = chunk->code;
@@ -6382,6 +6487,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             fprintf(f, "    bool lk_ = true; uint64_t rpm_ = 0; Value* rp_[%d]; int tk_ = 0, idk_ = -1; (void)lk_; (void)rpm_; (void)rp_; (void)tk_; (void)idk_;\n", TT_MAXL);
             sTTStrFn = false;
             for (int q = lo; sNativeChr && q < hi; q++) {
+                if (start[q] && live[q] && code[q] == GET_LOCAL_ADDRESS && tc.in && tc.in[q - lo].set && ttCharStore(&tc, q)) sTTStrFn = true;
                 if (start[q] && live[q] && (code[q] == GET_CHAR_FROM_STRING || code[q] == CALL_BUILTIN) && tc.in && tc.in[q - lo].set) {
                     const TTState* qs = &tc.in[q - lo];
                     for (int i = 0; i < qs->rd; i++) if (qs->st[i] == TT_STR) sTTStrFn = true;

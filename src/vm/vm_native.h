@@ -63,6 +63,7 @@ int pscalNativeLocalDerefFieldStore(VM* vm, uint8_t slot, uint32_t field_pc);
 bool pscalNativeLogicOp(uint8_t op, const Value* a, const Value* b, Value* out);
 bool pscalNativeCharFromString(VM* vm);
 bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot);
+char* pscalNativeStrWritable(VM* vm, Value* cell);
 int pscalNativeBinary(VM* vm, uint32_t pc);
 Value pscalNativeCopyCell(Value* cell);
 Value pscalNativeConstCopy(VM* vm, uint16_t idx);
@@ -86,6 +87,7 @@ void pscalNativeLocalArrMakeBytes(VM* vm, Value* dst, int lb, int n, int nm, con
 void pscalNativeFlLeft(int routine, int pc);
 bool pscalNativeSetHasTop(VM* vm);
 bool pscalNativeSetHasCell(const Value* cell, long long ord);
+bool pscalNativeSetInclude(Value* cell, long long ord);
 Value* pscalNativeLocalArrMake(VM* vm, Value* dst, int lb, int n, int vt, int nm);
 
 bool pscalNativeIncDecLocal(VM* vm, uint8_t slot, uint32_t call_pc);
