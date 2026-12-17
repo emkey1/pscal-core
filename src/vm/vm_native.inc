@@ -3085,9 +3085,10 @@ static void ttSetCellExpr(FILE* f, const char* name, int k, int id) {
 // Low(a) or High(a) of a local that holds an array (an open array parameter's
 // element access is a[i + Low(a)]): GET_LOCAL a; CALL_BUILTIN low|high with
 // one argument. The first dimension's bound, an Integer, read where the
-// array stands (resolveFirstDimBounds copies it). 1 for low, 2 for high.
+// array stands (resolveFirstDimBounds copies it). 1 for low, 2 for high,
+// 3 for length (upper - lower + 1, at least 0; PSCAL_NATIVE_NO_ARR_LENGTH).
 // In a frameless routine also through a var parameter holding an array:
-// GET_LOCAL a; GET_INDIRECT; CALL_BUILTIN low|high, 3 and 4
+// GET_LOCAL a; GET_INDIRECT; CALL_BUILTIN low|high|length, 4 to 6
 // (PSCAL_NATIVE_NO_REF_LOW_HIGH turns these off).
 static int ttLowHigh(const TTCtx* c, int pc) {
     BytecodeChunk* ch = c->chunk;
@@ -3102,8 +3103,9 @@ static int ttLowHigh(const TTCtx* c, int pc) {
     int ni = (code[q + 1] << 8) | code[q + 2];
     if (ni >= ch->constants_count || VALUE_TYPE(ch->constants[ni]) != TYPE_STRING || !AS_STRING(ch->constants[ni])) return 0;
     const char* name = AS_STRING(ch->constants[ni]);
-    int k = strcmp(name, "low") == 0 ? 1 : strcmp(name, "high") == 0 ? 2 : 0;
-    return k && ref ? k + 2 : k;
+    int k = strcmp(name, "low") == 0 ? 1 : strcmp(name, "high") == 0 ? 2 :
+            strcmp(name, "length") == 0 && !getenv("PSCAL_NATIVE_NO_ARR_LENGTH") ? 3 : 0;
+    return k && ref ? k + 3 : k;
 }
 
 // Frameless, through a var parameter p: GET_LOCAL p; GET_INDIRECT (1, its
@@ -3393,7 +3395,7 @@ static bool ttShape(const TTCtx* c, int pc, int* len, int* tgt, bool* falls) {
         if (ttInConst(c, pc) >= 0 || ttInVar(c, pc)) { *len += 1; return true; }
         { int si_ = ttSetIncl(c, pc); if (si_) { *len = si_ == 1 ? 3 : 6; return true; } }
         { int ka_, ia_, kb_, ib_; uint8_t op_; int l_ = ttInExpr(c, pc, &ka_, &ia_, &kb_, &ib_, &op_); if (l_) { *len = l_; return true; } }
-        { int lh_ = ttLowHigh(c, pc); if (lh_) { *len = lh_ > 2 ? 7 : 6; return true; } }
+        { int lh_ = ttLowHigh(c, pc); if (lh_) { *len = lh_ > 3 ? 7 : 6; return true; } }
         if (ttAddrArg(c, pc)) return true;
         if (ttGAddrArg(c, pc)) return true;
     }
@@ -4823,13 +4825,15 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             int sl = code[pc + 1];
             ttStackVar(R, sizeof(R), TT_I32, d);
             int lh = ttLowHigh(c, pc);
-            if (lh > 2) fprintf(f, "{ Value* c_ = (Value*)lf%d.p; ", sl);
+            if (lh > 3) fprintf(f, "{ Value* c_ = (Value*)lf%d.p; ", sl);
             else if (c->fl) fprintf(f, "{ Value* c_ = (Value*)la%d; ", sl);
             else fprintf(f, "{ Value* c_ = &slots[%d]; ", sl);
             fprintf(f, "ArrayObj* a_ = NULL;\n      if (!c_ || VALUE_TYPE(*c_) != TYPE_ARRAY || %s || !(a_ = PSCAL_VALUE_PTR(*c_, ArrayObj)) || a_->dimensions < 1 ||\n"
                        "          !a_->lower_bounds || !a_->upper_bounds) ", LK);
             ttFail(f, c, s, pc);
-            fprintf(f, "\n      %s = (int64_t)a_->%s_bounds[0]; }\n    ", R, lh == 1 || lh == 3 ? "lower" : "upper");
+            int lk = lh > 3 ? lh - 3 : lh;
+            if (lk == 3) fprintf(f, "\n      %s = (int64_t)a_->upper_bounds[0] - (int64_t)a_->lower_bounds[0] + 1; if (%s < 0) %s = 0; }\n    ", R, R, R);
+            else fprintf(f, "\n      %s = (int64_t)a_->%s_bounds[0]; }\n    ", R, lk == 1 ? "lower" : "upper");
             ttGoto(f, c, &o, pc, pc + len);
             fprintf(f, "\n");
             return;
@@ -6475,9 +6479,16 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
             // var parameter's array (a for loop's limit): an Integer, as that
             // op gives (ordinary code does not take the op, so it could not
             // tell). Any other store of another type keeps the routine framed.
+            // (Also with a small constant added or taken away first: Length(a) - 1.)
             for (int pc = lo; pc + 7 < hi; pc++) {
-                if (!start[pc] || ttLowHigh(&tc, pc) <= 2 || code[pc + 7] != SET_LOCAL) continue;
-                int sl = code[pc + 8];
+                if (!start[pc] || ttLowHigh(&tc, pc) <= 3) continue;
+                int q = pc + 7;
+                if (q + 1 < hi && (code[q] == CONST_0 || code[q] == CONST_1 || code[q] == PUSH_IMMEDIATE_INT8)) {
+                    int q2 = q + getInstructionLength(chunk, q);
+                    if (q2 < hi && (code[q2] == ADD || code[q2] == SUBTRACT)) q = q2 + 1;
+                }
+                if (q + 1 >= hi || code[q] != SET_LOCAL) continue;
+                int sl = code[q + 1];
                 if (sl < TT_MAXL && !tc.ltype[sl]) tc.ltype[sl] = TT_I32;
             }
             memcpy(fl_ltype[k], tc.ltype, TT_MAXL);
