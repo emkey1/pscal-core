@@ -14456,6 +14456,43 @@ static bool blockIoTypedCells(const Value* ptrArg, Value* target, Value** cells,
     return true;
 }
 
+/* A cell overlayEncodeAt and overlayDecodeAt treat as a plain integer
+ * (their last case), and a size those two read and write whole: the usual
+ * buffer of a binary file, moved without the per-cell type dispatch. */
+static inline bool blockIoPlainIntCell(const Value* v) {
+    VarType t = VALUE_TYPE(*v);
+    return t != TYPE_THREAD && t != TYPE_CURRENCY && t != TYPE_ENUM && isIntlikeType(t);
+}
+
+static inline bool blockIoPlainIntSize(long long cellBytes) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return cellBytes == 1 || cellBytes == 2 || cellBytes == 4 || cellBytes == 8;
+#else
+    (void)cellBytes;
+    return false;
+#endif
+}
+
+/* One plain integer cell's bytes, little-endian (overlayPutUInt and
+ * overlayGetUInt), with a size the compiler sees as constant. */
+static inline __attribute__((always_inline)) void blockIoPutInt(uint8_t* dst, uint64_t bits, long long n) {
+    switch (n) {
+        case 1: dst[0] = (uint8_t)bits; break;
+        case 2: { uint16_t x = (uint16_t)bits; memcpy(dst, &x, 2); break; }
+        case 4: { uint32_t x = (uint32_t)bits; memcpy(dst, &x, 4); break; }
+        default: memcpy(dst, &bits, 8); break;
+    }
+}
+
+static inline __attribute__((always_inline)) uint64_t blockIoGetInt(const uint8_t* src, long long n) {
+    switch (n) {
+        case 1: return src[0];
+        case 2: { uint16_t x; memcpy(&x, src, 2); return x; }
+        case 4: { uint32_t x; memcpy(&x, src, 4); return x; }
+        default: { uint64_t x; memcpy(&x, src, 8); return x; }
+    }
+}
+
 /* Writes (or reads) the cells blockIoTypedCells found for `records` records
  * of `recordSize` bytes; the records processed, or -1 after a runtime error.
  * A count that ends inside a cell is refused; one past the buffer stops at
@@ -14481,8 +14518,14 @@ static long long blockIoTypedTransfer(VM* vm, const char* who, FILE* stream, Val
     }
     size_t moved;
     if (writing) {
+        bool plain = blockIoPlainIntSize(cellBytes);
         for (unsigned long long k = 0; k < want; k++) {
-            pscalOverlayEncode(&cells[k], cellType, buf + k * (size_t)cellBytes, cellBytes);
+            uint8_t* dst = buf + k * (size_t)cellBytes;
+            if (plain && blockIoPlainIntCell(&cells[k])) {
+                blockIoPutInt(dst, (uint64_t)AS_INTEGER(cells[k]), cellBytes);
+            } else {
+                pscalOverlayEncode(&cells[k], cellType, dst, cellBytes);
+            }
         }
         moved = fwrite(buf, 1, total, stream);
         if (moved < total) *ioError = errno ? errno : 1;
@@ -14490,8 +14533,20 @@ static long long blockIoTypedTransfer(VM* vm, const char* who, FILE* stream, Val
         moved = fread(buf, 1, total, stream);
         if (moved < total && ferror(stream)) *ioError = errno ? errno : 1;
         size_t whole = moved / (size_t)cellBytes;
+        bool plain = blockIoPlainIntSize(cellBytes);
+        int shift = (int)(64 - 8 * cellBytes);
         for (size_t k = 0; k < whole; k++) {
-            pscalOverlayDecode(&cells[k], cellType, buf + k * (size_t)cellBytes, cellBytes);
+            const uint8_t* src = buf + k * (size_t)cellBytes;
+            if (plain && blockIoPlainIntCell(&cells[k])) {
+                uint64_t bits = blockIoGetInt(src, cellBytes);
+                long long val = (long long)bits;
+                if (overlaySignedType(VALUE_TYPE(cells[k])) && cellBytes < 8) {
+                    val = (long long)((int64_t)(bits << shift) >> shift);
+                }
+                SET_INT_VALUE(&cells[k], val);
+            } else {
+                pscalOverlayDecode(&cells[k], cellType, src, cellBytes);
+            }
         }
     }
     free(buf);

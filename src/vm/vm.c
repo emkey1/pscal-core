@@ -14096,10 +14096,20 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
      * registry layout (stale cache, older binary), and dispatching
      * by that id would run the WRONG builtin. The name is the
      * stable contract — re-resolve by it. */
-    bool id_name_mismatch = handler && builtin_name &&
+    /* A call site whose name already resolved to this id (the slot
+     * CALL_BUILTIN keeps per name constant, set here too once the names
+     * agree) skips the compare: two string compares per call otherwise. */
+    _Atomic int* resolved_slot = (vm->chunk->builtin_resolved_ids && name_const_idx < vm->chunk->constants_count)
+        ? &vm->chunk->builtin_resolved_ids[name_const_idx] : NULL;
+    bool id_known = resolved_slot && handler &&
+                    atomic_load_explicit(resolved_slot, memory_order_relaxed) == (int)builtin_id;
+    bool id_name_mismatch = !id_known && handler && builtin_name &&
                             encoded_name && *encoded_name &&
                             strcmp(builtin_name, encoded_name) != 0 &&
                             strcasecmp(builtin_name, encoded_name) != 0;
+    if (!id_known && !id_name_mismatch && resolved_slot && handler && builtin_name && encoded_name && *encoded_name) {
+        atomic_store_explicit(resolved_slot, (int)builtin_id, memory_order_relaxed);
+    }
     if ((!handler || !canonical_name || id_name_mismatch) &&
         encoded_name && *encoded_name) {
         have_mapping = getVmBuiltinMapping(encoded_name, &mapping, &resolved_id);
