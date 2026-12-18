@@ -11218,7 +11218,15 @@ static int vmInputGetc(VM *vm, FILE *stream) {
  * stored. A line has no length limit: the fixed buffers this used to fill
  * (1024 bytes for readln, 1 MiB for read_line) returned a longer line as
  * several lines. */
+/* The last vmReadLineInterruptible on this thread ended at end of input: a
+ * read that returned 0, as Ctrl-D at the start of a terminal line gives. The
+ * read goes past stdio, so feof() on the stream does not show it, and a
+ * caller asking feof() alone took Ctrl-D for an I/O error (error 1, which
+ * {$I+} makes fatal in Pascal). */
+static _Thread_local bool s_vmReadLineHitEof = false;
+
 static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
+    s_vmReadLineHitEof = false;
     if (!stream || !line || !vmLineBufReserve(line, 128)) {
         return false;
     }
@@ -11419,6 +11427,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                     if (tool_dbg && stream == stdin) {
                         fprintf(stderr, "[readln] session read EOF len=%zu\n", len);
                     }
+                    s_vmReadLineHitEof = true;
                     break;
                 }
                 if (n < 0) {
@@ -11597,6 +11606,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                             read_fd, (int)read_is_host, len);
                 }
 #endif
+                s_vmReadLineHitEof = true;
                 break;
             }
             if (n < 0) {
@@ -15828,7 +15838,7 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
     VmLineBuf line = {0};
     if (!vmReadLineInterruptible(vm, input_stream, &line)) {
         free(line.data);
-        io_error = feof(input_stream) ? 0 : 1;
+        io_error = (feof(input_stream) || s_vmReadLineHitEof) ? 0 : 1;
         if (getenv("PSCALI_TOOL_DEBUG")) {
             fprintf(stderr,
                     "[readln] interrupted io_error=%d abort=%d exit=%d suspend=%d\n",
@@ -16075,7 +16085,7 @@ static void vmWriteUnlockStream(void *stream) {
  * behave the same. Lines have no length limit (they were split at 1 MiB). */
 static bool vmReadStdinLine(VM *vm, VmLineBuf *line) {
     bool ok = vmReadLineInterruptible(vm, stdin, line);
-    vmCommitLastIoError(ok || feof(stdin) ? 0 : 1);
+    vmCommitLastIoError(ok || feof(stdin) || s_vmReadLineHitEof ? 0 : 1);
     return ok;
 }
 
