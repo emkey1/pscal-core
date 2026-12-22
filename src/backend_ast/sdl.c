@@ -77,9 +77,13 @@ static inline void sdlRunOnMainThreadSync(void (^block)(void)) {
 /* The Mac app runs AppKit's event loop, and SDL's Cocoa backend sees only the keys its own pump
  * takes off the queue. The app keeps the ones its loop took and hands them back here. */
 static int sdlMacPollEvent(SDL_Event *event) {
-    pscalMacSdlWillPump();
-    int got = SDL_PollEvent(event);
-    pscalMacSdlDidPump();
+    /* PollKeyAny comes here on the program's own thread, and AppKit ends the app for that. */
+    __block int got = 0;
+    sdlRunOnMainThreadSync(^{
+        pscalMacSdlWillPump();
+        got = SDL_PollEvent(event);
+        pscalMacSdlDidPump();
+    });
     return got;
 }
 #define SDL_PollEvent sdlMacPollEvent
