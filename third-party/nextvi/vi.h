@@ -335,6 +335,7 @@ void term_push(char *s, unsigned int n);
 void term_back(int c);
 int vi_sigwinch_pending_poll(void);
 void vi_sigwinch_pending_mark(void);
+extern NEXTVI_TLS int vi_at_command;	/* waiting for the first key of a command */
 #define term_dec() { \
 	if (ibuf_pos > 0) \
 		ibuf_pos--; \
