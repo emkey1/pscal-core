@@ -38,6 +38,7 @@ __attribute__((weak)) void pscalIOSPromoteSDLNativeWindow(void *nativeWindow);
 
 #if defined(PSCAL_MAC_APP)
 void pscalMacSdlWillPump(void);
+void pscalMacSdlWillClose(void);
 void pscalMacSdlDidPump(void);
 #endif
 
@@ -887,6 +888,11 @@ static void cleanupSdlWindowResourcesInternal(void) {
 void cleanupSdlWindowResources(void) {
 #if defined(PSCAL_TARGET_IOS)
     sdlRunOnMainThreadSync(^{
+#if defined(PSCAL_MAC_APP)
+        if (gSdlWindow) {
+            pscalMacSdlWillClose();
+        }
+#endif
         cleanupSdlWindowResourcesInternal();
     });
 #else
