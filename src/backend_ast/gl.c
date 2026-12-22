@@ -6,7 +6,8 @@
 #include "vm/vm.h"
 #include "sdl_ios_dispatch.h"
 
-#if defined(PSCAL_TARGET_IOS)
+#include "common/pscal_gles.h"
+#if defined(PSCAL_USE_GLES)
 #include <OpenGLES/ES1/gl.h>
 #else
 #include "core/sdl_headers.h"

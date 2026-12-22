@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(PSCAL_TARGET_IOS)
+#if defined(PSCAL_USE_GLES)
 static void skySetIdentity(float m[16]) {
     if (!m) return;
     for (int i = 0; i < 16; ++i) {
@@ -216,7 +216,7 @@ void skyDomeDraw(SkyDome *dome, float radius, const float horizonColor[3], const
 
     float modelView[16];
     float projection[16];
-#if defined(PSCAL_TARGET_IOS)
+#if defined(PSCAL_USE_GLES)
     skySetIdentity(modelView);
     skySetIdentity(projection);
 #else

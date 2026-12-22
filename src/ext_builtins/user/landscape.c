@@ -1361,7 +1361,7 @@ static Value vmBuiltinLandscapeDrawTerrain(VM* vm, int arg_count, Value* args) {
         return makeVoid();
     }
 
-#if !defined(PSCAL_TARGET_IOS)
+#if !defined(PSCAL_USE_GLES)
     if (landscapeGlContextCurrent() &&
         gProceduralTerrain.enabled && gProceduralTerrain.initialised &&
         gProceduralTerrain.lastResolution == terrainSize &&

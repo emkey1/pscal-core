@@ -2,7 +2,8 @@
 
 #if defined(PSCAL_TARGET_IOS) || defined(__APPLE__)
 
-#if defined(PSCAL_TARGET_IOS)
+#include "common/pscal_gles.h"
+#if defined(PSCAL_USE_GLES)
 #ifndef GLES_SILENCE_DEPRECATION
 #define GLES_SILENCE_DEPRECATION
 #endif
@@ -115,7 +116,7 @@ static RecordedCommand* gRecordingCurrentCommand = NULL;
 #define GL_BGRA_EXT 0x80E1
 #endif
 
-#if !defined(PSCAL_TARGET_IOS)
+#if !defined(PSCAL_USE_GLES)
 static inline void pscalGlClearDepthf(GLfloat depth) {
     glClearDepth((GLdouble)depth);
 }

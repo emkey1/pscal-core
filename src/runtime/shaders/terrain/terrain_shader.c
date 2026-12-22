@@ -491,7 +491,7 @@ const TerrainShaderHandles *terrainShaderBind(const TerrainGenerator *generator)
 
     float modelView[16];
     float projection[16];
-#if defined(PSCAL_TARGET_IOS)
+#if defined(PSCAL_USE_GLES)
     terrainSetIdentity(modelView);
     terrainSetIdentity(projection);
 #else

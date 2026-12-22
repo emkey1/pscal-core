@@ -1070,7 +1070,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
 #endif
 #endif
 #if defined(PSCAL_TARGET_IOS)
-#if PSCALI_HAS_SYSWM && !defined(PSCALI_SDL3)
+#if PSCALI_HAS_SYSWM && !defined(PSCALI_SDL3) && defined(SDL_VIDEO_DRIVER_UIKIT)
         if (pscalIOSPromoteSDLNativeWindow) {
             SDL_SysWMinfo wmInfo;
             SDL_VERSION(&wmInfo.version);

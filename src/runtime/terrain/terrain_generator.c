@@ -441,7 +441,7 @@ void terrainGeneratorDraw(const TerrainGenerator *generator) {
 
         terrainShaderUnbind();
     } else {
-#if defined(PSCAL_TARGET_IOS)
+#if defined(PSCAL_USE_GLES)
         /* Fixed-function fallback path is unavailable on OpenGLES/iOS.
          * Terrain rendering requires shader support on this platform. */
 #else
