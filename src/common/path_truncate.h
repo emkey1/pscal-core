@@ -49,7 +49,8 @@ bool pathTruncateExpand(const char *input_path, char *out, size_t out_size);
  * What to store in a symlink at `host_link` for a program that asked for `target`. The kernel
  * follows a link by itself, from the disk's root, so without a sandbox `ln -s /Applications x` led
  * out of the app's tree. An absolute target is stored as the path it means here, which readlink
- * turns back. A relative one stays as it is unless it climbs past the virtual root.
+ * turns back. A relative one stays as it is unless it climbs past the virtual root,
+ * or out of the mounted folder it is in.
  */
 const char *pathTruncateLinkTarget(const char *target, const char *host_link, char *buf, size_t buf_size);
 #endif
@@ -65,13 +66,24 @@ typedef struct PathTruncateMountEntry {
 /*
  * Adds or replaces a virtual mount mapping used by iOS path truncation.
  * `source_path` is resolved to a host path, while `target_path` is a virtual
- * absolute path (for example "/mnt/docs").
+ * absolute path (for example "/mnt/docs"). The Mac app may have no sandbox, so there a source
+ * outside the app's folder has to be one the user picked: EPERM for any other.
  */
 bool pathTruncateMountAdd(const char *source_path,
                           const char *target_path,
                           const char *type,
                           const char *options,
                           unsigned long flags);
+
+/*
+ * True for a host path in a folder from outside the container that is mounted `ro`. One inside
+ * has its own path too, which stays writable as a read-only bind's source does on Linux, and a
+ * host path can't say which of the two was used, so those are not refused.
+ */
+bool pathTruncateMountIsReadOnly(const char *canonical_host_path);
+
+/* False while no mount is `ro`, which is nearly always, so a write needs look no further. */
+bool pathTruncateMountsReadOnly(void);
 
 /*
  * Removes a virtual mount mapping identified by `target_path`.

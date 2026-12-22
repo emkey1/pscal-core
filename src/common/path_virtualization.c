@@ -715,7 +715,7 @@ ssize_t pscalPathVirtualized_readlink(const char *path, char *buf, size_t size) 
     ssize_t result = readlink(target ? target : path, buf, size);
     if (result >= 0 && (size_t)result < size) {
         buf[result] = '\0';
-        pathVirtualizedStripInPlace(buf, strlen(buf) + 1);
+        pathVirtualizedStripInPlace(buf, size);
         result = (ssize_t)strlen(buf);
     }
     return result;
@@ -733,11 +733,13 @@ char *pscalPathVirtualized_realpath(const char *path, char *resolved_path) {
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(path, expanded);
-    char *result = realpath(target ? target : path, resolved_path);
-    if (result) {
-        pathVirtualizedStripInPlace(result, strlen(result) + 1);
+    /* A mounted folder's name here can be longer than its host path, so not in realpath's buffer. */
+    char real[PATH_MAX];
+    if (!realpath(target ? target : path, real)) {
+        return NULL;
     }
-    return result;
+    pathVirtualizedStripInPlace(real, sizeof(real));
+    return resolved_path ? strcpy(resolved_path, real) : strdup(real);
 }
 
 static const char *pathVirtualizedPrepare(const char *path, char expanded[PATH_MAX]) {
