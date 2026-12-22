@@ -4582,7 +4582,7 @@ static bool pathTruncateIsSystemPath(const char *path) {
     if (pathTruncatePathIsUsrBinTree(path)) {
         return false;
     }
-    const char *prefixes[] = { "/System", "/usr", "/Library", "/Applications" };
+    const char *prefixes[] = PATH_TRUNCATE_SYSTEM_PREFIXES;
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         const char *prefix = prefixes[i];
         size_t len = strlen(prefix);
@@ -4613,6 +4613,46 @@ static bool pathTruncateIsSystemPath(const char *path) {
     return false;
 }
 
+#if defined(PSCAL_MAC_APP)
+const char *pathTruncateLinkTarget(const char *target, const char *host_link, char *buf, size_t buf_size) {
+    if (!target || target[0] == '\0' || !host_link || !pathTruncateEnabled()) {
+        return target;
+    }
+    if (target[0] == '/') {
+        return pathTruncateExpand(target, buf, buf_size) ? buf : target;
+    }
+    char link[PATH_MAX];
+    char absolute[PATH_MAX];
+    if (host_link[0] != '/' || !pathTruncateStrip(host_link, link, sizeof(link))) {
+        return target;
+    }
+    int depth = -1; /* The link's own name is not a directory to climb. */
+    for (const char *p = link; *p; ++p) {
+        depth += (p[0] == '/' && p[1] != '\0' && p[1] != '/');
+    }
+    bool climbs_out = false;
+    for (const char *p = target; *p;) {
+        size_t len = strcspn(p, "/");
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            climbs_out = climbs_out || --depth < 0;
+        } else if (len > 0 && !(len == 1 && p[0] == '.')) {
+            depth++;
+        }
+        p += len;
+        p += strspn(p, "/");
+    }
+    if (!climbs_out) {
+        return target;
+    }
+    char *slash = strrchr(link, '/');
+    int written = snprintf(absolute, sizeof(absolute), "%.*s/%s", (int)(slash - link), link, target);
+    if (written < 0 || (size_t)written >= sizeof(absolute)) {
+        return target;
+    }
+    return pathTruncateExpand(absolute, buf, buf_size) ? buf : target;
+}
+#endif
+
 bool pathTruncateExpand(const char *input_path, char *out, size_t out_size) {
     pathTruncateLock();
     if (!out || out_size == 0) {
@@ -4632,6 +4672,16 @@ bool pathTruncateExpand(const char *input_path, char *out, size_t out_size) {
         pathTruncateUnlock();
         return res;
     }
+#if defined(PSCAL_MAC_APP)
+    /* Before any path passes as it is: /usr/../Users would leave the tree. */
+    char mac_normalized[PATH_MAX];
+    if (!pathTruncateNormalizeAbsolute(input_path, mac_normalized, sizeof(mac_normalized))) {
+        pathTruncateUnlock();
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    input_path = mac_normalized;
+#endif
     if ((strncmp(input_path, "/etc", 4) == 0 &&
          (input_path[4] == '\0' || input_path[4] == '/')) ||
         (strncmp(input_path, "/private/etc", 12) == 0 &&

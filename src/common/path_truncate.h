@@ -8,6 +8,17 @@
 extern "C" {
 #endif
 
+/*
+ * The host's own folders that show through at their own paths. On a device the sandbox stops a
+ * program that reaches them. A Mac app may have none, and `touch /Applications/x` made the file, so
+ * there only what macOS seals against every write shows through; the rest is the virtual tree.
+ */
+#if defined(PSCAL_MAC_APP)
+#define PATH_TRUNCATE_SYSTEM_PREFIXES { "/System/Library" }
+#else
+#define PATH_TRUNCATE_SYSTEM_PREFIXES { "/System", "/usr", "/Library", "/Applications" }
+#endif
+
 /**
  * Returns true when PATH_TRUNCATE is set to a non-empty absolute prefix.
  */
@@ -32,6 +43,16 @@ bool pathTruncateStrip(const char *absolute_path, char *out, size_t out_size);
  * already contain the full prefix are returned unchanged.
  */
 bool pathTruncateExpand(const char *input_path, char *out, size_t out_size);
+
+#if defined(PSCAL_MAC_APP)
+/*
+ * What to store in a symlink at `host_link` for a program that asked for `target`. The kernel
+ * follows a link by itself, from the disk's root, so without a sandbox `ln -s /Applications x` led
+ * out of the app's tree. An absolute target is stored as the path it means here, which readlink
+ * turns back. A relative one stays as it is unless it climbs past the virtual root.
+ */
+const char *pathTruncateLinkTarget(const char *target, const char *host_link, char *buf, size_t buf_size);
+#endif
 
 typedef struct PathTruncateMountEntry {
     char source[PATH_MAX];

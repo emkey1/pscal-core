@@ -7011,7 +7011,7 @@ static bool vprocPathIsSystemPath(const char *path) {
     if (vprocPathIsUsrBinTree(path)) {
         return false;
     }
-    const char *prefixes[] = { "/System", "/usr", "/Library", "/Applications" };
+    const char *prefixes[] = PATH_TRUNCATE_SYSTEM_PREFIXES;
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         const char *prefix = prefixes[i];
         size_t len = strlen(prefix);
@@ -17445,6 +17445,11 @@ int vprocSymlinkShim(const char *target, const char *linkpath) {
     }
     char expanded_link[PATH_MAX];
     const char *link_target = vprocPathExpandForShim(linkpath, expanded_link, sizeof(expanded_link));
+#if defined(PSCAL_MAC_APP)
+    char expanded_target[PATH_MAX];
+    target = pathTruncateLinkTarget(target, link_target ? link_target : linkpath,
+                                    expanded_target, sizeof(expanded_target));
+#endif
     return vprocHostSymlinkRaw(target, link_target ? link_target : linkpath);
 }
 

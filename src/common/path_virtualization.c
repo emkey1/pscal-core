@@ -675,6 +675,11 @@ int pscalPathVirtualized_symlink(const char *target, const char *linkpath) {
     if (vprocHostPathPermit(link_target ? link_target : linkpath, VPROC_PERM_ENTRY) != 0) {
         return -1;
     }
+#if defined(PSCAL_MAC_APP)
+    char expanded_target[PATH_MAX];
+    target = pathTruncateLinkTarget(target, link_target ? link_target : linkpath,
+                                    expanded_target, sizeof(expanded_target));
+#endif
     return symlink(target, link_target ? link_target : linkpath);
 }
 
