@@ -1046,7 +1046,10 @@ static int vprocHostIoctlRaw(int fd, unsigned long request, void *arg) {
     return -1;
 }
 
-#if defined(__APPLE__)
+/* For the host-side tests, whose tools are separate dylibs. An app must not have these: AppKit's,
+ * WebKit's and libc's own reads and writes would take slots for host descriptors. libc flushing
+ * a redirected `echo` did, and wrote to the terminal. Devices ignore them; macOS does not. */
+#if defined(__APPLE__) && !defined(PSCAL_MAC_APP)
 typedef struct {
     const void *replacement;
     const void *replacee;
