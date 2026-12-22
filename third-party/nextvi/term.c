@@ -865,6 +865,18 @@ static int termRecordInputByte(unsigned char c)
 	return c;
 }
 
+#if defined(PSCAL_TARGET_IOS)
+/* No key: a zero byte that is in the buffer, as on other systems. term_dec() steps back over
+ * what was read last, and without this that was the key before, which then ran again. */
+static int termReadNothing(void)
+{
+	ibuf[0] = 0;
+	ibuf_cnt = 1;
+	ibuf_pos = 1;
+	return termRecordInputByte(0);
+}
+#endif
+
 int term_read(void)
 {
 #if defined(PSCAL_TARGET_IOS)
@@ -887,7 +899,7 @@ int term_read(void)
 		if (texec) {
 			xquit = !xquit ? 1 : xquit;
 			if (texec == '&')
-				return 0;
+				return termReadNothing();
 		}
 		/* In iOS bridge mode, timeout-driven zero reads are interpreted by
 		 * nextvi as TK_INT and can corrupt command-repeat flow (e.g. '.' after
@@ -907,6 +919,12 @@ int term_read(void)
 				 * arrives within a timeout tick. */
 				if (termBpFlushPending(&out))
 					return termRecordInputByte(out);
+				/* A zero ends an insert or drops a half-typed command, and what is
+				 * typed next would run as commands. The new size waits for the end. */
+				if (!vi_at_command) {
+					usleep(5000);
+					continue;
+				}
 				/* Poll winsize during idle periods so resize propagates even when
 				 * no keyboard input arrives or SIGWINCH routing is delayed. */
 				term_updatewinsize();
@@ -914,10 +932,10 @@ int term_read(void)
 					ios_last_cols = xcols;
 					ios_last_rows = xrows;
 					vi_sigwinch_pending_mark();
-					return 0;
+					return termReadNothing();
 				}
 				if (vi_sigwinch_pending_poll())
-					return 0;
+					return termReadNothing();
 				usleep(5000);
 				continue;
 			}
@@ -926,7 +944,7 @@ int term_read(void)
 				xquit = texec == '&' ? -1 : 1;
 			if (termBpFlushPending(&out))
 				return termRecordInputByte(out);
-			return 0;
+			return termReadNothing();
 		}
 	}
 #else

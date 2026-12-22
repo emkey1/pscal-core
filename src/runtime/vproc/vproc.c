@@ -13524,6 +13524,19 @@ VProcSessionStdio *vprocSessionStdioCreate(void) {
     return session;
 }
 
+/* A hang-up drops what the terminal still holds, and a session that ends right after it writes
+ * lost its last lines. The reader takes them first, unless it can't: output is paused with its
+ * backlog full, or a job left behind never stops writing. */
+static void vprocSessionFinishOutput(VProcSessionStdio *stdio_ctx) {
+    struct tty *tty = stdio_ctx->pty_master ? stdio_ctx->pty_master->tty : NULL;
+    for (int i = 0; tty && i < 500 && stdio_ctx->pty_active && pscalTtyUnread(tty) > 0; ++i) {
+        if (vprocSessionOutputShouldThrottle(stdio_ctx->session_id)) {
+            return;
+        }
+        usleep(2000);
+    }
+}
+
 void vprocSessionStdioDestroy(VProcSessionStdio *stdio_ctx) {
     if (!stdio_ctx) {
         return;
@@ -13531,8 +13544,8 @@ void vprocSessionStdioDestroy(VProcSessionStdio *stdio_ctx) {
     if (gSessionStdioTls == stdio_ctx) {
         gSessionStdioTls = &gSessionStdioDefault;
     }
-    if (stdio_ctx->session_id) {
-        vprocSessionPtyUnregister(stdio_ctx->session_id);
+    if (stdio_ctx->pty_out_thread) {
+        vprocSessionFinishOutput(stdio_ctx);
     }
     if (stdio_ctx->pty_master && stdio_ctx->pty_master->tty) {
         lock(&stdio_ctx->pty_master->tty->lock);
@@ -13543,6 +13556,10 @@ void vprocSessionStdioDestroy(VProcSessionStdio *stdio_ctx) {
     if (stdio_ctx->pty_out_thread) {
         pthread_join(stdio_ctx->pty_out_thread, NULL);
         stdio_ctx->pty_out_thread = 0;
+    }
+    /* Not before: the reader's last output goes to the handler this forgets. */
+    if (stdio_ctx->session_id) {
+        vprocSessionPtyUnregister(stdio_ctx->session_id);
     }
     if (stdio_ctx->stdin_host_fd >= 0) {
         vprocHostClose(stdio_ctx->stdin_host_fd);

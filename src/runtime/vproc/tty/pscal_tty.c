@@ -1335,6 +1335,13 @@ static ssize_t ttyFileRead(struct pscal_fd *fd, void *buf, size_t bufsize) {
     return ttyRead(fd, buf, bufsize, -1);
 }
 
+size_t pscalTtyUnread(struct tty *tty) {
+    lock(&tty->lock);
+    const size_t unread = tty->queue.used;
+    unlock(&tty->lock);
+    return unread;
+}
+
 ssize_t pscalTtyReadMode(struct pscal_fd *fd, void *buf, size_t bufsize, bool nonblocking) {
     if (!fd || fd->ops != &pscal_tty_fd_ops) {
         return _EBADF;

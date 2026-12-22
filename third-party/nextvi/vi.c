@@ -1495,7 +1495,9 @@ void vi(int init)
 		int orow = xrow;
 		icmd_pos = 0;
 		vi_mod = 0;
+		vi_at_command = 1;
 		vi_ybuf = vi_yankbuf();
+		vi_at_command = 0;
 		vi_arg = vi_prefix();
 		term_dec()
 		if (vi_lnnum == 1) {
@@ -2095,6 +2097,8 @@ void vi(int init)
 
 static NEXTVI_TLS volatile sig_atomic_t vi_sigwinch_pending;
 static NEXTVI_TLS volatile sig_atomic_t vi_sigwinch_handling;
+
+NEXTVI_TLS int vi_at_command;
 
 int vi_sigwinch_pending_poll(void)
 {
