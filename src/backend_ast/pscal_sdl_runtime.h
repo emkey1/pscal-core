@@ -38,7 +38,7 @@ void sdlEnsureInputWatch(void);
 bool sdlCachedKeyDown(SDL_Scancode sc);
 bool sdlIsGraphicsActive(void);
 bool sdlHasPendingKeycode(void);
-SDL_Keycode sdlWaitNextKeycode(void);
+SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm);
 bool sdlPollNextKey(SDL_Keycode* outCode);
 bool sdlTextInputActive(void);
 void sdlStartTextInput(void);

@@ -159,6 +159,8 @@ Value vmBuiltinAbs(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinRound(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinOdd(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinHalt(struct VM_s* vm, int arg_count, Value* args);
+/* For a builtin that waits: true once a signal has ended the program, whose flags are then set. */
+bool vmWaitMustUnwind(struct VM_s* vm);
 Value vmBuiltinDelay(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinNew(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinNewObj(struct VM_s* vm, int arg_count, Value* args);

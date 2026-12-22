@@ -23,6 +23,7 @@
 #undef PATH_VIRTUALIZATION_NO_MACROS
 #include "vm/vm.h"
 #include "sdl_ios_dispatch.h"
+#include "backend_ast/builtin.h"
 static void sdlLogEvent(const char *label, const SDL_Event *event);
 #if defined(PSCAL_TARGET_IOS)
 #include <dispatch/dispatch.h>
@@ -33,6 +34,11 @@ __attribute__((weak)) void pscalRuntimeSdlDidOpen(void);
 __attribute__((weak)) void pscalRuntimeSdlDidClose(void);
 #if PSCALI_HAS_SYSWM && !defined(PSCALI_SDL3)
 __attribute__((weak)) void pscalIOSPromoteSDLNativeWindow(void *nativeWindow);
+#endif
+
+#if defined(PSCAL_MAC_APP)
+void pscalMacSdlWillPump(void);
+void pscalMacSdlDidPump(void);
 #endif
 
 static inline void sdlPromoteIosWindowIfAvailable(void) {
@@ -66,6 +72,40 @@ static inline void sdlRunOnMainThreadSync(void (^block)(void)) {
         dispatch_sync(dispatch_get_main_queue(), block);
     }
 }
+
+#if defined(PSCAL_MAC_APP)
+/* The Mac app runs AppKit's event loop, and SDL's Cocoa backend sees only the keys its own pump
+ * takes off the queue. The app keeps the ones its loop took and hands them back here. */
+static int sdlMacPollEvent(SDL_Event *event) {
+    pscalMacSdlWillPump();
+    int got = SDL_PollEvent(event);
+    pscalMacSdlDidPump();
+    return got;
+}
+#define SDL_PollEvent sdlMacPollEvent
+
+/* The terminal and the menus live on the main thread too, so a wait only looks for events
+ * there and sleeps on the program's own thread, where Ctrl-C reaches it. True when `step`,
+ * run on the main thread, ends the wait. */
+static bool sdlMacWait(struct VM_s *vm, Uint64 deadline, bool (^step)(void)) {
+    for (;;) {
+        __block bool done = false;
+        sdlRunOnMainThreadSync(^{ done = step(); });
+        if (done) {
+            return true;
+        }
+        if (pthread_main_np() != 0 || vmWaitMustUnwind(vm)) {
+            return false;
+        }
+        Uint64 now = PSCAL_SDL_GET_TICKS();
+        if (now >= deadline) {
+            return false;
+        }
+        Uint64 left = deadline - now;
+        SDL_Delay((Uint32)(left < 5 ? left : 5));
+    }
+}
+#endif
 
 void sdlFlushSpuriousQuitEvents(void) {
     SDL_FlushEvent(SDL_QUIT);
@@ -290,7 +330,7 @@ static bool isWindowCloseEvent(const SDL_Event* event) {
 #endif
 
 static bool shouldIgnoreQuitEvent(void) {
-#if defined(PSCAL_TARGET_IOS)
+#if defined(PSCAL_TARGET_IOS) && !defined(PSCAL_MAC_APP) /* A Mac window has a close button. */
     return true;
 #else
     return false;
@@ -2517,6 +2557,20 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinPollkey) {
     return makeInt(0);
 }
 
+#if defined(PSCAL_MAC_APP)
+static void pumpKeyEvents(void);
+
+Value vmBuiltinWaitkeyevent(struct VM_s* vm, int arg_count, Value* args) {
+    (void)args;
+    if (arg_count != 0) { runtimeError(vm, "WaitKeyEvent expects 0 arguments."); return makeVoid(); }
+    if (!gSdlInitialized || !gSdlWindow) { runtimeError(vm, "Graphics mode not initialized before WaitKeyEvent."); return makeVoid(); }
+    sdlMacWait(vm, UINT64_MAX, ^bool {
+        pumpKeyEvents();
+        return hasPendingKeycode() || atomic_load(&break_requested);
+    });
+    return makeVoid();
+}
+#else
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinWaitkeyevent) {
     if (arg_count != 0) { runtimeError(vm, "WaitKeyEvent expects 0 arguments."); return makeVoid(); }
     if (!gSdlInitialized || !gSdlWindow) { runtimeError(vm, "Graphics mode not initialized before WaitKeyEvent."); return makeVoid(); }
@@ -2580,6 +2634,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinWaitkeyevent) {
     }
     return makeVoid();
 }
+#endif
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinFillcircle) {
     if (arg_count != 3) {
@@ -2655,7 +2710,12 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinFillcircle) {
     return makeVoid();
 }
 
+#if defined(PSCAL_MAC_APP)
+static void pumpKeyEvents(void);
+Value vmBuiltinGraphloop(struct VM_s* vm, int arg_count, Value* args) {
+#else
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGraphloop) {
+#endif
     if (arg_count != 1) {
         runtimeError(vm, "GraphLoop expects 1 argument (milliseconds).");
         return makeVoid();
@@ -2684,6 +2744,13 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGraphloop) {
     if (gSdlInitialized && gSdlWindow && gSdlRenderer) {
         Uint64 startTime = PSCAL_SDL_GET_TICKS();
         Uint64 targetTime = startTime + (Uint64)ms;
+#if defined(PSCAL_MAC_APP)
+        sdlMacWait(vm, targetTime, ^bool {
+            pumpKeyEvents();
+            return atomic_load(&break_requested);
+        });
+        return makeVoid();
+#endif
         SDL_Event event;
 
         /*
@@ -2839,16 +2906,29 @@ bool sdlHasPendingKeycode(void) {
         return true;
     }
 
+#if defined(PSCAL_MAC_APP)
+    sdlRunOnMainThreadSync(^{ pumpKeyEvents(); });
+#else
     pumpKeyEvents();
+#endif
     return hasPendingKeycode();
 }
 
-SDL_Keycode sdlWaitNextKeycode(void) {
+SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm) {
+    (void)vm;
     if (!sdlIsGraphicsActive()) {
         return SDLK_UNKNOWN;
     }
 
     SDL_Keycode code;
+#if defined(PSCAL_MAC_APP)
+    __block SDL_Keycode key = SDLK_UNKNOWN;
+    sdlMacWait(vm, UINT64_MAX, ^bool {
+        pumpKeyEvents();
+        return dequeuePendingKeycode((SDL_Keycode *)&key) || atomic_load(&break_requested);
+    });
+    return key;
+#endif
     if (dequeuePendingKeycode(&code)) {
         return code;
     }

@@ -3110,7 +3110,7 @@ static int sdlTranslateKeycode(SDL_Keycode code, int* extraBytes, int* extraCoun
     return 0;
 }
 
-static int sdlFetchReadKeyChar(void) {
+static int sdlFetchReadKeyChar(VM *vm) {
     if (!sdlIsGraphicsActive()) {
         return -1;
     }
@@ -3123,7 +3123,7 @@ static int sdlFetchReadKeyChar(void) {
     SDL_Keycode keycode;
 
     for (;;) {
-        keycode = sdlWaitNextKeycode();
+        keycode = sdlWaitNextKeycode(vm);
         if (keycode == SDLK_UNKNOWN) {
             return 0;
         }
@@ -11154,6 +11154,10 @@ static VmReadSignal vmTakeReadSignal(VM *vm) {
     return VM_READ_NO_SIGNAL;
 }
 
+bool vmWaitMustUnwind(VM *vm) {
+    return vmTakeReadSignal(vm) == VM_READ_UNWIND;
+}
+
 #if defined(PSCAL_TARGET_IOS)
 /* fgetc for the VM's input. A redirected stdin's read does not wait, and the waiting is
  * done here: stdio holds the FILE's lock during a read, and only out here can Ctrl-C and
@@ -12195,7 +12199,7 @@ Value vmBuiltinReadkey(VM* vm, int arg_count, Value* args) {
 #endif
 #ifdef SDL
         if (sdlIsGraphicsActive()) {
-            c = sdlFetchReadKeyChar();
+            c = sdlFetchReadKeyChar(vm);
             if (c < 0) {
                 c = 0;
             }
