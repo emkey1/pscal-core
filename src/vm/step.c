@@ -14,12 +14,14 @@
 #include "vm/vm.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "common/path_virtualization.h" // the files are the VM's in the apps
@@ -33,7 +35,8 @@ typedef enum { STEP_ONE, STEP_LINE, STEP_OVER, STEP_OUT, STEP_TO, STEP_UNTIL, ST
 
 typedef struct PscalStepper {
     FILE *out;
-    FILE *in;            // NULL: stop everywhere and wait nowhere
+    int in;              // -1: stop everywhere and wait nowhere. Not a FILE, whose descriptor in the
+                         // apps is the host's, and poll and read there take the task's
     char command[64];    // read so far
     size_t command_length;
     unsigned long long steps;
@@ -220,6 +223,8 @@ static void writeFrame(FILE *out, const VM *vm, int index, int at) {
     for (const Value *slot = frame->slots; slot < locals_end; slot++) {
         const char *local = pscalExploreLocalName(start, (int)(slot - frame->slots), line);
         if (!local) continue; // the compiler's own
+        // A result it has a slot for and the language doesn't use.
+        if (VALUE_TYPE(*slot) == TYPE_NIL && (strcasecmp(local, name) == 0 || strcasecmp(local, "result") == 0)) continue;
         fprintf(out, "%s{\"slot\":%d,\"name\":", first ? "" : ",", (int)(slot - frame->slots));
         first = false;
         pscalWriteJsonString(out, local, strlen(local));
@@ -261,7 +266,7 @@ static void writeState(Stepper *stepper, const VM *vm, int at) {
 
 // The next whole line of commands: 1, or 0 when there is none yet, or -1 at the end of them.
 static int readCommand(Stepper *stepper, int wait_ms) {
-    int fd = fileno(stepper->in);
+    int fd = stepper->in;
     for (;;) {
         struct pollfd ready = {.fd = fd, .events = POLLIN};
         int count = poll(&ready, 1, wait_ms);
@@ -323,7 +328,7 @@ bool pscalStepAt(VM *vm) {
     int line = lineAt(vm->chunk, at);
     bool stop = arrived(stepper, vm, at, line);
     stepper->last_line = line;
-    if (!stop && stepper->in && stepper->steps % STEP_LOOK_EVERY == 0) {
+    if (!stop && stepper->in >= 0 && stepper->steps % STEP_LOOK_EVERY == 0) {
         int got = readCommand(stepper, 0);
         if (got < 0) goto run_on;
         stop = got > 0;
@@ -335,7 +340,7 @@ bool pscalStepAt(VM *vm) {
         writeState(stepper, vm, at);
         stepper->line = line;
         stepper->depth = vm->frameCount;
-        while (stepper->in) {
+        while (stepper->in >= 0) {
             int got = readCommand(stepper, 50);
             if (got < 0) goto run_on;
             if (got > 0 && takeCommand(stepper)) break;
@@ -363,9 +368,10 @@ bool pscalStepAttach(VM *vm) {
         fputs("Out of memory for --step.\n", stderr);
         return false;
     }
+    stepper->in = -1;
     const char *failed = NULL;
     if (!(stepper->out = fopen(s_step_out, "w"))) failed = s_step_out;
-    else if (s_step_in && !(stepper->in = fopen(s_step_in, "r"))) failed = s_step_in;
+    else if (s_step_in && (stepper->in = open(s_step_in, O_RDONLY | O_CLOEXEC)) < 0) failed = s_step_in;
     if (failed) {
         fprintf(stderr, "%s: %s\n", failed, strerror(errno));
         if (stepper->out) fclose(stepper->out);
@@ -385,7 +391,7 @@ void pscalStepDetach(VM *vm) {
     writeGlobals(stepper->out, vm->chunk);
     fputs("}\n", stepper->out);
     fclose(stepper->out);
-    if (stepper->in) fclose(stepper->in);
+    if (stepper->in >= 0) close(stepper->in);
     free(stepper);
     pscalExploreForgetLocals();
 }

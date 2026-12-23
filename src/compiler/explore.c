@@ -124,6 +124,14 @@ void pscalExploreKeepLocals(void) {
 
 void pscalExploreLocal(int routine, int slot, const char *name, int line) {
     if (!s_locals.keep || !name || strncmp(name, "__", 2) == 0) return;
+    // CLike gives a routine's variables slots ahead of time, and again where they are declared:
+    // the later one is the one its code uses.
+    for (int i = s_locals.count - 1; i >= 0 && s_locals.all[i].routine == routine; i--) {
+        if (s_locals.all[i].line == line && strcmp(s_locals.all[i].name, name) == 0) {
+            s_locals.all[i].slot = slot;
+            return;
+        }
+    }
     if (s_locals.count == s_locals.capacity) {
         int capacity = s_locals.capacity ? s_locals.capacity * 2 : 32;
         ExploreLocal *all = realloc(s_locals.all, sizeof(*all) * (size_t)capacity);
