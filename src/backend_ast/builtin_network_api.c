@@ -882,6 +882,7 @@ static int httpAllocSession(void) {
         g_http_sessions[i].active = 1;
         g_http_sessions[i].verify_peer = 1;
         g_http_sessions[i].verify_host = 1;
+        g_http_sessions[i].alpn = 1;
         g_http_sessions[i].max_retries = 0;
         g_http_sessions[i].retry_delay_ms = 0;
         g_http_sessions[i].max_recv_speed = 0;
@@ -954,6 +955,59 @@ static Value httpCloseUnlocked(VM* vm, int arg_count, Value* args) {
     return makeVoid();
 }
 
+// curl's options and error codes are enum members, which #ifdef never sees:
+// guarded that way, pin_sha256 was compiled out until 2026-12-23 and a wrong
+// pin was accepted. Test LIBCURL_VERSION_NUM instead.
+#if LIBCURL_VERSION_NUM < 0x073600
+#error "PSCAL's HTTP builtins need libcurl 7.54 or newer"
+#endif
+
+// A session's TLS options. A pin, a TLS version limit or a cipher list that
+// this libcurl cannot apply is an error, and the request must not be made.
+static CURLcode httpApplyTls(CURL* curl, long http2, long alpn, long tls_min, long tls_max,
+                             const char* ciphers, const char* pin) {
+    static const long kMin[] = { CURL_SSLVERSION_TLSv1_0, CURL_SSLVERSION_TLSv1_1,
+                                 CURL_SSLVERSION_TLSv1_2, CURL_SSLVERSION_TLSv1_3 };
+    static const long kMax[] = { CURL_SSLVERSION_MAX_TLSv1_0, CURL_SSLVERSION_MAX_TLSv1_1,
+                                 CURL_SSLVERSION_MAX_TLSv1_2, CURL_SSLVERSION_MAX_TLSv1_3 };
+    // Preferences: without them the request is as safe.
+    if (http2) curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+    curl_easy_setopt(curl, CURLOPT_SSL_ENABLE_ALPN, alpn);
+
+    CURLcode res = CURLE_OK;
+    // One option holds both limits, so they are set together.
+    long version = CURL_SSLVERSION_DEFAULT;
+    if (tls_min >= 10 && tls_min <= 13) version = kMin[tls_min - 10];
+    if (tls_max >= 10 && tls_max <= 13) version |= kMax[tls_max - 10];
+    if (version != CURL_SSLVERSION_DEFAULT) res = curl_easy_setopt(curl, CURLOPT_SSLVERSION, version);
+    if (res == CURLE_OK && ciphers && ciphers[0]) res = curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST, ciphers);
+    if (res == CURLE_OK && pin && pin[0]) res = curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, pin);
+    return res == CURLE_OK ? CURLE_OK : CURLE_NOT_BUILT_IN;
+}
+
+// curl's error as the small set the VM reports.
+// 1: generic, 2: I/O, 3: timeout, 4: ssl, 5: resolve, 6: connect
+static int httpCurlErrorCode(CURLcode res) {
+    switch (res) {
+        case CURLE_OPERATION_TIMEDOUT: return 3;
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CACERT_BADFILE:
+        case CURLE_SSL_CERTPROBLEM:
+        case CURLE_SSL_CIPHER:
+        case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+        case CURLE_NOT_BUILT_IN: // httpApplyTls
+        case CURLE_USE_SSL_FAILED: return 4;
+        case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_COULDNT_RESOLVE_PROXY: return 5;
+        case CURLE_COULDNT_CONNECT: return 6;
+        case CURLE_READ_ERROR:
+        case CURLE_WRITE_ERROR:
+        case CURLE_FILE_COULDNT_READ_FILE: return 2;
+        default: return 1;
+    }
+}
+
 // httpSetHeader(session, name, value): void
 static Value httpSetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 3 || !IS_INTLIKE(args[0]) ||
@@ -1018,15 +1072,23 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
     } else if (strcasecmp(key, "proxy_type") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
         const char* v = AS_STRING(args[2]) ? AS_STRING(args[2]) : "";
         if (strcasecmp(v, "http") == 0) s->proxy_type = (long)CURLPROXY_HTTP;
-#ifdef CURLPROXY_HTTPS
         else if (strcasecmp(v, "https") == 0) s->proxy_type = (long)CURLPROXY_HTTPS;
-#endif
         else if (strcasecmp(v, "socks5") == 0) s->proxy_type = (long)CURLPROXY_SOCKS5;
         else if (strcasecmp(v, "socks4") == 0) s->proxy_type = (long)CURLPROXY_SOCKS4;
     } else if (strcasecmp(key, "tls_min") == 0 && IS_INTLIKE(args[2])) {
-        s->tls_min = (long)AS_INTEGER(args[2]);
+        long long version = (long long)AS_INTEGER(args[2]);
+        if (version != 0 && (version < 10 || version > 13)) {
+            runtimeError(vm, "httpSetOption: tls_min is 10, 11, 12 or 13 (TLS 1.0 to 1.3), or 0 for the default, not %lld.", version);
+            return makeVoid();
+        }
+        s->tls_min = (long)version;
     } else if (strcasecmp(key, "tls_max") == 0 && IS_INTLIKE(args[2])) {
-        s->tls_max = (long)AS_INTEGER(args[2]);
+        long long version = (long long)AS_INTEGER(args[2]);
+        if (version != 0 && (version < 10 || version > 13)) {
+            runtimeError(vm, "httpSetOption: tls_max is 10, 11, 12 or 13 (TLS 1.0 to 1.3), or 0 for the default, not %lld.", version);
+            return makeVoid();
+        }
+        s->tls_max = (long)version;
     } else if (strcasecmp(key, "ciphers") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
         if (s->ciphers) free(s->ciphers);
         s->ciphers = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
@@ -1393,57 +1455,8 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         if (s->proxy_userpwd && s->proxy_userpwd[0]) curl_easy_setopt(s->curl, CURLOPT_PROXYUSERPWD, s->proxy_userpwd);
         if (s->proxy_type) curl_easy_setopt(s->curl, CURLOPT_PROXYTYPE, s->proxy_type);
     }
-#ifdef CURLOPT_HTTP_VERSION
-    if (s->force_http2) {
-#ifdef CURL_HTTP_VERSION_2TLS
-        curl_easy_setopt(s->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
-#elif defined(CURL_HTTP_VERSION_2_0)
-        curl_easy_setopt(s->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
-#endif
-    // Extra TLS knobs
-#ifdef CURLOPT_SSL_ENABLE_ALPN
-    curl_easy_setopt(s->curl, CURLOPT_SSL_ENABLE_ALPN, s->alpn);
-#endif
-    if (s->tls_min) {
-        long v = 0;
-        switch (s->tls_min) {
-            case 10: v = CURL_SSLVERSION_TLSv1; break;
-#ifdef CURL_SSLVERSION_TLSv1_1
-            case 11: v = CURL_SSLVERSION_TLSv1_1; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_2
-            case 12: v = CURL_SSLVERSION_TLSv1_2; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_3
-            case 13: v = CURL_SSLVERSION_TLSv1_3; break;
-#endif
-        }
-        if (v) curl_easy_setopt(s->curl, CURLOPT_SSLVERSION, v);
-    }
-#ifdef CURL_SSLVERSION_MAX_DEFAULT
-    if (s->tls_max) {
-        long vmax = 0;
-#ifdef CURL_SSLVERSION_MAX_TLSv1_0
-        if (s->tls_max == 10) vmax = CURL_SSLVERSION_MAX_TLSv1_0;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_1
-        if (s->tls_max == 11) vmax = CURL_SSLVERSION_MAX_TLSv1_1;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_2
-        if (s->tls_max == 12) vmax = CURL_SSLVERSION_MAX_TLSv1_2;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_3
-        if (s->tls_max == 13) vmax = CURL_SSLVERSION_MAX_TLSv1_3;
-#endif
-        if (vmax) curl_easy_setopt(s->curl, CURLOPT_SSLVERSION, vmax);
-    }
-#endif
-    if (s->ciphers && s->ciphers[0]) curl_easy_setopt(s->curl, CURLOPT_SSL_CIPHER_LIST, s->ciphers);
-#ifdef CURLOPT_PINNEDPUBLICKEY
-    if (s->pinned_pubkey && s->pinned_pubkey[0]) curl_easy_setopt(s->curl, CURLOPT_PINNEDPUBLICKEY, s->pinned_pubkey);
-#endif
-    }
-#endif
+    CURLcode tls_res = httpApplyTls(s->curl, s->force_http2, s->alpn, s->tls_min, s->tls_max,
+                                    s->ciphers, s->pinned_pubkey);
 
     // Clear out buffer of output mstream before writing
     AS_MSTREAM(args[4])->size = 0;
@@ -1456,7 +1469,8 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     long delay = s->retry_delay_ms;
     int attempt = 0;
     while (1) {
-        res = curl_easy_perform(s->curl);
+        res = tls_res == CURLE_OK ? curl_easy_perform(s->curl) : tls_res;
+        if (tls_res != CURLE_OK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(s->curl, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -1493,26 +1507,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     if (res != CURLE_OK) {
         // Map curl error to a small VM error space
         // 1: generic, 2: I/O, 3: timeout, 4: ssl, 5: resolve, 6: connect
-        int code = 1;
-        switch (res) {
-            case CURLE_OPERATION_TIMEDOUT: code = 3; break;
-            case CURLE_SSL_CONNECT_ERROR:
-            case CURLE_PEER_FAILED_VERIFICATION:
-#if defined(CURLE_SSL_CACERT) && (CURLE_SSL_CACERT != CURLE_PEER_FAILED_VERIFICATION)
-            case CURLE_SSL_CACERT:
-#endif
-#ifdef CURLE_SSL_CACERT_BADFILE
-            case CURLE_SSL_CACERT_BADFILE:
-#endif
-            case CURLE_USE_SSL_FAILED: code = 4; break;
-            case CURLE_COULDNT_RESOLVE_HOST:
-            case CURLE_COULDNT_RESOLVE_PROXY: code = 5; break;
-            case CURLE_COULDNT_CONNECT: code = 6; break;
-            case CURLE_READ_ERROR:
-            case CURLE_WRITE_ERROR:
-            case CURLE_FILE_COULDNT_READ_FILE: code = 2; break;
-            default: code = 1; break;
-        }
+        int code = httpCurlErrorCode(res);
         s->last_error_code = code;
         if (s->last_error_msg) free(s->last_error_msg);
         s->last_error_msg = strdup(curl_easy_strerror(res));
@@ -1741,63 +1736,16 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
         if (s->proxy_userpwd && s->proxy_userpwd[0]) curl_easy_setopt(s->curl, CURLOPT_PROXYUSERPWD, s->proxy_userpwd);
         if (s->proxy_type) curl_easy_setopt(s->curl, CURLOPT_PROXYTYPE, s->proxy_type);
     }
-#ifdef CURLOPT_HTTP_VERSION
-    if (s->force_http2) {
-#ifdef CURL_HTTP_VERSION_2TLS
-        curl_easy_setopt(s->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
-#elif defined(CURL_HTTP_VERSION_2_0)
-        curl_easy_setopt(s->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
-#endif
-    }
-#endif
-    // Extra TLS knobs
-#ifdef CURLOPT_SSL_ENABLE_ALPN
-    curl_easy_setopt(s->curl, CURLOPT_SSL_ENABLE_ALPN, s->alpn);
-#endif
-    if (s->tls_min) {
-        long v = 0;
-        switch (s->tls_min) {
-            case 10: v = CURL_SSLVERSION_TLSv1; break;
-#ifdef CURL_SSLVERSION_TLSv1_1
-            case 11: v = CURL_SSLVERSION_TLSv1_1; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_2
-            case 12: v = CURL_SSLVERSION_TLSv1_2; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_3
-            case 13: v = CURL_SSLVERSION_TLSv1_3; break;
-#endif
-        }
-        if (v) curl_easy_setopt(s->curl, CURLOPT_SSLVERSION, v);
-    }
-#ifdef CURL_SSLVERSION_MAX_DEFAULT
-    if (s->tls_max) {
-        long vmax = 0;
-#ifdef CURL_SSLVERSION_MAX_TLSv1_0
-        if (s->tls_max == 10) vmax = CURL_SSLVERSION_MAX_TLSv1_0;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_1
-        if (s->tls_max == 11) vmax = CURL_SSLVERSION_MAX_TLSv1_1;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_2
-        if (s->tls_max == 12) vmax = CURL_SSLVERSION_MAX_TLSv1_2;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_3
-        if (s->tls_max == 13) vmax = CURL_SSLVERSION_MAX_TLSv1_3;
-#endif
-        if (vmax) curl_easy_setopt(s->curl, CURLOPT_SSLVERSION, vmax);
-    }
-#endif
-    if (s->ciphers && s->ciphers[0]) curl_easy_setopt(s->curl, CURLOPT_SSL_CIPHER_LIST, s->ciphers);
-#ifdef CURLOPT_PINNEDPUBLICKEY
-    if (s->pinned_pubkey && s->pinned_pubkey[0]) curl_easy_setopt(s->curl, CURLOPT_PINNEDPUBLICKEY, s->pinned_pubkey);
-#endif
+    CURLcode tls_res = httpApplyTls(s->curl, s->force_http2, s->alpn, s->tls_min, s->tls_max,
+                                    s->ciphers, s->pinned_pubkey);
+
     long http_code = 0;
     CURLcode res = CURLE_OK;
     long delay = s->retry_delay_ms;
     int attempt = 0;
     while (1) {
-        res = curl_easy_perform(s->curl);
+        res = tls_res == CURLE_OK ? curl_easy_perform(s->curl) : tls_res;
+        if (tls_res != CURLE_OK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(s->curl, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -1827,26 +1775,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
         return makeInt((int)http_code);
     }
     if (res != CURLE_OK) {
-        int code = 1;
-        switch (res) {
-            case CURLE_OPERATION_TIMEDOUT: code = 3; break;
-            case CURLE_SSL_CONNECT_ERROR:
-            case CURLE_PEER_FAILED_VERIFICATION:
-#if defined(CURLE_SSL_CACERT) && (CURLE_SSL_CACERT != CURLE_PEER_FAILED_VERIFICATION)
-            case CURLE_SSL_CACERT:
-#endif
-#ifdef CURLE_SSL_CACERT_BADFILE
-            case CURLE_SSL_CACERT_BADFILE:
-#endif
-            case CURLE_USE_SSL_FAILED: code = 4; break;
-            case CURLE_COULDNT_RESOLVE_HOST:
-            case CURLE_COULDNT_RESOLVE_PROXY: code = 5; break;
-            case CURLE_COULDNT_CONNECT: code = 6; break;
-            case CURLE_READ_ERROR:
-            case CURLE_WRITE_ERROR:
-            case CURLE_FILE_COULDNT_READ_FILE: code = 2; break;
-            default: code = 1; break;
-        }
+        int code = httpCurlErrorCode(res);
         s->last_error_code = code;
         if (s->last_error_msg) free(s->last_error_msg);
         s->last_error_msg = strdup(curl_easy_strerror(res));
@@ -3286,64 +3215,16 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
     curl_easy_setopt(eh, CURLOPT_SSL_VERIFYPEER, job->verify_peer);
     curl_easy_setopt(eh, CURLOPT_SSL_VERIFYHOST, job->verify_host ? 2L : 0L);
     if (job->proxy && job->proxy[0]) curl_easy_setopt(eh, CURLOPT_PROXY, job->proxy);
-#ifdef CURLOPT_HTTP_VERSION
-    if (job->force_http2) {
-#ifdef CURL_HTTP_VERSION_2TLS
-        curl_easy_setopt(eh, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
-#elif defined(CURL_HTTP_VERSION_2_0)
-        curl_easy_setopt(eh, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
-#endif
-    }
-#endif
-    // Extra TLS knobs
-#ifdef CURLOPT_SSL_ENABLE_ALPN
-    curl_easy_setopt(eh, CURLOPT_SSL_ENABLE_ALPN, job->alpn);
-#endif
-    if (job->tls_min) {
-        long v = 0;
-        switch (job->tls_min) {
-            case 10: v = CURL_SSLVERSION_TLSv1; break;
-#ifdef CURL_SSLVERSION_TLSv1_1
-            case 11: v = CURL_SSLVERSION_TLSv1_1; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_2
-            case 12: v = CURL_SSLVERSION_TLSv1_2; break;
-#endif
-#ifdef CURL_SSLVERSION_TLSv1_3
-            case 13: v = CURL_SSLVERSION_TLSv1_3; break;
-#endif
-        }
-        if (v) curl_easy_setopt(eh, CURLOPT_SSLVERSION, v);
-    }
-#ifdef CURL_SSLVERSION_MAX_DEFAULT
-    if (job->tls_max) {
-        long vmax = 0;
-#ifdef CURL_SSLVERSION_MAX_TLSv1_0
-        if (job->tls_max == 10) vmax = CURL_SSLVERSION_MAX_TLSv1_0;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_1
-        if (job->tls_max == 11) vmax = CURL_SSLVERSION_MAX_TLSv1_1;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_2
-        if (job->tls_max == 12) vmax = CURL_SSLVERSION_MAX_TLSv1_2;
-#endif
-#ifdef CURL_SSLVERSION_MAX_TLSv1_3
-        if (job->tls_max == 13) vmax = CURL_SSLVERSION_MAX_TLSv1_3;
-#endif
-        if (vmax) curl_easy_setopt(eh, CURLOPT_SSLVERSION, vmax);
-    }
-#endif
-    if (job->ciphers && job->ciphers[0]) curl_easy_setopt(eh, CURLOPT_SSL_CIPHER_LIST, job->ciphers);
-#ifdef CURLOPT_PINNEDPUBLICKEY
-    if (job->pinned_pubkey && job->pinned_pubkey[0]) curl_easy_setopt(eh, CURLOPT_PINNEDPUBLICKEY, job->pinned_pubkey);
-#endif
+    CURLcode tls_res = httpApplyTls(eh, job->force_http2, job->alpn, job->tls_min, job->tls_max,
+                                    job->ciphers, job->pinned_pubkey);
 
     long http_code = 0;
     CURLcode res = CURLE_OK;
     long delay = job->retry_delay_ms;
     int attempt = 0;
     while (1) {
-        res = curl_easy_perform(eh);
+        res = tls_res == CURLE_OK ? curl_easy_perform(eh) : tls_res;
+        if (tls_res != CURLE_OK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -3378,26 +3259,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
         job->status = -1;
         if (res != CURLE_OK) {
             if (!job->last_error_msg) job->last_error_msg = strdup(curl_easy_strerror(res));
-            int code = 1;
-            switch (res) {
-                case CURLE_OPERATION_TIMEDOUT: code = 3; break;
-                case CURLE_SSL_CONNECT_ERROR:
-                case CURLE_PEER_FAILED_VERIFICATION:
-#if defined(CURLE_SSL_CACERT) && (CURLE_SSL_CACERT != CURLE_PEER_FAILED_VERIFICATION)
-                case CURLE_SSL_CACERT:
-#endif
-#ifdef CURLE_SSL_CACERT_BADFILE
-                case CURLE_SSL_CACERT_BADFILE:
-#endif
-                case CURLE_USE_SSL_FAILED: code = 4; break;
-                case CURLE_COULDNT_RESOLVE_HOST:
-                case CURLE_COULDNT_RESOLVE_PROXY: code = 5; break;
-                case CURLE_COULDNT_CONNECT: code = 6; break;
-                case CURLE_READ_ERROR:
-                case CURLE_WRITE_ERROR:
-                case CURLE_FILE_COULDNT_READ_FILE: code = 2; break;
-                default: code = 1; break;
-            }
+            int code = httpCurlErrorCode(res);
             if (!job->last_error_code) job->last_error_code = code;
             if (!job->error && job->last_error_msg) job->error = strdup(job->last_error_msg);
         } else {
@@ -3548,11 +3410,22 @@ static Value httpRequestAsyncToFileUnlocked(VM* vm, int arg_count, Value* args) 
         job->client_cert = s->client_cert ? strdup(s->client_cert) : NULL;
         job->client_key = s->client_key ? strdup(s->client_key) : NULL;
         job->proxy = s->proxy ? strdup(s->proxy) : NULL;
+        job->proxy_userpwd = s->proxy_userpwd ? strdup(s->proxy_userpwd) : NULL;
+        job->proxy_type = s->proxy_type;
+        job->alpn = s->alpn; job->tls_min = s->tls_min; job->tls_max = s->tls_max;
+        job->ciphers = s->ciphers ? strdup(s->ciphers) : NULL;
+        job->pinned_pubkey = s->pinned_pubkey ? strdup(s->pinned_pubkey) : NULL;
         // Duplicate headers slist
         struct curl_slist* p = s->headers; struct curl_slist* tail = NULL;
         while (p) {
             struct curl_slist* node = curl_slist_append(NULL, p->data);
             if (node) { if (!job->headers_slist) { job->headers_slist = node; tail = node; } else { tail->next = node; tail = node; } }
+            p = p->next;
+        }
+        p = s->resolve; tail = NULL;
+        while (p) {
+            struct curl_slist* node = curl_slist_append(NULL, p->data);
+            if (node) { if (!job->resolve_slist) { job->resolve_slist = node; tail = node; } else { tail->next = node; tail = node; } }
             p = p->next;
         }
     }

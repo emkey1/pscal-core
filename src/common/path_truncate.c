@@ -4585,8 +4585,7 @@ static bool pathTruncateStripMountedPathLocked(const char *host_path,
     }
     size_t best_index = SIZE_MAX;
     size_t best_len = 0;
-    /* A mounted folder can hold the container itself, a Mac's home folder does: what's in the
-     * container keeps its own name. */
+    /* A mounted folder can hold the container itself: what's in that keeps its own name. */
     (void)pathTruncateMatchesStoredPrefix(host_path, strlen(host_path), NULL, &best_len);
     for (size_t i = 0; i < g_pathTruncateMountCount; ++i) {
         const PathTruncateMountEntry *entry = &g_pathTruncateMounts[i];

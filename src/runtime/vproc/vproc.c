@@ -3480,6 +3480,7 @@ typedef struct {
         int64_t user_us;
         int64_t system_us;
         uint64_t seq;
+        bool helper; /* started by the task's program, not a thread the task runs on */
     } *thread_cpu;
     int64_t kept_user_us;   /* from threads that have left it */
     int64_t kept_system_us;
@@ -3498,6 +3499,7 @@ typedef struct {
     uint64_t real_timer_interval_ns;
     uint64_t start_mono_ns;
     uint64_t dying_since_ns; /* killed, with a thread still to unwind; vprocMarkExit ends it */
+    uint64_t helpers_held_ns; /* killed, its helpers left since then until its own thread has unwound */
     uid_t cred_ruid;         /* its vproc's, for kill's check from another task */
     uid_t cred_euid;
     uid_t cred_suid;
@@ -3546,6 +3548,7 @@ static void vprocSyncForegroundPgidToSessionTty(int sid, int fg_pgid);
 static void vprocUnregisterThreadByPid(int pid, pthread_t tid);
 static void vprocRegisterStartedThread(int pid, pthread_t tid);
 static void vprocThreadLeavesStarter(void *arg);
+static void vprocCancelHeldHelpersLocked(VProcTaskEntry *entry);
 static void vprocScratchTlsCleanupCurrentThread(void);
 static __thread bool gVprocPipelineStage = false;
 static void vprocPscalFdCloseCancelled(void *fd);
@@ -9547,8 +9550,19 @@ static void vprocTaskAddThreadLocked(VProcTaskEntry *entry, pthread_t tid) {
     base->user_us = 0;
     base->system_us = 0;
     base->seq = ++joinSeq;
+    base->helper = false;
     (void)vprocThreadUsageMicros(tid, &base->user_us, &base->system_us);
     entry->threads[entry->thread_count++] = tid;
+}
+
+/* The task runs on this thread, which may have been started as another's helper. */
+static void vprocTaskRunsOnThreadLocked(VProcTaskEntry *entry, pthread_t tid) {
+    entry->tid = tid;
+    for (size_t i = 0; i < entry->thread_count; ++i) {
+        if (entry->threads[i] && pthread_equal(entry->threads[i], tid)) {
+            entry->thread_cpu[i].helper = false;
+        }
+    }
 }
 
 static bool vprocEnsureThreadCapacityLocked(VProcTaskEntry *entry, size_t needed) {
@@ -9613,7 +9627,7 @@ int vprocRegisterTidHint(int pid, pthread_t tid) {
         }
         vprocTaskAddThreadLocked(entry, tid);
     }
-    entry->tid = tid;
+    vprocTaskRunsOnThreadLocked(entry, tid);
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
     thread_count = entry->thread_count;
     pthread_mutex_unlock(&gVProcTasks.mu);
@@ -9654,7 +9668,7 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
         }
         vprocTaskAddThreadLocked(entry, tid);
     }
-    entry->tid = tid;
+    vprocTaskRunsOnThreadLocked(entry, tid);
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
     if (vdbg) {
         vprocDebugLogf( "[vproc] register thread pid=%d tid=%p thread_count=%zu\n",
@@ -9682,6 +9696,7 @@ static void vprocRegisterStartedThread(int pid, pthread_t tid) {
         if (duplicate || vprocEnsureThreadCapacityLocked(entry, entry->thread_count + 1)) {
             if (!duplicate) {
                 vprocTaskAddThreadLocked(entry, tid);
+                entry->thread_cpu[entry->thread_count - 1].helper = entry->tid != 0;
             }
             /* A thread it starts doesn't take over. On the shell's task that hid the shell's own thread,
              * which a kill then cancelled by way of a stage running on it. */
@@ -9721,6 +9736,9 @@ static void vprocUnregisterThreadByPid(int pid, pthread_t tid) {
                 entry->thread_count--;
                 break;
             }
+        }
+        if (cleared_primary) {
+            vprocCancelHeldHelpersLocked(entry);
         }
         if (cleared_primary && entry->thread_count > 0) {
             /* Keep tid anchored to a live registered thread so snapshots/jobs
@@ -9873,6 +9891,7 @@ void vprocMarkExit(VProc *vp, int status) {
         entry->stop_signo = 0;
         entry->zombie = true;
         entry->dying_since_ns = 0;
+        vprocCancelHeldHelpersLocked(entry);
         entry->real_timer_active = false;
         entry->real_timer_deadline_ns = 0;
         entry->real_timer_interval_ns = 0;
@@ -10370,6 +10389,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     if (entry->children) {
         free(entry->children);
     }
+    vprocCancelHeldHelpersLocked(entry);
     if (entry->threads) {
         free(entry->threads);
     }
@@ -10849,6 +10869,62 @@ static bool vprocThreadRunsOtherShellLocked(pthread_t tid, const VProcTaskEntry 
     return false;
 }
 
+/* Another task runs on this thread: a stage's worker is on the list of the shell that started it. */
+static bool vprocThreadRunsOtherTaskLocked(pthread_t tid, const VProcTaskEntry *but) {
+    for (size_t i = 0; i < gVProcTasks.count; ++i) {
+        const VProcTaskEntry *entry = &gVProcTasks.items[i];
+        if (entry != but && entry->pid > 0 && !entry->exited && entry->tid && pthread_equal(entry->tid, tid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The thread a killed task runs on is not cancelled when it is the shell's, or when it is in the write
+ * that killed it (DIE_LATER): it goes on until its program returns. A helper cancelled meanwhile may end
+ * holding a lock the program still wants, as curl's resolver did with its pool's, and the program then
+ * waited for that lock for ever. So helpers are held until that thread has left the task. */
+static bool vprocKilledTaskUnwindsLocked(const VProcTaskEntry *entry, pthread_t self, bool die_later) {
+    if (!entry->tid) {
+        return false;
+    }
+    if (pthread_equal(entry->tid, self)) {
+        return die_later || !vprocCurrentIsEntryLocked(entry);
+    }
+    return vprocThreadUnwindsItselfLocked(entry->tid) || vprocThreadRunsOtherShellLocked(entry->tid, entry);
+}
+
+/* A held helper hears of the kill in any call it makes here, and may be holding its program's lock as
+ * it does. One still running after the grace period ends there, in case the program waits for it. */
+typedef enum { VPROC_NOT_HELD, VPROC_HELD, VPROC_HELD_TOO_LONG } VProcHeldHelper;
+static VProcHeldHelper vprocHeldHelperHereLocked(const VProcTaskEntry *entry) {
+    if (entry->helpers_held_ns == 0) {
+        return VPROC_NOT_HELD;
+    }
+    pthread_t self = pthread_self();
+    for (size_t i = 0; i < entry->thread_count; ++i) {
+        if (entry->threads[i] && pthread_equal(entry->threads[i], self) && entry->thread_cpu[i].helper) {
+            return vprocNowMonoNs() - entry->helpers_held_ns < VPROC_KILLED_GRACE_NS ? VPROC_HELD : VPROC_HELD_TOO_LONG;
+        }
+    }
+    return VPROC_NOT_HELD;
+}
+
+static void vprocCancelHeldHelpersLocked(VProcTaskEntry *entry) {
+    if (entry->helpers_held_ns == 0) {
+        return;
+    }
+    entry->helpers_held_ns = 0;
+    /* A helper leaves the list as it ends, under this lock, so each one here is still a thread. */
+    for (size_t i = 0; i < entry->thread_count; ++i) {
+        pthread_t tid = entry->threads[i];
+        if (tid && entry->thread_cpu[i].helper && !pthread_equal(tid, pthread_self()) &&
+            !vprocThreadRunsOtherTaskLocked(tid, entry)) {
+            pthread_cancel(tid);
+        }
+    }
+}
+
 /* Pending, a stop and a continue cancel each other. A task that opted out of real stops
  * keeps its SIGTSTP: that is how it learns to unwind. */
 static void vprocDropOpposingPendingLocked(VProcTaskEntry *entry, int sig) {
@@ -10872,6 +10948,7 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
                                         int sig,
                                         bool dbg,
                                         pthread_t self,
+                                        bool die_later,
                                         pthread_t **cancel_list,
                                         size_t *cancel_count,
                                         size_t *cancel_capacity,
@@ -10986,12 +11063,17 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
     }
 
     if (entry->exited || entry->dying_since_ns != 0) {
+        const bool unwinds = vprocKilledTaskUnwindsLocked(entry, self, die_later);
         if (entry->tid && !pthread_equal(entry->tid, self) && !vprocThreadUnwindsItselfLocked(entry->tid) &&
             !vprocThreadRunsOtherShellLocked(entry->tid, entry)) {
             vprocCancelListAdd(cancel_list, cancel_count, cancel_capacity, entry->tid);
         }
         for (size_t t = 0; t < entry->thread_count; ++t) {
             pthread_t tid = entry->threads[t];
+            if (unwinds && entry->thread_cpu[t].helper && !vprocThreadRunsOtherTaskLocked(tid, entry)) {
+                entry->helpers_held_ns = vprocNowMonoNs();
+                continue;
+            }
             if (tid && !pthread_equal(tid, self) && !vprocThreadUnwindsItselfLocked(tid) &&
                 !vprocThreadRunsOtherShellLocked(tid, entry)) {
                 vprocCancelListAdd(cancel_list, cancel_count, cancel_capacity, tid);
@@ -11100,7 +11182,7 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
         VProcTaskEntry *entry = vprocTaskFindLocked(target);
         if (entry && (entry->zombie || entry->exited)) {
             found_ended = true;
-        } else if (entry && vprocKillDeliverEntryLocked(entry, pid, sig, dbg, self,
+        } else if (entry && vprocKillDeliverEntryLocked(entry, pid, sig, dbg, self, die_later,
                                                         &cancel_list, &cancel_count, &cancel_capacity,
                                                         &request_runtime_sigint,
                                                         &request_runtime_sigtstp,
@@ -11127,7 +11209,7 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
                 continue;
             }
 
-            if (vprocKillDeliverEntryLocked(entry, requested_pid, sig, dbg, self,
+            if (vprocKillDeliverEntryLocked(entry, requested_pid, sig, dbg, self, die_later,
                                             &cancel_list, &cancel_count, &cancel_capacity,
                                             &request_runtime_sigint,
                                             &request_runtime_sigtstp,
@@ -14086,7 +14168,10 @@ static void vprocDeliverPendingSignalsAt(bool safe_point) {
         }
         exit_current = vprocDeliverPendingSignalsLocked(entry);
         /* Killed from another thread where it couldn't be cancelled: it hears of that here. */
-        if (entry->dying_since_ns != 0 && vprocCurrentIsEntryLocked(entry) && vprocEntryIsCurrentThreadLocked(entry)) {
+        const VProcHeldHelper held = vprocHeldHelperHereLocked(entry);
+        if (held == VPROC_HELD_TOO_LONG ||
+            (held == VPROC_NOT_HELD && entry->dying_since_ns != 0 && vprocCurrentIsEntryLocked(entry) &&
+             vprocEntryIsCurrentThreadLocked(entry))) {
             exit_current = true;
         }
     }
