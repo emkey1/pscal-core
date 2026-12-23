@@ -11,7 +11,8 @@
 //
 //   {"explore":1, "language":, "file":, "text":}   first; text is what the lexer read
 //   {"tokens":[{line, column, at, length, kind, text}...]}
-//   {"tree":STAGE, "root":{node, role, line, column, text, type, children}}
+//   {"tree":STAGE, "nodes":[{depth, node, role, line, column, text, type}...]}
+//                                                  the root first, each node before its children
 //   {"code":"compiled", "routines":, "instructions":, "constants":, "globals":}
 //   {"code":"loaded", "fused":[{at, op, length}...]}   the runs the VM makes one of
 //   {"end":true, "ok":true|false}                  last; missing when the front end stopped at once

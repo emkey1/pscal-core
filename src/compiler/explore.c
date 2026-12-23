@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/path_virtualization.h" // FILE is the VM's in the apps
+
 #define EXPLORE_VERSION 1
 #define EXPLORE_MAX_DEPTH 4000
 
@@ -211,7 +213,7 @@ void pscalExploreTreeBegin(const char *stage) {
     if (!s_explore.out) return;
     fputs("{\"tree\":", s_explore.out);
     writeString(stage, strlen(stage));
-    fputs(",\"root\":", s_explore.out);
+    fputs(",\"nodes\":[", s_explore.out);
     s_explore.first = true;
     s_explore.depth = 0;
 }
@@ -220,7 +222,7 @@ void pscalExploreNodeBegin(const char *node, const char *role, int line, int col
                            const char *text, size_t length, const char *type) {
     if (!s_explore.out) return;
     nextItem();
-    fputs("{\"node\":", s_explore.out);
+    fprintf(s_explore.out, "{\"depth\":%d,\"node\":", s_explore.depth);
     writeString(node, strlen(node));
     if (role) writeKeyString("role", role);
     if (line > 0 && column <= 0 && text && length > 0) column = columnOf(line, text, length);
@@ -230,21 +232,17 @@ void pscalExploreNodeBegin(const char *node, const char *role, int line, int col
         writeString(text, length);
     }
     if (type) writeKeyString("type", type);
-    fputs(",\"children\":[", s_explore.out);
-    s_explore.first = true;
+    fputc('}', s_explore.out);
     s_explore.depth++;
 }
 
 void pscalExploreNodeEnd(void) {
-    if (!s_explore.out) return;
-    fputs("]}", s_explore.out);
-    s_explore.first = false;
-    s_explore.depth--;
+    if (s_explore.out) s_explore.depth--;
 }
 
 void pscalExploreTreeEnd(void) {
     if (!s_explore.out) return;
-    if (s_explore.first) fputs("null", s_explore.out);
+    fputc(']', s_explore.out);
     endLine();
 }
 
