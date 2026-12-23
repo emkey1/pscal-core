@@ -17580,15 +17580,18 @@ char *vprocRealpathShim(const char *path, char *resolved_path) {
     }
     char expanded[PATH_MAX];
     const char *target = vprocPathExpandForShim(path, expanded, sizeof(expanded));
-    char *res = vprocHostRealpathRaw(target ? target : path, resolved_path);
-    if (res && pathTruncateEnabled()) {
-        char stripped[PATH_MAX];
-        if (pathTruncateStrip(res, stripped, sizeof(stripped))) {
-            size_t len = strlen(stripped);
-            memcpy(res, stripped, len + 1);
-        }
+    char real[PATH_MAX];
+    char stripped[PATH_MAX];
+    if (!vprocHostRealpathRaw(target ? target : path, real)) {
+        return NULL;
     }
-    return res;
+    /* A mounted folder's name here can be longer than its host path, so never in a buffer the
+     * host allocated for that. */
+    const char *result = real;
+    if (pathTruncateEnabled() && pathTruncateStrip(real, stripped, sizeof(stripped))) {
+        result = stripped;
+    }
+    return resolved_path ? strcpy(resolved_path, result) : strdup(result);
 }
 
 /* Darwin keeps its speeds in numbers of bits per second, and its cflags in other bits. */
@@ -20168,7 +20171,19 @@ static bool vprocGuardIsSecretFile(const char *host_path, const VProcGuardRoots 
 
 int vprocHostPathPermit(const char *host_path, int op) {
     VProc *vp = vprocForThread();
-    if (!vp || vp->euid == 0 || !host_path || host_path[0] == '\0') {
+    if (!vp || !host_path || host_path[0] == '\0') {
+        return 0;
+    }
+    /* A read-only filesystem is read-only to root too. */
+    if ((op & (VPROC_PERM_WRITE | VPROC_PERM_ENTRY)) && pathTruncateMountsReadOnly()) {
+        char canonical[PATH_MAX];
+        if (vprocCanonicalHostPath(host_path, (op & VPROC_PERM_ENTRY) == 0, canonical) &&
+            pathTruncateMountIsReadOnly(canonical)) {
+            errno = EROFS;
+            return -1;
+        }
+    }
+    if (vp->euid == 0) {
         return 0;
     }
     VProcGuardRoots roots;

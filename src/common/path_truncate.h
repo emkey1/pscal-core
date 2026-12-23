@@ -53,6 +53,16 @@ bool pathTruncateMountAdd(const char *source_path,
                           unsigned long flags);
 
 /*
+ * True for a host path in a folder from outside the container that is mounted `ro`. One inside
+ * has its own path too, which stays writable as a read-only bind's source does on Linux, and a
+ * host path can't say which of the two was used, so those are not refused.
+ */
+bool pathTruncateMountIsReadOnly(const char *canonical_host_path);
+
+/* False while no mount is `ro`, which is nearly always, so a write needs look no further. */
+bool pathTruncateMountsReadOnly(void);
+
+/*
  * Removes a virtual mount mapping identified by `target_path`.
  */
 bool pathTruncateMountRemove(const char *target_path);

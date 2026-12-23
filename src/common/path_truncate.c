@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <unistd.h>
@@ -50,6 +51,8 @@ enum { PATH_TRUNCATE_MAX_MOUNTS = 64 };
 enum { PATH_TRUNCATE_FIXED_MOUNTS = 2 };
 static PathTruncateMountEntry g_pathTruncateMounts[PATH_TRUNCATE_MAX_MOUNTS];
 static size_t g_pathTruncateMountCount = 0;
+/* How many of them were asked for `ro`, so that a write needs no lock while none was. */
+static _Atomic size_t g_pathTruncateReadOnlyMounts = 0;
 static _Thread_local int g_pathTruncateResolving = 0;
 static pthread_mutex_t g_pathTruncateMutex = PTHREAD_MUTEX_INITIALIZER;
 static time_t g_procBootTime = 0;
@@ -110,6 +113,8 @@ static bool pathTruncateStripMountedPathLocked(const char *host_path,
                                                char *out,
                                                size_t out_size);
 static size_t pathTruncateMountTableLocked(PathTruncateMountEntry *out, size_t out_capacity);
+static bool pathTruncateIsMountedHostPathLocked(const char *path, const char *prefix);
+static void pathTruncateCountReadOnlyLocked(void);
 static bool pathTruncateMatchesStoredPrefix(const char *path,
                                             size_t path_len,
                                             const char **matched_prefix,
@@ -4018,6 +4023,55 @@ static bool pathTruncateCopyString(const char *input, char *out, size_t out_size
     return true;
 }
 
+/* By the option rather than the flags: fstab and mount(8) each number those themselves. */
+static bool pathTruncateMountHasReadOnly(const PathTruncateMountEntry *entry) {
+    bool read_only = false;
+    for (const char *p = entry->options; *p;) {
+        size_t len = strcspn(p, ",");
+        if (len == 2 && p[0] == 'r' && (p[1] == 'o' || p[1] == 'w')) {
+            read_only = p[1] == 'o'; /* The last one counts. */
+        }
+        p += len;
+        p += *p == ',';
+    }
+    return read_only;
+}
+
+static void pathTruncateCountReadOnlyLocked(void) {
+    size_t count = 0;
+    for (size_t i = 0; i < g_pathTruncateMountCount; ++i) {
+        count += pathTruncateMountHasReadOnly(&g_pathTruncateMounts[i]);
+    }
+    atomic_store(&g_pathTruncateReadOnlyMounts, count);
+}
+
+bool pathTruncateMountsReadOnly(void) {
+    return atomic_load(&g_pathTruncateReadOnlyMounts) != 0;
+}
+
+bool pathTruncateMountIsReadOnly(const char *canonical_host_path) {
+    if (!pathTruncateMountsReadOnly() || !canonical_host_path) {
+        return false;
+    }
+    pathTruncateLock();
+    size_t best_len = 0;
+    bool read_only = false;
+    (void)pathTruncateMatchesStoredPrefix(canonical_host_path, strlen(canonical_host_path), NULL, &best_len);
+    for (size_t i = 0; i < g_pathTruncateMountCount; ++i) {
+        const PathTruncateMountEntry *entry = &g_pathTruncateMounts[i];
+        size_t len = strlen(entry->source);
+        if (len < best_len || !pathTruncatePrefixMatch(canonical_host_path, entry->source, len) ||
+            pathTruncateMatchesStoredPrefix(entry->source, len, NULL, NULL)) {
+            continue;
+        }
+        /* Mounted twice, once ro: refused, since which one was used isn't known. */
+        read_only = pathTruncateMountHasReadOnly(entry) || (len == best_len && read_only);
+        best_len = len;
+    }
+    pathTruncateUnlock();
+    return read_only;
+}
+
 bool pathTruncateMountAdd(const char *source_path,
                           const char *target_path,
                           const char *type,
@@ -4088,6 +4142,7 @@ bool pathTruncateMountAdd(const char *source_path,
     }
     entry->flags = flags;
 
+    pathTruncateCountReadOnlyLocked();
     pathTruncateMountSortLocked();
     g_procRefreshLastFullMs = 0;
 
@@ -4131,6 +4186,7 @@ bool pathTruncateMountRemove(const char *target_path) {
     }
     g_pathTruncateMountCount--;
     memset(&g_pathTruncateMounts[g_pathTruncateMountCount], 0, sizeof(g_pathTruncateMounts[0]));
+    pathTruncateCountReadOnlyLocked();
     g_procRefreshLastFullMs = 0;
 
     pathTruncateUnlock();
@@ -4254,6 +4310,7 @@ void pathTruncateMountClearAll(void) {
     pathTruncateLock();
     g_pathTruncateMountCount = 0;
     memset(g_pathTruncateMounts, 0, sizeof(g_pathTruncateMounts));
+    pathTruncateCountReadOnlyLocked();
     g_procRefreshLastFullMs = 0;
     pathTruncateUnlock();
 }
@@ -4482,6 +4539,35 @@ static bool pathTruncateResolveMountedPathLocked(const char *virtual_path,
     return false;
 }
 
+/* True for the host's path of something in a mounted folder from outside the container. A command
+ * expands a path and opens the result, which is expanded again: that leaves a path in the
+ * container as it is, and has to leave this one. Unless the tree has that place itself, which a
+ * program that names it means. */
+static bool pathTruncateIsMountedHostPathLocked(const char *path, const char *prefix) {
+    bool mounted = false;
+    for (size_t i = 0; i < g_pathTruncateMountCount && !mounted; ++i) {
+        const char *source = g_pathTruncateMounts[i].source;
+        size_t len = strlen(source);
+        mounted = pathTruncatePrefixMatch(path, source, len) &&
+                  !pathTruncateMatchesStoredPrefix(source, len, NULL, NULL);
+    }
+    if (!mounted || pathTruncateMatchesStoredPrefix(path, strlen(path), NULL, NULL)) {
+        return mounted;
+    }
+    char here[PATH_MAX];
+    int written = snprintf(here, sizeof(here), "%s%s", prefix, path);
+    if (written < 0 || (size_t)written >= sizeof(here)) {
+        return true;
+    }
+    struct stat st;
+    if (lstat(here, &st) == 0) {
+        return false;
+    }
+    char *slash = strrchr(here, '/');
+    *slash = '\0';
+    return strlen(here) <= strlen(prefix) || lstat(here, &st) != 0;
+}
+
 static bool pathTruncateStripMountedPathLocked(const char *host_path,
                                                char *out,
                                                size_t out_size) {
@@ -4490,6 +4576,8 @@ static bool pathTruncateStripMountedPathLocked(const char *host_path,
     }
     size_t best_index = SIZE_MAX;
     size_t best_len = 0;
+    /* A mounted folder can hold the container itself: what's in that keeps its own name. */
+    (void)pathTruncateMatchesStoredPrefix(host_path, strlen(host_path), NULL, &best_len);
     for (size_t i = 0; i < g_pathTruncateMountCount; ++i) {
         const PathTruncateMountEntry *entry = &g_pathTruncateMounts[i];
         size_t source_len = strlen(entry->source);
@@ -4706,6 +4794,11 @@ bool pathTruncateExpand(const char *input_path, char *out, size_t out_size) {
     if (pathTruncateResolveMountedPathLocked(source_path, out, out_size)) {
         pathTruncateUnlock();
         return true;
+    }
+    if (pathTruncateIsMountedHostPathLocked(source_path, prefix)) {
+        bool res = pathTruncateCopyString(source_path, out, out_size);
+        pathTruncateUnlock();
+        return res;
     }
 
     size_t source_len = strlen(source_path);
