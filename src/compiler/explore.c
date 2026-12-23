@@ -39,6 +39,17 @@ static PSCAL_THREAD_LOCAL struct {
     int depth;
 } s_explore;
 
+typedef struct {
+    int routine, slot, line;
+    char *name;
+} ExploreLocal;
+
+static PSCAL_THREAD_LOCAL struct {
+    bool keep;
+    ExploreLocal *all;
+    int count, capacity;
+} s_locals;
+
 bool pscalExploreActive(void) { return s_explore.out != NULL; }
 
 // --- JSON ---
@@ -56,8 +67,7 @@ static int utf8Length(const unsigned char *p, size_t left) {
 }
 
 // A byte that isn't UTF-8 goes out as the Latin-1 character it would be.
-static void writeString(const char *text, size_t length) {
-    FILE *out = s_explore.out;
+void pscalWriteJsonString(FILE *out, const char *text, size_t length) {
     const unsigned char *p = (const unsigned char *)text;
     fputc('"', out);
     for (size_t i = 0; i < length;) {
@@ -76,6 +86,8 @@ static void writeString(const char *text, size_t length) {
     }
     fputc('"', out);
 }
+
+static void writeString(const char *text, size_t length) { pscalWriteJsonString(s_explore.out, text, length); }
 
 static void writeKeyString(const char *key, const char *text) {
     fprintf(s_explore.out, ",\"%s\":", key);
@@ -97,6 +109,41 @@ static void endLine(void) {
     fflush(s_explore.out);
 }
 
+// --- Variables' names ---
+
+void pscalExploreForgetLocals(void) {
+    for (int i = 0; i < s_locals.count; i++) free(s_locals.all[i].name);
+    free(s_locals.all);
+    memset(&s_locals, 0, sizeof(s_locals));
+}
+
+void pscalExploreKeepLocals(void) {
+    pscalExploreForgetLocals();
+    s_locals.keep = true;
+}
+
+void pscalExploreLocal(int routine, int slot, const char *name, int line) {
+    if (!s_locals.keep || !name || strncmp(name, "__", 2) == 0) return;
+    if (s_locals.count == s_locals.capacity) {
+        int capacity = s_locals.capacity ? s_locals.capacity * 2 : 32;
+        ExploreLocal *all = realloc(s_locals.all, sizeof(*all) * (size_t)capacity);
+        if (!all) return;
+        s_locals.all = all;
+        s_locals.capacity = capacity;
+    }
+    char *copy = strdup(name);
+    if (copy) s_locals.all[s_locals.count++] = (ExploreLocal){routine, slot, line, copy};
+}
+
+const char *pscalExploreLocalName(int routine, int slot, int line) {
+    const char *name = NULL;
+    for (int i = 0; i < s_locals.count; i++) {
+        const ExploreLocal *local = &s_locals.all[i];
+        if (local->routine == routine && local->slot == slot && (!name || local->line <= line)) name = local->name;
+    }
+    return name;
+}
+
 // --- Start and end ---
 
 static void resetExplore(void) {
@@ -109,6 +156,7 @@ static void resetExplore(void) {
 bool pscalExploreOpen(const char *out_path, const char *language, const char *source_path, const char *text) {
     if (s_explore.out && s_explore.out != stdout) fclose(s_explore.out); // A compile that never got to its end.
     resetExplore();
+    pscalExploreKeepLocals();
     FILE *out = strcmp(out_path, "-") == 0 ? stdout : fopen(out_path, "w");
     if (!out) {
         fprintf(stderr, "%s: %s\n", out_path, strerror(errno));
@@ -145,6 +193,7 @@ void pscalExploreClose(bool ok) {
     endLine();
     if (s_explore.out != stdout) fclose(s_explore.out);
     resetExplore();
+    pscalExploreForgetLocals();
 }
 
 int pscalExploreOffset(int line, int column) {
@@ -373,6 +422,15 @@ void pscalExploreCode(BytecodeChunk *chunk, HashTable *procedures) {
         const char *name = chunk->global_slot_names ? chunk->global_slot_names[i] : NULL;
         nextItem();
         writeString(name ? name : "", name ? strlen(name) : 0);
+    }
+    fputs("],\"locals\":[", out);
+    s_explore.first = true;
+    for (int i = 0; i < s_locals.count; i++) {
+        const ExploreLocal *local = &s_locals.all[i];
+        nextItem();
+        fprintf(out, "{\"routine\":%d,\"slot\":%d,\"line\":%d", local->routine, local->slot, local->line);
+        writeKeyString("name", local->name);
+        fputc('}', out);
     }
     fputc(']', out);
     endLine();

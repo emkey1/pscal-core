@@ -117,7 +117,7 @@ set(PSCAL_CORE_SOURCES
     ${SRC}/common/path_virtualization.c ${SRC}/common/pscal_terminal_host.c
     ${SRC}/common/frontend_kind.c ${SRC}/common/runtime_paths.c ${SRC}/common/pascal_state.c
     ${SRC}/core/diagmap.c
-    ${SRC}/vm/vm.c
+    ${SRC}/vm/vm.c ${SRC}/vm/step.c
     ${SRC}/vm/vm_fx_policy.c
     ${SRC}/backend_ast/pscal_ext_api.c
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/noise/noise.c

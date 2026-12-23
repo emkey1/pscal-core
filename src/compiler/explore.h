@@ -13,7 +13,7 @@
 //   {"tokens":[{line, column, at, length, kind, text}...]}
 //   {"tree":STAGE, "nodes":[{depth, node, role, line, column, text, type}...]}
 //                                                  the root first, each node before its children
-//   {"code":"compiled", "routines":, "instructions":, "constants":, "globals":}
+//   {"code":"compiled", "routines":, "instructions":, "constants":, "globals":, "locals":}
 //   {"code":"loaded", "fused":[{at, op, length}...]}   the runs the VM makes one of
 //   {"end":true, "ok":true|false}                  last; missing when the front end stopped at once
 //
@@ -28,6 +28,7 @@
 #include "compiler/bytecode.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 
 // "-" writes to standard output. False, with the reason on standard error, when
 // FILE can't be written. Everything below does nothing without an open export.
@@ -53,5 +54,16 @@ void pscalExploreTreeEnd(void);
 
 // A linked chunk that hasn't run.
 void pscalExploreCode(BytecodeChunk *chunk, HashTable *procedures);
+
+// The names of the routines' variables, which the bytecode knows by number. The compiler
+// gives them all; they are kept for an export, or once asked for (step.h), until the next compile's.
+void pscalExploreKeepLocals(void);
+void pscalExploreForgetLocals(void);
+void pscalExploreLocal(int routine, int slot, const char *name, int line);
+// A block's variables take the numbers of an earlier block's, so the line matters. NULL when
+// it has no name in the source.
+const char *pscalExploreLocalName(int routine, int slot, int line);
+
+void pscalWriteJsonString(FILE *out, const char *text, size_t length);
 
 #endif

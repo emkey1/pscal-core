@@ -22,6 +22,7 @@
 #include <signal.h>
 
 #include "vm/vm.h"
+#include "vm/step.h"
 #include "compiler/bytecode.h"
 #include "compiler/compiler.h"
 #include "core/types.h"
@@ -3994,14 +3995,14 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         // The pool's owner is the root VM (vmThreadPool), whichever VM
         // spawned the job.
         thread->vm->threadOwner = owner;
-        thread->vm->trace_head_instructions = sourceVm->trace_head_instructions;
+        thread->vm->trace_head_instructions = sourceVm->stepper ? 0 : sourceVm->trace_head_instructions;
         thread->vm->pascal_overflow_checks = sourceVm->pascal_overflow_checks;
         thread->vm->opt_disabled = sourceVm->opt_disabled;
     } else {
         thread->vm->chunk = (job && job->chunk) ? job->chunk : owner->chunk;
         thread->vm->mutexOwner = owner;
         thread->vm->threadOwner = owner;
-        thread->vm->trace_head_instructions = owner->trace_head_instructions;
+        thread->vm->trace_head_instructions = owner->stepper ? 0 : owner->trace_head_instructions;
         thread->vm->pascal_overflow_checks = owner->pascal_overflow_checks;
         thread->vm->opt_disabled = owner->opt_disabled;
     }
@@ -6388,6 +6389,10 @@ static int createMutex(VM* vm, bool recursive) {
 static bool vmMutexWaitInterrupted(VM* vm) {
     (void)vmConsumeInterruptRequest(vm);
     return vm->abort_requested;
+}
+
+bool vmStepInterrupted(VM* vm) {
+    return vmMutexWaitInterrupted(vm) || vm->exit_requested;
 }
 
 static VmMutexStatus lockMutex(VM* vm, int id) {
@@ -10555,6 +10560,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     // Default: tracing disabled
     vm->trace_head_instructions = 0;
     vm->trace_executed = 0;
+    vm->stepper = NULL;
     vm->opt_disabled = gPscalOptDisabled;
     memset(vm->incdec_cache_id, 0, sizeof(vm->incdec_cache_id));
     memset(&vm->borrowed_cell_address, 0, sizeof(vm->borrowed_cell_address));
@@ -10565,6 +10571,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
 void freeVM(VM* vm) {
     if (!vm) return;
     const void* run = vm->owningThread ? NULL : vm->procedureTable;  // a worker's table is its root's
+    pscalStepDetach(vm);
     pscalRuntimeVmFlushOutput();
     vmProcUnregister(vm);
     vmReleaseExecutionResources(vm);
@@ -15531,7 +15538,12 @@ fetch_instruction:
         if (opcode_profile_enabled) {
             vmOpcodeProfileRecord(instruction_val);
         }
-        if (vm->trace_head_instructions > 0 && vm->trace_executed < vm->trace_head_instructions) {
+        if (vm->trace_head_instructions > 0 && vm->stepper) {
+            if (!pscalStepAt(vm)) { // interrupted: the top of the loop acts on it
+                vm->ip--;
+                continue;
+            }
+        } else if (vm->trace_head_instructions > 0 && vm->trace_executed < vm->trace_head_instructions) {
             int offset = (int)(vm->ip - vm->chunk->code) - 1;
             long stacksz = (long)(vm->stackTop - vm->stack);
             fprintf(stderr, "[VM-TRACE] IP=%04d OPC=%u STACK=%ld\n", offset, (unsigned)instruction_val, stacksz);

@@ -473,6 +473,9 @@ typedef struct VM_s {
     // Optional tracing: when >0, print execution of first N instructions
     int trace_head_instructions;
     int trace_executed;
+    // --step (vm/step.h): then trace_head_instructions is above 0 too, so the
+    // dispatch loop has one test for both.
+    struct PscalStepper* stepper;
 
     // Prototype C translation (vm_native_spike.inc): run one instruction.
     int native_step;
@@ -541,6 +544,7 @@ void freeVM(VM* vm);
 bool vmRunWasDenied(const VM* vm);         // A --deny policy refused a builtin, rather than a crash
 /* After interpretBytecode: true when the run was stopped (Ctrl-C, a kill) rather than ended
  * by a runtime error. A frontend then reports nothing and ends with 128 + SIGINT. */
+bool vmStepInterrupted(VM* vm);              // While --step waits: whether the run is to stop
 bool vmRunWasInterrupted(const VM* vm);    // Free resources associated with a VM instance
 void vmResetExecutionState(VM* vm); // Reset stack/frames so a VM can be reused
 

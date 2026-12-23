@@ -21,6 +21,7 @@
 #include "symbol/symbol.h" // For access to the main global symbol table, if needed,
                            // though for bytecode compilation, we often build our own tables/mappings.
 #include "vm/vm.h"         // For HostFunctionID
+#include "compiler/explore.h"
 #include "compiler/bytecode.h"
 #include <stdlib.h>
 
@@ -6937,6 +6938,7 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
     local->is_captured = false;
     local->boxed = false;
     local->decl_node = NULL;
+    if (fc->function_symbol) pscalExploreLocal(fc->function_symbol->bytecode_address, fc->local_count - 1, name, line);
 }
 
 static int resolveLocal(FunctionCompilerState* fc, const char* name) {
