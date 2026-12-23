@@ -655,31 +655,35 @@ int getInstructionLength(BytecodeChunk* chunk, int offset) {
 
 // Utility helpers to print strings and characters with escape sequences so
 // they don't introduce newlines in the disassembly output.
+// Where the disassembler prints: standard error, unless someone wants the text itself.
+static PSCAL_THREAD_LOCAL FILE *s_disasm_out;
+static FILE *disasmOut(void) { return s_disasm_out ? s_disasm_out : stderr; }
+
 static void printEscapedString(const char* str) {
     if (!str) {
-        fprintf(stderr, "NULL_STR");
+        fprintf(disasmOut(), "NULL_STR");
         return;
     }
     for (const char* p = str; *p; p++) {
         switch (*p) {
-            case '\n': fprintf(stderr, "\\n"); break;
-            case '\r': fprintf(stderr, "\\r"); break;
-            case '\t': fprintf(stderr, "\\t"); break;
-            case '\\': fprintf(stderr, "\\\\"); break;
-            case '\'': fputc('\'', stderr); break;
-            default: fputc(*p, stderr); break;
+            case '\n': fprintf(disasmOut(), "\\n"); break;
+            case '\r': fprintf(disasmOut(), "\\r"); break;
+            case '\t': fprintf(disasmOut(), "\\t"); break;
+            case '\\': fprintf(disasmOut(), "\\\\"); break;
+            case '\'': fputc('\'', disasmOut()); break;
+            default: fputc(*p, disasmOut()); break;
         }
     }
 }
 
 static void printEscapedChar(char c) {
     switch (c) {
-        case '\n': fprintf(stderr, "\\n"); break;
-        case '\r': fprintf(stderr, "\\r"); break;
-        case '\t': fprintf(stderr, "\\t"); break;
-        case '\\': fprintf(stderr, "\\\\"); break;
-        case '\'': fputc('\'', stderr); break;
-        default: fprintf(stderr, "%c", c); break;
+        case '\n': fprintf(disasmOut(), "\\n"); break;
+        case '\r': fprintf(disasmOut(), "\\r"); break;
+        case '\t': fprintf(disasmOut(), "\\t"); break;
+        case '\\': fprintf(disasmOut(), "\\\\"); break;
+        case '\'': fputc('\'', disasmOut()); break;
+        default: fprintf(disasmOut(), "%c", c); break;
     }
 }
 
@@ -694,25 +698,25 @@ static void printConstantChar(const Value* value, bool quoted) {
     bool ascii = code == '\n' || code == '\r' || code == '\t' || (code >= 0x20 && code < 0x7F);
     if (!ascii && (value->type != TYPE_WIDECHAR || code < 0xA0 || code > 0x10FFFF ||
                    (code >= 0xD800 && code <= 0xDFFF))) {
-        fprintf(stderr, "#%d", code);
+        fprintf(disasmOut(), "#%d", code);
         return;
     }
     if (quoted) {
-        fputc('\'', stderr);
+        fputc('\'', disasmOut());
     }
     if (ascii) {
         printEscapedChar((char)code);
     } else if (code < 0x800) {
-        fprintf(stderr, "%c%c", 0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+        fprintf(disasmOut(), "%c%c", 0xC0 | (code >> 6), 0x80 | (code & 0x3F));
     } else if (code < 0x10000) {
-        fprintf(stderr, "%c%c%c", 0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F),
+        fprintf(disasmOut(), "%c%c%c", 0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F),
                 0x80 | (code & 0x3F));
     } else {
-        fprintf(stderr, "%c%c%c%c", 0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F),
+        fprintf(disasmOut(), "%c%c%c%c", 0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F),
                 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
     }
     if (quoted) {
-        fputc('\'', stderr);
+        fputc('\'', disasmOut());
     }
 }
 
@@ -730,12 +734,12 @@ static void printConstantElement(const Value* value) {
         case TYPE_UNICODE_STRING: {
             StringObj* str = PSCAL_VALUE_PTR(*value, StringObj);
             if (!str || !str->buffer) {
-                fprintf(stderr, "null");
+                fprintf(disasmOut(), "null");
                 return;
             }
-            fprintf(stderr, "\"");
+            fprintf(disasmOut(), "\"");
             printEscapedString(str->buffer);
-            fprintf(stderr, "\"");
+            fprintf(disasmOut(), "\"");
             return;
         }
         case TYPE_CHAR:
@@ -754,43 +758,43 @@ static void printConstantElement(const Value* value) {
 static void printArrayConstant(const Value* value) {
     ArrayObj* array = PSCAL_VALUE_PTR(*value, ArrayObj);
     if (!array) {
-        fprintf(stderr, "array(null)");
+        fprintf(disasmOut(), "array(null)");
         return;
     }
     int dims = array->dimensions;
     if (dims < 0 || (dims > 0 && (!array->lower_bounds || !array->upper_bounds))) {
-        fprintf(stderr, "array(invalid shape)");
+        fprintf(disasmOut(), "array(invalid shape)");
         return;
     }
-    fprintf(stderr, "array");
+    fprintf(disasmOut(), "array");
     for (int i = 0; i < dims; i++) {
-        fprintf(stderr, "%s%d..%d", i == 0 ? "[" : ", ",
+        fprintf(disasmOut(), "%s%d..%d", i == 0 ? "[" : ", ",
                 array->lower_bounds[i], array->upper_bounds[i]);
     }
-    fprintf(stderr, "%s of %s = (", dims > 0 ? "]" : "",
+    fprintf(disasmOut(), "%s of %s = (", dims > 0 ? "]" : "",
             varTypeToString(array->element_type));
 
     int total = calculateArrayTotalSize(value);
     bool packed = arrayUsesPackedBytes(value);
     if (total > 0 && (packed ? !array->raw : !array->elements)) {
-        fprintf(stderr, "%d elements not loaded)", total);
+        fprintf(disasmOut(), "%d elements not loaded)", total);
         return;
     }
     int shown = total < CONSTANT_PREVIEW_ITEMS ? total : CONSTANT_PREVIEW_ITEMS;
     for (int i = 0; i < shown; i++) {
         if (i > 0) {
-            fprintf(stderr, ", ");
+            fprintf(disasmOut(), ", ");
         }
         if (packed) {
-            fprintf(stderr, "%u", (unsigned)array->raw[i]);
+            fprintf(disasmOut(), "%u", (unsigned)array->raw[i]);
         } else {
             printConstantElement(&array->elements[i]);
         }
     }
     if (total > shown) {
-        fprintf(stderr, ", ... %d more", total - shown);
+        fprintf(disasmOut(), ", ... %d more", total - shown);
     }
-    fprintf(stderr, ")");
+    fprintf(disasmOut(), ")");
 }
 
 // Pascal set notation, with each ascending run of three or more ordinals
@@ -798,7 +802,7 @@ static void printArrayConstant(const Value* value) {
 static void printSetConstant(const Value* value) {
     SetObj* set = PSCAL_VALUE_PTR(*value, SetObj);
     int count = (set && set->set_values) ? set->set_size : 0;
-    fprintf(stderr, "[");
+    fprintf(disasmOut(), "[");
     int shown = 0;
     int i = 0;
     while (i < count && shown < CONSTANT_PREVIEW_ITEMS) {
@@ -808,21 +812,21 @@ static void printSetConstant(const Value* value) {
             last++;
         }
         if (shown > 0) {
-            fprintf(stderr, ", ");
+            fprintf(disasmOut(), ", ");
         }
         if (last - i >= 2) {
-            fprintf(stderr, "%lld..%lld", first, set->set_values[last]);
+            fprintf(disasmOut(), "%lld..%lld", first, set->set_values[last]);
             i = last + 1;
         } else {
-            fprintf(stderr, "%lld", first);
+            fprintf(disasmOut(), "%lld", first);
             i++;
         }
         shown++;
     }
     if (i < count) {
-        fprintf(stderr, ", ... %d more", count - i);
+        fprintf(disasmOut(), ", ... %d more", count - i);
     }
-    fprintf(stderr, "]");
+    fprintf(disasmOut(), "]");
 }
 
 bool isPointerSentinel(const AST* base) {
@@ -838,40 +842,40 @@ bool isPointerSentinel(const AST* base) {
 static void printPointerConstant(const Value* value) {
     PointerObj* ptr = PSCAL_VALUE_PTR(*value, PointerObj);
     if (!ptr) {
-        fprintf(stderr, "nil");
+        fprintf(disasmOut(), "nil");
         return;
     }
     AST* base = ptr->base_type_node;
     void* address = ptr->address;
     if (base == STRING_CHAR_PTR_SENTINEL || base == SERIALIZED_CHAR_PTR_SENTINEL) {
         if (!address) {
-            fprintf(stderr, "charptr null");
+            fprintf(disasmOut(), "charptr null");
             return;
         }
-        fprintf(stderr, "charptr \"");
+        fprintf(disasmOut(), "charptr \"");
         printEscapedString((const char*)address);
-        fprintf(stderr, "\"");
+        fprintf(disasmOut(), "\"");
     } else if (base == SHELL_FUNCTION_PTR_SENTINEL) {
-        fprintf(stderr, "shell function");
+        fprintf(disasmOut(), "shell function");
     } else if (!address && !isPointerSentinel(base)) {
         // The base type's name, else its VarType, else (an anonymous record,
         // say, whose node carries TYPE_VOID) the kind of type node it is.
-        fprintf(stderr, "nil");
+        fprintf(disasmOut(), "nil");
         if (base && base->token && base->token->value && base->token->value[0]) {
-            fprintf(stderr, " ^%s", base->token->value);
+            fprintf(disasmOut(), " ^%s", base->token->value);
         } else if (base && base->var_type != TYPE_VOID && base->var_type != TYPE_UNKNOWN) {
-            fprintf(stderr, " ^%s", varTypeToString(base->var_type));
+            fprintf(disasmOut(), " ^%s", varTypeToString(base->var_type));
         } else if (base) {
-            fprintf(stderr, " ^%s", astTypeToString(base->type));
+            fprintf(disasmOut(), " ^%s", astTypeToString(base->type));
         }
     } else {
-        fprintf(stderr, "opaque 0x%llx", (unsigned long long)(uintptr_t)address);
+        fprintf(disasmOut(), "opaque 0x%llx", (unsigned long long)(uintptr_t)address);
     }
 }
 
 static void printConstantValue(const Value* value) {
     if (!value) {
-        fprintf(stderr, "<NULL>");
+        fprintf(disasmOut(), "<NULL>");
         return;
     }
 
@@ -883,11 +887,11 @@ static void printConstantValue(const Value* value) {
         case TYPE_BYTE:
         case TYPE_WORD:
         case TYPE_THREAD:
-            fprintf(stderr, "%lld", VAL_INT(*value));
+            fprintf(disasmOut(), "%lld", VAL_INT(*value));
             break;
         case TYPE_CURRENCY: {
             char *text = pscalFormatFpcCurrency((int64_t)value->bits, 0, 4);
-            fprintf(stderr, "%s", text ? text : "?");
+            fprintf(disasmOut(), "%s", text ? text : "?");
             free(text);
             break;
         }
@@ -895,19 +899,19 @@ static void printConstantValue(const Value* value) {
         case TYPE_UINT16:
         case TYPE_UINT32:
         case TYPE_UINT64:
-            fprintf(stderr, "%llu", VAL_UINT(*value));
+            fprintf(disasmOut(), "%llu", VAL_UINT(*value));
             break;
         case TYPE_FLOAT:
         case TYPE_DOUBLE:
         case TYPE_LONG_DOUBLE:
-            fprintf(stderr, "%Lf", AS_REAL(*value));
+            fprintf(disasmOut(), "%Lf", AS_REAL(*value));
             break;
         case TYPE_STRING:
         case TYPE_UNICODE_STRING:
             if (AS_STRING(*value)) {
                 printEscapedString(AS_STRING(*value));
             } else {
-                fprintf(stderr, "NULL_STR");
+                fprintf(disasmOut(), "NULL_STR");
             }
             break;
         case TYPE_CHAR:
@@ -919,7 +923,7 @@ static void printConstantValue(const Value* value) {
             // ordinal, which is all a cached enum constant carries.
             EnumObj* enum_obj = PSCAL_VALUE_PTR(*value, EnumObj);
             const char* name = (enum_obj && enum_obj->enum_name) ? enum_obj->enum_name : "";
-            fprintf(stderr, "%s(%d)", name[0] ? name : "enum", enum_obj ? enum_obj->ordinal : 0);
+            fprintf(disasmOut(), "%s(%d)", name[0] ? name : "enum", enum_obj ? enum_obj->ordinal : 0);
             break;
         }
         case TYPE_SET:
@@ -935,49 +939,49 @@ static void printConstantValue(const Value* value) {
             // The pooled default of an mstream variable.
             MStream* ms = PSCAL_VALUE_PTR(*value, MStream);
             if (ms) {
-                fprintf(stderr, "mstream(%d bytes)", ms->buffer ? ms->size : 0);
+                fprintf(disasmOut(), "mstream(%d bytes)", ms->buffer ? ms->size : 0);
             } else {
-                fprintf(stderr, "mstream(nil)");
+                fprintf(disasmOut(), "mstream(nil)");
             }
             break;
         }
         case TYPE_MAP:
             // The pooled default of a declared Aether map.
-            pscalMapPrint(stderr, PSCAL_VALUE_PTR(*value, MapObj));
+            pscalMapPrint(disasmOut(), PSCAL_VALUE_PTR(*value, MapObj));
             break;
         case TYPE_TASK:
         case TYPE_CHANNEL:
             // A declaration pools only the unset handle.
-            fprintf(stderr, "%s(%s)", value->type == TYPE_TASK ? "task" : "channel",
+            fprintf(disasmOut(), "%s(%s)", value->type == TYPE_TASK ? "task" : "channel",
                     PSCAL_VALUE_PTR(*value, void) ? "live" : "unset");
             break;
         case TYPE_VOID:
-            fprintf(stderr, "void");
+            fprintf(disasmOut(), "void");
             break;
         case TYPE_BOOLEAN:
-            fprintf(stderr, "%s", VAL_INT(*value) ? "true" : "false");
+            fprintf(disasmOut(), "%s", VAL_INT(*value) ? "true" : "false");
             break;
         case TYPE_NIL:
-            fprintf(stderr, "nil");
+            fprintf(disasmOut(), "nil");
             break;
         case TYPE_CLOSURE: {
-            fprintf(stderr, "closure(entry=%u", AS_CLOSURE(*value).entry_offset);
+            fprintf(disasmOut(), "closure(entry=%u", AS_CLOSURE(*value).entry_offset);
             if (AS_CLOSURE(*value).symbol && AS_CLOSURE(*value).symbol->name) {
-                fprintf(stderr, ", symbol=%s", AS_CLOSURE(*value).symbol->name);
+                fprintf(disasmOut(), ", symbol=%s", AS_CLOSURE(*value).symbol->name);
             }
             if (AS_CLOSURE(*value).env) {
-                fprintf(stderr, ", env=%p, slots=%u, ref=%u)",
+                fprintf(disasmOut(), ", env=%p, slots=%u, ref=%u)",
                         (void*)AS_CLOSURE(*value).env,
                         (unsigned)AS_CLOSURE(*value).env->slot_count,
                         atomic_load(&AS_CLOSURE(*value).env->header.refcount));
             } else {
-                fprintf(stderr, ", env=NULL)");
+                fprintf(disasmOut(), ", env=NULL)");
             }
             break;
         }
         default:
             // Records, files and interfaces never reach a constant pool.
-            fprintf(stderr, "<%s>", varTypeToString(value->type));
+            fprintf(disasmOut(), "<%s>", varTypeToString(value->type));
             break;
     }
 }
@@ -1022,14 +1026,20 @@ static uint32_t readU32BE(const BytecodeChunk* chunk, int offset) {
 // Mnemonics and operand widths come from the compiler/opcodes.def metadata
 // table; formatting that needs constant-pool context stays hand-written per
 // opcode group below.
-int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
-    fprintf(stderr, "%04d ", offset);
-    if (offset > 0 && chunk->lines[offset] == chunk->lines[offset - 1]) {
-        fprintf(stderr, "   | ");
-    } else {
-        fprintf(stderr, "%4d ", chunk->lines[offset]);
-    }
+static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable);
 
+int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
+    fprintf(disasmOut(), "%04d ", offset);
+    if (offset > 0 && chunk->lines[offset] == chunk->lines[offset - 1]) {
+        fprintf(disasmOut(), "   | ");
+    } else {
+        fprintf(disasmOut(), "%4d ", chunk->lines[offset]);
+    }
+    return printInstruction(chunk, offset, procedureTable);
+}
+
+// An instruction without its offset and line. Returns the next one's offset.
+static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
     // A prepared chunk's fused opcode prints as the instruction it replaced
     // (opcodes.def, "Load-time fused").
     uint8_t instruction = pscalFusedFirstOpcode(chunk->code[offset]);
@@ -1037,7 +1047,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
 
     // Every opcode without operands prints as its bare mnemonic.
     if (info && info->operands[0] == '\0') {
-        fprintf(stderr, "%s\n", info->name);
+        fprintf(disasmOut(), "%s\n", info->name);
         return offset + 1;
     }
 
@@ -1048,21 +1058,21 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             unsigned constant_index = wide ? readU16BE(chunk, offset + 1)
                                            : chunk->code[offset + 1];
             int next = offset + (wide ? 3 : 2);
-            fprintf(stderr, "%-16s %4u ", info->name, constant_index);
+            fprintf(disasmOut(), "%-16s %4u ", info->name, constant_index);
             if (constant_index >= (unsigned)chunk->constants_count) {
-                fprintf(stderr, "<INVALID CONST IDX %u>\n", constant_index);
+                fprintf(disasmOut(), "<INVALID CONST IDX %u>\n", constant_index);
                 return next;
             }
-            fprintf(stderr, "'");
+            fprintf(disasmOut(), "'");
             Value constantValue = chunk->constants[constant_index];
             printConstantValue(&constantValue);
-            fprintf(stderr, "'\n");
+            fprintf(disasmOut(), "'\n");
             return next;
         }
         case PUSH_IMMEDIATE_INT8: {
             uint8_t raw = chunk->code[offset + 1];
             int imm = (raw <= 0x7F) ? (int)raw : ((int)raw - 0x100);
-            fprintf(stderr, "%-16s %4d\n", "PUSH_IMM_I8", imm);
+            fprintf(disasmOut(), "%-16s %4d\n", "PUSH_IMM_I8", imm);
             return offset + 2;
         }
 
@@ -1071,49 +1081,49 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             int32_t jump_operand = (int32_t)readU32BE(chunk, offset + 1);
             int target_addr = offset + 5 + jump_operand;
             const char* targetName = findProcedureNameByAddress(procedureTable, target_addr);
-            fprintf(stderr, "%-16s %4d (to %04d)", info->name, jump_operand, target_addr);
+            fprintf(disasmOut(), "%-16s %4d (to %04d)", info->name, jump_operand, target_addr);
             if (targetName) {
-                fprintf(stderr, " -> %s", targetName);
+                fprintf(disasmOut(), " -> %s", targetName);
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return offset + 5;
         }
 
         case DEFINE_GLOBAL: {
             uint8_t name_idx = chunk->code[offset + 1];
             VarType declaredType = (VarType)chunk->code[offset + 2];
-            fprintf(stderr, "%-16s NameIdx:%-3d ", "DEFINE_GLOBAL", name_idx);
+            fprintf(disasmOut(), "%-16s NameIdx:%-3d ", "DEFINE_GLOBAL", name_idx);
             if (name_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING) {
-                fprintf(stderr, "'%s' ", AS_STRING(chunk->constants[name_idx]));
+                fprintf(disasmOut(), "'%s' ", AS_STRING(chunk->constants[name_idx]));
             } else {
-                fprintf(stderr, "INVALID_NAME_IDX ");
+                fprintf(disasmOut(), "INVALID_NAME_IDX ");
             }
-            fprintf(stderr, "Type:%s ", varTypeToString(declaredType));
+            fprintf(disasmOut(), "Type:%s ", varTypeToString(declaredType));
             int current_offset = offset + 3;
             if (declaredType == TYPE_ARRAY) {
                 if (current_offset < chunk->count) {
                     uint8_t dimension_count = chunk->code[current_offset++];
-                    fprintf(stderr, "Dims:%d [", dimension_count);
+                    fprintf(disasmOut(), "Dims:%d [", dimension_count);
                     for (int i=0; i < dimension_count; i++) {
                         if (current_offset + 3 < chunk->count) {
                             uint16_t lower_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             uint16_t upper_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
-                            fprintf(stderr, "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
+                            fprintf(disasmOut(), "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
                                    (i == dimension_count - 1) ? "" : ", ");
                         }
                     }
-                    fprintf(stderr, "] of ");
+                    fprintf(disasmOut(), "] of ");
                     if (current_offset < chunk->count) {
                         VarType elem_var_type = (VarType)chunk->code[current_offset++];
-                        fprintf(stderr, "%s ", varTypeToString(elem_var_type));
+                        fprintf(disasmOut(), "%s ", varTypeToString(elem_var_type));
                         if (current_offset + 1 < chunk->count) {
                             uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             if (elem_name_idx < chunk->constants_count &&
                                 VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING) {
-                                fprintf(stderr, "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                                fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                             }
                         }
                     }
@@ -1124,27 +1134,27 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                     current_offset += 2;
                     if (type_name_idx > 0 && type_name_idx < chunk->constants_count &&
                         VALUE_TYPE(chunk->constants[type_name_idx]) == TYPE_STRING) {
-                        fprintf(stderr, "('%s')", AS_STRING(chunk->constants[type_name_idx]));
+                        fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[type_name_idx]));
                     }
                     if (declaredType == TYPE_STRING && current_offset + 1 < chunk->count) {
                         uint16_t len_idx = readU16BE(chunk, current_offset);
                         current_offset += 2;
                         if (len_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[len_idx]) == TYPE_INTEGER) {
-                            fprintf(stderr, " len=%lld", VAL_INT(chunk->constants[len_idx]));
+                            fprintf(disasmOut(), " len=%lld", VAL_INT(chunk->constants[len_idx]));
                         }
                     } else if (declaredType == TYPE_FILE && current_offset + 2 < chunk->count) {
                         VarType elem_type = (VarType)chunk->code[current_offset++];
                         uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                         current_offset += 2;
-                        fprintf(stderr, " elem=%s", varTypeToString(elem_type));
+                        fprintf(disasmOut(), " elem=%s", varTypeToString(elem_type));
                         if (elem_name_idx != 0xFFFF && elem_name_idx < chunk->constants_count &&
                             VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING) {
-                            fprintf(stderr, " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                            fprintf(disasmOut(), " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                         }
                     }
                 }
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return current_offset;
         }
         case DEFINE_GLOBAL16: {
@@ -1153,38 +1163,38 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             // (getInstructionLength does); preserved as-is for output parity.
             uint16_t name_idx = readU16BE(chunk, offset + 1);
             VarType declaredType = (VarType)chunk->code[offset + 3];
-            fprintf(stderr, "%-16s NameIdx:%-3d ", "DEFINE_GLOBAL16", name_idx);
+            fprintf(disasmOut(), "%-16s NameIdx:%-3d ", "DEFINE_GLOBAL16", name_idx);
             if (name_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING) {
-                fprintf(stderr, "'%s' ", AS_STRING(chunk->constants[name_idx]));
+                fprintf(disasmOut(), "'%s' ", AS_STRING(chunk->constants[name_idx]));
             } else {
-                fprintf(stderr, "INVALID_NAME_IDX ");
+                fprintf(disasmOut(), "INVALID_NAME_IDX ");
             }
-            fprintf(stderr, "Type:%s ", varTypeToString(declaredType));
+            fprintf(disasmOut(), "Type:%s ", varTypeToString(declaredType));
             int current_offset = offset + 4;
             if (declaredType == TYPE_ARRAY) {
                 if (current_offset < chunk->count) {
                     uint8_t dimension_count = chunk->code[current_offset++];
-                    fprintf(stderr, "Dims:%d [", dimension_count);
+                    fprintf(disasmOut(), "Dims:%d [", dimension_count);
                     for (int i=0; i < dimension_count; i++) {
                         if (current_offset + 3 < chunk->count) {
                             uint16_t lower_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             uint16_t upper_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
-                            fprintf(stderr, "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
+                            fprintf(disasmOut(), "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
                                    (i == dimension_count - 1) ? "" : ", ");
                         }
                     }
-                    fprintf(stderr, "] of ");
+                    fprintf(disasmOut(), "] of ");
                     if (current_offset < chunk->count) {
                         VarType elem_var_type = (VarType)chunk->code[current_offset++];
-                        fprintf(stderr, "%s ", varTypeToString(elem_var_type));
+                        fprintf(disasmOut(), "%s ", varTypeToString(elem_var_type));
                         if (current_offset + 1 < chunk->count) {
                             uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             if (elem_name_idx < chunk->constants_count &&
                                 VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING) {
-                                fprintf(stderr, "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                                fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                             }
                         }
                     }
@@ -1195,18 +1205,18 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                     current_offset += 2;
                     if (type_name_idx > 0 && type_name_idx < chunk->constants_count &&
                         VALUE_TYPE(chunk->constants[type_name_idx]) == TYPE_STRING) {
-                        fprintf(stderr, "('%s')", AS_STRING(chunk->constants[type_name_idx]));
+                        fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[type_name_idx]));
                     }
                     if (declaredType == TYPE_STRING && current_offset + 1 < chunk->count) {
                         uint16_t len_idx = readU16BE(chunk, current_offset);
                         current_offset += 2;
                         if (len_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[len_idx]) == TYPE_INTEGER) {
-                            fprintf(stderr, " len=%lld", VAL_INT(chunk->constants[len_idx]));
+                            fprintf(disasmOut(), " len=%lld", VAL_INT(chunk->constants[len_idx]));
                         }
                     }
                 }
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return current_offset;
         }
 
@@ -1219,7 +1229,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                                    ? AS_STRING(chunk->constants[name_index])
                                    : "<invalid>";
             uint16_t cache_id = readU16BE(chunk, offset + 2);
-            fprintf(stderr, "%-16s %4u '%s' cache_id=%u\n", info->name,
+            fprintf(disasmOut(), "%-16s %4u '%s' cache_id=%u\n", info->name,
                     (unsigned)name_index, name, (unsigned)cache_id);
             return offset + 4;
         }
@@ -1229,7 +1239,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             uintptr_t cached = readInlineCachePtr(chunk, offset + 2);
             char cache_buffer[32];
             const char* cache_string = formatInlineCachePointer(cached, cache_buffer, sizeof(cache_buffer));
-            fprintf(stderr, "%-16s %4u cache=%s\n", info->name,
+            fprintf(disasmOut(), "%-16s %4u cache=%s\n", info->name,
                     (unsigned)name_index, cache_string);
             return offset + 2 + GLOBAL_INLINE_CACHE_SLOT_SIZE;
         }
@@ -1242,7 +1252,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                                    ? AS_STRING(chunk->constants[name_index])
                                    : "<invalid>";
             uint16_t cache_id = readU16BE(chunk, offset + 3);
-            fprintf(stderr, "%-16s %4u '%s' cache_id=%u\n", info->name,
+            fprintf(disasmOut(), "%-16s %4u '%s' cache_id=%u\n", info->name,
                     (unsigned)name_index, name, (unsigned)cache_id);
             return offset + 5;
         }
@@ -1252,7 +1262,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             uintptr_t cached = readInlineCachePtr(chunk, offset + 3);
             char cache_buffer[32];
             const char* cache_string = formatInlineCachePointer(cached, cache_buffer, sizeof(cache_buffer));
-            fprintf(stderr, "%-16s %4u cache=%s\n", info->name,
+            fprintf(disasmOut(), "%-16s %4u cache=%s\n", info->name,
                     (unsigned)name_index, cache_string);
             return offset + 3 + GLOBAL_INLINE_CACHE_SLOT_SIZE;
         }
@@ -1261,7 +1271,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             int wide = (instruction == GET_GLOBAL_ADDRESS16);
             unsigned name_index = wide ? readU16BE(chunk, offset + 1)
                                        : chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d '%s'\n", info->name, (int)name_index,
+            fprintf(disasmOut(), "%-16s %4d '%s'\n", info->name, (int)name_index,
                     AS_STRING(chunk->constants[name_index]));
             return offset + (wide ? 3 : 2);
         }
@@ -1279,7 +1289,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             const char* slot_name = (slot < (uint16_t)chunk->global_slot_count && chunk->global_slot_names)
                                          ? chunk->global_slot_names[slot]
                                          : NULL;
-            fprintf(stderr, "%-16s %4u '%s'\n", info->name, (unsigned)slot,
+            fprintf(disasmOut(), "%-16s %4u '%s'\n", info->name, (unsigned)slot,
                     slot_name ? slot_name : "<invalid>");
             return offset + 3;
         }
@@ -1289,38 +1299,38 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             const char* slot_name = (slot < (uint16_t)chunk->global_slot_count && chunk->global_slot_names)
                                          ? chunk->global_slot_names[slot]
                                          : NULL;
-            fprintf(stderr, "%-16s Slot:%-3u ", "DEFINE_GLOBAL_SLOT", slot);
+            fprintf(disasmOut(), "%-16s Slot:%-3u ", "DEFINE_GLOBAL_SLOT", slot);
             if (slot_name) {
-                fprintf(stderr, "'%s' ", slot_name);
+                fprintf(disasmOut(), "'%s' ", slot_name);
             } else {
-                fprintf(stderr, "INVALID_SLOT ");
+                fprintf(disasmOut(), "INVALID_SLOT ");
             }
-            fprintf(stderr, "Type:%s ", varTypeToString(declaredType));
+            fprintf(disasmOut(), "Type:%s ", varTypeToString(declaredType));
             int current_offset = offset + 4;
             if (declaredType == TYPE_ARRAY) {
                 if (current_offset < chunk->count) {
                     uint8_t dimension_count = chunk->code[current_offset++];
-                    fprintf(stderr, "Dims:%d [", dimension_count);
+                    fprintf(disasmOut(), "Dims:%d [", dimension_count);
                     for (int i = 0; i < dimension_count; i++) {
                         if (current_offset + 3 < chunk->count) {
                             uint16_t lower_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             uint16_t upper_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
-                            fprintf(stderr, "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
+                            fprintf(disasmOut(), "%lld..%lld%s", VAL_INT(chunk->constants[lower_idx]), VAL_INT(chunk->constants[upper_idx]),
                                    (i == dimension_count - 1) ? "" : ", ");
                         }
                     }
-                    fprintf(stderr, "] of ");
+                    fprintf(disasmOut(), "] of ");
                     if (current_offset < chunk->count) {
                         VarType elem_var_type = (VarType)chunk->code[current_offset++];
-                        fprintf(stderr, "%s ", varTypeToString(elem_var_type));
+                        fprintf(disasmOut(), "%s ", varTypeToString(elem_var_type));
                         if (current_offset + 1 < chunk->count) {
                             uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                             current_offset += 2;
                             if (elem_name_idx < chunk->constants_count &&
                                 VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING) {
-                                fprintf(stderr, "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                                fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                             }
                         }
                     }
@@ -1331,27 +1341,27 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                     current_offset += 2;
                     if (type_name_idx > 0 && type_name_idx < chunk->constants_count &&
                         VALUE_TYPE(chunk->constants[type_name_idx]) == TYPE_STRING) {
-                        fprintf(stderr, "('%s')", AS_STRING(chunk->constants[type_name_idx]));
+                        fprintf(disasmOut(), "('%s')", AS_STRING(chunk->constants[type_name_idx]));
                     }
                     if (declaredType == TYPE_STRING && current_offset + 1 < chunk->count) {
                         uint16_t len_idx = readU16BE(chunk, current_offset);
                         current_offset += 2;
                         if (len_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[len_idx]) == TYPE_INTEGER) {
-                            fprintf(stderr, " len=%lld", VAL_INT(chunk->constants[len_idx]));
+                            fprintf(disasmOut(), " len=%lld", VAL_INT(chunk->constants[len_idx]));
                         }
                     } else if (declaredType == TYPE_FILE && current_offset + 2 < chunk->count) {
                         VarType elem_type = (VarType)chunk->code[current_offset++];
                         uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                         current_offset += 2;
-                        fprintf(stderr, " elem=%s", varTypeToString(elem_type));
+                        fprintf(disasmOut(), " elem=%s", varTypeToString(elem_type));
                         if (elem_name_idx != 0xFFFF && elem_name_idx < chunk->constants_count &&
                             VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING) {
-                            fprintf(stderr, " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                            fprintf(disasmOut(), " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                         }
                     }
                 }
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return current_offset;
         }
 
@@ -1365,7 +1375,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
         case RESET_LOCAL:
         case GET_LOCAL_ADDRESS: {
             uint8_t slot = chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d (slot)\n", info->name, slot);
+            fprintf(disasmOut(), "%-16s %4d (slot)\n", info->name, slot);
             return offset + 2;
         }
 
@@ -1373,14 +1383,14 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
         case INIT_LOCAL_ARRAY: {
             uint8_t target = chunk->code[offset + 1];
             uint8_t dim_count = chunk->code[offset + 2];
-            fprintf(stderr, "%-16s %s:%d Dims:%d", info->name,
+            fprintf(disasmOut(), "%-16s %s:%d Dims:%d", info->name,
                     (instruction == INIT_FIELD_ARRAY) ? "Field" : "Slot",
                     target, dim_count);
             int current_offset = offset + 3 + dim_count * 4;
             int next_offset = offset + 6 + dim_count * 4;
             if (current_offset < chunk->count) {
                 VarType elem_type = (VarType)chunk->code[current_offset++];
-                fprintf(stderr, " Elem:%s", varTypeToString(elem_type));
+                fprintf(disasmOut(), " Elem:%s", varTypeToString(elem_type));
                 if (current_offset + 1 < chunk->count) {
                     uint16_t elem_name_idx = readU16BE(chunk, current_offset);
                     current_offset += 2;
@@ -1388,56 +1398,56 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                         elem_name_idx < chunk->constants_count &&
                         VALUE_TYPE(chunk->constants[elem_name_idx]) == TYPE_STRING &&
                         AS_STRING(chunk->constants[elem_name_idx])) {
-                        fprintf(stderr, " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
+                        fprintf(disasmOut(), " ('%s')", AS_STRING(chunk->constants[elem_name_idx]));
                     } else if (elem_name_idx != 0xFFFF) {
-                        fprintf(stderr, " idx=%u", elem_name_idx);
+                        fprintf(disasmOut(), " idx=%u", elem_name_idx);
                     }
                 }
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return next_offset;
         }
         case INIT_LOCAL_FILE: {
             uint8_t slot = chunk->code[offset + 1];
             VarType elem_type = (VarType)chunk->code[offset + 2];
             uint16_t name_idx = readU16BE(chunk, offset + 3);
-            fprintf(stderr, "%-16s %4d (slot) %-8s", "INIT_LOCAL_FILE", slot, varTypeToString(elem_type));
+            fprintf(disasmOut(), "%-16s %4d (slot) %-8s", "INIT_LOCAL_FILE", slot, varTypeToString(elem_type));
             if (name_idx != 0xFFFF) {
-                fprintf(stderr, " idx=%u", name_idx);
+                fprintf(disasmOut(), " idx=%u", name_idx);
                 if (name_idx < chunk->constants_count && VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING &&
                     AS_STRING(chunk->constants[name_idx])) {
-                    fprintf(stderr, " '%s'", AS_STRING(chunk->constants[name_idx]));
+                    fprintf(disasmOut(), " '%s'", AS_STRING(chunk->constants[name_idx]));
                 }
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return offset + 5;
         }
         case INIT_LOCAL_STRING: {
             uint8_t slot = chunk->code[offset + 1];
             uint8_t length = chunk->code[offset + 2];
-            fprintf(stderr, "%-16s %4d (slot) %4d (len)\n", "INIT_LOCAL_STRING", slot, length);
+            fprintf(disasmOut(), "%-16s %4d (slot) %4d (len)\n", "INIT_LOCAL_STRING", slot, length);
             return offset + 3;
         }
         case INIT_LOCAL_POINTER: {
             uint8_t slot = chunk->code[offset + 1];
             uint16_t name_idx = readU16BE(chunk, offset + 2);
-            fprintf(stderr, "%-16s %4d (slot) %4d", "INIT_LOCAL_POINTER", slot, name_idx);
+            fprintf(disasmOut(), "%-16s %4d (slot) %4d", "INIT_LOCAL_POINTER", slot, name_idx);
             if (name_idx < chunk->constants_count &&
                 VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING) {
-                fprintf(stderr, " '%s'", AS_STRING(chunk->constants[name_idx]));
+                fprintf(disasmOut(), " '%s'", AS_STRING(chunk->constants[name_idx]));
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return offset + 4;
         }
         case PUSH_TYPE_DEFAULT: {
             VarType type = (VarType)chunk->code[offset + 1];
             uint16_t name_idx = readU16BE(chunk, offset + 2);
-            fprintf(stderr, "%-16s %-8s %4d", "PUSH_TYPE_DEFAULT", varTypeToString(type), name_idx);
+            fprintf(disasmOut(), "%-16s %-8s %4d", "PUSH_TYPE_DEFAULT", varTypeToString(type), name_idx);
             if (name_idx < chunk->constants_count &&
                 VALUE_TYPE(chunk->constants[name_idx]) == TYPE_STRING) {
-                fprintf(stderr, " '%s'", AS_STRING(chunk->constants[name_idx]));
+                fprintf(disasmOut(), " '%s'", AS_STRING(chunk->constants[name_idx]));
             }
-            fprintf(stderr, "\n");
+            fprintf(disasmOut(), "\n");
             return offset + 4;
         }
 
@@ -1450,12 +1460,12 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             int wide = (info->operands[0] == 'K');
             unsigned const_idx = wide ? readU16BE(chunk, offset + 1)
                                       : chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d ", info->name, (int)const_idx);
+            fprintf(disasmOut(), "%-16s %4d ", info->name, (int)const_idx);
             if (const_idx < (unsigned)chunk->constants_count &&
                 VALUE_TYPE(chunk->constants[const_idx]) == TYPE_STRING) {
-                fprintf(stderr, "'%s'\n", AS_STRING(chunk->constants[const_idx]));
+                fprintf(disasmOut(), "'%s'\n", AS_STRING(chunk->constants[const_idx]));
             } else {
-                fprintf(stderr, "<INVALID FIELD CONST>\n");
+                fprintf(disasmOut(), "<INVALID FIELD CONST>\n");
             }
             return offset + (wide ? 3 : 2);
         }
@@ -1465,7 +1475,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             int wide = (instruction == ALLOC_OBJECT16);
             unsigned fields = wide ? readU16BE(chunk, offset + 1)
                                    : chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d (fields)\n", info->name, (int)fields);
+            fprintf(disasmOut(), "%-16s %4d (fields)\n", info->name, (int)fields);
             return offset + (wide ? 3 : 2);
         }
         case GET_FIELD_OFFSET:
@@ -1475,13 +1485,13 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             int wide = (info->operands[0] == 'w');
             unsigned idx = wide ? readU16BE(chunk, offset + 1)
                                 : chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d (index)\n", info->name, (int)idx);
+            fprintf(disasmOut(), "%-16s %4d (index)\n", info->name, (int)idx);
             return offset + (wide ? 3 : 2);
         }
         case GET_ELEMENT_ADDRESS:
         case LOAD_ELEMENT_VALUE: {
             uint8_t dims = chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d (dims)\n", info->name, dims);
+            fprintf(disasmOut(), "%-16s %4d (dims)\n", info->name, dims);
             return offset + 2;
         }
         case GET_ELEMENT_ADDRESS_CONST:
@@ -1490,7 +1500,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                             ((uint32_t)chunk->code[offset + 2] << 16) |
                             ((uint32_t)chunk->code[offset + 3] << 8) |
                             (uint32_t)chunk->code[offset + 4];
-            fprintf(stderr, "%-16s %10u (flat offset)\n", info->name, flat);
+            fprintf(disasmOut(), "%-16s %10u (flat offset)\n", info->name, flat);
             return offset + 5;
         }
 
@@ -1511,10 +1521,10 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                 lower_name = AS_STRING(chunk->constants[lower_idx]);
             }
             if (lower_name && name && strcmp(name, lower_name) != 0) {
-                fprintf(stderr, "%-16s %5d '%s' (lower='%s') (%d args)\n",
+                fprintf(disasmOut(), "%-16s %5d '%s' (lower='%s') (%d args)\n",
                         "CALL_BUILTIN", name_index, name, lower_name, arg_count);
             } else {
-                fprintf(stderr, "%-16s %5d '%s' (%d args)\n",
+                fprintf(disasmOut(), "%-16s %5d '%s' (%d args)\n",
                         "CALL_BUILTIN", name_index, name, arg_count);
             }
             return offset + 4;
@@ -1533,7 +1543,7 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                 name = getVmBuiltinNameById((int)builtin_id);
             }
             if (!name) name = "<UNKNOWN>";
-            fprintf(stderr, "%-16s %5u '%s' (%u args)\n",
+            fprintf(disasmOut(), "%-16s %5u '%s' (%u args)\n",
                     "CALL_BUILTIN_PROC", builtin_id, name, arg_count);
             return offset + 6;
         }
@@ -1562,18 +1572,18 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
             }
 
             if (entry_address >= 0) {
-                fprintf(stderr, "%-16s %5u '%s' @%04d (%u args)\n",
+                fprintf(disasmOut(), "%-16s %5u '%s' @%04d (%u args)\n",
                         "CALL_USER_PROC", name_index, display_name,
                         (uint16_t)entry_address, arg_count);
             } else {
-                fprintf(stderr, "%-16s %5u '%s' (%u args)\n",
+                fprintf(disasmOut(), "%-16s %5u '%s' (%u args)\n",
                         "CALL_USER_PROC", name_index, display_name, arg_count);
             }
             return offset + 4;
         }
         case CALL_HOST: {
             uint8_t host_fn_id_val = chunk->code[offset + 1];
-            fprintf(stderr, "%-16s %4d (ID: %d)\n", "CALL_HOST", host_fn_id_val, host_fn_id_val);
+            fprintf(disasmOut(), "%-16s %4d (ID: %d)\n", "CALL_HOST", host_fn_id_val, host_fn_id_val);
             return offset + 2;
         }
         case CALL: {
@@ -1586,32 +1596,32 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
                 AS_STRING(chunk->constants[name_index])) {
                 targetProcName = AS_STRING(chunk->constants[name_index]);
             }
-            fprintf(stderr, "%-16s %04u (%s) (%d args)\n",
+            fprintf(disasmOut(), "%-16s %04u (%s) (%d args)\n",
                     "CALL", address, targetProcName, declared_arity);
             return offset + 8;
         }
         case CALL_INDIRECT:
         case PROC_CALL_INDIRECT: {
             uint8_t arg_count = chunk->code[offset + 1];
-            fprintf(stderr, "%-16s (args=%d)\n", info->name, arg_count);
+            fprintf(disasmOut(), "%-16s (args=%d)\n", info->name, arg_count);
             return offset + 2;
         }
         case FORMAT_VALUE: {
             uint8_t width = chunk->code[offset+1];
             uint8_t precision = chunk->code[offset+2];
-            fprintf(stderr, "%-16s width:%d prec:%d\n", "FORMAT_VALUE", width, (int8_t)precision);
+            fprintf(disasmOut(), "%-16s width:%d prec:%d\n", "FORMAT_VALUE", width, (int8_t)precision);
             return offset + 3;
         }
         case FORMAT_VALUE16: { /* width 0xFFFF: no width */
             uint16_t width = (uint16_t)((chunk->code[offset + 1] << 8) | chunk->code[offset + 2]);
             uint16_t precision = (uint16_t)((chunk->code[offset + 3] << 8) | chunk->code[offset + 4]);
-            fprintf(stderr, "%-16s width:%u prec:%d\n", "FORMAT_VALUE16", (unsigned)width,
+            fprintf(disasmOut(), "%-16s width:%u prec:%d\n", "FORMAT_VALUE16", (unsigned)width,
                     precision == 0xFFFF ? -1 : (int)precision);
             return offset + 5;
         }
         case THREAD_CREATE: {
             uint32_t entry = readU32BE(chunk, offset + 1);
-            fprintf(stderr, "%-16s %04u\n", "THREAD_CREATE", entry);
+            fprintf(disasmOut(), "%-16s %04u\n", "THREAD_CREATE", entry);
             return offset + 5;
         }
 
@@ -1619,15 +1629,33 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
         // still falls through to the default (output parity with the
         // hand-written switch this replaced).
         default:
-            fprintf(stderr, "Unknown opcode %d\n", instruction);
+            fprintf(disasmOut(), "Unknown opcode %d\n", instruction);
             return offset + 1;
     }
 }
 
+void pscalPrintInstruction(FILE* out, BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
+    FILE* before = s_disasm_out;
+    s_disasm_out = out;
+    printInstruction(chunk, offset, procedureTable);
+    s_disasm_out = before;
+}
+
+void pscalPrintConstant(FILE* out, const Value* value) {
+    FILE* before = s_disasm_out;
+    s_disasm_out = out;
+    printConstantValue(value);
+    s_disasm_out = before;
+}
+
+const char* pscalRoutineNameAt(HashTable* procedureTable, int offset) {
+    return findProcedureNameByAddress(procedureTable, offset);
+}
+
 void disassembleBytecodeChunk(BytecodeChunk* chunk, const char* name, HashTable* procedureTable) {
-    fprintf(stderr, "== Disassembly: %s ==\n", name);
-    fprintf(stderr, "Offset Line Opcode           Operand  Value / Target (Args)\n");
-    fprintf(stderr, "------ ---- ---------------- -------- --------------------------\n");
+    fprintf(disasmOut(), "== Disassembly: %s ==\n", name);
+    fprintf(disasmOut(), "Offset Line Opcode           Operand  Value / Target (Args)\n");
+    fprintf(disasmOut(), "------ ---- ---------------- -------- --------------------------\n");
 
     for (int offset = 0; offset < chunk->count; ) {
         const char* procNameAtOffset = findProcedureNameByAddress(procedureTable, offset);
@@ -1643,57 +1671,57 @@ void disassembleBytecodeChunk(BytecodeChunk* chunk, const char* name, HashTable*
                     }
                 }
             }
-            fprintf(stderr, "\n");
-            fprintf(stderr, "--- %s %s (at %04d) ---\n", routineTypeStr, procNameAtOffset, offset);
+            fprintf(disasmOut(), "\n");
+            fprintf(disasmOut(), "--- %s %s (at %04d) ---\n", routineTypeStr, procNameAtOffset, offset);
         }
         // Call the public, enhanced disassembleInstruction
         offset = disassembleInstruction(chunk, offset, procedureTable);
     }
-    fprintf(stderr, "== End Disassembly: %s ==\n\n", name);
+    fprintf(disasmOut(), "== End Disassembly: %s ==\n\n", name);
 
     if (chunk->constants_count > 0) {
-        fprintf(stderr, "Constants (%d):\n", chunk->constants_count);
+        fprintf(disasmOut(), "Constants (%d):\n", chunk->constants_count);
         for (int i = 0; i < chunk->constants_count; i++) {
-            fprintf(stderr, "  %04d: ", i);
+            fprintf(disasmOut(), "  %04d: ", i);
             Value constantValue = chunk->constants[i];
             switch(constantValue.type) {
                 case TYPE_STRING:
                 case TYPE_UNICODE_STRING:
-                    fprintf(stderr, "STR   \"");
+                    fprintf(disasmOut(), "STR   \"");
                     if (AS_STRING(constantValue)) {
                         printEscapedString(AS_STRING(constantValue));
                     } else {
-                    fprintf(stderr, "NULL_STR");
+                    fprintf(disasmOut(), "NULL_STR");
                     }
-                    fprintf(stderr, "\"");
+                    fprintf(disasmOut(), "\"");
                     int lower_idx = getBuiltinLowercaseIndex(chunk, i);
                     if (lower_idx >= 0 && lower_idx < chunk->constants_count &&
                         VALUE_TYPE(chunk->constants[lower_idx]) == TYPE_STRING &&
                         AS_STRING(chunk->constants[lower_idx]) &&
                         (!AS_STRING(constantValue) || strcmp(AS_STRING(constantValue), AS_STRING(chunk->constants[lower_idx])) != 0)) {
-                        fprintf(stderr, " (lower -> %04d: \"", lower_idx);
+                        fprintf(disasmOut(), " (lower -> %04d: \"", lower_idx);
                         printEscapedString(AS_STRING(chunk->constants[lower_idx]));
-                        fprintf(stderr, "\")");
+                        fprintf(disasmOut(), "\")");
                     }
-                    fprintf(stderr, "\n");
+                    fprintf(disasmOut(), "\n");
                     break;
                 case TYPE_CHAR:
                 case TYPE_WIDECHAR:
-                    fprintf(stderr, "CHAR  ");
+                    fprintf(disasmOut(), "CHAR  ");
                     printConstantChar(&constantValue, true);
-                    fprintf(stderr, "\n");
+                    fprintf(disasmOut(), "\n");
                     break;
                 case TYPE_NIL:
                 case TYPE_VOID:
-                    fprintf(stderr, "%s\n", varTypeToString(constantValue.type));
+                    fprintf(disasmOut(), "%s\n", varTypeToString(constantValue.type));
                     break;
                 default:
-                    fprintf(stderr, "%-5s ", constantTableTag(constantValue.type));
+                    fprintf(disasmOut(), "%-5s ", constantTableTag(constantValue.type));
                     printConstantValue(&constantValue);
-                    fprintf(stderr, "\n");
+                    fprintf(disasmOut(), "\n");
                     break;
             }
         }
-        fprintf(stderr, "\n");
+        fprintf(disasmOut(), "\n");
     }
 }

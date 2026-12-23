@@ -13,6 +13,7 @@
 #include "symbol/symbol.h" // For HashTable definition
 #include "common/frontend_kind.h" // For the chunk's frontend_kind
 #include <stdatomic.h>
+#include <stdio.h>
 
 // VM 2.0 Phase 1e legacy width: GET_GLOBAL_CACHED/SET_GLOBAL_CACHED/
 // GET_GLOBAL16_CACHED/SET_GLOBAL16_CACHED (opcodes.def 0x28-0x2B) reserved
@@ -269,6 +270,11 @@ int addConstantToChunk(BytecodeChunk* chunk, const Value* value); // Add a value
 void disassembleBytecodeChunk(BytecodeChunk* chunk, const char* name, HashTable* procedureTable);
 const char* bytecodeDisplayNameForPath(const char* path);
 int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable);
+// The disassembler's text for one instruction, without its offset and line, and for a constant.
+void pscalPrintInstruction(FILE* out, BytecodeChunk* chunk, int offset, HashTable* procedureTable);
+void pscalPrintConstant(FILE* out, const Value* value);
+// The routine that starts at an offset, or NULL.
+const char* pscalRoutineNameAt(HashTable* procedureTable, int offset);
 // True for the fake base_type_node markers (OWNED_POINTER_SENTINEL and the
 // string_sentinels.h set) that tag a pointer whose target is not a typed
 // Value reached through a real type AST: a character, a byte, a length

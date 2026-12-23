@@ -12930,6 +12930,13 @@ static void vmFuseChunk(BytecodeChunk* chunk) {
     vmFuseChunkRuns(chunk, NULL);
 }
 
+void vmFusedCopy(const BytecodeChunk* chunk, uint8_t* code, int* runs) {
+    BytecodeChunk copy = *chunk;
+    copy.code = code;
+    copy.code_is_mapped = false;
+    vmFuseChunkRuns(&copy, runs);
+}
+
 // The run's two operands, read as GET_LOCAL a and X would push them: false
 // (nothing changed) when a slot or constant index is out of range, which the
 // fallback then reports.
