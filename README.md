@@ -16,10 +16,22 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-Produces `libpscal_core_static.a`. The current build is the minimal,
-dependency-light configuration (links only `libm` and threads). Optional
-features (SDL graphics/audio, libcurl networking, SQLite) are gated and added as
-the build matures.
+Produces `libpscal_core_static.a`. By default the build is minimal and links
+only `libm` and threads. Optional features are off unless asked for:
+`-DPSCAL_SDL=ON` (graphics and audio), `-DPSCAL_CURL=ON` (HTTP),
+`-DPSCAL_SQLITE=ON` and `-DPSCAL_OPENAI=ON` (needs `PSCAL_CURL`).
+
+## Speed
+
+The VM fuses common runs of instructions into 43 load-time superinstructions,
+takes fast paths for loops and element access, and keeps small records and
+pointer targets on per-thread free lists. `-O0` in any front end turns this
+off. `src/vm/vm_native.h` translates a program to C for the front ends'
+`--native` and `--build`. A summary is in
+[`docs/pscal_vm_overview.md`](docs/pscal_vm_overview.md); the details are in
+the umbrella's
+[VM manual](https://github.com/emkey1/pscal/blob/main/Docs/pscal_vm_manual/pscal_vm_manual.md)
+and [C translation notes](https://github.com/emkey1/pscal/blob/main/Docs/c_backend_scope.md).
 
 ## Install
 
@@ -36,7 +48,7 @@ directly instead of vendoring it via FetchContent.
 
 VM and runtime reference lives in [`docs/`](docs/):
 
-- [`pscal_vm_overview.md`](docs/pscal_vm_overview.md): VM architecture and opcode reference
+- [`pscal_vm_overview.md`](docs/pscal_vm_overview.md): VM architecture, speed and an opcode summary
 - [`pscal_vm_builtins.md`](docs/pscal_vm_builtins.md): catalog of built-in functions
 - [`pscalasm.md`](docs/pscalasm.md): the PSCAL assembler
 - [`pscaljson2bc.md`](docs/pscaljson2bc.md): JSON-to-bytecode reference

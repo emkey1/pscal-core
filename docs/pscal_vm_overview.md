@@ -1,5 +1,10 @@
 # Pscal Virtual Machine Documentation
 
+This page is a summary. The full, current reference, with every opcode's
+encoding and stack effect, is the
+[PSCAL VM Technical Manual](https://github.com/emkey1/pscal/blob/main/Docs/pscal_vm_manual/pscal_vm_manual.md)
+in the umbrella repository; where the two differ, the manual is right.
+
 ### **Pscal VM Architecture**
 
 The Pscal VM is a **stack-based virtual machine**. This means that it uses a stack data structure to store and manipulate data during program execution. Instead of operating on registers like a physical CPU, most instructions (opcodes) operate on values at the top of the stack.
@@ -34,7 +39,7 @@ The VM's architecture is defined by the `VM` struct in `src/vm/vm.h` and consist
 * **Mutex Table:** Runtime-created mutex objects live in the `mutexes` array (max `VM_MAX_MUTEXES = 64`). Each slot tracks a native `pthread_mutex_t` along with whether it is active, enabling synchronization between threads.
 * **Execution Control Flags:**
     * **`exit_requested`**: Set by a builtin to request early exit from the current frame (similar to `EXIT` but triggerable from C code).
-    * **`abort_requested`**: Raised when a builtin requests an immediate interpreter abort (e.g., unrecoverable error).
+    * **`abort_requested`**: Raised when a builtin requests an immediate VM abort (e.g., unrecoverable error).
     * **`runtime_error_raised`**: Set by `runtimeError()`. While `abort_requested` is still set, the dispatch loop returns `INTERPRET_RUNTIME_ERROR` before the next instruction, so an error reported by code that can't return one (`push()`/`pop()`/`peek()`) stops the program instead of unwinding one frame like an exit.
     * **`suspend_unwind_requested`**: Set for cooperative Ctrl-Z style suspension; the VM continues unwinding frames rather than halting immediately.
 * **Frontend Context:** A `void*` pointer (`frontendContext`) allowing frontends (e.g., exsh) to attach per-VM state.
@@ -67,9 +72,38 @@ Both caches are cleared or rebuilt automatically when new bytecode is installed,
 keeping lookups fast while ensuring that hot swaps still honour updated
 definitions.
 
-#### **Inline Global Caches**
+#### **Globals by slot**
 
-Hot global variable accesses can use inline cached variants (`*_CACHED` opcodes). These embed a `Symbol*` pointer directly in the bytecode after the opcode, stored in a slot of `GLOBAL_INLINE_CACHE_SLOT_SIZE` bytes. On first execution, the cache is populated; subsequent executions skip the symbol table lookup entirely. If the cached symbol is invalid, a runtime error is raised.
+Global variables are addressed by slot (`GET_GSLOT`, `SET_GSLOT`,
+`GET_GSLOT_ADDRESS`, `DEFINE_GLOBAL_SLOT`). When bytecode loads, a link step
+turns each global's name into an index into the chunk's slot table, so an
+access is an array index with no lookup by name. After that link step and
+load-time fusion (below), the code is not changed again; debug builds
+protect it read-only (`PSCAL_VM_CODE_PROTECT`).
+
+#### **Speed**
+
+These are on by default; `-O0` turns them off.
+
+* **Fused instructions.** After a chunk loads, `vmFuseChunk` writes one of
+  43 fused opcodes (`0x6A`–`0x94`) over the first byte of each common run of
+  instructions: a local with a constant or another local, a compare and a
+  jump, array element loads and stores, record fields in array elements.
+  A fused handler that meets a case it does not take runs the original
+  instructions, so results and errors are unchanged. Fused opcodes never go
+  into a file, and the verifier rejects them there.
+* **Fast paths** in the dispatch loop for integer arithmetic, loops and
+  element access, with scalars held in the `Value` itself.
+* **Free lists.** A record is one block with its fields; records of up to
+  eight fields, and pointer targets, come from per-thread free lists.
+* **Builtins resolved at load.** A call names its builtin by id, checked
+  against its name once when the chunk loads, so cached bytecode, bytecode
+  files and bundles run as fast as a fresh compile.
+* **Translation to C** (`src/vm/vm_native.h`). `--native` writes a chunk as
+  C, compiles it with the system C compiler into a shared library cached in
+  `~/.pscal/native_cache`, and runs that in place of the dispatch loop. If
+  any step fails, the chunk runs in the VM. `--build` puts the library in a
+  one-file executable. Desktop only.
 
 #### **Execution Flow**
 
@@ -256,25 +290,18 @@ This sequence uses `JUMP_IF_FALSE` to exit the loop and `JUMP` to repeat.
 
 #### **Global Variable Opcodes**
 
-* **`DEFINE_GLOBAL`** / **`DEFINE_GLOBAL16`**:
-    * **Operands:** Variable-length. Includes a constant index for the variable's name (8-bit for `DEFINE_GLOBAL`, 16-bit for `DEFINE_GLOBAL16`), the variable's type, and additional type information (e.g., array dimensions, record structure).
-    * **Encoding:** `[name_const_idx][var_type_enum][payload...]`. For `TYPE_ARRAY`: `[dim_count] { [lower_idx][upper_idx] }*dim_count [elem_var_type][elem_type_name_idx]`. For `TYPE_STRING`: includes a `[len_const_idx]` (0 = dynamic length).
-    * **Action:** Defines a new global variable in the VM's global symbol table.
-* **`GET_GLOBAL`** / **`GET_GLOBAL16`**:
-    * **Operands:** 8-bit or 16-bit constant index for the variable's name.
-    * **Action:** Pushes the value of the specified global variable onto the stack.
-* **`SET_GLOBAL`** / **`SET_GLOBAL16`**:
-    * **Operands:** 8-bit or 16-bit constant index for the variable's name.
-    * **Action:** Pops a value from the stack and assigns it to the specified global variable.
-* **`GET_GLOBAL_ADDRESS`** / **`GET_GLOBAL_ADDRESS16`**:
-    * **Operands:** 8-bit or 16-bit constant index for the variable's name.
-    * **Action:** Pushes a pointer to the specified global variable's `Value` struct onto the stack.
-* **`GET_GLOBAL_CACHED`** / **`GET_GLOBAL16_CACHED`**:
-    * **Operands:** 1-byte or 2-byte constant index (read but unused after first call) + `GLOBAL_INLINE_CACHE_SLOT_SIZE` (8) bytes of inline `Symbol*` cache.
-    * **Action:** Same as `GET_GLOBAL`/`GET_GLOBAL16`, but uses an embedded inline cache for fast repeated access. On first execution, resolves the symbol and writes the `Symbol*` pointer into the bytecode stream; subsequent executions read directly from the cache. Raises a runtime error if the cached symbol becomes invalid.
-* **`SET_GLOBAL_CACHED`** / **`SET_GLOBAL16_CACHED`**:
-    * **Operands:** Same as `GET_GLOBAL_CACHED`/`GET_GLOBAL16_CACHED`.
-    * **Action:** Same as `SET_GLOBAL`/`SET_GLOBAL16`, but with inline `Symbol*` cache. Requires the cache to already be populated (typically by a preceding `GET_GLOBAL_CACHED` to the same global).
+* **`DEFINE_GLOBAL_SLOT`**:
+    * **Operands:** a slot index, then the global's type and its type payload (array bounds, string length, record type name), in the shape `DEFINE_GLOBAL` used.
+    * **Action:** Creates the global in its slot.
+* **`GET_GSLOT`** (`op slot:u16`): pushes a copy of the global in `slot`.
+* **`SET_GSLOT`** (`op slot:u16`): pops a value into the global in `slot`. Writing a constant's slot is a runtime error.
+* **`GET_GSLOT_ADDRESS`** (`op slot:u16`): pushes a pointer to the global's `Value` cell.
+
+The name-addressed opcodes (`DEFINE_GLOBAL`, `GET_GLOBAL`, `SET_GLOBAL`,
+`GET_GLOBAL_ADDRESS`, their `16` forms, and the `_CACHED` forms that wrote a
+`Symbol*` into the code) are retired: no compiler emits them and the VM does
+not run them. They stay in `opcodes.def` so that old bytecode still
+disassembles.
 
 #### **Local Variable Opcodes**
 
@@ -530,7 +557,7 @@ end.
 | **Logical / Bitwise** | `NOT`, `TO_BOOL`, `AND`, `OR`, `XOR`, `SHL`, `SHR` |
 | **Comparison** | `EQUAL`, `NOT_EQUAL`, `GREATER`, `GREATER_EQUAL`, `LESS`, `LESS_EQUAL` |
 | **Control Flow** | `JUMP`, `JUMP_IF_FALSE` |
-| **Global Variables** | `DEFINE_GLOBAL`, `DEFINE_GLOBAL16`, `GET_GLOBAL`, `SET_GLOBAL`, `GET_GLOBAL_ADDRESS`, `GET_GLOBAL16`, `SET_GLOBAL16`, `GET_GLOBAL_ADDRESS16`, `GET_GLOBAL_CACHED`, `SET_GLOBAL_CACHED`, `GET_GLOBAL16_CACHED`, `SET_GLOBAL16_CACHED` |
+| **Global Variables** | `DEFINE_GLOBAL_SLOT`, `GET_GSLOT`, `SET_GSLOT`, `GET_GSLOT_ADDRESS` |
 | **Local Variables** | `GET_LOCAL`, `SET_LOCAL`, `GET_LOCAL_ADDRESS`, `INC_LOCAL`, `DEC_LOCAL`, `RESET_LOCAL` |
 | **Upvalues (Closures)** | `GET_UPVALUE`, `SET_UPVALUE`, `GET_UPVALUE_ADDRESS` |
 | **Initialization** | `INIT_LOCAL_ARRAY`, `INIT_LOCAL_FILE`, `INIT_LOCAL_POINTER`, `INIT_LOCAL_STRING`, `INIT_FIELD_ARRAY`, `PUSH_TYPE_DEFAULT` |
@@ -541,9 +568,10 @@ end.
 | **Function Calls** | `CALL`, `CALL_USER_PROC`, `CALL_INDIRECT`, `PROC_CALL_INDIRECT`, `CALL_METHOD`, `CALL_BUILTIN`, `CALL_BUILTIN_PROC`, `CALL_HOST`, `RETURN`, `EXIT` |
 | **Threading** | `THREAD_CREATE`, `THREAD_JOIN` |
 | **Synchronization** | `MUTEX_CREATE`, `RCMUTEX_CREATE`, `MUTEX_LOCK`, `MUTEX_UNLOCK`, `MUTEX_DESTROY` |
-| **Miscellaneous** | `HALT`, `FORMAT_VALUE`, `CALL_HOST` |
+| **Miscellaneous** | `HALT`, `FORMAT_VALUE`, `FORMAT_VALUE16`, `CALL_HOST` |
+| **Fused (load time only)** | 43 opcodes, `0x6A`–`0x94`; see the VM manual, chapter 3 section 3.7 |
 
 For a catalog of VM built-ins available to front ends, see
 [`pscal_vm_builtins.md`](pscal_vm_builtins.md). For guidance on creating
 new front ends, consult
-[`standalone_vm_frontends.md`](standalone_vm_frontends.md).
+[`standalone_vm_frontends.md`](https://github.com/emkey1/pscal/blob/main/Docs/standalone_vm_frontends.md).
