@@ -12619,35 +12619,24 @@ static bool vprocDecodeFstabField(const char *input, char *out, size_t out_size)
     return true;
 }
 
-#if defined(PSCAL_TARGET_IOS)
-static int vprocEnsureMountSourceAccessFromRuntime(const char *path) {
-    typedef int (*VprocEnsureMountSourceAccessFn)(const char *path);
-    static VprocEnsureMountSourceAccessFn fn = NULL;
-    static bool looked_up = false;
-    if (!looked_up) {
-        looked_up = true;
-        fn = (VprocEnsureMountSourceAccessFn)dlsym(RTLD_DEFAULT, "pscalRuntimeEnsureMountSourceAccess");
-    }
-    if (!fn) {
-        errno = ENOSYS;
-        return -1;
-    }
-    return fn(path);
+/* The app's own definitions replace these two at link time. Not looked up by name: nothing else
+ * refers to the app's, so a release build leaves them out and the lookup finds nothing. */
+__attribute__((weak)) int pscalRuntimeEnsureMountSourceAccess(const char *path) {
+    (void)path;
+    errno = ENOSYS;
+    return -1;
 }
-#endif
+
+__attribute__((weak)) char *pscalRuntimeMountSourceForLabel(const char *label) {
+    (void)label;
+    errno = ENOSYS;
+    return NULL;
+}
 
 /* The folder an fstab label (UUID=...) names, from the runtime that made it. */
 static bool vprocResolveFstabSourceLabel(const char *label, char *out, size_t out_size) {
-    typedef char *(*VprocMountSourceForLabelFn)(const char *label);
-    static VprocMountSourceForLabelFn fn = NULL;
-    static bool looked_up = false;
-    if (!looked_up) {
-        looked_up = true;
-        fn = (VprocMountSourceForLabelFn)dlsym(RTLD_DEFAULT, "pscalRuntimeMountSourceForLabel");
-    }
-    char *path = fn ? fn(label) : NULL;
+    char *path = pscalRuntimeMountSourceForLabel(label);
     if (!path) {
-        errno = fn ? ENOENT : ENOSYS;
         return false;
     }
     bool ok = strlen(path) < out_size;
@@ -12686,7 +12675,7 @@ static bool vprocResolveFstabSourceDir(const char *source, char *source_real, si
             continue;
         }
 #if defined(PSCAL_TARGET_IOS)
-        (void)vprocEnsureMountSourceAccessFromRuntime(candidate);
+        (void)pscalRuntimeEnsureMountSourceAccess(candidate);
 #endif
         char real_buf[PATH_MAX];
         if (!vprocHostRealpathRaw(candidate, real_buf)) {
@@ -12876,6 +12865,14 @@ static void vprocEnsureStartupFstabMounts(void) {
         return;
     }
 
+#if defined(PSCAL_TARGET_IOS)
+    /* Whoever holds the lock may be waiting for the main thread, which knows the picked folders. */
+    if (pthread_main_np()) {
+        if (pthread_mutex_trylock(&gFstabMountsMu) != 0) {
+            return;
+        }
+    } else
+#endif
     pthread_mutex_lock(&gFstabMountsMu);
     if (gFstabMountsLoaded) {
         pthread_mutex_unlock(&gFstabMountsMu);
