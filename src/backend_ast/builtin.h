@@ -383,6 +383,7 @@ Value vmBuiltinShellAnd(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellOr(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellSubshell(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellExecBody(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinShellHoldWords(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellTimeBegin(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellTimeEnd(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellLoop(struct VM_s* vm, int arg_count, Value* args);

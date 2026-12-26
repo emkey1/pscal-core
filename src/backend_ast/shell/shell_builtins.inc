@@ -281,7 +281,88 @@ static bool shellMetadataRunsApart(Value meta) {
            (gShellRuntime.pipeline.active && gShellRuntime.pipeline.stage_count > 1);
 }
 
-Value vmBuiltinShellExec(VM *vm, int arg_count, Value *args) {
+/* How many words went before this call, or -1 for one with all of its own. */
+static long shellHeldWordsBefore(int arg_count, const Value *args) {
+    const char *mark = arg_count > 0 && VALUE_TYPE(args[0]) == TYPE_STRING ? AS_STRING(args[0]) : NULL;
+    return mark && strncmp(mark, "held=", 5) == 0 ? strtol(mark + 5, NULL, 10) : -1;
+}
+
+static bool shellHeldWordsReserve(ShellHeldWords *held, size_t extra) {
+    if (held->count + extra > held->capacity) {
+        size_t capacity = (held->count + extra) * 2;
+        Value *grown = (Value *)realloc(held->items, capacity * sizeof(Value));
+        if (!grown) {
+            return false;
+        }
+        held->items = grown;
+        held->capacity = capacity;
+    }
+    return true;
+}
+
+Value vmBuiltinShellHoldWords(VM *vm, int arg_count, Value *args) {
+    ShellHeldWords *held = &gShellHeldWords;
+    long before = shellHeldWordsBefore(arg_count, args);
+    if (before == 0) {
+        /* What an earlier list left when its command was skipped. */
+        shellHeldWordsFree(held);
+    }
+    if (before < 0 || (size_t)before != held->count || !shellHeldWordsReserve(held, (size_t)arg_count - 1)) {
+        runtimeError(vm, "shell: a list of words was lost");
+        return makeVoid();
+    }
+    for (int i = 1; i < arg_count; ++i) {
+        held->items[held->count++] = makeCopyOfValue(&args[i]);
+    }
+    return makeVoid();
+}
+
+static Value shellCallWithHeldWords(VM *vm, int arg_count, Value *args, VmBuiltinFn run) {
+    long before = shellHeldWordsBefore(arg_count, args);
+    if (before < 0) {
+        return run(vm, arg_count, args);
+    }
+    ShellHeldWords held = gShellHeldWords;
+    memset(&gShellHeldWords, 0, sizeof(gShellHeldWords));
+    Value result = makeVoid();
+    if ((size_t)before != held.count || !shellHeldWordsReserve(&held, (size_t)arg_count - 1)) {
+        runtimeError(vm, "shell: a list of words was lost");
+    } else {
+        /* The call's own stay the call's. */
+        memcpy(held.items + held.count, args + 1, (size_t)(arg_count - 1) * sizeof(Value));
+        result = run(vm, (int)before + arg_count - 1, held.items);
+    }
+    shellHeldWordsFree(&held);
+    return result;
+}
+
+/* $PIPESTATUS after a command. A pipeline has left its stages there. Anything else is a list of one. */
+static void shellNotePipeStatus(void) {
+    if (gShellPipeStatusFresh) {
+        gShellPipeStatusFresh = false;
+    } else if (!gShellRuntime.pipeline.active) {
+        gShellPipeStatus[0] = gShellRuntime.last_status;
+        gShellPipeStatusCount = 1;
+    }
+}
+
+/* False when the trap ended the shell: its `exit` comes before the command, which doesn't run. */
+static bool shellDebugTrapLetsRun(const Value *metadata) {
+    if (!shellTrapIsLive(&gShellDebugTrap)) {
+        return true;
+    }
+    const char *line = VALUE_TYPE(*metadata) == TYPE_STRING && AS_STRING(*metadata)
+                           ? strstr(AS_STRING(*metadata), "line=")
+                           : NULL;
+    if (line && atoi(line + 5) > 0) {
+        gShellCurrentCommandLine = atoi(line + 5);
+    }
+    bool exit_before_trap = gShellExitRequested;
+    shellRuntimeRunDebugTrap();
+    return !gShellExitRequested || exit_before_trap;
+}
+
+static Value shellExecCall(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
     Value result = makeVoid();
     /* After break or continue the rest of the body goes by without running, its words
@@ -290,10 +371,7 @@ Value vmBuiltinShellExec(VM *vm, int arg_count, Value *args) {
         goto cleanup;
     }
     shellCollectJobs();
-    bool exit_before_trap = gShellExitRequested;
-    shellRuntimeRunDebugTrap();
-    /* Its `exit` comes before the command, which doesn't run. */
-    if (gShellExitRequested && !exit_before_trap) {
+    if (arg_count > 0 && !shellDebugTrapLetsRun(&args[0])) {
         goto cleanup;
     }
     ShellCommand cmd;
@@ -325,13 +403,7 @@ Value vmBuiltinShellExec(VM *vm, int arg_count, Value *args) {
         free(gShellLastWord);
         gShellLastWord = last_word;
     }
-    /* A pipeline has left its own stages there. Anything else is a list of one. */
-    if (gShellPipeStatusFresh) {
-        gShellPipeStatusFresh = false;
-    } else if (!gShellRuntime.pipeline.active) {
-        gShellPipeStatus[0] = gShellRuntime.last_status;
-        gShellPipeStatusCount = 1;
-    }
+    shellNotePipeStatus();
     shellProcessSubstitutionsFinish(vm);
 #if defined(PSCAL_TARGET_IOS)
     /* SIGPIPE cannot end one thread, and a builtin writing here is the subshell itself. Ignored or
@@ -379,6 +451,10 @@ cleanup:
     return result;
 }
 
+Value vmBuiltinShellExec(VM *vm, int arg_count, Value *args) {
+    return shellCallWithHeldWords(vm, arg_count, args, shellExecCall);
+}
+
 /* Starts a compound command as one command: see shellRunBody. */
 Value vmBuiltinShellExecBody(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
@@ -393,14 +469,10 @@ Value vmBuiltinShellExecBody(VM *vm, int arg_count, Value *args) {
     }
     shellCollectJobs();
     /* A simple job's words as written name it, and it is a simple command for a DEBUG trap too. A
-     * compound one has none of its own. The trap's `exit` comes before the command. */
+     * compound one has none of its own. */
     bool has_label = arg_count == 3 && VALUE_TYPE(args[2]) == TYPE_STRING && AS_STRING(args[2]);
-    if (has_label) {
-        bool exit_before_trap = gShellExitRequested;
-        shellRuntimeRunDebugTrap();
-        if (gShellExitRequested && !exit_before_trap) {
-            goto cleanup;
-        }
+    if (has_label && !shellDebugTrapLetsRun(&args[0])) {
+        goto cleanup;
     }
     ShellCommand cmd;
     if (!shellBuildCommand(vm, 1, &args[1], &cmd)) {
@@ -425,12 +497,7 @@ Value vmBuiltinShellExecBody(VM *vm, int arg_count, Value *args) {
     }
 #endif
     result = shellExecuteCommand(vm, &cmd);
-    if (gShellPipeStatusFresh) {
-        gShellPipeStatusFresh = false;
-    } else if (!gShellRuntime.pipeline.active) {
-        gShellPipeStatus[0] = gShellRuntime.last_status;
-        gShellPipeStatusCount = 1;
-    }
+    shellNotePipeStatus();
     if (!gShellRuntime.pipeline.active) {
         shellRuntimeProcessPendingSignals();
     }
@@ -529,7 +596,7 @@ cleanup:
     return result;
 }
 
-Value vmBuiltinShellArithmetic(VM *vm, int arg_count, Value *args) {
+static Value shellArithmeticCall(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
     Value result = makeVoid();
 
@@ -548,6 +615,9 @@ Value vmBuiltinShellArithmetic(VM *vm, int arg_count, Value *args) {
         }
 
         shellParseMetadata(meta, &cmd);
+        if (cmd.line > 0) {
+            gShellCurrentCommandLine = cmd.line;
+        }
 
         if (VALUE_TYPE(args[1]) != TYPE_STRING) {
             runtimeError(vm, "((: expected expression");
@@ -595,7 +665,11 @@ Value vmBuiltinShellArithmetic(VM *vm, int arg_count, Value *args) {
             }
         }
 
+        if (!shellDebugTrapLetsRun(&args[0])) {
+            goto dispatch_cleanup;
+        }
         result = shellExecuteCommand(vm, &cmd);
+        shellNotePipeStatus();
         goto cleanup;
 
 dispatch_cleanup:
@@ -629,6 +703,10 @@ dispatch_cleanup:
 cleanup:
     shellRestoreCurrentVm(previous_vm);
     return result;
+}
+
+Value vmBuiltinShellArithmetic(VM *vm, int arg_count, Value *args) {
+    return shellCallWithHeldWords(vm, arg_count, args, shellArithmeticCall);
 }
 
 Value vmBuiltinShellAnd(VM *vm, int arg_count, Value *args) {
@@ -752,7 +830,7 @@ static void shellDropFinalRedirBackups(const char *meta, ShellExecRedirBackup **
 /* The redirections of a compound command, around its whole body. A redirection
  * that fails reports the error and fails the command, without running the body
  * and without ending the script. */
-Value vmBuiltinShellSubshell(VM *vm, int arg_count, Value *args) {
+static Value shellSubshellCall(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
     const char *meta = (arg_count > 0 && VALUE_TYPE(args[0]) == TYPE_STRING) ? AS_STRING(args[0]) : "";
     bool leave = (meta && strstr(meta, "mode=leave") != NULL);
@@ -781,6 +859,7 @@ Value vmBuiltinShellSubshell(VM *vm, int arg_count, Value *args) {
         }
     }
     if (ok && cmd.redir_count > 0) {
+        shellNoteChunkLine(vm);
         shellFlushStandardStreams();
         if (!shellApplyExecRedirections(&cmd, &backups, &backup_count)) {
             ok = false;
@@ -808,7 +887,27 @@ Value vmBuiltinShellSubshell(VM *vm, int arg_count, Value *args) {
     return makeVoid();
 }
 
-Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
+Value vmBuiltinShellSubshell(VM *vm, int arg_count, Value *args) {
+    return shellCallWithHeldWords(vm, arg_count, args, shellSubshellCall);
+}
+
+static bool shellLoopCommandTake(ShellLoopCommand *command, const Value *words, size_t count) {
+    if (count == 0) {
+        return true;
+    }
+    command->words = (char **)calloc(count, sizeof(char *));
+    for (; command->words && command->word_count < count; ++command->word_count) {
+        const Value *word = &words[command->word_count];
+        char *copy = strdup(VALUE_TYPE(*word) == TYPE_STRING && AS_STRING(*word) ? AS_STRING(*word) : "");
+        if (!copy) {
+            break;
+        }
+        command->words[command->word_count] = copy;
+    }
+    return command->word_count == count;
+}
+
+static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
     shellNoteChunkLine(vm);
     VM *previous_vm = shellSwapCurrentVm(vm);
     Value result = makeVoid();
@@ -820,10 +919,10 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
     ShellLoopKind kind = SHELL_LOOP_KIND_WHILE;
     bool until_flag = false;
     size_t redir_count = 0;
-    int condition_kind_value = 0;
-    size_t condition_payload_count = 0;
-    int body_kind_value = 0;
-    size_t body_payload_count = 0;
+    ShellLoopCommand condition = {0};
+    ShellLoopCommand body = {0};
+    size_t condition_words = 0;
+    size_t body_words = 0;
     if (meta && *meta) {
         char *copy = strdup(meta);
         if (copy) {
@@ -854,13 +953,17 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
                             redir_count = (size_t)parsed;
                         }
                     } else if (strcmp(key, "condkind") == 0) {
-                        condition_kind_value = (int)strtol(value ? value : "0", NULL, 10);
+                        condition.kind = (ShellLoopCommandKind)atoi(value);
                     } else if (strcmp(key, "condwords") == 0) {
-                        condition_payload_count = (size_t)strtoul(value ? value : "0", NULL, 10);
+                        condition_words = (size_t)strtoul(value, NULL, 10);
+                    } else if (strcmp(key, "condline") == 0) {
+                        condition.line = atoi(value);
                     } else if (strcmp(key, "bodykind") == 0) {
-                        body_kind_value = (int)strtol(value ? value : "0", NULL, 10);
+                        body.kind = (ShellLoopCommandKind)atoi(value);
                     } else if (strcmp(key, "bodywords") == 0) {
-                        body_payload_count = (size_t)strtoul(value ? value : "0", NULL, 10);
+                        body_words = (size_t)strtoul(value, NULL, 10);
+                    } else if (strcmp(key, "bodyline") == 0) {
+                        body.line = atoi(value);
                     }
                 }
             }
@@ -885,52 +988,6 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
     frame->keep_status = parent_skip;
     frame->break_pending = false;
     frame->continue_pending = false;
-    if (condition_kind_value < SHELL_LOOP_CONDITION_NONE ||
-        condition_kind_value > SHELL_LOOP_CONDITION_ARITH) {
-        condition_kind_value = SHELL_LOOP_CONDITION_NONE;
-    }
-    frame->cond_kind = (ShellLoopConditionKind)condition_kind_value;
-    if ((frame->cond_kind == SHELL_LOOP_CONDITION_TEST ||
-         frame->cond_kind == SHELL_LOOP_CONDITION_BRACKET) &&
-        condition_payload_count == 0) {
-        frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-    }
-    if (frame->cond_kind == SHELL_LOOP_CONDITION_ARITH && condition_payload_count == 0) {
-        frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-    }
-
-    if (body_kind_value < SHELL_LOOP_BODY_KIND_NONE ||
-        body_kind_value > SHELL_LOOP_BODY_KIND_BRACKET_ARITH) {
-        body_kind_value = SHELL_LOOP_BODY_KIND_NONE;
-    }
-    frame->body_kind = (ShellLoopBodyKind)body_kind_value;
-    size_t body_expression_count = 0;
-    switch (frame->body_kind) {
-        case SHELL_LOOP_BODY_KIND_ARITH:
-            body_expression_count = 1;
-            break;
-        case SHELL_LOOP_BODY_KIND_TEST:
-        case SHELL_LOOP_BODY_KIND_BRACKET:
-            if (body_payload_count == 0) {
-                frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-            }
-            break;
-        case SHELL_LOOP_BODY_KIND_TEST_ARITH:
-        case SHELL_LOOP_BODY_KIND_BRACKET_ARITH:
-            if (body_payload_count == 0) {
-                frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-            } else {
-                body_expression_count = 1;
-            }
-            break;
-        default:
-            break;
-    }
-    if (frame->body_kind == SHELL_LOOP_BODY_KIND_NONE) {
-        body_payload_count = 0;
-        body_expression_count = 0;
-    }
-
     ShellCommand redir_cmd;
     memset(&redir_cmd, 0, sizeof(redir_cmd));
     ShellExecRedirBackup *redir_backups = NULL;
@@ -939,7 +996,7 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
     bool ok = true;
 
     int payload_total = (arg_count > 0) ? arg_count - 1 : 0;
-    size_t meta_payload = condition_payload_count + body_payload_count + body_expression_count;
+    size_t meta_payload = condition_words + body_words;
     if ((size_t)payload_total < redir_count + meta_payload) {
         runtimeError(vm, "shell loop: redirection metadata mismatch");
         ok = false;
@@ -953,13 +1010,7 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
     if (payload_without_redirs < 0) {
         payload_without_redirs = 0;
     }
-    int payload_cursor = 1;
-    int condition_start_index = payload_cursor;
-    payload_cursor += (int)condition_payload_count;
-    int body_start_index = payload_cursor;
-    payload_cursor += (int)body_payload_count;
-    int body_expression_index = (body_expression_count > 0) ? payload_cursor : -1;
-    payload_cursor += (int)body_expression_count;
+    int payload_cursor = 1 + (int)meta_payload;
     int redir_start_index = arg_count - (int)redir_count;
     if (redir_start_index < payload_cursor) {
         redir_start_index = payload_cursor;
@@ -1085,133 +1136,13 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
             }
         }
     } else {
-        if (ok && condition_payload_count > 0) {
-            if ((size_t)arg_count < condition_start_index + condition_payload_count + redir_count) {
-                ok = false;
-                frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-            } else {
-                if (frame->cond_kind == SHELL_LOOP_CONDITION_ARITH) {
-                    const Value *entry = &args[condition_start_index];
-                    const char *expr = (VALUE_TYPE(*entry) == TYPE_STRING && AS_STRING(*entry)) ? AS_STRING(*entry) : "";
-                    frame->cond_arith_expression = strdup(expr);
-                    if (!frame->cond_arith_expression) {
-                        ok = false;
-                        frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-                    }
-                } else if (frame->cond_kind == SHELL_LOOP_CONDITION_TEST ||
-                           frame->cond_kind == SHELL_LOOP_CONDITION_BRACKET) {
-                    frame->cond_words = (char **)calloc(condition_payload_count, sizeof(char *));
-                    if (!frame->cond_words) {
-                        ok = false;
-                        frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-                    } else {
-                        for (size_t i = 0; i < condition_payload_count; ++i) {
-                            const Value *entry = &args[condition_start_index + i];
-                            const char *spec = (VALUE_TYPE(*entry) == TYPE_STRING && AS_STRING(*entry)) ? AS_STRING(*entry) : "";
-                            frame->cond_words[i] = strdup(spec);
-                            if (!frame->cond_words[i]) {
-                                ok = false;
-                                for (size_t j = 0; j < i; ++j) {
-                                    free(frame->cond_words[j]);
-                                }
-                                free(frame->cond_words);
-                                frame->cond_words = NULL;
-                                frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-                                break;
-                            }
-                        }
-                        if (ok) {
-                            frame->cond_word_count = condition_payload_count;
-                        }
-                    }
-                } else {
-                    frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-                }
-            }
+        if (ok && (!shellLoopCommandTake(&condition, &args[1], condition_words) ||
+                   !shellLoopCommandTake(&body, &args[1 + condition_words], body_words))) {
+            runtimeError(vm, "shell loop: out of memory");
+            ok = false;
         }
-        if (ok) {
-            switch (frame->body_kind) {
-                case SHELL_LOOP_BODY_KIND_ARITH: {
-                    if (body_expression_count == 0 || body_expression_index < 0 || body_expression_index >= redir_start_index) {
-                        frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                    } else {
-                        const Value *entry = &args[body_expression_index];
-                        const char *expr = (VALUE_TYPE(*entry) == TYPE_STRING && AS_STRING(*entry)) ? AS_STRING(*entry) : "";
-                        frame->body_arith_expression = strdup(expr);
-                        if (!frame->body_arith_expression) {
-                            ok = false;
-                            frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                        }
-                    }
-                    break;
-                }
-                case SHELL_LOOP_BODY_KIND_TEST:
-                case SHELL_LOOP_BODY_KIND_BRACKET:
-                case SHELL_LOOP_BODY_KIND_TEST_ARITH:
-                case SHELL_LOOP_BODY_KIND_BRACKET_ARITH: {
-                    if (body_payload_count == 0 || body_start_index + (int)body_payload_count > redir_start_index) {
-                        frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                        break;
-                    }
-                    frame->body_words = (char **)calloc(body_payload_count, sizeof(char *));
-                    if (!frame->body_words) {
-                        frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                        ok = false;
-                        break;
-                    }
-                    frame->body_word_count = body_payload_count;
-                    for (size_t i = 0; i < body_payload_count; ++i) {
-                        const Value *entry = &args[body_start_index + (int)i];
-                        const char *spec = (VALUE_TYPE(*entry) == TYPE_STRING && AS_STRING(*entry)) ? AS_STRING(*entry) : "";
-                        frame->body_words[i] = strdup(spec);
-                        if (!frame->body_words[i]) {
-                            ok = false;
-                            frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                            for (size_t j = 0; j < i; ++j) {
-                                free(frame->body_words[j]);
-                            }
-                            free(frame->body_words);
-                            frame->body_words = NULL;
-                            frame->body_word_count = 0;
-                            break;
-                        }
-                    }
-                    if (!ok) {
-                        break;
-                    }
-                    if (frame->body_kind == SHELL_LOOP_BODY_KIND_TEST_ARITH ||
-                        frame->body_kind == SHELL_LOOP_BODY_KIND_BRACKET_ARITH) {
-                        if (body_expression_count == 0 || body_expression_index < 0 || body_expression_index >= redir_start_index) {
-                            frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                            break;
-                        }
-                        const Value *entry = &args[body_expression_index];
-                        const char *expr = (VALUE_TYPE(*entry) == TYPE_STRING && AS_STRING(*entry)) ? AS_STRING(*entry) : "";
-                        frame->body_arith_expression = strdup(expr);
-                        if (!frame->body_arith_expression) {
-                            ok = false;
-                            frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                        }
-                    }
-                    break;
-                }
-                case SHELL_LOOP_BODY_KIND_COLON:
-                case SHELL_LOOP_BODY_KIND_TRUE:
-                case SHELL_LOOP_BODY_KIND_FALSE:
-                case SHELL_LOOP_BODY_KIND_NONE:
-                default:
-                    if (body_payload_count != 0 || body_expression_count != 0) {
-                        frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-                    }
-                    break;
-            }
-        } else {
-            frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-        }
-        if (frame->body_kind == SHELL_LOOP_BODY_KIND_NONE) {
-            body_payload_count = 0;
-            body_expression_count = 0;
-        }
+        frame->condition = condition;
+        frame->body = body;
         if (payload_without_redirs > 0) {
             runtimeError(vm, "shell loop: unexpected arguments");
             ok = false;
@@ -1279,6 +1210,10 @@ Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
     shellMaybeResetPipeline();
     shellRestoreCurrentVm(previous_vm);
     return result;
+}
+
+Value vmBuiltinShellLoop(VM *vm, int arg_count, Value *args) {
+    return shellCallWithHeldWords(vm, arg_count, args, shellLoopCall);
 }
 
 /* errexit already had its say about the command that set this status. Only a failure it
@@ -1414,7 +1349,7 @@ cleanup:
     return result;
 }
 
-Value vmBuiltinShellCaseClause(VM *vm, int arg_count, Value *args) {
+static Value shellCaseClauseCall(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
     Value result = makeVoid();
     shellRuntimeEnterCondition();
@@ -1510,6 +1445,10 @@ cleanup:
     shellRuntimeLeaveCondition();
     shellRestoreCurrentVm(previous_vm);
     return result;
+}
+
+Value vmBuiltinShellCaseClause(VM *vm, int arg_count, Value *args) {
+    return shellCallWithHeldWords(vm, arg_count, args, shellCaseClauseCall);
 }
 
 Value vmBuiltinShellCaseEnd(VM *vm, int arg_count, Value *args) {
@@ -5115,7 +5054,9 @@ Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
     gShellTrapStatusValid = false;
     gShellReturnScopeDepth++;
     gShellTextDepth++;
+    int call_line = gShellCurrentCommandLine;
     int status = shellRunSource(source, path, &opts, &exit_requested);
+    gShellCurrentCommandLine = call_line;
     gShellTextDepth--;
     shellUnwindChunk(loop_depth, case_depth);
     bool returned = gShellReturnPending;
@@ -5246,6 +5187,7 @@ Value vmBuiltinShellEval(VM *vm, int arg_count, Value *args) {
         size_t case_depth = gShellCaseStack.count;
         gShellTextDepth++;
         status = shellRunSource(script, "<eval>", &opts, &exit_requested);
+        gShellCurrentCommandLine = opts.first_line;
         gShellTextDepth--;
         shellUnwindChunk(loop_depth, case_depth);
     }
@@ -8678,20 +8620,19 @@ static bool shellCommandCollectInfo(const char *name,
             canonical_override = true;
         }
     }
-    bool applet_registered = false;
 #if defined(PSCAL_TARGET_IOS)
+    /* Every tool is in the applet table. Some are in the VM's builtins too, and those are no
+     * builtins of the shell; a name of the shell's own (echo, pwd, test) is, as under bash. */
     const SmallclueApplet *applet = smallclueFindApplet(name);
-    if (applet) {
-        applet_registered = smallclueIsRegisteredBuiltinName(name);
-    }
-    if (applet && applet_registered && !canonical_override) {
+    if (applet && !canonical_override && (!is_runtime_builtin || smallclueIsRegisteredBuiltinName(name))) {
         if (!shellCommandAppendResult(&results, &count, SHELL_COMMAND_RESULT_APPLET, applet->name)) {
             goto error;
         }
+        is_runtime_builtin = false;
     }
 #endif
 
-    if (is_runtime_builtin && (!applet_registered || canonical_override)) {
+    if (is_runtime_builtin) {
         const char *builtin_name = canonical ? canonical : name;
         if (!shellCommandAppendResult(&results, &count, SHELL_COMMAND_RESULT_BUILTIN, builtin_name)) {
             goto error;
@@ -8893,7 +8834,7 @@ static bool shellHashResolveExecutable(const char *name, char **out_path) {
 
 static bool shellHashAddName(const char *name) {
     if (!name || !*name) {
-        return true;
+        return false;
     }
     if (strchr(name, '/')) {
         return true;
@@ -8907,6 +8848,11 @@ static bool shellHashAddName(const char *name) {
     bool success = true;
     for (size_t i = 0; i < count; ++i) {
         ShellCommandResult *res = &results[i];
+        if (res->kind == SHELL_COMMAND_RESULT_FUNCTION || res->kind == SHELL_COMMAND_RESULT_BUILTIN ||
+            res->kind == SHELL_COMMAND_RESULT_APPLET) {
+            hashed = true;   /* It runs, and from no file, so there is no path to remember. */
+            break;
+        }
         if (res->kind == SHELL_COMMAND_RESULT_FILE && res->detail && *res->detail) {
             ShellHashEntry *entry = shellHashFindEntry(name);
             bool new_entry = (entry == NULL);
@@ -11279,9 +11225,9 @@ Value vmBuiltinShellContinue(VM *vm, int arg_count, Value *args) {
 #define gShellAliasCount gShellAliasTableCount
 #endif
 
-static void shellWriteAllFd(int fd, const char *buf, size_t len) {
-    if (fd < 0 || !buf || len == 0) {
-        return;
+static bool shellWriteAllFd(int fd, const char *buf, size_t len) {
+    if (fd < 0 || !buf) {
+        return false;
     }
     size_t off = 0;
     while (off < len) {
@@ -11290,13 +11236,14 @@ static void shellWriteAllFd(int fd, const char *buf, size_t len) {
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            return false;
         }
         if (n == 0) {
-            break;
+            return false;
         }
         off += (size_t)n;
     }
+    return true;
 }
 
 static void shellFdVprintf(int fd, const char *fmt, va_list ap) {
@@ -11352,14 +11299,14 @@ static void shellReportRecoverableError(VM *vm, bool with_location, const char *
     }
     va_end(args);
 
+    /* As bash's: the file and the line, and at a prompt the shell's name alone. */
     const char *script = NULL;
     int line = 0;
     if (with_location) {
-        script = shellRuntimeGetArg0();
-        if (script && *script) {
+        script = "exsh";
+        if (!shellRuntimeIsInteractive()) {
+            script = shellRuntimeCurrentSourceName();
             line = shellRuntimeCurrentCommandLine();
-        } else {
-            script = NULL;
         }
     }
 
@@ -14718,98 +14665,152 @@ static bool shellLoopExpandEncodedWords(const char *const *encoded_words,
     return true;
 }
 
-static int shellLoopEvaluateTestWordsEncoded(char **encoded_words,
-                                             size_t word_count,
-                                             bool is_bracket) {
+/* `$_` is the last word of the last command. */
+static void shellNoteLastWord(const char *word) {
+    if (gShellLastWord && strcmp(gShellLastWord, word) == 0) {
+        return;
+    }
+    char *copy = strdup(word);
+    if (copy) {
+        free(gShellLastWord);
+        gShellLastWord = copy;
+    }
+}
+
+static int shellLoopEvaluateTest(VM *vm, const ShellLoopCommand *command) {
+    bool is_bracket = command->kind == SHELL_LOOP_COMMAND_BRACKET;
     char **words = NULL;
-    size_t expanded = 0;
+    size_t count = 0;
     int status = 1;
-    if (encoded_words &&
-        shellLoopExpandEncodedWords((const char *const *)encoded_words,
-                                    word_count,
-                                    &words,
-                                    &expanded) &&
-        expanded >= 1) {
-        const char **argv = (const char **)((expanded > 1) ? &words[1] : NULL);
-        int argc = (int)((expanded > 1) ? (expanded - 1) : 0);
+    gShellExpansionFailed = false;
+    if (shellLoopExpandEncodedWords((const char *const *)command->words, command->word_count, &words, &count) &&
+        count > 0 && !gShellExpansionFailed) {
+        const char **argv = (const char **)(count > 1 ? &words[1] : NULL);
+        int argc = (int)count - 1;
         bool result = false;
         if (shellBuiltinTestFastEval(argv, argc, is_bracket, &result)) {
             status = result ? 0 : 1;
         } else {
-            status = shellTestEvaluateSlowly(gShellCurrentVm, words[0], argv, argc - (is_bracket ? 1 : 0), is_bracket);
+            status = shellTestEvaluateSlowly(vm, words[0], argv, argc - (is_bracket ? 1 : 0), is_bracket);
         }
+        shellNoteLastWord(words[count - 1]);
     }
-    shellLoopFreeWordList(words, expanded);
+    shellLoopFreeWordList(words, count);
     return status;
 }
 
-static int shellLoopEvaluateArithmeticExpression(const char *expression) {
-    int arith_status = 1;
-    if (expression && shellBuiltinArithmeticFastEval(expression, &arith_status)) {
-        return arith_status;
+static const char *shellLoopCommandName(const ShellLoopCommand *command) {
+    switch (command->kind) {
+        case SHELL_LOOP_COMMAND_COLON:
+            return ":";
+        case SHELL_LOOP_COMMAND_TRUE:
+            return "true";
+        case SHELL_LOOP_COMMAND_FALSE:
+            return "false";
+        case SHELL_LOOP_COMMAND_TEST:
+            return "test";
+        case SHELL_LOOP_COMMAND_BRACKET:
+            return "[";
+        default:
+            return NULL;
     }
-    return arith_status;
 }
 
-static bool shellLoopEvaluateConditionSimple(ShellLoopFrame *frame, int *status_out) {
+/* Whether it has to run as any other command does: `set -x` shows it, a DEBUG trap runs before it,
+ * and the script may have a function or an alias of its name. */
+static bool shellLoopCommandNeedsCall(ShellLoopCommand *command) {
+    if (gShellRuntime.xtrace_enabled || shellTrapIsLive(&gShellDebugTrap)) {
+        return true;
+    }
+    const char *name = shellLoopCommandName(command);
+    if (!name) {
+        return false;
+    }
+    unsigned changes = gShellFunctionChanges;
+    if (command->functions_seen != changes) {
+        command->functions_seen = changes;
+        command->is_function = shellFunctionIsDefined(name);
+    }
+    return command->is_function || (gShellAliasCount > 0 && shellRuntimeAliasExpands(name));
+}
+
+/* The calls it would have been compiled to. A function can start loops of its own, which moves the
+ * frame the command is in. */
+static void shellLoopCallCommand(VM *vm, const ShellLoopCommand *command) {
+    bool is_arithmetic = command->kind == SHELL_LOOP_COMMAND_ARITH;
+    size_t word_count = command->word_count;
+    Value *args = (Value *)calloc(word_count + 1, sizeof(Value));
+    if (!args) {
+        runtimeError(vm, "shell loop: out of memory");
+        shellUpdateStatus(1);
+        return;
+    }
+    char meta[64];
+    snprintf(meta, sizeof(meta), "bg=0;pipe=0;head=1;tail=1;line=%d;col=0", command->line);
+    args[0] = makeString(meta);
+    for (size_t i = 0; i < word_count; ++i) {
+        args[i + 1] = makeString(command->words[i]);
+    }
+    Value stages = makeString("stages=1;negated=0;merge=0");
+    Value result = vmBuiltinShellPipeline(vm, 1, &stages);
+    freeValue(&stages);
+    freeValue(&result);
+    result = is_arithmetic ? vmBuiltinShellArithmetic(vm, (int)word_count + 1, args)
+                           : vmBuiltinShellExec(vm, (int)word_count + 1, args);
+    freeValue(&result);
+    for (size_t i = 0; i <= word_count; ++i) {
+        freeValue(&args[i]);
+    }
+    free(args);
+}
+
+/* Runs a loop's condition, or the one command of its body, and leaves its status as the shell's. */
+static void shellLoopRunCommand(VM *vm, ShellLoopCommand *command) {
+    if (shellLoopCommandNeedsCall(command)) {
+        shellLoopCallCommand(vm, command);
+        return;
+    }
+    VM *previous_vm = shellSwapCurrentVm(vm);
+    if (gShellJobCount > 0) {
+        shellCollectJobs();
+    }
+    gShellRuntime.commands_run++;
+    if (command->line > 0) {
+        gShellCurrentCommandLine = command->line;
+    }
     int status = 1;
-    shellNoteChunkLine(gShellCurrentVm);
-    switch (frame->cond_kind) {
-        case SHELL_LOOP_CONDITION_TEST:
-        case SHELL_LOOP_CONDITION_BRACKET:
-            status = shellLoopEvaluateTestWordsEncoded(frame->cond_words,
-                                                       frame->cond_word_count,
-                                                       frame->cond_kind == SHELL_LOOP_CONDITION_BRACKET);
+    switch (command->kind) {
+        case SHELL_LOOP_COMMAND_ARITH:
+            if (command->word_count > 0) {
+                shellBuiltinArithmeticFastEval(command->words[0], &status);
+            }
             break;
-        case SHELL_LOOP_CONDITION_COLON:
-        case SHELL_LOOP_CONDITION_TRUE:
-            status = 0;
+        case SHELL_LOOP_COMMAND_TEST:
+        case SHELL_LOOP_COMMAND_BRACKET:
+            status = shellLoopEvaluateTest(vm, command);
             break;
-        case SHELL_LOOP_CONDITION_FALSE:
-            status = 1;
-            break;
-        case SHELL_LOOP_CONDITION_ARITH:
-            status = shellLoopEvaluateArithmeticExpression(frame->cond_arith_expression);
-            break;
-        case SHELL_LOOP_CONDITION_NONE:
         default:
-            status = 1;
+            status = command->kind == SHELL_LOOP_COMMAND_FALSE ? 1 : 0;
+            shellNoteLastWord(shellLoopCommandName(command));
             break;
     }
-    if (status_out) {
-        *status_out = status;
-    }
-    bool ready = (status == 0);
-    if (frame->kind == SHELL_LOOP_KIND_UNTIL) {
-        ready = !ready;
-    }
-    return ready;
+    shellUpdateStatus(status);
+    gShellPipeStatusFresh = false;
+    shellNotePipeStatus();
+    shellRestoreCurrentVm(previous_vm);
 }
 
-static int shellLoopExecuteBodySimple(ShellLoopFrame *frame) {
-    switch (frame->body_kind) {
-        case SHELL_LOOP_BODY_KIND_NONE:
-        case SHELL_LOOP_BODY_KIND_COLON:
-        case SHELL_LOOP_BODY_KIND_TRUE:
-            return 0;
-        case SHELL_LOOP_BODY_KIND_FALSE:
-            return 1;
-        case SHELL_LOOP_BODY_KIND_TEST:
-        case SHELL_LOOP_BODY_KIND_BRACKET:
-            return shellLoopEvaluateTestWordsEncoded(frame->body_words,
-                                                     frame->body_word_count,
-                                                     frame->body_kind == SHELL_LOOP_BODY_KIND_BRACKET);
-        case SHELL_LOOP_BODY_KIND_ARITH:
-            return shellLoopEvaluateArithmeticExpression(frame->body_arith_expression);
-        case SHELL_LOOP_BODY_KIND_TEST_ARITH:
-        case SHELL_LOOP_BODY_KIND_BRACKET_ARITH:
-            (void)shellLoopEvaluateTestWordsEncoded(frame->body_words,
-                                                    frame->body_word_count,
-                                                    frame->body_kind == SHELL_LOOP_BODY_KIND_BRACKET_ARITH);
-            return shellLoopEvaluateArithmeticExpression(frame->body_arith_expression);
-        default:
-            return 0;
-    }
+/* Whether the loop goes on to its body. */
+static bool shellLoopRunCondition(VM *vm, ShellLoopFrame *frame) {
+    bool until = frame->kind == SHELL_LOOP_KIND_UNTIL;
+    shellRuntimeEnterCondition();
+    shellLoopRunCommand(vm, &frame->condition);
+    /* What a command in a condition leaves for `set -e` is taken back, as after any condition. */
+    (void)vmHostShellLastStatus(vm);
+    bool holds = gShellRuntime.last_status == 0;
+    shellRuntimeLeaveCondition();
+    /* A function or a trap may have ended the shell, and the body would replace its status. */
+    return holds != until && !gShellExitRequested;
 }
 
 /* A signal's trap acts on the chunk it broke into, and that is this one: a function's body or a
@@ -14820,84 +14821,56 @@ static void shellLoopTakeSignals(VM *vm) {
     shellRestoreCurrentVm(previous_vm);
 }
 
-Value vmHostShellLoopCheckCondition(VM *vm) {
+/* What `set -e` or an ERR trap makes of the body's last command. It comes before the loop's next
+ * step, whose own status would take that failure's place, and finds the loop where it stood. */
+static void shellLoopSettleFailure(VM *vm) {
+    if (!gShellRuntime.errexit_pending || gShellExitRequested || gShellReturnPending || gShellDiscardPending) {
+        return;
+    }
+    VM *previous_vm = shellSwapCurrentVm(vm);
+    bool aborting = vm && vm->abort_requested;
+    gShellRuntime.errexit_defer_active = false;
+    shellRuntimeMaybeRequestPendingExit(vm);
+    if (vm) {
+        /* CALL_HOST takes an abort for an error; exit_requested alone ends the chunk. */
+        vm->abort_requested = aborting;
+    }
+    shellRestoreCurrentVm(previous_vm);
+}
+
+/* False when the loop is not to run its next command: a trap has just ended the shell, whose status
+ * that would replace, or the loop started while the body around it was being skipped. */
+static ShellLoopFrame *shellLoopNextCommand(VM *vm) {
     shellLoopTakeSignals(vm);
-    if (gShellExitRequested) {
-        /* A trap just ended the shell: the condition would replace the status it ended with. */
-        return makeBoolean(false);
-    }
     ShellLoopFrame *frame = shellLoopTop();
-    if (!frame) {
-        shellRuntimeEnterCondition();
-        shellRuntimeLeaveCondition();
-        shellUpdateStatus(0);
-        return makeBoolean(true);
-    }
-    if (frame->keep_status) {
-        return makeBoolean(false);
-    }
+    return gShellExitRequested || !frame || frame->keep_status ? NULL : frame;
+}
 
-    shellRuntimeEnterCondition();
-
-    int status = 1;
-    bool ready = shellLoopEvaluateConditionSimple(frame, &status);
-
-    shellUpdateStatus(status);
-
-    shellRuntimeLeaveCondition();
-
-    return makeBoolean(ready);
+Value vmHostShellLoopCheckCondition(VM *vm) {
+    ShellLoopFrame *frame = shellLoopNextCommand(vm);
+    return makeBoolean(frame && shellLoopRunCondition(vm, frame));
 }
 
 Value vmHostShellLoopExecuteBody(VM *vm) {
-    shellLoopTakeSignals(vm);
-    if (gShellExitRequested) {
-        /* A trap just ended the shell: the body would replace the status it ended with. */
+    ShellLoopFrame *frame = shellLoopNextCommand(vm);
+    if (!frame) {
         return makeBoolean(false);
     }
-    ShellLoopFrame *frame = shellLoopTop();
-    if (!frame) {
-        shellUpdateStatus(0);
-        return makeBoolean(true);
-    }
-
-    int status = shellLoopExecuteBodySimple(frame);
-    shellUpdateStatus(status);
-    Value advance = vmHostShellLoopAdvance(vm);
-    return advance;
+    shellLoopRunCommand(vm, &frame->body);
+    return vmHostShellLoopAdvance(vm);
 }
 
 Value vmHostShellLoopCheckBody(VM *vm) {
-    shellLoopTakeSignals(vm);
-    if (gShellExitRequested) {
-        /* A trap just ended the shell: the condition would replace the status it ended with. */
+    ShellLoopFrame *frame = shellLoopNextCommand(vm);
+    if (!frame || !shellLoopRunCondition(vm, frame)) {
         return makeBoolean(false);
     }
-    ShellLoopFrame *frame = shellLoopTop();
+    frame = shellLoopTop();
     if (!frame) {
-        shellRuntimeEnterCondition();
-        shellRuntimeLeaveCondition();
-        shellUpdateStatus(0);
-        return makeBoolean(true);
-    }
-    if (frame->keep_status) {
         return makeBoolean(false);
     }
-
-    shellRuntimeEnterCondition();
-    int cond_status = 1;
-    bool ready = shellLoopEvaluateConditionSimple(frame, &cond_status);
-    shellUpdateStatus(cond_status);
-    shellRuntimeLeaveCondition();
-
-    if (!ready) {
-        return makeBoolean(false);
-    }
-
-    int body_status = shellLoopExecuteBodySimple(frame);
-    shellUpdateStatus(body_status);
-    Value advance = vmHostShellLoopAdvance(vm);
-    return advance;
+    shellLoopRunCommand(vm, &frame->body);
+    return vmHostShellLoopAdvance(vm);
 }
 
 Value vmHostShellLastStatus(VM *vm) {
@@ -14962,6 +14935,10 @@ Value vmHostShellLoopAdvance(VM *vm) {
      * would go round for good, `break` included. */
     if (frame->keep_status) {
         frame->for_active = false;
+        return makeBoolean(false);
+    }
+    shellLoopSettleFailure(vm);
+    if (gShellReturnPending || gShellDiscardPending) {
         return makeBoolean(false);
     }
     frame->status = gShellRuntime.last_status;

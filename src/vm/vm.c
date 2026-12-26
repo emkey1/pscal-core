@@ -14832,7 +14832,7 @@ native_step_resume:;
     static _Thread_local bool step_exit_flag_ready = false;
     static _Thread_local const volatile bool *step_exit_flag_cached = NULL;
     if (step_profile_cached < 0) step_profile_cached = vmOpcodeProfileIsEnabled() ? 1 : 0;
-    if (!step_exit_flag_ready) {
+    if (!step_exit_flag_ready || vm->native_step == 5) {
         step_exit_flag_cached = shellRuntimePendingExitFlag();
         step_exit_flag_ready = true;
     }
@@ -14843,8 +14843,9 @@ native_step_resume:;
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
 #endif
 #if VM_STEP_MODE
-    // native_step 2 (pscalNativeAttend): only the loop-top checks.
-    if (vm->native_step == 2) goto native_attend_top;
+    // native_step 2 (pscalNativeAttend): only the loop-top checks. 5
+    // (nativeAfterShellCall) starts with them, as after any call.
+    if (vm->native_step == 2 || vm->native_step == 5) goto native_attend_top;
     goto fetch_instruction;
 #endif
 
@@ -15567,7 +15568,14 @@ native_attend_top:;
         }
 fetch_instruction:
 #if VM_STEP_MODE
-        if (vm->native_step == 4) {
+        if (vm->native_step == 5) {
+            // nativeAfterShellCall: run until the shell has settled what a
+            // failed command does.
+            if (!pending_exit_flag || !*pending_exit_flag) {
+                vm->native_step_done = 1;
+                return INTERPRET_OK;
+            }
+        } else if (vm->native_step == 4) {
             ptrdiff_t at_ = vm->ip - vm->chunk->code;
             if (vm->chunk != gPscalNativeChunk || at_ < (ptrdiff_t)gNativeRunLo || at_ >= (ptrdiff_t)gNativeRunHi) {
                 vm->native_step_done = 1;

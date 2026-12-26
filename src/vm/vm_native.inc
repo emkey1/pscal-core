@@ -900,6 +900,25 @@ int pscalNativeAttend(VM* vm) {
     return vm->native_step_done ? 0 : 2;
 }
 
+// Whether the program is a shell script, whose failed commands end it under
+// set -e and run its ERR trap. Set when the library is loaded.
+static PSCAL_THREAD_LOCAL bool gPscalNativeShell;
+
+// After a call that may have run a command: 0 to go on at vm->ip, 1 after an
+// error, 2 when the program ended. A command that failed leaves an exit
+// pending, which the shell takes back or carries out between the
+// instructions that follow: the VM runs those, until it is settled.
+static int nativeAfterShellCall(VM* vm) {
+    const volatile bool* pending = shellRuntimePendingExitFlag();
+    if (!pending || !*pending) return 0;
+    vm->native_step = 5;
+    vm->native_step_done = 0;
+    InterpretResult r = vmInterpretStep(vm, vm->chunk, NULL, NULL, NULL, 0);
+    vm->native_step = 0;
+    if (r != INTERPRET_OK) return 1;
+    return vm->native_step_done ? 0 : 2;
+}
+
 // CALL_BUILTIN: 0 to go on at vm->ip, 1 after an error, 2 when the program
 // ended.
 int pscalNativeCallBuiltin(VM* vm, uint32_t pc) {
@@ -909,7 +928,8 @@ int pscalNativeCallBuiltin(VM* vm, uint32_t pc) {
     bool halted = false;
     InterpretResult r = vmCallBuiltinOp(vm, (uint16_t)((at[1] << 8) | at[2]), at[3], &halted);
     if (r != INTERPRET_OK) return 1;
-    return halted ? 2 : 0;
+    if (halted) return 2;
+    return gPscalNativeShell ? nativeAfterShellCall(vm) : 0;
 }
 
 // CALL_BUILTIN_PROC: 0 to go on at vm->ip, 1 after an error, 2 when the
@@ -936,12 +956,13 @@ int pscalNativeCallBuiltinProc(VM* vm, uint32_t pc) {
     bool halted = false;
     InterpretResult r = vmCallBuiltinProcOp(vm, builtin_id, name_const_idx, arg_count, &halted);
     if (r != INTERPRET_OK) return 1;
-    return halted ? 2 : 0;
+    if (halted) return 2;
+    return gPscalNativeShell ? nativeAfterShellCall(vm) : 0;
 }
 
 // CALL_HOST at pc: the VM's case (exsh's commands and expansions are host
-// functions). 0 when done, 1 after an error, 3 (nothing done) for an id
-// the VM must report.
+// functions). 0 when done, 1 after an error, 2 when the program ended, 3
+// (nothing done) for an id the VM must report.
 int pscalNativeCallHost(VM* vm, uint32_t pc) {
     uint8_t* at = vm->chunk->code + pc;
     HostFunctionID id = (HostFunctionID)at[1];
@@ -954,7 +975,7 @@ int pscalNativeCallHost(VM* vm, uint32_t pc) {
         return 1;
     }
     push(vm, result);
-    return 0;
+    return gPscalNativeShell ? nativeAfterShellCall(vm) : 0;
 }
 
 // Code the translated program does not have: run the VM (the step compile,
@@ -1107,6 +1128,7 @@ bool vmNativeAttachLibrary(BytecodeChunk* chunk, const char* path, char* err, si
     }
     gPscalNativeMain = fn;
     gPscalNativeChunk = chunk;
+    gPscalNativeShell = frontendIsShell();
     if (getenv("PSCAL_NATIVE_PROFILE")) {
         gNativeStepCountsLen = chunk->count;
         gNativeStepCounts = calloc((size_t)chunk->count, sizeof(unsigned long));
@@ -2413,7 +2435,7 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
         case CALL_HOST:
             // Back at the next instruction unless the host function moved ip
             // or needs attention; the frame's slots reread.
-            fprintf(f, "    { int r_ = pscalNativeCallHost(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 3) STEP(%d);\n"
+            fprintf(f, "    { int r_ = pscalNativeCallHost(vm, %d); if (r_ == 1) return INTERPRET_RUNTIME_ERROR; if (r_ == 2) return INTERPRET_OK; if (r_ == 3) STEP(%d);\n"
                        "      if (vm->frameCount == 0 || vm->ip != vm->chunk->code + %d || ATTN()) goto dispatch; slots = vm->frames[vm->frameCount - 1].slots; }\n", pc, pc, pc + 2);
             return;
         case CALL_BUILTIN_PROC:

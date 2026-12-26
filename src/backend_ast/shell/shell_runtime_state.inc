@@ -938,6 +938,8 @@ typedef struct ShellFunctionEntry {
 
 static ShellFunctionEntry *gShellFunctionTable = NULL;
 static size_t gShellFunctionTableCount = 0;
+/* Counts definitions and `unset -f`, in every table, so a loop need not look a name up each pass. */
+static _Atomic unsigned gShellFunctionChanges = 1;
 static ShellAlias *gShellAliasTable = NULL;
 static size_t gShellAliasTableCount = 0;
 #if defined(PSCAL_TARGET_IOS)
@@ -1311,6 +1313,8 @@ static locale_t gShellUtf8Locale = (locale_t)0;
 static void shellInitUtf8Locale(void) {
     gShellUtf8Locale = newlocale(LC_CTYPE_MASK, "", (locale_t)0);
 }
+
+static void shellNoteChunkLine(VM *vm);
 
 static void shellRuntimeSetCurrentCommandLocation(int line, int column) {
     gShellCurrentCommandLine = line;
@@ -2629,6 +2633,7 @@ typedef struct {
     VProcEnv *env;
     int subshell_pid;
     int return_scope; /* this one always */
+    int line;         /* and this, for what the thread's messages name */
 } ShellThreadLink;
 #endif
 
@@ -2657,6 +2662,8 @@ typedef struct {
     bool job_tail;
     /* It is a job on its own: its words see the stdin it was started with, and it does not. */
     bool job_stdin_null;
+    /* `$(<file)`: no word, and it writes what the file holds. */
+    bool prints_input;
 #if defined(PSCAL_TARGET_IOS)
     ShellBodyState *body_state;
     /* {name}> f on a stage or job with a state of its own: name goes there, once it has one. */
@@ -2687,27 +2694,17 @@ typedef enum {
     SHELL_LOOP_KIND_CFOR
 } ShellLoopKind;
 
+/* A command a loop runs itself, without the calls that any other takes: its condition, or a body that
+ * is this one command. The numbers are codegen's LoopCommandKind. */
 typedef enum {
-    SHELL_LOOP_CONDITION_NONE = 0,
-    SHELL_LOOP_CONDITION_TEST = 1,
-    SHELL_LOOP_CONDITION_BRACKET = 2,
-    SHELL_LOOP_CONDITION_COLON = 3,
-    SHELL_LOOP_CONDITION_TRUE = 4,
-    SHELL_LOOP_CONDITION_FALSE = 5,
-    SHELL_LOOP_CONDITION_ARITH = 6
-} ShellLoopConditionKind;
-
-typedef enum {
-    SHELL_LOOP_BODY_KIND_NONE = 0,
-    SHELL_LOOP_BODY_KIND_COLON,
-    SHELL_LOOP_BODY_KIND_TRUE,
-    SHELL_LOOP_BODY_KIND_FALSE,
-    SHELL_LOOP_BODY_KIND_TEST,
-    SHELL_LOOP_BODY_KIND_BRACKET,
-    SHELL_LOOP_BODY_KIND_ARITH,
-    SHELL_LOOP_BODY_KIND_TEST_ARITH,
-    SHELL_LOOP_BODY_KIND_BRACKET_ARITH
-} ShellLoopBodyKind;
+    SHELL_LOOP_COMMAND_NONE = 0,
+    SHELL_LOOP_COMMAND_COLON,
+    SHELL_LOOP_COMMAND_TRUE,
+    SHELL_LOOP_COMMAND_FALSE,
+    SHELL_LOOP_COMMAND_TEST,
+    SHELL_LOOP_COMMAND_BRACKET,
+    SHELL_LOOP_COMMAND_ARITH
+} ShellLoopCommandKind;
 
 typedef struct {
     char *name;
@@ -3117,6 +3114,15 @@ static void shellFreeRedirections(ShellCommand *cmd);
 static void shellAbortPipeline(void);
 static void shellResetPipeline(void);
 
+typedef struct {
+    ShellLoopCommandKind kind;
+    int line;
+    char **words; /* as the call would have them, encoded, or the one expression of (( )) */
+    size_t word_count;
+    bool is_function; /* as of functions_seen, a gShellFunctionChanges */
+    unsigned functions_seen;
+} ShellLoopCommand;
+
 typedef struct ShellLoopFrame {
     ShellLoopKind kind;
     bool skip_body;
@@ -3132,14 +3138,8 @@ typedef struct ShellLoopFrame {
     char *cfor_update;
     bool cfor_condition_cached;
     bool cfor_condition_value;
-    ShellLoopConditionKind cond_kind;
-    char **cond_words;
-    size_t cond_word_count;
-    char *cond_arith_expression;
-    ShellLoopBodyKind body_kind;
-    char **body_words;
-    size_t body_word_count;
-    char *body_arith_expression;
+    ShellLoopCommand condition;
+    ShellLoopCommand body;
     bool redirs_active;
     ShellRedirection *applied_redirs;
     size_t applied_redir_count;
@@ -4069,6 +4069,25 @@ void shellRuntimeRefreshTrapEnabled(void) {
 #endif
 }
 
+/* A call carries at most 255 arguments. What a longer list has before its last ones went ahead, in calls
+ * of __shell_hold_words, and all of them, the call's own included, begin with `held=` and how many
+ * words went before. The words are constants, so only a trap can run in between. */
+typedef struct {
+    Value *items;
+    size_t count;
+    size_t capacity;
+} ShellHeldWords;
+
+static PSCAL_THREAD_LOCAL ShellHeldWords gShellHeldWords = {0};
+
+static void shellHeldWordsFree(ShellHeldWords *held) {
+    for (size_t i = 0; i < held->count; ++i) {
+        freeValue(&held->items[i]);
+    }
+    free(held->items);
+    memset(held, 0, sizeof(*held));
+}
+
 static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     if (!command || gShellTrapExecuting) {
         return;
@@ -4097,6 +4116,11 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     opts.suppress_warnings = true;
     /* Like eval: the locals and loops it broke into are its own. */
     opts.share_runtime_context = true;
+    /* $LINENO in these is the line of the command they answer to. In a signal's or EXIT it starts at 1. */
+    if (label && (strcmp(label, "<err-trap>") == 0 || strcmp(label, "<debug-trap>") == 0 ||
+                  strcmp(label, "<return-trap>") == 0)) {
+        opts.first_line = gShellCurrentCommandLine;
+    }
     const char *frontend = shellRuntimeGetArg0();
     opts.frontend_path = frontend ? frontend : "exsh";
     ShellPipelineContext *caller_pipeline = &gShellRuntime.pipeline;
@@ -4154,9 +4178,15 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     }
 
     if (can_run || shellSymbolTableScopeIsActive()) {
+        ShellHeldWords caller_words = gShellHeldWords;
+        memset(&gShellHeldWords, 0, sizeof(gShellHeldWords));
         gShellTextDepth++;
+        int line_here = gShellCurrentCommandLine;
         status = shellRunSource(command, label ? label : "<trap>", &opts, &exit_requested);
+        gShellCurrentCommandLine = line_here;
         gShellTextDepth--;
+        shellHeldWordsFree(&gShellHeldWords);
+        gShellHeldWords = caller_words;
     }
     if (!shellRuntimeChunkLeftStages()) {
         shellResetPipeline();
@@ -4441,8 +4471,7 @@ void shellRuntimeRunSignalTrap(int signo) {
 }
 
 static void shellRuntimeRunDebugTrap(void) {
-    if (gShellDebugTrap.action == SHELL_TRAP_ACTION_COMMAND && gShellDebugTrap.command &&
-        shellLocalScopeDepth() == 0) {
+    if (shellTrapIsLive(&gShellDebugTrap)) {
         shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>");
     }
 }
@@ -4463,12 +4492,12 @@ static void shellRuntimeRunReturnTrap(bool returned, int status) {
     gShellRuntime.errexit_defer_active = false;
 }
 
-/* A function starts without the caller's ERR and RETURN traps unless set -E and set -T hand
+/* A function starts without the caller's ERR, RETURN and DEBUG traps unless set -E and set -T hand
  * them on, and they come back when it ends, if it left none of its own in their place. */
 typedef struct {
     ShellTrapEntry err;
     ShellTrapEntry ret;
-    ShellTrapEntry debug; /* A substitution's only: a function keeps the DEBUG trap it was called with. */
+    ShellTrapEntry debug;
 } ShellCallerTraps;
 
 static void shellCallerTrapsPutAside(ShellCallerTraps *saved, bool traced) {
@@ -4480,6 +4509,10 @@ static void shellCallerTrapsPutAside(ShellCallerTraps *saved, bool traced) {
     if (!gShellRuntime.functrace_enabled && !traced && !gShellReturnTrap.dormant) {
         saved->ret = gShellReturnTrap;
         memset(&gShellReturnTrap, 0, sizeof(gShellReturnTrap));
+    }
+    if (!gShellRuntime.functrace_enabled && !traced && !gShellDebugTrap.dormant) {
+        saved->debug = gShellDebugTrap;
+        memset(&gShellDebugTrap, 0, sizeof(gShellDebugTrap));
     }
 }
 
@@ -4493,6 +4526,11 @@ static void shellCallerTrapsBack(ShellCallerTraps *saved) {
         gShellReturnTrap = saved->ret;
     } else {
         shellTrapClearEntry(&saved->ret);
+    }
+    if (gShellDebugTrap.action == SHELL_TRAP_ACTION_DEFAULT) {
+        gShellDebugTrap = saved->debug;
+    } else {
+        shellTrapClearEntry(&saved->debug);
     }
 }
 
@@ -5391,6 +5429,14 @@ static bool shellLoopEnsureCapacity(size_t needed) {
     return true;
 }
 
+static void shellLoopCommandFree(ShellLoopCommand *command) {
+    for (size_t i = 0; i < command->word_count; ++i) {
+        free(command->words[i]);
+    }
+    free(command->words);
+    memset(command, 0, sizeof(*command));
+}
+
 static void shellLoopFrameFreeData(ShellLoopFrame *frame) {
     if (!frame) {
         return;
@@ -5423,36 +5469,8 @@ static void shellLoopFrameFreeData(ShellLoopFrame *frame) {
     }
     frame->cfor_condition_cached = false;
     frame->cfor_condition_value = false;
-    frame->cond_kind = SHELL_LOOP_CONDITION_NONE;
-    if (frame->cond_words) {
-        for (size_t i = 0; i < frame->cond_word_count; ++i) {
-            free(frame->cond_words[i]);
-        }
-        free(frame->cond_words);
-        frame->cond_words = NULL;
-    }
-    frame->cond_word_count = 0;
-    if (frame->cond_arith_expression) {
-        free(frame->cond_arith_expression);
-        frame->cond_arith_expression = NULL;
-    }
-    frame->body_kind = SHELL_LOOP_BODY_KIND_NONE;
-    if (frame->body_words) {
-        for (size_t i = 0; i < frame->body_word_count; ++i) {
-            free(frame->body_words[i]);
-        }
-        free(frame->body_words);
-        frame->body_words = NULL;
-    }
-    frame->body_word_count = 0;
-    if (frame->body_arith_expression) {
-        free(frame->body_arith_expression);
-        frame->body_arith_expression = NULL;
-    }
-    if (frame->cond_arith_expression) {
-        free(frame->cond_arith_expression);
-        frame->cond_arith_expression = NULL;
-    }
+    shellLoopCommandFree(&frame->condition);
+    shellLoopCommandFree(&frame->body);
     if (frame->redirs_active) {
         shellRestoreExecRedirections(frame->redir_backups, frame->redir_backup_count);
     }
@@ -6364,37 +6382,8 @@ static ShellLoopFrame *shellLoopPushFrame(ShellLoopKind kind) {
         return NULL;
     }
     ShellLoopFrame frame;
+    memset(&frame, 0, sizeof(frame));
     frame.kind = kind;
-    frame.status = 0;
-    frame.keep_status = false;
-    frame.skip_body = false;
-    frame.break_pending = false;
-    frame.continue_pending = false;
-    frame.for_variable = NULL;
-    frame.for_values = NULL;
-    frame.for_count = 0;
-    frame.for_index = 0;
-    frame.for_active = false;
-    frame.cfor_init = NULL;
-    frame.cfor_condition = NULL;
-    frame.cfor_update = NULL;
-    frame.cfor_condition_cached = false;
-    frame.cfor_condition_value = false;
-    frame.cond_kind = SHELL_LOOP_CONDITION_NONE;
-    frame.cond_words = NULL;
-    frame.cond_word_count = 0;
-    frame.cond_arith_expression = NULL;
-    frame.body_kind = SHELL_LOOP_BODY_KIND_NONE;
-    frame.body_words = NULL;
-    frame.body_word_count = 0;
-    frame.body_arith_expression = NULL;
-    frame.redirs_active = false;
-    frame.applied_redirs = NULL;
-    frame.applied_redir_count = 0;
-    frame.redir_backups = NULL;
-    frame.redir_backup_count = 0;
-    frame.redir_backup_capacity = 0;
-    frame.scope_depth = 0;
     gShellLoopStack[gShellLoopStackSize++] = frame;
     return &gShellLoopStack[gShellLoopStackSize - 1];
 }
@@ -7037,6 +7026,7 @@ void *shellRuntimeSubstitutionTrapsPutAside(void) {
     memset(&gShellDebugTrap, 0, sizeof(gShellDebugTrap));
     if (saved->debug.command) {
         (void)shellTrapSetCommand(&gShellDebugTrap, saved->debug.command);
+        gShellDebugTrap.dormant = saved->debug.dormant || !gShellRuntime.functrace_enabled;
     }
     if (saved->err.command) {
         (void)shellTrapSetCommand(&gShellErrTrap, saved->err.command);

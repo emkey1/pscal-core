@@ -282,6 +282,7 @@ static ShellThreadLink shellThreadLinkCapture(void) {
     memset(&link, 0, sizeof(link));
     link.return_scope = gShellReturnScopeDepth + gShellThreadReturnScope;
     link.interactive = gShellInteractiveMode;
+    link.line = gShellCurrentCommandLine;
     if (!gShellRuntime.in_subshell) {
         return link;
     }
@@ -298,6 +299,7 @@ static void shellThreadLinkEnter(const ShellThreadLink *link) {
     gShellThreadReturnScope = link ? link->return_scope : 0;
     if (link) {
         gShellInteractiveMode = link->interactive;
+        gShellCurrentCommandLine = link->line;
     }
     if (link && link->ctx) {
         vprocEnvActivate(link->env);
@@ -993,6 +995,9 @@ static void shellTraceWord(const char *word) {
 }
 
 static void shellTraceCommand(const ShellCommand *cmd) {
+    if (cmd->argc == 0 && cmd->assignment_count == 0) {
+        return;
+    }
     bool is_set = false;
     char *prompt = shellLookupParameterValueInternal("PS4", 3, &is_set);
     fputs((is_set && prompt) ? prompt : "+ ", stderr);
@@ -1024,6 +1029,12 @@ static void shellTraceCommand(const ShellCommand *cmd) {
     if (!first) {
         fputs(line_prompt, stderr);
         first = true;
+    }
+    if (cmd->argc == 2 && strcmp(cmd->argv[0], "__shell_arithmetic") == 0) {
+        fprintf(stderr, "(( %s ))\n", cmd->argv[1]);
+        free(prompt);
+        fflush(stderr);
+        return;
     }
     bool double_bracket = cmd->argc > 0 && cmd->argv[0] && strcmp(cmd->argv[0], "__shell_double_bracket") == 0;
     for (size_t i = 0; i < cmd->argc; ++i) {
@@ -1600,7 +1611,7 @@ static bool shellFdVarAssign(const char *name, int fd) {
     }
     bool ok = !shellReadonlyContains(base);
     if (!ok) {
-        fprintf(stderr, "exsh: %s: readonly variable\n", base);
+        shellReportRecoverableError(NULL, true, "%s: readonly variable", base);
     } else if (bracket) {
         char *key = shellParamSubscriptKey(name, name_len, bracket + 1, strlen(bracket + 1) - 1);
         ok = key != NULL;
@@ -1612,7 +1623,7 @@ static bool shellFdVarAssign(const char *name, int fd) {
         ok = shellSetTrackedVariable(base, text, false);
     }
     if (!ok) {
-        fprintf(stderr, "exsh: %s: cannot assign fd to variable\n", base);
+        shellReportRecoverableError(NULL, true, "%s: cannot assign fd to variable", base);
     }
     free(base);
     return ok;
@@ -1646,12 +1657,41 @@ static int shellFdMoveUpTo(int fd, int lowest) {
     return moved;
 }
 
+/* A redirection that fails fails its command and the script goes on, as in bash.
+ * runtimeError would stop the VM. The status is 1 whatever the errno was. */
+static void shellRedirectionFailed(const char *target, int err) {
+    shellReportRecoverableError(NULL, true, "%s: %s", target, strerror(err ? err : EINVAL));
+    shellUpdateStatus(1);
+}
+
+static void shellRedirectionFailedForFd(int fd, int err) {
+    char target[32];
+    snprintf(target, sizeof(target), "%d", fd);
+    shellRedirectionFailed(target, err);
+}
+
+static void shellRedirectionAmbiguous(const char *word) {
+    shellReportRecoverableError(NULL, true, "%s: ambiguous redirect", word);
+    shellUpdateStatus(1);
+}
+
+/* Says why a program didn't start, and gives the status for it. */
+static int shellReportProgramNotRun(const char *name, int err) {
+    bool is_path = strchr(name, '/') != NULL;
+    bool not_on_path = err == ENOENT && !is_path;
+    struct stat st;
+    if (is_path && stat(name, &st) == 0 && S_ISDIR(st.st_mode)) {
+        err = EISDIR;
+    }
+    shellReportRecoverableError(NULL, true, "%s: %s", name, not_on_path ? "command not found" : strerror(err));
+    return err == ENOENT ? 127 : 126;
+}
+
 /* In the child, in its turn: `cmd 2>log >/missing` reports into log. */
 static int shellRedirOpOpenOrExit(const ShellRuntimeRedirOp *op) {
     int fd = open(op->path, op->flags, op->mode);
     if (fd < 0) {
-        int err = errno;
-        fprintf(stderr, "exsh: %s: %s\n", op->path, strerror(err));
+        shellRedirectionFailed(op->path, errno);
         _exit(1);
     }
     return fd;
@@ -1897,7 +1937,7 @@ static int shellSpawnProcess(VM *vm,
                     op->target_fd = fcntl(source_fd, F_DUPFD, 10);
                     if (op->target_fd < 0 || !shellFdVarAssign(op->fd_var, op->target_fd)) {
                         if (op->target_fd < 0) {
-                            fprintf(stderr, "exsh: %d: %s\n", source_fd, strerror(errno));
+                            shellRedirectionFailedForFd(source_fd, errno);
                         }
                         _exit(1);
                     }
@@ -1912,8 +1952,7 @@ static int shellSpawnProcess(VM *vm,
                         /* With the target closed, open can land right on it. */
                         if (fd != op->target_fd) {
                             if (dup2(fd, op->target_fd) < 0) {
-                                int err = errno;
-                                fprintf(stderr, "exsh: %s: %s\n", cmd->argv[0], strerror(err));
+                                shellRedirectionFailedForFd(op->target_fd, errno);
                                 _exit(1);
                             }
                             close(fd);
@@ -1923,8 +1962,7 @@ static int shellSpawnProcess(VM *vm,
                     case SHELL_REDIR_OP_HEREDOC:
                     case SHELL_REDIR_OP_HERE_STRING:
                         if (dup2(op->source_fd, op->target_fd) < 0) {
-                            int err = errno;
-                            fprintf(stderr, "exsh: %s: %s\n", cmd->argv[0], strerror(err));
+                            shellRedirectionFailedForFd(op->target_fd, errno);
                             _exit(1);
                         }
                         break;
@@ -1932,8 +1970,7 @@ static int shellSpawnProcess(VM *vm,
                         if (op->close_target) {
                             close(op->target_fd);
                         } else if (dup2(op->source_fd, op->target_fd) < 0) {
-                            int err = errno;
-                            fprintf(stderr, "exsh: %d: %s\n", op->source_fd, strerror(err));
+                            shellRedirectionFailedForFd(op->source_fd, errno);
                             _exit(1);
                         }
                         break;
@@ -1946,7 +1983,7 @@ static int shellSpawnProcess(VM *vm,
 
             /* After the earlier ones, like an open that fails. */
             if (ambiguous_target) {
-                fprintf(stderr, "exsh: %s: ambiguous redirect\n", ambiguous_target);
+                shellRedirectionAmbiguous(ambiguous_target);
                 _exit(1);
             }
 
@@ -2045,8 +2082,7 @@ static int shellSpawnProcess(VM *vm,
             if (script_status >= 0) {
                 _exit(script_status);
             }
-            fprintf(stderr, "exsh: %s: %s\n", cmd->argv[0], strerror(err));
-            _exit((err == ENOENT) ? 127 : 126);
+            _exit(shellReportProgramNotRun(cmd->argv[0], err));
         }
         for (size_t j = 0; j < op_count; ++j) {
             ShellRuntimeRedirOp *op = &ops[j];
@@ -2711,8 +2747,6 @@ static void __attribute__((unused)) shellInstallVprocSigintHandler(VProc *vp) {
 }
 
 #endif
-static void shellRedirectionFailed(const char *target, int err);
-
 #if defined(PSCAL_TARGET_IOS)
 static void shellInProcessBackgroundCancelCleanup(void *arg) {
     ShellBackgroundStageCtx *ctx = (ShellBackgroundStageCtx *)arg;
@@ -3559,6 +3593,22 @@ static int shellPipelineNextStatus(int status, int stage_status) {
     return (gShellRuntime.pipefail_enabled && stage_status == 0) ? status : stage_status;
 }
 
+/* `!` turns $? round, and $PIPESTATUS keeps what the commands said. For (( )) and [[ ]] on their own
+ * bash has both turned round. */
+static int shellPipelineNegate(const ShellPipelineContext *ctx, const ShellCommand *tail, int status) {
+    if (!ctx->negated) {
+        return status;
+    }
+    int turned = status == 0 ? 1 : 0;
+    if (ctx->stage_count <= 1) {
+        bool is_test = tail && tail->argc > 0 && strncmp(tail->argv[0], "__shell_", 8) == 0;
+        gShellPipeStatus[0] = is_test ? turned : status;
+        gShellPipeStatusCount = 1;
+        gShellPipeStatusFresh = true;
+    }
+    return turned;
+}
+
 static int shellFinishPipeline(const ShellCommand *tail_cmd) {
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     if (!ctx->active) {
@@ -3631,9 +3681,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             if (!saw_state) {
                 final_status = shellRuntimeLastStatus();
             }
-            if (ctx->negated) {
-                final_status = (final_status == 0) ? 1 : 0;
-            }
+            final_status = shellPipelineNegate(ctx, tail_cmd, final_status);
             ctx->last_status = final_status;
             shellCloseVprocStreams();
             shellResetPipeline();
@@ -3749,9 +3797,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             return final_status;
         }
 
-        if (ctx->negated) {
-            final_status = (final_status == 0) ? 1 : 0;
-        }
+        final_status = shellPipelineNegate(ctx, tail_cmd, final_status);
         ctx->last_status = final_status;
         shellCloseVprocStreams();
         shellResetPipeline();
@@ -3846,9 +3892,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
         final_status = 0;
     }
 
-    if (ctx->negated) {
-        final_status = (final_status == 0) ? 1 : 0;
-    }
+    final_status = shellPipelineNegate(ctx, tail_cmd, final_status);
 
     ctx->last_status = final_status;
     shellResetPipeline();
@@ -4261,19 +4305,6 @@ static void shellFreeExecRedirBackups(ShellExecRedirBackup *backups, size_t coun
     free(backups);
 }
 
-/* A redirection that fails fails its command and the script goes on, as in bash.
- * runtimeError would stop the VM. The status is 1 whatever the errno was. */
-static void shellRedirectionFailed(const char *target, int err) {
-    fprintf(stderr, "exsh: %s: %s\n", target, strerror(err ? err : EINVAL));
-    shellUpdateStatus(1);
-}
-
-static void shellRedirectionFailedForFd(int fd, int err) {
-    char target[32];
-    snprintf(target, sizeof(target), "%d", fd);
-    shellRedirectionFailed(target, err);
-}
-
 /* The lowest free descriptor from 10 up, which is where bash starts. */
 static int shellFdVarPick(VProc *vp) {
 #if defined(PSCAL_TARGET_IOS)
@@ -4563,8 +4594,7 @@ static bool shellApplyExecRedirections(const ShellCommand *cmd,
         if (closes_fd_var) {
             target_fd = shellFdVarValue(redir->fd_var);
             if (target_fd < 0) {
-                fprintf(stderr, "exsh: %s: ambiguous redirect\n", redir->fd_var);
-                shellUpdateStatus(1);
+                shellRedirectionAmbiguous(redir->fd_var);
                 goto redir_error;
             }
         } else if (redir->fd_var) {
@@ -4680,8 +4710,7 @@ static bool shellApplyExecRedirections(const ShellCommand *cmd,
                             redir->dup_target_fd, target_fd, (int)redir->close_target);
                 }
                 if (redir->ambiguous) {
-                    fprintf(stderr, "exsh: %s: ambiguous redirect\n", redir->path ? redir->path : "");
-                    shellUpdateStatus(1);
+                    shellRedirectionAmbiguous(redir->path ? redir->path : "");
                     goto redir_error;
                 }
                 if (target_fd == STDOUT_FILENO && redir->dup_target_fd == STDOUT_FILENO && stdout_redirected) {
@@ -5406,8 +5435,12 @@ static int shellRunBuiltinInProcess(VM *vm,
 #endif
         }
         if (!builtin_ran) {
-            fprintf(stderr, "exsh: %s: command not found\n", cmd->argv[0]);
-            shellUpdateStatus(127);
+            const char *name = cmd->argv[0];
+            int err = ENOENT;
+            if (strchr(name, '/') && access(name, F_OK) == 0) {
+                err = access(name, X_OK) != 0 ? EACCES : ENOEXEC;
+            }
+            shellUpdateStatus(shellReportProgramNotRun(name, err));
             if (tool_dbg && pipe_dbg) {
                 fprintf(stderr, "[run-builtin] builtin not found for %s\n", cmd && cmd->argv ? cmd->argv[0] : "<nil>");
             }
@@ -6864,6 +6897,21 @@ static Value shellRunExecAsCommand(VM *vm, ShellCommand *cmd) {
     return result;
 }
 
+/* A pipeline of one command is over. */
+static void shellFinishPipelineOfOne(ShellPipelineContext *ctx, const ShellCommand *cmd) {
+    /* `command x` ran x, which ended it. */
+    if (!ctx->active) {
+        return;
+    }
+    int status = gShellRuntime.last_status;
+    if (ctx->negated) {
+        status = shellPipelineNegate(ctx, cmd, status);
+        shellUpdateStatus(status);
+    }
+    ctx->last_status = status;
+    shellResetPipeline();
+}
+
 static Value shellExecuteCommand(VM *vm, ShellCommand *cmd) {
     if (!cmd) {
         shellScalarCacheInvalidate();
@@ -6902,6 +6950,22 @@ static Value shellExecuteCommand(VM *vm, ShellCommand *cmd) {
         return shellRunExecAsCommand(vm, cmd);
     }
     return shellRunExpandedCommand(vm, cmd);
+}
+
+static bool shellWriteAllFd(int fd, const char *buf, size_t len);
+
+/* As under bash, a file that cannot be read, a directory for one, is empty. */
+static void shellCopyInputToOutput(void) {
+    char buffer[16384];
+    for (;;) {
+        ssize_t got = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (got < 0 && errno == EINTR && !shellRuntimeInterruptPending()) {
+            continue;
+        }
+        if (got <= 0 || !shellWriteAllFd(STDOUT_FILENO, buffer, (size_t)got)) {
+            return;
+        }
+    }
 }
 
 static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
@@ -7065,20 +7129,17 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             shellFdVarsEndWithCommand(cmd);
             shellFlushStandardStreams();
             if (shellApplyExecRedirections(cmd, &redir_backups, &redir_backup_count)) {
+                if (cmd->prints_input) {
+                    shellCopyInputToOutput();
+                }
                 shellRestoreExecRedirections(redir_backups, redir_backup_count);
                 shellFreeExecRedirBackups(redir_backups, redir_backup_count);
             }
         }
-        if (ctx->active) {
-            int status = gShellRuntime.last_status;
-            if (ctx->stage_count <= 1 && ctx->negated) {
-                status = (status == 0) ? 1 : 0;
-                shellUpdateStatus(status);
-            }
-            ctx->last_status = status;
-            if (ctx->stage_count <= 1) {
-                shellResetPipeline();
-            }
+        if (ctx->active && ctx->stage_count <= 1) {
+            shellFinishPipelineOfOne(ctx, cmd);
+        } else if (ctx->active) {
+            ctx->last_status = gShellRuntime.last_status;
         }
         shellFreeCommand(cmd);
         shellScalarCacheInvalidate();
@@ -7155,13 +7216,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                 assignment_backups = NULL;
                 assignment_backup_count = 0;
             }
-            int status = gShellRuntime.last_status;
-            if (ctx->negated) {
-                status = (status == 0) ? 1 : 0;
-                shellUpdateStatus(status);
-            }
-            ctx->last_status = status;
-            shellResetPipeline();
+            shellFinishPipelineOfOne(ctx, cmd);
             shellFreeCommand(cmd);
             shellScalarCacheInvalidate();
             return makeVoid();
@@ -7187,13 +7242,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                         assignment_backups = NULL;
                         assignment_backup_count = 0;
                     }
-                    int status = gShellRuntime.last_status;
-                    if (ctx->negated) {
-                        status = (status == 0) ? 1 : 0;
-                        shellUpdateStatus(status);
-                    }
-                    ctx->last_status = status;
-                    shellResetPipeline();
+                    shellFinishPipelineOfOne(ctx, cmd);
                     shellFreeCommand(cmd);
                     shellScalarCacheInvalidate();
                     return makeVoid();
@@ -7208,13 +7257,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                     assignment_backups = NULL;
                     assignment_backup_count = 0;
                 }
-                int status = gShellRuntime.last_status;
-                if (ctx->negated) {
-                    status = (status == 0) ? 1 : 0;
-                    shellUpdateStatus(status);
-                }
-                ctx->last_status = status;
-                shellResetPipeline();
+                shellFinishPipelineOfOne(ctx, cmd);
                 shellFreeCommand(cmd);
                 shellScalarCacheInvalidate();
                 return makeVoid();

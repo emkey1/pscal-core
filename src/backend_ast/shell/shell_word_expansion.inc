@@ -211,6 +211,10 @@ static int shellProcSubRun(const char *source, const char *label) {
     const char *frontend = shellRuntimeGetArg0();
     opts.frontend_path = frontend ? frontend : "exsh";
     opts.first_line = gShellCurrentCommandLine;
+    opts.is_substitution = true;
+#if defined(PSCAL_TARGET_IOS)
+    opts.runs_as_job = true;
+#endif
     bool exit_requested = false;
     return shellRunSource(source, label, &opts, &exit_requested);
 }
@@ -2418,6 +2422,7 @@ static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
     result = interpretBytecode(invoke_vm, &compiled->chunk,
                                globalSymbols, constGlobalSymbols, procedure_table, 0);
     shellRuntimeFinishChunk(invoke_vm);
+    gShellCurrentCommandLine = cmd->line;
     bool returned = gShellReturnPending;
     if (returned || gShellDiscardPending) {
         /* It may have left a condition of its own. One the call is in still holds:
@@ -4375,6 +4380,8 @@ static void shellParseMetadata(const char *meta, ShellCommand *cmd) {
             shellMetaBool(&field, &cmd->job_tail);
         } else if (shellMetaKeyIs(&field, "jobnull")) {
             shellMetaBool(&field, &cmd->job_stdin_null);
+        } else if (shellMetaKeyIs(&field, "cat")) {
+            shellMetaBool(&field, &cmd->prints_input);
         }
     }
 }
@@ -4915,26 +4922,26 @@ static char *decodeHexString(const char *hex, size_t *out_len) {
 
 static bool shellAppendCombinedRedirect(ShellCommand *cmd, const char *path, bool append);
 
-/* An unquoted expansion must leave exactly one word to open. */
-static bool shellRedirectTargetIsAmbiguous(const char *expanded, uint8_t flags, const char *text, const bool *quoted_map,
-                                           size_t quoted_len) {
-    if (*expanded == '\0') {
-        return (flags & (SHELL_WORD_FLAG_SINGLE_QUOTED | SHELL_WORD_FLAG_DOUBLE_QUOTED)) == 0 &&
-               !shellWordTextHasQuotes(text);
-    }
-    if (strchr(expanded, SHELL_ARRAY_ELEMENT_SEP)) {
-        return true;
-    }
-    const char *ifs = shellSafeGetenv("IFS");
-    if (!ifs) {
-        ifs = " \t\n";
-    }
-    for (size_t i = 0; expanded[i]; ++i) {
-        if ((!quoted_map || i >= quoted_len || !quoted_map[i]) && strchr(ifs, expanded[i])) {
-            return true;
+/* What a redirection opens: its word expands as an argument does, patterns included, and must give
+ * exactly one. If it doesn't, that is ambiguous, and this is the word as written. */
+static char *shellExpandRedirectTarget(const char *text, uint8_t flags, const char *meta, size_t meta_len,
+                                       bool *ambiguous) {
+    ShellStringArray fields = (ShellStringArray){0};
+    char *target = NULL;
+    if (shellExpandWordFields(text, flags, meta, meta_len, true, &fields)) {
+        *ambiguous = fields.count != 1;
+        if (*ambiguous) {
+            target = strdup(text);
+            for (char *at = target; at && *at; ++at) {
+                *at = *at == SHELL_QUOTE_MARK_DOUBLE ? '"' : *at == SHELL_QUOTE_MARK_SINGLE ? '\'' : *at;
+            }
+        } else {
+            target = fields.items[0];
+            fields.items[0] = NULL;
         }
     }
-    return false;
+    shellStringArrayFree(&fields);
+    return target;
 }
 
 /* Bash expands each redirection's word when its turn comes. Here they expand together, which only
@@ -5068,29 +5075,19 @@ static bool shellAddRedirection(ShellCommand *cmd, const char *spec) {
             free(copy);
             return false;
         }
-        bool *target_quoted_map = NULL;
-        size_t target_quoted_len = 0;
-        bool *target_literal_map = NULL;
-        expanded_target = shellExpandWordEx(target_text,
-                                            target_flags,
-                                            target_meta,
-                                            target_meta_len,
-                                            &target_quoted_map,
-                                            &target_quoted_len,
-                                            NULL,
-                                            &target_literal_map);
+        if (strcmp(type_text, "<<<") == 0) {
+            expanded_target =
+                shellExpandWord(target_text, target_flags, target_meta, target_meta_len, NULL, NULL, NULL);
+            shellFlattenArraySeparators(expanded_target);
+        } else {
+            expanded_target = shellExpandRedirectTarget(target_text, target_flags, target_meta, target_meta_len,
+                                                        &ambiguous_target);
+        }
         if (!expanded_target) {
             free(word_encoded);
             free(copy);
             return false;
         }
-        shellQuotedMapAddLiteral(target_quoted_map, target_quoted_len, target_literal_map);
-        free(target_literal_map);
-        ambiguous_target = strcmp(type_text, "<<<") != 0 &&
-                           shellRedirectTargetIsAmbiguous(expanded_target, target_flags, target_text,
-                                                          target_quoted_map, target_quoted_len);
-        free(target_quoted_map);
-        shellFlattenArraySeparators(expanded_target);
     }
 
     if (ambiguous_target) {

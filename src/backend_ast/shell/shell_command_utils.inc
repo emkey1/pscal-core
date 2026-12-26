@@ -1089,6 +1089,7 @@ static char *shellRunCommandSubstitution(const char *command) {
         shellCwdScopeEnter(&cwd_scope);
         opts.first_line = gShellCurrentCommandLine;
         opts.inherit_locals = true;
+        opts.is_substitution = true;
         ShellSubstitutionSignals saved_signals = shellSubstitutionSignalsEnter();
         /* Its copy of a job is only to look at: what has ended is known from here. Under bash this
          * is a fork, which is when what `wait` has used goes. */
@@ -1194,7 +1195,19 @@ static char *shellRunCommandSubstitution(const char *command) {
 
     char *output = reader->buffer;
     size_t length = reader->length;
-    while (length > 0 && (output[length - 1] == '\n' || output[length - 1] == '\r')) {
+    if (memchr(output, '\0', length)) {
+        shellReportRecoverableError(gShellCurrentVm, true,
+                                    "warning: command substitution: ignored null byte in input");
+        size_t kept = 0;
+        for (size_t i = 0; i < length; ++i) {
+            if (output[i]) {
+                output[kept++] = output[i];
+            }
+        }
+        length = kept;
+        output[length] = '\0';
+    }
+    while (length > 0 && output[length - 1] == '\n') {
         output[--length] = '\0';
     }
     result = output;
@@ -1362,6 +1375,7 @@ static void shellRemoveFunction(const char *name) {
         size_t index = (size_t)(entry - gShellFunctions);
         memmove(entry, entry + 1, (gShellFunctionCount - index - 1) * sizeof(ShellFunctionEntry));
         gShellFunctionCount--;
+        gShellFunctionChanges++;
     }
     pthread_mutex_unlock(&gShellFunctionTableMutex);
 }
@@ -1395,6 +1409,7 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
         existing->parameter_metadata = meta_copy;
         existing->compiled = compiled;
         existing->source = source_copy;
+        gShellFunctionChanges++;
         pthread_mutex_unlock(&gShellFunctionTableMutex);
         return true;
     }
@@ -1413,6 +1428,7 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
     entry->compiled = compiled;
     entry->traced = false;
     entry->source = source_copy;
+    gShellFunctionChanges++;
     pthread_mutex_unlock(&gShellFunctionTableMutex);
     return true;
 }
