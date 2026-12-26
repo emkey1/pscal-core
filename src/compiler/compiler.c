@@ -13963,7 +13963,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             // address, and the callee then failed with "SetLength expects a
             // string or dynamic array target".
             bool is_read_proc = !proc_symbol &&
-                                (strcasecmp(calleeName, "read") == 0 || strcasecmp(calleeName, "readln") == 0);
+                                (strcasecmp(calleeName, "read") == 0 || strcasecmp(calleeName, "readln") == 0 ||
+                                 strcasecmp(calleeName, "__scanf") == 0);
             bool host_thread_helper = (strcasecmp(calleeName, "createthread") == 0 ||
                                        strcasecmp(calleeName, "waitforthread") == 0);
             bool callee_is_builtin = isBuiltin(calleeName) && !proc_symbol && !host_thread_helper;

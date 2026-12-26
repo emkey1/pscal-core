@@ -43,6 +43,9 @@
 #include <sys/wait.h>
 #include <wordexp.h>
 #include <stdio.h>   // For printf, fprintf
+#if defined(__linux__)
+#include <stdio_ext.h>   // musl: __freadahead
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -55,6 +58,21 @@ __attribute__((weak))
 bool shellRuntimeIsSharedFileStream(FILE *stream) {
     (void)stream;
     return false;
+}
+
+/* Has this FILE read ahead? At the terminal Read and Eof go through a FILE and Readln
+ * takes the input directly, so Readln has to empty the FILE first. */
+static bool vmInputHasBuffered(FILE *stream) {
+#if defined(__APPLE__)
+    return stream && (stream->_r > 0 || stream->_ur > 0);
+#elif defined(__GLIBC__)
+    return stream && stream->_IO_read_ptr < stream->_IO_read_end;
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(__UCLIBC__)
+    return stream && __freadahead(stream) > 0;   // musl
+#else
+    (void)stream;
+    return false;
+#endif
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -508,17 +526,6 @@ static FILE *vmInputStream(FILE *stream) {
         return vmVprocStdin();
     }
     return stream;
-}
-
-/* Has this FILE read ahead? At the terminal Read and Eof go through a FILE and Readln
- * takes the session's input directly, so Readln has to empty the FILE first. */
-static bool vmInputHasBuffered(FILE *stream) {
-#if defined(__APPLE__)
-    return stream && (stream->_r > 0 || stream->_ur > 0);
-#else
-    (void)stream;
-    return false;
-#endif
 }
 
 static bool vmFdMatchesFileIdentity(int fd, int other_fd) {
@@ -4023,6 +4030,7 @@ static VmBuiltinMapping vmBuiltinDispatchTable[] = {
     {"__pas_sysutils_on", vmBuiltinPascalSysUtilsOn},
     {"__pas_ansi_index", vmBuiltinPascalAnsiIndex},
     {"__pas_exc_errorcode", vmBuiltinPascalExcErrorCode},
+    {"__scanf", vmBuiltinScanf},
 };
 
 static const size_t num_vm_builtins = sizeof(vmBuiltinDispatchTable) / sizeof(vmBuiltinDispatchTable[0]);
@@ -4230,6 +4238,7 @@ static const struct {
     {"__pas_mt_random", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_mt_random_real", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_open_array_value", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__scanf", LANG_BIT(FRONTEND_KIND_CLIKE)},
 };
 #define LANGUAGE_ONLY_BUILTIN_COUNT (sizeof(languageOnlyBuiltins) / sizeof(languageOnlyBuiltins[0]))
 static int g_language_only_ids[LANGUAGE_ONLY_BUILTIN_COUNT];
@@ -4582,7 +4591,7 @@ typedef struct {
 static const EffectClassification kEffectClassifiedNames[] = {
     /* output / stdio */
     {"print", FX_IO}, {"printf", FX_IO}, {"println", FX_IO}, {"fprintf", FX_IO},
-    {"write", FX_IO}, {"writeln", FX_IO}, {"read", FX_IO}, {"readln", FX_IO},
+    {"write", FX_IO}, {"writeln", FX_IO}, {"read", FX_IO}, {"readln", FX_IO}, {"__scanf", FX_IO},
     {"flush", FX_IO},
     /* process control */
     {"exit", FX_PROC}, {"halt", FX_PROC}, {"store", FX_PROC}, {"swap", FX_PROC},
@@ -11113,6 +11122,19 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                 }
             }
 #endif
+#if !defined(PSCAL_TARGET_IOS)
+            /* The line Eof or Read has read from. It was lost, and `while not eof do
+             * readln(s)` at a terminal neither gave the first line nor ended. */
+            if (vmInputHasBuffered(stream)) {
+                int c = fgetc(stream);
+                if (c == '\n' || c == '\r') {
+                    saw_newline = true;
+                    break;
+                }
+                buffer[len++] = (char)c;
+                continue;
+            }
+#endif
 #if defined(PSCAL_TARGET_IOS)
             if (use_session_read) {
                 char ch;
@@ -14039,16 +14061,12 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
     FILE* stream = NULL;
 
     if (arg_count == 0) {
-        if (vm->vmGlobalSymbols) {
-            Symbol* inputSym = hashTableLookup(vm->vmGlobalSymbols, "input");
-            if (inputSym && inputSym->value &&
-                VALUE_TYPE(*inputSym->value) == TYPE_FILE) {
-                stream = AS_FILE(*inputSym->value);
-            }
-        }
+        /* What Read and Readln read from. Only Pascal has a variable Input: it
+         * alone was looked up here, so `while (!eof())` in CLike and Rea ended
+         * before the first line. */
+        stream = pascalDefaultInputStream(vm);
         if (!stream) {
-            // No default input file has been opened; treat as EOF (after
-            // Close(Input), I/O error 103 as well, as in Free Pascal).
+            // After Close(Input): the end, and I/O error 103, as in Free Pascal.
             if (vm->pas_input_closed && frontendIsPascal()) last_io_error = 103;
             return makeBoolean(true);
         }
@@ -14084,6 +14102,10 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
     /* Eof runs under globals_mutex, which every VM in the app takes to start, and this
      * read can wait as long as its input likes. */
     int released_globals_locks = vmSuspendReleaseGlobalsMutex();
+#else
+    if (stream == stdin && !vmInputHasBuffered(stream) && pscalRuntimeStdinIsInteractive()) {
+        vmPrepareCanonicalInput();   // the end-of-file key, as above
+    }
 #endif
     int c = vmInputGetc(vm, stream);
 #if defined(PSCAL_TARGET_IOS)
@@ -15500,7 +15522,8 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
     return makeVoid();
 }
 
-Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
+/* skip_blanks: CLike's scanf, which skips them before a word as C's does. */
+static Value readLineInto(VM* vm, int arg_count, Value* args, bool skip_blanks) {
     if (PASCAL_IO_PENDING()) { pascalReadSkipped(args, arg_count); return makeVoid(); }
     fflush(stdout);
     FILE* input_stream = stdin;
@@ -15582,12 +15605,13 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
         }
         Value* dst = (Value*)AS_POINTER(args[i]);
 
-        /* Pascal skips blanks only before a number or a Boolean: a string
-         * or a Char read takes them, as in Free Pascal (`Read(f, a, b);
-         * ReadLn(f, s)` on "10 20 alpha" gives s = ' alpha'). */
-        if (!(frontendIsPascal() &&
-              (VALUE_TYPE(*dst) == TYPE_CHAR || VALUE_TYPE(*dst) == TYPE_NIL ||
-               isPascalStringType(VALUE_TYPE(*dst))))) {
+        /* Blanks are skipped only before a number or a Boolean: a string or a
+         * Char read takes them, as in Free Pascal (`Read(f, a, b);
+         * ReadLn(f, s)` on "10 20 alpha" gives s = ' alpha'). In CLike and Rea
+         * too, where a text file read line by line lost its indentation. */
+        if (skip_blanks ||
+            !(VALUE_TYPE(*dst) == TYPE_CHAR || VALUE_TYPE(*dst) == TYPE_NIL ||
+              isPascalStringType(VALUE_TYPE(*dst)))) {
             while (isspace((unsigned char)*p)) p++;
         }
 
@@ -15728,6 +15752,14 @@ Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
 
     vmCommitLastIoError(io_error);
     return makeVoid();
+}
+
+Value vmBuiltinReadln(VM* vm, int arg_count, Value* args) {
+    return readLineInto(vm, arg_count, args, false);
+}
+
+Value vmBuiltinScanf(VM* vm, int arg_count, Value* args) {
+    return readLineInto(vm, arg_count, args, true);
 }
 
 static bool vmTraceStdoutEnabled(void) {
@@ -19824,6 +19856,7 @@ static void populateBuiltinRegistry(void) {
     registerBuiltinFunctionUnlocked("Fflush", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("Read", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("ReadLn", AST_PROCEDURE_DECL, NULL);
+    registerBuiltinFunctionUnlocked("__scanf", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("DeLine", AST_PROCEDURE_DECL, NULL);
     registerBuiltinFunctionUnlocked("JsonGet", AST_FUNCTION_DECL, NULL);
     registerBuiltinFunctionUnlocked("ToUpper", AST_FUNCTION_DECL, NULL);
