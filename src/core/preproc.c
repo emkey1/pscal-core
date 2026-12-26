@@ -117,7 +117,7 @@ static bool evaluateExtendedCondition(const char *arg, bool *handled) {
     return present;
 }
 
-static bool evaluateCondition(const char *arg, const char **defines, int define_count) {
+bool preprocConditionHolds(const char *arg, const char **defines, int define_count) {
     if (!arg) {
         return false;
     }
@@ -224,13 +224,13 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
             const char *arg_text = arg ? arg : "";
 
             if (strcmp(directive, "ifdef") == 0) {
-                bool cond = evaluateCondition(arg_text, defines, define_count);
+                bool cond = preprocConditionHolds(arg_text, defines, define_count);
                 if (sp < (int)(sizeof(stack) / sizeof(stack[0]))) {
                     stack[sp++] = (IfState){emit, cond && emit};
                     emit = cond && emit;
                 }
             } else if (strcmp(directive, "ifndef") == 0) {
-                bool cond = !evaluateCondition(arg_text, defines, define_count);
+                bool cond = !preprocConditionHolds(arg_text, defines, define_count);
                 if (sp < (int)(sizeof(stack) / sizeof(stack[0]))) {
                     stack[sp++] = (IfState){emit, cond && emit};
                     emit = cond && emit;
@@ -241,7 +241,7 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
                     if (!st->outer_active || st->branch_taken) {
                         emit = false;
                     } else {
-                        bool cond = evaluateCondition(arg_text, defines, define_count);
+                        bool cond = preprocConditionHolds(arg_text, defines, define_count);
                         emit = st->outer_active && cond;
                         if (emit) {
                             st->branch_taken = true;

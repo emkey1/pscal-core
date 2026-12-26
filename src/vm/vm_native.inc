@@ -569,7 +569,7 @@ bool pscalNativeElemStoreOk(AST* def, int t) {
 // in their place.
 bool pscalNativeToOrdinal(VM* vm) {
     Value* a = vm->stackTop - 2;
-    if (!frontendIsPascal() || gVmBuiltinProfileEnabled) return false;
+    if (!frontendHasMachineArithmetic() || gVmBuiltinProfileEnabled) return false;
     if (!isIntlikeType(VALUE_TYPE(a[0])) || !isIntlikeType(VALUE_TYPE(a[1]))) return false;
     Value r = vmBuiltinPascalToOrdinal(vm, 2, a);
     vm->stackTop -= 2;
@@ -1034,15 +1034,15 @@ bool pscalNativeIntOpV(uint8_t op, Value a, Value b, Value* out) {
 
 bool pscalNativeIntOp(uint8_t op, const Value* a, const Value* b, Value* out) {
     if (vmFusedIntOp(op, a, b, out)) return true;
-    // BINARY_OP's Single case (Pascal): a Single with a Single or an integer
+    // BINARY_OP's Single case (Pascal, CLike): a Single with a Single or an integer
     // is a Single, the integer converted first. A zero divisor is left to
     // the VM, which reports it.
     VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
     if ((ta == TYPE_FLOAT || tb == TYPE_FLOAT) &&
         (ta == TYPE_FLOAT || isIntegerFamilyType(ta)) && (tb == TYPE_FLOAT || isIntegerFamilyType(tb)) &&
-        (op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE) && frontendIsPascal()) {
-        float fa = ta == TYPE_FLOAT ? (float)VAL_REAL64(*a) : (float)asI64(*a);
-        float fb = tb == TYPE_FLOAT ? (float)VAL_REAL64(*b) : (float)asI64(*b);
+        (op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE) && frontendHasMachineArithmetic()) {
+        float fa = ta == TYPE_FLOAT ? (float)VAL_REAL64(*a) : (float)asLd(*a);
+        float fb = tb == TYPE_FLOAT ? (float)VAL_REAL64(*b) : (float)asLd(*b);
         switch (op) {
             case ADD:      *out = makeFloat(fa + fb); return true;
             case SUBTRACT: *out = makeFloat(fa - fb); return true;
@@ -5590,7 +5590,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 fprintf(f, " { uint64_t x_ = (uint64_t)%s, y_ = (uint64_t)%s, r_; bool v_;", VA, VB);
                 if (op == SUBTRACT) fprintf(f, " r_ = x_ - y_; v_ = x_ < y_ && y_ - x_ > (UINT64_C(1) << 63);");
                 else fprintf(f, " v_ = __builtin_%s_overflow(x_, y_, &r_);", op == ADD ? "add" : "mul");
-                fprintf(f, " if (__builtin_expect(v_, 0) && %s) ", frontendIsPascal() ? "vm->pascal_overflow_checks" : "1");
+                fprintf(f, " if (__builtin_expect(v_, 0) && %s) ", frontendHasMachineArithmetic() ? "vm->pascal_overflow_checks" : "1");
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = (int64_t)r_; }", R);
             } else if (r == TT_FLT) {
@@ -5619,7 +5619,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 // VM's error.
                 const char* bi = op == ADD ? "add" : op == SUBTRACT ? "sub" : "mul";
                 fprintf(f, "{ long long r_; if (__builtin_expect(__builtin_%s_overflow((long long)%s, (long long)%s, &r_), 0)%s) ", bi, A, B,
-                        frontendIsPascal() && !getenv("PSCAL_NATIVE_NO_I64_WRAP") ? " && vm->pascal_overflow_checks" : "");
+                        frontendHasMachineArithmetic() && !getenv("PSCAL_NATIVE_NO_I64_WRAP") ? " && vm->pascal_overflow_checks" : "");
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = r_; }", R);
             } else if ((a == TT_DBL || a == TT_FLT) && (b == TT_DBL || b == TT_FLT)) {
@@ -6145,7 +6145,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeRecMemo = getenv("PSCAL_NATIVE_NO_REC_MEMO") == NULL;
     sNativeNilTest = getenv("PSCAL_NATIVE_NO_NIL_TEST") == NULL;
     sTTRecMemoN = (getenv("PSCAL_NATIVE_REC_MEMO_N") && atoi(getenv("PSCAL_NATIVE_REC_MEMO_N")) == 4) ? 4 : 8;
-    sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendIsPascal();
+    sNativeSingle = getenv("PSCAL_NATIVE_NO_SINGLE_VARS") == NULL && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL && frontendHasMachineArithmetic();
     sNativeFlSingle = sNativeSingle && getenv("PSCAL_NATIVE_NO_FL_SINGLE") == NULL;
     int n = chunk->count;
     uint8_t* code = chunk->code;
@@ -6405,7 +6405,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     sNativeU64 = level3 && getenv("PSCAL_NATIVE_NO_U64") == NULL;
     sNativeLoopHeads = getenv("PSCAL_NATIVE_NO_LOOP_HEADS") == NULL;
     sNativeU8 = level3 && getenv("PSCAL_NATIVE_NO_BYTE_LOCALS") == NULL;
-    sNativeFlt = level3 && frontendIsPascal() && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL;
+    sNativeFlt = level3 && frontendHasMachineArithmetic() && getenv("PSCAL_NATIVE_NO_SINGLE") == NULL;
     sNativeNested = level3 && getenv("PSCAL_NATIVE_NO_NESTED_RECORDS") == NULL;
     sNativeRefs = level3 && getenv("PSCAL_NATIVE_NO_REFS") == NULL;
     sNativeArrRefs = sNativeRefs && getenv("PSCAL_NATIVE_NO_ARRAY_REFS") == NULL;

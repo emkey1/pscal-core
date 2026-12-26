@@ -407,7 +407,7 @@ typedef struct {
     AST* decl_node;
 } CompilerLocal;
 
-#define MAX_LOOP_DEPTH 16 // Max nested loops
+#define MAX_LOOP_DEPTH 64 // Max nested loops (and C switches)
 
 typedef struct {
     int start;          // Address of the loop's start
@@ -417,6 +417,7 @@ typedef struct {
     int continue_count;  // Number of 'continue' statements
     int continue_target; // If known, 'continue' jumps directly here
     int scope_depth;    // The scope depth of this loop
+    bool is_switch;     // C's switch: 'break' leaves it, 'continue' belongs to the loop around it
 } Loop;
 
 static PSCAL_THREAD_LOCAL Loop loop_stack[MAX_LOOP_DEPTH];
@@ -429,7 +430,7 @@ typedef struct {
 } LoopControlTarget;
 
 // On the heap, since a TLS block is per thread whether or not the thread compiles.
-#define LOOP_CONTROL_STACK_SIZE (MAX_LOOP_DEPTH * 4)
+#define LOOP_CONTROL_STACK_SIZE 64
 static PSCAL_THREAD_LOCAL LoopControlTarget* loop_control_stack = NULL;
 static PSCAL_THREAD_LOCAL int loop_control_depth = 0;
 
@@ -2672,7 +2673,7 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
     }
 
     int name_idx_set = addStringConstant(chunk, topLevelBlockSlotName(varNameNode->token->value, varNameNode));
-    if (frontendIsPascal() && var_decl->var_type == TYPE_POINTER) {
+    if (frontendHasPointerArithmetic() && var_decl->var_type == TYPE_POINTER) {
         /* A pointer is stored as an assignment stores it (SET_INDIRECT
          * keeps what a PChar holds on to, the string it points into;
          * SET_GSLOT copies only the address). */
@@ -5076,6 +5077,11 @@ static AST* getRecordTypeFromExpr(AST* expr) {
         current_class_record_type && current_class_record_type->type == AST_RECORD_TYPE) {
         return current_class_record_type;
     }
+    if (frontendIsClike() && expr->type_def) {
+        /* CLike's translator gives every expression its type. */
+        AST* own = resolveTypeAlias(expr->type_def);
+        return own && own->type == AST_POINTER_TYPE ? resolveTypeAlias(own->right) : own;
+    }
     if (expr->type == AST_ARRAY_ACCESS) {
         AST* baseType = getRecordTypeFromExpr(expr->left);
         if (!baseType) return NULL;
@@ -6392,6 +6398,7 @@ static void startLoop(int start_address) {
     loop_stack[loop_depth].continue_count = 0;
     loop_stack[loop_depth].continue_target = -1;
     loop_stack[loop_depth].scope_depth = current_function_compiler ? current_function_compiler->scope_depth : 0;
+    loop_stack[loop_depth].is_switch = false;
 }
 
 static void addBreakJump(BytecodeChunk* chunk, int line) {
@@ -6433,12 +6440,14 @@ static void patchBreaks(BytecodeChunk* chunk) {
 }
 
 static void addContinueJump(BytecodeChunk* chunk, int line) {
-    if (loop_depth < 0) {
+    int depth = loop_depth;
+    while (depth >= 0 && loop_stack[depth].is_switch) depth--;
+    if (depth < 0) {
         fprintf(stderr, "L%d: Compiler error: 'continue' statement outside of a loop.\n", line);
         compiler_had_error = true;
         return;
     }
-    Loop* current_loop = &loop_stack[loop_depth];
+    Loop* current_loop = &loop_stack[depth];
     writeBytecodeChunk(chunk, JUMP, line);
     if (current_loop->continue_target >= 0) {
         int from = chunk->count + 4; // after operand
@@ -7200,11 +7209,11 @@ static Value foldCompileTimeStringConcat(const Value *left_val, const Value *rig
 
 // A Pascal decimal integer literal past INT64_MAX that fits 64 bits
 // unsigned (18446744073709551615, qword's high): its value as a UINT64.
-// atoll() clamped it to INT64_MAX. Only Pascal has an unsigned 64-bit type
-// to hold one; Rea and Aether literals are Int (int64) and keep the old
-// reading.
+// atoll() clamped it to INT64_MAX. Only Pascal and CLike have an unsigned
+// 64-bit type to hold one; Rea and Aether literals are Int (int64) and keep
+// the old reading.
 static bool decimalLiteralAboveInt64(const char* text, unsigned long long* out) {
-    if (!frontendIsPascal() || !text || !isdigit((unsigned char)text[0])) {
+    if (!frontendHasMachineArithmetic() || !text || !isdigit((unsigned char)text[0])) {
         return false;
     }
     errno = 0;
@@ -7488,8 +7497,8 @@ Value evaluateCompileTimeValue(AST* node) {
     switch (node->type) {
         case AST_NUMBER:
             if (node->token) {
-                if (node->var_type == TYPE_FLOAT && frontendIsPascal()) {
-                    /* A Single literal (Free Pascal types 1.0 and 0.5 Single). */
+                if (node->var_type == TYPE_FLOAT && frontendHasMachineArithmetic()) {
+                    /* A Single literal (Free Pascal types 1.0 and 0.5 Single, C 1.0f). */
                     return makeFloat((float)atof(node->token->value));
                 } else if (node->var_type == TYPE_REAL || (node->token->type == TOKEN_REAL_CONST)) {
                     return makeReal(atof(node->token->value));
@@ -7507,6 +7516,8 @@ Value evaluateCompileTimeValue(AST* node) {
                            decimalLiteralAboveInt64(node->token->value, NULL)) {
                     unsigned long long big = strtoull(node->token->value, NULL, 10);
                     return makeUInt64(big);
+                } else if (node->var_type == TYPE_UINT64 && frontendIsClike()) {
+                    return makeUInt64(strtoull(node->token->value, NULL, 10));
                 } else if (node->var_type == TYPE_INT64 || node->var_type == TYPE_UINT64) {
                     /*
                      * REA treats plain integer literals as 64-bit values.  The old
@@ -12329,7 +12340,8 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line) {
             }
         }
 
-        if (!has_spec) {
+        /* C's printf takes no notice of arguments its format has no place for; the others' does. */
+        if (!has_spec && !(frontendIsClike() && node->child_count > 1)) {
             size_t flen = strlen(fmt);
             char* processed = (char*)malloc(flen + 1);
             size_t out = 0;
@@ -12347,6 +12359,7 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line) {
             int cidx = addConstantToChunk(chunk, &sv);
             freeValue(&sv);
             free(processed);
+            size_t written = out;
 
             Value nl = makeInt(0);
             int nlidx = addConstantToChunk(chunk, &nl);
@@ -12363,9 +12376,9 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line) {
 
             emitBuiltinProcedureCall(chunk, "write", (uint8_t)write_arg_count, line);
 
-            Value zero = makeInt(0);
-            int zidx = addConstantToChunk(chunk, &zero);
-            freeValue(&zero);
+            Value count = makeInt(frontendIsPascal() ? 0 : (long long)written);
+            int zidx = addConstantToChunk(chunk, &count);
+            freeValue(&count);
             emitConstant(chunk, zidx, line);
             return;
         }
@@ -12547,6 +12560,94 @@ static void pascalEmitAnsiIndexCheck(AST* node, BytecodeChunk* chunk, int line) 
     const unsigned char want = PSCAL_LEXER_CHECK_RANGE | PSCAL_LEXER_LONG_STRINGS;
     if ((node->pas_checks & want) != want) return;
     emitBuiltinProcedureCall(chunk, "__pas_ansi_index", 0, line);
+}
+
+/* C's switch (AST_CASE_C_SWITCH): the value is compared with each label in turn, which picks
+ * where to enter the bodies, and those follow one another, each running on into the next. */
+static void compileCSwitch(AST* node, BytecodeChunk* chunk, int line) {
+    int branches = node->child_count;
+    int* entry_jumps = (int*)malloc(sizeof(int) * (size_t)(branches > 0 ? branches : 1));
+    if (!entry_jumps) {
+        fprintf(stderr, "L%d: Compiler error: memory allocation failed for a switch.\n", line);
+        compiler_had_error = true;
+        return;
+    }
+    startLoop(-1);
+    loop_stack[loop_depth].is_switch = true;
+
+    compileRValue(node->left, chunk, line);
+    int default_branch = -1;
+    for (int i = 0; i < branches; i++) {
+        AST* branch = node->children[i];
+        entry_jumps[i] = -1;
+        if (!branch || !branch->left) {
+            if (branch) default_branch = i;
+            continue;
+        }
+        int label_line = getLine(branch->left) > 0 ? getLine(branch->left) : line;
+        writeBytecodeChunk(chunk, DUP, label_line);
+        compileRValue(branch->left, chunk, label_line);
+        writeBytecodeChunk(chunk, EQUAL, label_line);
+        writeBytecodeChunk(chunk, JUMP_IF_FALSE, label_line);
+        int next_label = chunk->count;
+        emitInt32(chunk, 0xFFFFFFFF, label_line);
+        writeBytecodeChunk(chunk, POP, label_line);
+        writeBytecodeChunk(chunk, JUMP, label_line);
+        entry_jumps[i] = chunk->count;
+        emitInt32(chunk, 0xFFFFFFFF, label_line);
+        patchInt32(chunk, next_label, (uint32_t)(chunk->count - (next_label + 4)));
+    }
+    writeBytecodeChunk(chunk, POP, line);
+    if (default_branch >= 0) {
+        writeBytecodeChunk(chunk, JUMP, line);
+        entry_jumps[default_branch] = chunk->count;
+        emitInt32(chunk, 0xFFFFFFFF, line);
+    } else {
+        addBreakJump(chunk, line);
+    }
+
+    for (int i = 0; i < branches; i++) {
+        if (entry_jumps[i] >= 0) {
+            patchInt32(chunk, entry_jumps[i], (uint32_t)(chunk->count - (entry_jumps[i] + 4)));
+        }
+        AST* body = node->children[i] ? node->children[i]->right : NULL;
+        if (body) compileStatement(body, chunk, getLine(body));
+    }
+    free(entry_jumps);
+    patchBreaks(chunk);
+    endLoop();
+}
+
+/* The operator of a compound assignment `target op= value`, from its token; false for `=`. */
+static bool compoundAssignOpcode(const AST* node, OpCode* out) {
+    if (!node->token) return false;
+    switch (node->token->type) {
+        case TOKEN_PLUS:    *out = ADD; return true;
+        case TOKEN_MINUS:   *out = SUBTRACT; return true;
+        case TOKEN_MUL:     *out = MULTIPLY; return true;
+        case TOKEN_SLASH:   *out = DIVIDE; return true;
+        case TOKEN_INT_DIV: *out = INT_DIV; return true;
+        case TOKEN_MOD:     *out = MOD; return true;
+        case TOKEN_AND:     *out = AND; return true;
+        case TOKEN_OR:      *out = OR; return true;
+        case TOKEN_XOR:     *out = XOR; return true;
+        case TOKEN_SHL:     *out = SHL; return true;
+        case TOKEN_SHR:     *out = SHR; return true;
+        default: return false;
+    }
+}
+
+/* A compound assignment's two operands: [addr] on the stack becomes [value there, right side]. */
+static void compileCompoundOperands(AST* node, AST* rvalue, BytecodeChunk* chunk, int line) {
+    if (node->i_val != AST_ASSIGN_RIGHT_FIRST) {
+        writeBytecodeChunk(chunk, GET_INDIRECT, line);
+        compileRValue(rvalue, chunk, getLine(rvalue));
+        return;
+    }
+    compileRValue(rvalue, chunk, getLine(rvalue)); // [addr, rhs]
+    writeBytecodeChunk(chunk, SWAP, line);         // [rhs, addr]
+    writeBytecodeChunk(chunk, GET_INDIRECT, line); // [rhs, value]
+    writeBytecodeChunk(chunk, SWAP, line);         // [value, rhs]
 }
 
 static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_line_approx);
@@ -12820,8 +12921,9 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             startLoop(chunk->count); // <<< MODIFIED: Mark loop start
 
             int loopStart = chunk->count;
-            // In WHILE, 'continue' jumps to re-evaluate the condition
-            loop_stack[loop_depth].continue_target = loopStart;
+            // In WHILE, 'continue' jumps to re-evaluate the condition. C's for keeps its step
+            // in `extra`, and there 'continue' jumps to the step, which follows the body.
+            if (!node->extra) loop_stack[loop_depth].continue_target = loopStart;
 
             compileRValue(node->left, chunk, line);
 
@@ -12831,8 +12933,13 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
 
             compileStatement(node->right, chunk, getLine(node->right));
 
-            // All 'continue' statements in the body should jump to loopStart to re-evaluate condition
-            patchContinuesTo(chunk, loopStart);
+            if (node->extra) {
+                patchContinuesTo(chunk, chunk->count);
+                compileStatement(node->extra, chunk, getLine(node->extra));
+            } else {
+                // All 'continue' statements in the body should jump to loopStart to re-evaluate condition
+                patchContinuesTo(chunk, loopStart);
+            }
 
             writeBytecodeChunk(chunk, JUMP, line);
             int backwardJumpOffset = loopStart - (chunk->count + 4);
@@ -12847,6 +12954,11 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
         case AST_CASE: {
             int line = getLine(node);
             if (line <= 0) line = current_line_approx;
+
+            if (node->i_val == AST_CASE_C_SWITCH) {
+                compileCSwitch(node, chunk, line);
+                break;
+            }
 
             // 1. Compile the main expression to be tested. Its value is now on the stack.
             compileRValue(node->left, chunk, line);
@@ -13139,22 +13251,17 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                  * small integer widens into it. */
                 int lrank = lvalue->var_type == TYPE_WIDECHAR ? 32 : intTypeRank(lvalue->var_type);
                 int rrank = intTypeRank(rvalue->var_type);
-                /* Free Pascal says nothing here by default (a hint under -vh):
-                 * an ordinary FPC program compiles without this line. */
-                if (rrank > lrank && !frontendIsPascal() &&
+                /* Free Pascal and C compilers say nothing here by default: an
+                 * ordinary FPC program compiles without this line. */
+                if (rrank > lrank && !frontendHasMachineArithmetic() &&
                     !constantFitsInIntType(rvalue, lvalue->var_type)) {
                     fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
                             line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
             }
 
-            if (node->token &&
-                (node->token->type == TOKEN_PLUS ||
-                 node->token->type == TOKEN_MINUS ||
-                 node->token->type == TOKEN_MUL ||
-                 node->token->type == TOKEN_SLASH ||
-                 node->token->type == TOKEN_INT_DIV ||
-                 node->token->type == TOKEN_MOD)) {
+            OpCode compound_op;
+            if (compoundAssignOpcode(node, &compound_op)) {
                 int lvalue_start = chunk->count;
                 compileLValue(lvalue, chunk, getLine(lvalue));
                 // A plain local or global cell (its address one
@@ -13173,32 +13280,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 } else {
                     writeBytecodeChunk(chunk, DUP, line);
                 }
-                writeBytecodeChunk(chunk, GET_INDIRECT, line);
-                compileRValue(rvalue, chunk, getLine(rvalue));
-                switch (node->token->type) {
-                    case TOKEN_PLUS:
-                        writeBytecodeChunk(chunk, ADD, line);
-                        break;
-                    case TOKEN_MINUS:
-                        writeBytecodeChunk(chunk, SUBTRACT, line);
-                        break;
-                    case TOKEN_MUL:
-                        writeBytecodeChunk(chunk, MULTIPLY, line);
-                        break;
-                    case TOKEN_SLASH:
-                        writeBytecodeChunk(chunk, DIVIDE, line);
-                        break;
-                    case TOKEN_INT_DIV:
-                        writeBytecodeChunk(chunk, INT_DIV, line);
-                        break;
-                    case TOKEN_MOD:
-                        writeBytecodeChunk(chunk, MOD, line);
-                        break;
-                    default:
-                        fprintf(stderr, "L%d: Compiler error: unsupported compound assignment operator.\n", line);
-                        compiler_had_error = true;
-                        break;
-                }
+                compileCompoundOperands(node, rvalue, chunk, line);
+                writeBytecodeChunk(chunk, (uint8_t)compound_op, line);
                 if (pascalRangeChecked(node)) {
                     emitPascalRangeCheck(lvalue->type_def, lvalue->var_type, node, chunk, line);
                 }
@@ -15012,7 +15095,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         case AST_NUMBER: {
             if (!node_token || !node_token->value) { /* error */ break; }
             int constIndex;
-            if (node_token->type == TOKEN_REAL_CONST && node->var_type == TYPE_FLOAT && frontendIsPascal()) {
+            if (node_token->type == TOKEN_REAL_CONST && node->var_type == TYPE_FLOAT && frontendHasMachineArithmetic()) {
                 Value single = makeFloat((float)atof(node_token->value));
                 constIndex = addConstantToChunk(chunk, &single);
             } else if (node_token->type == TOKEN_REAL_CONST) {
@@ -15020,6 +15103,10 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             } else if (node_token->type == TOKEN_HEX_CONST) {
                 unsigned long long v = strtoull(node_token->value, NULL, 16);
                 constIndex = addIntConstant(chunk, (long long)v);
+            } else if (node->var_type == TYPE_UINT64 && frontendIsClike()) {
+                // C's 5UL is unsigned itself: 5UL - x and 5UL > -1 are unsigned too
+                Value unsignedVal = makeUInt64(strtoull(node_token->value, NULL, 10));
+                constIndex = addConstantToChunk(chunk, &unsignedVal);
             } else {
                 unsigned long long big = 0;
                 if (decimalLiteralAboveInt64(node_token->value, &big)) {
@@ -15536,52 +15623,33 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                  * small integer widens into it. */
                 int lrank = lvalue->var_type == TYPE_WIDECHAR ? 32 : intTypeRank(lvalue->var_type);
                 int rrank = intTypeRank(rvalue->var_type);
-                /* Free Pascal says nothing here by default (a hint under -vh):
-                 * an ordinary FPC program compiles without this line. */
-                if (rrank > lrank && !frontendIsPascal() &&
+                /* Free Pascal and C compilers say nothing here by default: an
+                 * ordinary FPC program compiles without this line. */
+                if (rrank > lrank && !frontendHasMachineArithmetic() &&
                     !constantFitsInIntType(rvalue, lvalue->var_type)) {
                     fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
                             line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
             }
 
-            if (node->token &&
-                (node->token->type == TOKEN_PLUS ||
-                 node->token->type == TOKEN_MINUS ||
-                 node->token->type == TOKEN_MUL ||
-                 node->token->type == TOKEN_SLASH ||
-                 node->token->type == TOKEN_INT_DIV ||
-                 node->token->type == TOKEN_MOD)) {
+            OpCode compound_op;
+            if (compoundAssignOpcode(node, &compound_op) && node->i_val == AST_ASSIGN_VALUE_BEFORE) {
+                compileLValue(lvalue, chunk, getLine(lvalue));            // stack: [addr]
+                writeBytecodeChunk(chunk, DUP, line);                     // [addr, addr]
+                writeBytecodeChunk(chunk, GET_INDIRECT, line);            // [addr, before]
+                writeBytecodeChunk(chunk, SWAP, line);                    // [before, addr]
+                writeBytecodeChunk(chunk, DUP, line);                     // [before, addr, addr]
+                writeBytecodeChunk(chunk, GET_INDIRECT, line);            // [before, addr, before]
+                compileRValue(rvalue, chunk, getLine(rvalue));            // [before, addr, before, rhs]
+                writeBytecodeChunk(chunk, (uint8_t)compound_op, line);    // [before, addr, after]
+                writeBytecodeChunk(chunk, SET_INDIRECT, line);            // [before]
+            } else if (compoundAssignOpcode(node, &compound_op)) {
                 // Compound assignment: evaluate LHS once and preserve result on the stack
                 compileLValue(lvalue, chunk, getLine(lvalue));            // stack: [addr]
                 writeBytecodeChunk(chunk, DUP, line);                     // [addr, addr]
                 writeBytecodeChunk(chunk, DUP, line);                     // [addr, addr, addr]
-                writeBytecodeChunk(chunk, GET_INDIRECT, line);            // [addr, addr, value]
-                compileRValue(rvalue, chunk, getLine(rvalue));            // [addr, addr, value, rhs]
-                switch (node->token->type) {
-                    case TOKEN_PLUS:
-                        writeBytecodeChunk(chunk, ADD, line);
-                        break;
-                    case TOKEN_MINUS:
-                        writeBytecodeChunk(chunk, SUBTRACT, line);
-                        break;
-                    case TOKEN_MUL:
-                        writeBytecodeChunk(chunk, MULTIPLY, line);
-                        break;
-                    case TOKEN_SLASH:
-                        writeBytecodeChunk(chunk, DIVIDE, line);
-                        break;
-                    case TOKEN_INT_DIV:
-                        writeBytecodeChunk(chunk, INT_DIV, line);
-                        break;
-                    case TOKEN_MOD:
-                        writeBytecodeChunk(chunk, MOD, line);
-                        break;
-                    default:
-                        fprintf(stderr, "L%d: Compiler error: unsupported compound assignment operator.\n", line);
-                        compiler_had_error = true;
-                        break;
-                }
+                compileCompoundOperands(node, rvalue, chunk, line);       // [addr, addr, value, rhs]
+                writeBytecodeChunk(chunk, (uint8_t)compound_op, line);
                 writeBytecodeChunk(chunk, SET_INDIRECT, line);            // [addr]
                 writeBytecodeChunk(chunk, GET_INDIRECT, line);            // [result]
             } else {
@@ -15621,6 +15689,14 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             break;
         }
         case AST_BINARY_OP: {
+            OpCode ordered_op;
+            if (node->i_val == AST_BINARY_RIGHT_FIRST && compoundAssignOpcode(node, &ordered_op)) {
+                compileRValue(node->right, chunk, getLine(node->right));
+                compileRValue(node->left, chunk, getLine(node->left));
+                writeBytecodeChunk(chunk, SWAP, line);
+                writeBytecodeChunk(chunk, (uint8_t)ordered_op, line);
+                break;
+            }
             if (frontendIsPascal() && node->i_val == 1 && node->right &&
                 node->right->type == AST_PROCEDURE_CALL && node->right->child_count == 1) {
                 /* BitSizeOf (the parser's 8 * SizeOf(x)) of a field of a

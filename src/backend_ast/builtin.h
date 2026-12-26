@@ -680,6 +680,8 @@ void vmInitTerminalState(void);
 void vmResetStdoutFlushMode(void);
 /* True when stdout is a terminal, which then sees each write when it is made. */
 bool vmStdoutFlushEachWrite(void);
+/* The formatter behind printf and fprintf (vm.c). `args` are the values after the format. */
+long long vmPrintfTo(struct VM_s* vm, FILE* out, const char* fmt, const Value* args, int arg_count, bool escapes);
 
 // Returns true if SIGINT was requested via pscalRuntimeRequestSigint (e.g. UI)
 // and clears any pending flag/pipe.

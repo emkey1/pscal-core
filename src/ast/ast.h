@@ -50,6 +50,18 @@ typedef struct AST {
     unsigned char pas_checks;
 } AST;
 
+/* i_val on an AST_CASE: C's switch. Every branch runs on into the next until a break leaves the
+ * switch, and the branch with no label (left is NULL) is the default, wherever it stands. */
+#define AST_CASE_C_SWITCH 1
+/* i_val on a compound AST_ASSIGN used as a value: it is what the target held before (C's x++). */
+#define AST_ASSIGN_VALUE_BEFORE 1
+/* i_val on a compound AST_ASSIGN: the target is read after the right side has run, which may call a
+ * function that changes the target (C's total += next()). */
+#define AST_ASSIGN_RIGHT_FIRST 2
+/* i_val on an AST_BINARY_OP of an arithmetic operator: the right side is computed first. (Pascal's
+ * parser uses 1.) */
+#define AST_BINARY_RIGHT_FIRST 2
+
 AST *newASTNode(ASTNodeType type, Token *token);
 void addChild(AST *parent, AST *child);
 void freeAST(AST *node);

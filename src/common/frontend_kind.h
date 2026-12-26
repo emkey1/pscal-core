@@ -62,6 +62,19 @@ static inline bool frontendIsShell(void) {
     return frontendGetKind() == FRONTEND_KIND_SHELL;
 }
 
+/* Does a pointer step through the array or the string it points into (p + n, q - p, p < q)?
+ * Pascal's typed pointers and PChar do, and CLike's pointers and char* are the same thing. */
+static inline bool frontendHasPointerArithmetic(void) {
+    return frontendIsPascal() || frontendIsClike();
+}
+
+/* Arithmetic with the width of its types, as Free Pascal (without {$Q+}) and C have it: an integer
+ * that overflows wraps, an integer that is stored is cut to fit without a warning, and a float with a
+ * float or an integer is a float. The other languages report an overflow and compute in double. */
+static inline bool frontendHasMachineArithmetic(void) {
+    return frontendIsPascal() || frontendIsClike();
+}
+
 /* Does this frontend index strings from 0?
  *
  * Pascal (and rea/clike, which inherit its string semantics) index from 1:

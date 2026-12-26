@@ -1630,7 +1630,14 @@ static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, 
         }
         ArrayObj *oa = NULL, *ob = NULL;
         long long ia = vmArrayPointerPosition(a, &oa), ib = vmArrayPointerPosition(b, &ob);
-        if (ia < 0 || ib < 0) return 0;
+        if (ia < 0 && ib < 0 && AS_POINTER(*a) == AS_POINTER(*b)) {
+            *out = makeInt64(0);
+            return 1;
+        }
+        if (ia < 0 || ib < 0) {
+            runtimeError(vm, "Runtime Error: these two pointers do not point into one array.");
+            return -1;
+        }
         if (oa != ob) {
             runtimeError(vm, "Runtime Error: subtracting two pointers that point into different arrays.");
             return -1;
@@ -1648,7 +1655,14 @@ static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, 
     }
     ArrayObj* owner = NULL;
     long long pos = vmArrayPointerPosition(ptr, &owner);
-    if (pos < 0) return 0;
+    if (pos < 0) {
+        if (delta == 0) {
+            *out = makeCopyOfValue(ptr);
+            return 1;
+        }
+        runtimeError(vm, "Runtime Error: this pointer cannot be moved: it does not point into an array or a string.");
+        return -1;
+    }
     if (owner->is_packed) delta *= vmPointerStepWidth(ptr);
     long long total = vmArrayElementTotal(owner);
     if (pos + delta < 0 || pos + delta > total) {
@@ -2612,9 +2626,10 @@ static bool vmStorePointerArrayView(VM* vm, const Value* pointer, AST* arrayType
 }
 
 /* Integer overflow wraps in Pascal (two's complement), as in Free Pascal
- * without {$Q+}; everywhere else, and under {$Q+}, it is a runtime error. */
+ * without {$Q+}, and in CLike; everywhere else, and under {$Q+}, it is a
+ * runtime error. */
 static inline bool vmIntOverflowWraps(const VM* vm) {
-    return frontendIsPascal() && !(vm && vm->pascal_overflow_checks);
+    return frontendHasMachineArithmetic() && !(vm && vm->pascal_overflow_checks);
 }
 
 /* Free Pascal's Currency (TYPE_CURRENCY, a count of ten-thousandths).
@@ -10004,14 +10019,214 @@ static bool vmPrintfReadField(const char* fmt, size_t flen, size_t* j, int* out)
     return fits;
 }
 
-// printf for the Pascal and Rea front ends. Each conversion is re-issued to
+// The argument a '*' in a field takes, as the number it stands for.
+static long long vmPrintfStarField(const Value* args, int arg_count, int* arg_index) {
+    if (*arg_index >= arg_count) return 0;
+    const Value* v = &args[(*arg_index)++];
+    return isIntlikeType(VALUE_TYPE(*v)) ? AS_INTEGER(*v) : 0;
+}
+
+// The formatter behind printf and fprintf, for every front end: `args` are the
+// values after the format, which stay the caller's. Each conversion is re-issued to
 // the C library from its parsed parts with an argument of exactly the type
 // that conversion expects: an integer is always passed as a 64-bit
 // (unsigned) long long under `ll`, after narrowing it to the width the
 // user's length modifier asks for (hh: 8 bits, h: 16, l/ll/j/z/t/L: 64, none:
 // the operand's own width, 32 or 64); a real is passed as a double, or as a
-// long double under `L`. Output goes straight to stdout, so no conversion
-// is cut short by a fixed buffer.
+// long double under `L`. Output goes straight to `out`, so no conversion
+// is cut short by a fixed buffer. With `escapes`, a backslash in the format
+// is read as in a C literal, for languages whose literals keep it as it is.
+// Returns how many characters were written, as C's printf does.
+long long vmPrintfTo(VM* vm, FILE* out, const char* fmt, const Value* args, int arg_count, bool escapes) {
+    int arg_index = 0;
+    long long written = 0;
+    size_t flen = fmt ? strlen(fmt) : 0;
+    for (size_t i = 0; i < flen; ++i) {
+        if (escapes && fmt[i] == '\\' && i + 1 < flen) {
+            char esc = fmt[++i];
+            fputc(esc == 'n' ? '\n' : esc == 'r' ? '\r' : esc == 't' ? '\t' : esc, out);
+            written++;
+            continue;
+        }
+        if (fmt[i] != '%' || i + 1 >= flen || (fmt[i + 1] != '%' && arg_index >= arg_count)) {
+            fputc(fmt[i], out);
+            written++;
+            continue;
+        }
+        if (fmt[i + 1] == '%') {
+            fputc('%', out);
+            written++;
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        // Flags; a repeated flag means the same as one, so each is
+        // kept once.
+        char flags[8];
+        size_t flag_len = 0;
+        const char* flag_chars = "-+ #0'";
+        while (j < flen && strchr(flag_chars, fmt[j]) != NULL) {
+            if (!memchr(flags, fmt[j], flag_len)) {
+                flags[flag_len++] = fmt[j];
+            }
+            j++;
+        }
+        bool fields_fit = true;
+        int width = -1;
+        if (j < flen && fmt[j] == '*') {
+            j++;
+            long long given = vmPrintfStarField(args, arg_count, &arg_index);
+            if (given < 0) {   // C: a negative width is the '-' flag and its size
+                if (!memchr(flags, '-', flag_len)) flags[flag_len++] = '-';
+                given = given < -VM_PRINTF_MAX_FIELD ? VM_PRINTF_MAX_FIELD + 1LL : -given;
+            }
+            fields_fit = given <= VM_PRINTF_MAX_FIELD;
+            width = fields_fit ? (int)given : 0;
+        } else if (j < flen && isdigit((unsigned char)fmt[j])) {
+            fields_fit = vmPrintfReadField(fmt, flen, &j, &width);
+        }
+        int precision = -1;
+        if (j < flen && fmt[j] == '.') {
+            j++;
+            if (j < flen && fmt[j] == '*') {
+                j++;
+                long long given = vmPrintfStarField(args, arg_count, &arg_index);
+                if (given > VM_PRINTF_MAX_FIELD) fields_fit = false;
+                else precision = given < 0 ? -1 : (int)given;   // C: a negative one is as if left out
+            } else if (!vmPrintfReadField(fmt, flen, &j, &precision)) {
+                fields_fit = false;
+            }
+        }
+        const char* length_mods = "hlLjzt";
+        size_t mod_start = j;
+        bool mods_all_h = true;
+        bool mod_long_double = false;
+        while (j < flen && strchr(length_mods, fmt[j]) != NULL) {
+            if (fmt[j] != 'h') mods_all_h = false;
+            if (fmt[j] == 'L') mod_long_double = true;
+            j++;
+        }
+        size_t mod_len = j - mod_start;
+        char spec = (j < flen) ? fmt[j] : '\0';
+
+        if (!fields_fit) {
+            size_t spec_len = (j < flen ? j + 1 : flen) - i;
+            runtimeError(vm, "Runtime Error: printf field width or precision above %d in '%.*s%s'.",
+                         VM_PRINTF_MAX_FIELD, (int)(spec_len > 40 ? 40 : spec_len), fmt + i,
+                         spec_len > 40 ? "..." : "");
+            break;
+        }
+        // The value to print; a '*' may have taken the last one.
+        const Value none = makeInt(0);
+        const Value* v = arg_index < arg_count ? &args[arg_index++] : &none;
+        VarType type = VALUE_TYPE(*v);
+
+        // '%' + flags + width + '.' + precision + "ll" + spec + NUL
+        char conv[40];
+        size_t pos = 0;
+        conv[pos++] = '%';
+        memcpy(conv + pos, flags, flag_len);
+        pos += flag_len;
+        if (width >= 0) {
+            pos += (size_t)snprintf(conv + pos, sizeof(conv) - pos, "%d", width);
+        }
+        if (precision >= 0 && spec != 'c' && spec != 'p') {
+            pos += (size_t)snprintf(conv + pos, sizeof(conv) - pos, ".%d", precision);
+        }
+
+        int put = 0;
+        switch (spec) {
+            case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
+                long long n = isIntlikeType(type) ? AS_INTEGER(*v) : 0;
+                int bits;
+                if (mod_len == 0) {
+                    bits = (type == TYPE_INT64 || type == TYPE_UINT64) ? 64 : 32;
+                } else if (mods_all_h) {
+                    bits = (mod_len >= 2) ? 8 : 16;
+                } else {
+                    bits = 64;
+                }
+                conv[pos++] = 'l';
+                conv[pos++] = 'l';
+                conv[pos++] = spec;
+                conv[pos] = '\0';
+                if (spec == 'd' || spec == 'i') {
+                    if (bits == 8) n = (signed char)n;
+                    else if (bits == 16) n = (short)n;
+                    else if (bits == 32) n = (int32_t)n;
+                    put = fprintf(out, conv, n);
+                } else {
+                    unsigned long long u = (unsigned long long)n;
+                    if (bits == 8) u &= 0xFFULL;
+                    else if (bits == 16) u &= 0xFFFFULL;
+                    else if (bits == 32) u &= 0xFFFFFFFFULL;
+                    put = fprintf(out, conv, u);
+                }
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+                long double rv = isRealType(type) ? AS_REAL(*v) : isIntlikeType(type) ? asLd(*v) : 0.0L;
+                if (mod_long_double) {
+                    conv[pos++] = 'L';
+                    conv[pos++] = spec;
+                    conv[pos] = '\0';
+                    put = fprintf(out, conv, rv);
+                } else {
+                    conv[pos++] = spec;
+                    conv[pos] = '\0';
+                    put = fprintf(out, conv, (double)rv);
+                }
+                break;
+            }
+            case 'c': {
+                char ch = (type == TYPE_CHAR) ? (char)AS_CHAR(*v) : isIntlikeType(type) ? (char)AS_INTEGER(*v) : 0;
+                conv[pos++] = 'c';
+                conv[pos] = '\0';
+                put = fprintf(out, conv, (int)(unsigned char)ch);
+                break;
+            }
+            case 's': {
+                char char_text[5] = {0};
+                char* from_pointer = NULL;
+                const char* sv = "";
+                if (isPascalStringType(type) && AS_STRING(*v)) {
+                    sv = AS_STRING(*v);
+                } else if (type == TYPE_CHAR) {
+                    char_text[0] = (char)AS_CHAR(*v);
+                    sv = char_text;
+                } else if (type == TYPE_WIDECHAR) {
+                    encodeUtf8Codepoint((uint32_t)AS_CHAR(*v), char_text);
+                    sv = char_text;
+                } else if ((type == TYPE_POINTER || type == TYPE_ARRAY) && pascalValueIsPChar(v)) {
+                    // A char* or an array of char: the text up to its zero.
+                    from_pointer = pascalPCharToCString(vm, v);
+                    if (from_pointer) sv = from_pointer;
+                }
+                conv[pos++] = 's';
+                conv[pos] = '\0';
+                put = fprintf(out, conv, sv);
+                free(from_pointer);
+                break;
+            }
+            case 'p': {
+                const void* address = type == TYPE_POINTER ? (const void*)AS_POINTER(*v)
+                                    : isIntlikeType(type) ? (const void*)(uintptr_t)AS_INTEGER(*v) : NULL;
+                conv[pos++] = 'p';
+                conv[pos] = '\0';
+                put = fprintf(out, conv, address);
+                break;
+            }
+            default:
+                printValueToStream(*v, out);
+                break;
+        }
+        if (put > 0) written += put;
+        i = j;
+    }
+    return written;
+}
+
+// printf for the CLike, Pascal and Rea front ends.
 static Value vmHostPrintf(VM* vm) {
     Value countVal = pop(vm);
     int arg_count = 0;
@@ -10025,7 +10240,7 @@ static Value vmHostPrintf(VM* vm) {
         args[arg_count - 1 - i] = pop(vm);
     }
 
-    // stdout is unbuffered on iOS (vproc_stdio_shim.h), so each fputc below was a
+    // stdout is unbuffered on iOS (vproc_stdio_shim.h), so each fputc in the formatter was a
     // system call, and frontends sharing a descriptor interleaved mid-line. One
     // write per call, which is what a host's buffered stdout gives.
     FILE* out = stdout;
@@ -10038,167 +10253,20 @@ static Value vmHostPrintf(VM* vm) {
     }
 #endif
 
-    const char* fmt = (isPascalStringType(VALUE_TYPE(args[0])) && AS_STRING(args[0])) ? AS_STRING(args[0]) : "";
-    int arg_index = 1;
-    size_t flen = strlen(fmt);
-    for (size_t i = 0; i < flen; ++i) {
-        if (fmt[i] == '%' && i + 1 < flen) {
-            if (fmt[i + 1] == '%') {
-                fputc('%', out);
-                i++;
-            } else if (arg_index < arg_count) {
-                size_t j = i + 1;
-                // Flags; a repeated flag means the same as one, so each is
-                // kept once.
-                char flags[8];
-                size_t flag_len = 0;
-                const char* flag_chars = "-+ #0'";
-                while (j < flen && strchr(flag_chars, fmt[j]) != NULL) {
-                    if (!memchr(flags, fmt[j], flag_len)) {
-                        flags[flag_len++] = fmt[j];
-                    }
-                    j++;
-                }
-                bool fields_fit = true;
-                int width = -1;
-                if (j < flen && isdigit((unsigned char)fmt[j])) {
-                    fields_fit = vmPrintfReadField(fmt, flen, &j, &width);
-                }
-                int precision = -1;
-                if (j < flen && fmt[j] == '.') {
-                    j++;
-                    if (!vmPrintfReadField(fmt, flen, &j, &precision)) {
-                        fields_fit = false;
-                    }
-                }
-                const char* length_mods = "hlLjzt";
-                size_t mod_start = j;
-                bool mods_all_h = true;
-                bool mod_long_double = false;
-                while (j < flen && strchr(length_mods, fmt[j]) != NULL) {
-                    if (fmt[j] != 'h') mods_all_h = false;
-                    if (fmt[j] == 'L') mod_long_double = true;
-                    j++;
-                }
-                size_t mod_len = j - mod_start;
-                char spec = (j < flen) ? fmt[j] : '\0';
-
-                Value v = args[arg_index++];
-                if (!fields_fit) {
-                    size_t spec_len = (j < flen ? j + 1 : flen) - i;
-                    runtimeError(vm, "Runtime Error: printf field width or precision above %d in '%.*s%s'.",
-                                 VM_PRINTF_MAX_FIELD, (int)(spec_len > 40 ? 40 : spec_len), fmt + i,
-                                 spec_len > 40 ? "..." : "");
-                    freeValue(&v);
-                    break;
-                }
-
-                // '%' + flags + width + '.' + precision + "ll" + spec + NUL
-                char conv[40];
-                size_t pos = 0;
-                conv[pos++] = '%';
-                memcpy(conv + pos, flags, flag_len);
-                pos += flag_len;
-                if (width >= 0) {
-                    pos += (size_t)snprintf(conv + pos, sizeof(conv) - pos, "%d", width);
-                }
-                if (precision >= 0 && spec != 'c') {
-                    pos += (size_t)snprintf(conv + pos, sizeof(conv) - pos, ".%d", precision);
-                }
-
-                switch (spec) {
-                    case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
-                        long long s = 0;
-                        if (isIntlikeType(VALUE_TYPE(v))) {
-                            s = AS_INTEGER(v);
-                        }
-                        int bits;
-                        if (mod_len == 0) {
-                            bits = (VALUE_TYPE(v) == TYPE_INT64 || VALUE_TYPE(v) == TYPE_UINT64) ? 64 : 32;
-                        } else if (mods_all_h) {
-                            bits = (mod_len >= 2) ? 8 : 16;
-                        } else {
-                            bits = 64;
-                        }
-                        conv[pos++] = 'l';
-                        conv[pos++] = 'l';
-                        conv[pos++] = spec;
-                        conv[pos] = '\0';
-                        if (spec == 'd' || spec == 'i') {
-                            if (bits == 8) s = (signed char)s;
-                            else if (bits == 16) s = (short)s;
-                            else if (bits == 32) s = (int32_t)s;
-                            fprintf(out, conv, s);
-                        } else {
-                            unsigned long long u = (unsigned long long)s;
-                            if (bits == 8) u &= 0xFFULL;
-                            else if (bits == 16) u &= 0xFFFFULL;
-                            else if (bits == 32) u &= 0xFFFFFFFFULL;
-                            fprintf(out, conv, u);
-                        }
-                        break;
-                    }
-                    case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-                        long double rv = 0.0L;
-                        if (isRealType(VALUE_TYPE(v))) {
-                            rv = AS_REAL(v);
-                        } else if (isIntlikeType(VALUE_TYPE(v))) {
-                            rv = asLd(v);
-                        }
-                        if (mod_long_double) {
-                            conv[pos++] = 'L';
-                            conv[pos++] = spec;
-                            conv[pos] = '\0';
-                            fprintf(out, conv, rv);
-                        } else {
-                            conv[pos++] = spec;
-                            conv[pos] = '\0';
-                            fprintf(out, conv, (double)rv);
-                        }
-                        break;
-                    }
-                    case 'c': {
-                        char ch = (VALUE_TYPE(v) == TYPE_CHAR) ? (char)AS_CHAR(v) : (char)AS_INTEGER(v);
-                        conv[pos++] = 'c';
-                        conv[pos] = '\0';
-                        fprintf(out, conv, (int)(unsigned char)ch);
-                        break;
-                    }
-                    case 's': {
-                        char char_text[5] = {0};
-                        const char* sv = "";
-                        if (isPascalStringType(VALUE_TYPE(v)) && AS_STRING(v)) {
-                            sv = AS_STRING(v);
-                        } else if (VALUE_TYPE(v) == TYPE_CHAR) {
-                            char_text[0] = (char)AS_CHAR(v);
-                            sv = char_text;
-                        } else if (VALUE_TYPE(v) == TYPE_WIDECHAR) {
-                            encodeUtf8Codepoint((uint32_t)AS_CHAR(v), char_text);
-                            sv = char_text;
-                        }
-                        conv[pos++] = 's';
-                        conv[pos] = '\0';
-                        fprintf(out, conv, sv);
-                        break;
-                    }
-                    default:
-                        printValueToStream(v, out);
-                        break;
-                }
-                freeValue(&v);
-                i = j;
-            } else {
-                fputc('%', out);
-            }
-        } else {
-            fputc(fmt[i], out);
-        }
+    // A format that is a char* or an array of char is read up to its zero.
+    char* from_pointer = NULL;
+    const char* fmt = "";
+    if (isPascalStringType(VALUE_TYPE(args[0])) && AS_STRING(args[0])) {
+        fmt = AS_STRING(args[0]);
+    } else if ((VALUE_TYPE(args[0]) == TYPE_POINTER || VALUE_TYPE(args[0]) == TYPE_ARRAY) &&
+               pascalValueIsPChar(&args[0]) && (from_pointer = pascalPCharToCString(vm, &args[0])) != NULL) {
+        fmt = from_pointer;
     }
-
-    for (int k = arg_index; k < arg_count; ++k) {
+    long long written = vmPrintfTo(vm, out, fmt, args + 1, arg_count - 1, false);
+    free(from_pointer);
+    for (int k = 0; k < arg_count; ++k) {
         freeValue(&args[k]);
     }
-    freeValue(&args[0]);
     free(args);
 #if defined(PSCAL_TARGET_IOS)
     if (pending_stream) {
@@ -10214,7 +10282,7 @@ static Value vmHostPrintf(VM* vm) {
     if (vmStdoutFlushEachWrite()) {
         fflush(stdout);
     }
-    return makeInt(0);
+    return makeInt(written);
 }
 
 static Value vmHostShellLastStatusHost(VM* vm) {
@@ -11984,7 +12052,7 @@ static bool vmStoreByteThroughAddress(VM* vm, uint8_t* byte_target_addr, const V
     }
     /* Pascal cuts the value to fit, silently as Free Pascal does; its
      * {$R+} checks are compiled in. */
-    if (range_error && !frontendIsPascal()) {
+    if (range_error && !frontendHasMachineArithmetic()) {
         runtimeWarning(vm, "Warning: Range check error assigning to BYTE.");
     }
     *byte_target_addr = (uint8_t)stored;
@@ -12304,13 +12372,13 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         assignRealToIntChecked(vm, target_lvalue_ptr, AS_REAL(*value_to_set));
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_BYTE && VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 255) && !frontendIsPascal()) {
+        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 255) && !frontendHasMachineArithmetic()) {
             runtimeWarning(vm, "Warning: Range check error assigning INTEGER %lld to BYTE.", VAL_INT(*value_to_set));
         }
         SET_INT_VALUE(target_lvalue_ptr, VAL_INT(*value_to_set) & 0xFF);
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_WORD && VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 65535) && !frontendIsPascal()) {
+        if ((VAL_INT(*value_to_set) < 0 || VAL_INT(*value_to_set) > 65535) && !frontendHasMachineArithmetic()) {
             runtimeWarning(vm, "Warning: Range check error assigning INTEGER %lld to WORD.", VAL_INT(*value_to_set));
         }
         SET_INT_VALUE(target_lvalue_ptr, VAL_INT(*value_to_set) & 0xFFFF);
@@ -14930,10 +14998,10 @@ native_step_resume:;
                  } \
                  result_val = pscalIntResultNarrow(iresult); \
                  op_is_handled = true; \
-            } else if (!(frontendIsPascal() && \
+            } else if (!(frontendHasPointerArithmetic() && \
                          ((VALUE_TYPE(a_val_popped) == TYPE_POINTER && IS_INTLIKE(b_val_popped)) || \
                           (VALUE_TYPE(b_val_popped) == TYPE_POINTER && IS_INTLIKE(a_val_popped))))) { \
-                /* (Pascal's pointer + integer is pointer arithmetic, below.) */ \
+                /* (Pascal's and CLike's pointer + integer is pointer arithmetic, below.) */ \
                 /* Optimization: Resolve pointers without deep copying for string/char operands */ \
                 Value* final_a = &a_val_popped; \
                 while (VALUE_TYPE(*final_a) == TYPE_POINTER && AS_POINTER(*final_a)) { \
@@ -15179,8 +15247,8 @@ native_step_resume:;
             } \
         } \
         \
-        /* Pascal pointer arithmetic: p + n, p - n, q - p. */ \
-        if (!op_is_handled && frontendIsPascal() && \
+        /* Pascal and CLike pointer arithmetic: p + n, p - n, q - p. */ \
+        if (!op_is_handled && frontendHasPointerArithmetic() && \
             (current_instruction_code == ADD || current_instruction_code == SUBTRACT) && \
             (VALUE_TYPE(a_val_popped) == TYPE_POINTER || VALUE_TYPE(b_val_popped) == TYPE_POINTER)) { \
             int parith = vmPascalPointerArith(vm, current_instruction_code, &a_val_popped, &b_val_popped, &result_val); \
@@ -15209,13 +15277,13 @@ native_step_resume:;
                 if ((VALUE_TYPE(a_val_popped) == TYPE_FLOAT || VALUE_TYPE(b_val_popped) == TYPE_FLOAT) && \
                     (VALUE_TYPE(a_val_popped) == TYPE_FLOAT || !a_real) && \
                     (VALUE_TYPE(b_val_popped) == TYPE_FLOAT || !b_real) && \
-                    current_instruction_code != MOD && frontendIsPascal()) { \
-                    /* Free Pascal: Single with Single or an integer is Single \
+                    current_instruction_code != MOD && frontendHasMachineArithmetic()) { \
+                    /* Free Pascal and C: Single with Single or an integer is Single \
                      * (the integer converted first); with a Double it is a Double. */ \
                     float fa = VALUE_TYPE(a_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(a_val_popped) \
-                                                                       : (float)asI64(a_val_popped); \
+                                                                       : (float)asLd(a_val_popped); \
                     float fb = VALUE_TYPE(b_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(b_val_popped) \
-                                                                       : (float)asI64(b_val_popped); \
+                                                                       : (float)asLd(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0f) { \
                         /* Pascal: EZeroDivide, which a try can catch. */ \
                         if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
@@ -15844,7 +15912,7 @@ dispatch_switch:
                 }
                 else if (IS_REAL(val_popped)) {
                     if (VALUE_TYPE(val_popped) == TYPE_LONG_DOUBLE) result_val = makeLongDouble(-AS_REAL(val_popped));
-                    else if (VALUE_TYPE(val_popped) == TYPE_FLOAT && frontendIsPascal())
+                    else if (VALUE_TYPE(val_popped) == TYPE_FLOAT && frontendHasMachineArithmetic())
                         result_val = makeFloat(-(float)VAL_REAL64(val_popped));   /* a Single stays Single */
                     else result_val = makeReal(-AS_REAL(val_popped));
                 }
@@ -16471,10 +16539,22 @@ dispatch_switch:
                         ptrs_equal = (AS_POINTER(a_val) == AS_POINTER(b_val));
                     }
 
+                    Value apart;
+                    int ordered = 0;
                     if (instruction_val == EQUAL) {
                         result_val = makeBoolean(ptrs_equal);
                     } else if (instruction_val == NOT_EQUAL) {
                         result_val = makeBoolean(!ptrs_equal);
+                    } else if (frontendHasPointerArithmetic() &&
+                               (ordered = vmPascalPointerArith(vm, SUBTRACT, &a_val, &b_val, &apart)) != 0) {
+                        /* p < q, for two places in one array or string. */
+                        if (ordered < 0) {
+                            freeValue(&a_val); freeValue(&b_val); return INTERPRET_RUNTIME_ERROR;
+                        }
+                        long long d = AS_INTEGER(apart);
+                        result_val = makeBoolean(instruction_val == LESS ? d < 0 :
+                                                 instruction_val == LESS_EQUAL ? d <= 0 :
+                                                 instruction_val == GREATER ? d > 0 : d >= 0);
                     } else {
                         runtimeError(vm, "Runtime Error: Invalid operator for pointer comparison. Only '=' and '<>' are allowed. Got opcode %d.", instruction_val);
                         freeValue(&a_val); freeValue(&b_val); return INTERPRET_RUNTIME_ERROR;

@@ -3477,7 +3477,7 @@ static Value vmBuiltinToDouble(VM* vm, int arg_count, Value* args) {
     if (isRealType(VALUE_TYPE(v))) {
         d = AS_REAL(v);
     } else if (IS_INTLIKE(v)) {
-        d = (long double)AS_INTEGER(v);
+        d = asLd(v); // An unsigned 64-bit value past 2^63 is not negative
     } else if (VALUE_TYPE(v) == TYPE_BOOLEAN) {
         d = VAL_INT(v) ? 1.0L : 0.0L;
     } else if (VALUE_TYPE(v) == TYPE_CHAR) {
@@ -3498,7 +3498,7 @@ static Value vmBuiltinToFloat(VM* vm, int arg_count, Value* args) {
     if (isRealType(VALUE_TYPE(v))) {
         f = (float)AS_REAL(v);
     } else if (IS_INTLIKE(v)) {
-        f = (float)AS_INTEGER(v);
+        f = VALUE_TYPE(v) == TYPE_UINT64 ? (float)VAL_UINT(v) : (float)AS_INTEGER(v);
     } else if (VALUE_TYPE(v) == TYPE_BOOLEAN) {
         f = VAL_INT(v) ? 1.0f : 0.0f;
     } else if (VALUE_TYPE(v) == TYPE_CHAR) {
@@ -4122,7 +4122,7 @@ static const struct {
     {"runerror", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"assert", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"move", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pascal_to_ordinal", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"pred", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"__pas_try_enter", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_iocheck", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4164,11 +4164,11 @@ static const struct {
     {"sarint64", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"popcnt", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"swapendian", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
-    {"__pas_element_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_element_pointer", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"__pas_value_array", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_to_pointer", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_pointer_value", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"__pas_interior_refs", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_interior_refs", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"getcurrentthreadid", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE) | LANG_BIT(FRONTEND_KIND_REA)},
     {"waitforthreadterminate", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"closethread", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -4201,8 +4201,8 @@ static const struct {
     {"__pas_shift", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"ifthen", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"__pas_fmt_settings", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL)},
-    {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL)},
+    {"__pas_to_pchar", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
+    {"__pas_pchar_to_string", LANG_BIT(FRONTEND_KIND_PASCAL) | LANG_BIT(FRONTEND_KIND_CLIKE)},
     {"strpas", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strlen", LANG_BIT(FRONTEND_KIND_PASCAL)},
     {"strcopy", LANG_BIT(FRONTEND_KIND_PASCAL)},
@@ -5406,7 +5406,7 @@ Value vmBuiltinPos(VM* vm, int arg_count, Value* args) {
     return makeInt((long long)(found - haystack) + pos_base);
 }
 
-/* printf/fprintf/Format conversion helpers.
+/* Format conversion helpers.
  *
  * Every integer argument these builtins hand to the C library is a long long
  * (or unsigned long long) and every real a long double, whatever length
@@ -5457,205 +5457,31 @@ static char *builtinAsprintf(const char *fmt, ...) {
     return out;
 }
 
+/* A format given as text, or as a char* or an array of char (then a copy in *owned). */
+static const char* builtinFormatText(VM* vm, const Value* v, char** owned) {
+    *owned = NULL;
+    if (isPascalStringType(VALUE_TYPE(*v))) return AS_STRING(*v);
+    if ((VALUE_TYPE(*v) == TYPE_POINTER || VALUE_TYPE(*v) == TYPE_ARRAY) && pascalValueIsPChar(v)) {
+        *owned = pascalPCharToCString(vm, v);
+    }
+    return *owned;
+}
+
 Value vmBuiltinPrintf(VM* vm, int arg_count, Value* args) {
-    if (arg_count < 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+    char* owned = NULL;
+    const char* fmt = arg_count > 0 ? builtinFormatText(vm, &args[0], &owned) : NULL;
+    if (!fmt) {
         runtimeError(vm, "printf expects a format string as the first argument.");
         return makeInt(0);
     }
-    const char* fmt = AS_STRING(args[0]);
-    int arg_index = 1;
-    for (size_t i = 0; fmt && fmt[i] != '\0'; i++) {
-        char c = fmt[i];
-        if (c == '\\' && fmt[i + 1] != '\0') {
-            char esc = fmt[++i];
-            switch (esc) {
-                case 'n': fputc('\n', stdout); break;
-                case 'r': fputc('\r', stdout); break;
-                case 't': fputc('\t', stdout); break;
-                case '\\': fputc('\\', stdout); break;
-                case '"': fputc('"', stdout); break;
-                default: fputc(esc, stdout); break;
-            }
-            continue;
-        }
-        if (c == '%' && fmt[i + 1] != '\0') {
-            if (fmt[i + 1] == '%') {
-                fputc('%', stdout);
-                i++;
-                continue;
-            }
-            size_t j = i + 1;
-            char flags[8];
-            size_t flag_len = 0;
-            const char* flag_chars = "-+ #0'";
-            while (fmt[j] && strchr(flag_chars, fmt[j]) != NULL) {
-                if (flag_len + 1 < sizeof(flags)) {
-                    flags[flag_len++] = fmt[j];
-                }
-                j++;
-            }
-            flags[flag_len] = '\0';
-            bool width_specified = false;
-            int width = 0;
-            while (isdigit((unsigned char)fmt[j])) {
-                width_specified = true;
-                width = builtinPrintfAccumDigit(width, fmt[j]);
-                j++;
-            }
-            int precision = -1;
-            if (fmt[j] == '.') {
-                j++;
-                precision = 0;
-                while (isdigit((unsigned char)fmt[j])) {
-                    precision = builtinPrintfAccumDigit(precision, fmt[j]);
-                    j++;
-                }
-            }
-            // Parse length modifiers and record small-width flags; we normalize by truncating manually
-            bool mod_h = false, mod_hh = false;
-            char length_mod[3] = {0};
-            size_t length_len = 0;
-            if (fmt[j] == 'h') {
-                mod_h = true;
-                length_mod[length_len++] = 'h';
-                j++;
-                if (fmt[j] == 'h') {
-                    mod_hh = true;
-                    mod_h = false;
-                    length_mod[length_len++] = 'h';
-                    j++;
-                }
-            } else if (fmt[j] == 'l') {
-                length_mod[length_len++] = 'l';
-                j++;
-                if (fmt[j] == 'l') {
-                    length_mod[length_len++] = 'l';
-                    j++;
-                }
-            } else {
-                const char* length_mods = "Ljzt";
-                while (fmt[j] && strchr(length_mods, fmt[j]) != NULL) {
-                    if (length_len + 1 < sizeof(length_mod)) {
-                        length_mod[length_len++] = fmt[j];
-                    }
-                    j++;
-                }
-            }
-            length_mod[length_len < sizeof(length_mod) ? length_len : (sizeof(length_mod) - 1)] = '\0';
-            char spec = fmt[j];
-            if (spec == '\0') {
-                runtimeError(vm, "printf: incomplete format specifier.");
-                return makeInt(0);
-            }
-            char fmtbuf[48];
-            size_t pos = 0;
-            fmtbuf[pos++] = '%';
-            if (flag_len > 0 && pos + flag_len < sizeof(fmtbuf)) {
-                memcpy(&fmtbuf[pos], flags, flag_len);
-                pos += flag_len;
-            }
-            if (width_specified) {
-                int written = snprintf(&fmtbuf[pos], sizeof(fmtbuf) - pos, "%d", width);
-                if (written > 0) {
-                    if ((size_t)written >= sizeof(fmtbuf) - pos) {
-                        pos = sizeof(fmtbuf) - 1;
-                    } else {
-                        pos += (size_t)written;
-                    }
-                }
-            }
-            if (precision >= 0 && pos < sizeof(fmtbuf)) {
-                fmtbuf[pos++] = '.';
-                int written = snprintf(&fmtbuf[pos], sizeof(fmtbuf) - pos, "%d", precision);
-                if (written > 0) {
-                    if ((size_t)written >= sizeof(fmtbuf) - pos) {
-                        pos = sizeof(fmtbuf) - 1;
-                    } else {
-                        pos += (size_t)written;
-                    }
-                }
-            }
-            // The program's length modifier is not passed on (see
-            // builtinPrintfCLength): the spec names what is actually passed.
-            const char *c_length = builtinPrintfCLength(spec);
-            size_t c_length_len = strlen(c_length);
-            if (c_length_len > 0 && pos + c_length_len < sizeof(fmtbuf)) {
-                memcpy(&fmtbuf[pos], c_length, c_length_len);
-                pos += c_length_len;
-            }
-            if (pos < sizeof(fmtbuf)) {
-                fmtbuf[pos++] = spec;
-            }
-            fmtbuf[pos < sizeof(fmtbuf) ? pos : (sizeof(fmtbuf) - 1)] = '\0';
-            if (arg_index < arg_count) {
-                Value v = args[arg_index++];
-                switch (spec) {
-                    case 'd':
-                    case 'i': {
-                        long long iv = asI64(v);
-                        if (mod_hh) iv = (signed char)iv; else if (mod_h) iv = (short)iv; // wider mods use default
-                        fprintf(stdout, fmtbuf, iv);
-                        break; }
-                    case 'u':
-                    case 'o':
-                    case 'x':
-                    case 'X': {
-                        unsigned long long uv = (unsigned long long)asI64(v);
-                        if (mod_hh) uv = (unsigned char)uv; else if (mod_h) uv = (unsigned short)uv;
-                        fprintf(stdout, fmtbuf, uv);
-                        break; }
-                    case 'f':
-                    case 'F':
-                    case 'e':
-                    case 'E':
-                    case 'g':
-                    case 'G':
-                    case 'a':
-                    case 'A':
-                        fprintf(stdout, fmtbuf, (long double)AS_REAL(v));
-                        break;
-                    case 'c': {
-                        char ch = (VALUE_TYPE(v) == TYPE_CHAR) ? AS_CHAR(v) : (char)asI64(v);
-                        fprintf(stdout, fmtbuf, (int)ch);
-                        break;
-                    }
-                    case 's': {
-                        char char_text[5] = {0};
-                        const char* sv = "";
-                        if (isPascalStringType(VALUE_TYPE(v)) && AS_STRING(v)) {
-                            sv = AS_STRING(v);
-                        } else if (VALUE_TYPE(v) == TYPE_CHAR) {
-                            char_text[0] = (char)AS_CHAR(v);
-                            sv = char_text;
-                        } else if (VALUE_TYPE(v) == TYPE_WIDECHAR) {
-                            encodeUtf8Codepoint((uint32_t)AS_CHAR(v), char_text);
-                            sv = char_text;
-                        }
-                        fprintf(stdout, fmtbuf, sv);
-                        break;
-                    }
-                    case 'p':
-                        fprintf(stdout, fmtbuf, (void*)(uintptr_t)asI64(v));
-                        break;
-                    default:
-                        printValueToStream(v, stdout);
-                        break;
-                }
-            } else {
-                fputc('%', stdout);
-                fputc(spec, stdout);
-            }
-            i = j;
-            continue;
-        }
-        fputc(c, stdout);
-    }
+    long long written = vmPrintfTo(vm, stdout, fmt, args + 1, arg_count - 1, !frontendIsClike());
+    free(owned);
     /* Each printf was flushed, to a pipe or a file too: a write per call where C's stdout
      * keeps a buffer. A terminal still sees each one at once. */
     if (vmStdoutFlushEachWrite()) {
         fflush(stdout);
     }
-    return makeInt(0);
+    return makeInt(written);
 }
 
 // fprintf(file, fmt, ...)
@@ -5674,7 +5500,9 @@ Value vmBuiltinFprintf(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "fprintf first argument must be an open file.");
         return makeInt(0);
     }
-    if (!isPascalStringType(VALUE_TYPE(args[1])) || !AS_STRING(args[1])) {
+    char* owned = NULL;
+    const char* fmt = builtinFormatText(vm, &args[1], &owned);
+    if (!fmt) {
         runtimeError(vm, "fprintf expects a format string as the second argument.");
         return makeInt(0);
     }
@@ -5683,171 +5511,10 @@ Value vmBuiltinFprintf(VM* vm, int arg_count, Value* args) {
          * place, now that printf to a pipe is buffered. */
         fflush(stdout);
     }
-    const char* fmt = AS_STRING(args[1]);
-    int arg_index = 2;
-    for (size_t i = 0; fmt && fmt[i] != '\0'; i++) {
-        char c = fmt[i];
-        if (c == '\\' && fmt[i + 1] != '\0') {
-            char esc = fmt[++i];
-            switch (esc) {
-                case 'n': fputc('\n', output_stream); break;
-                case 'r': fputc('\r', output_stream); break;
-                case 't': fputc('\t', output_stream); break;
-                case '\\': fputc('\\', output_stream); break;
-                case '"': fputc('"', output_stream); break;
-                default: fputc(esc, output_stream); break;
-            }
-            continue;
-        }
-        if (c == '%' && fmt[i + 1] != '\0') {
-            if (fmt[i + 1] == '%') {
-                fputc('%', output_stream);
-                i++;
-                continue;
-            }
-            size_t j = i + 1;
-            char flags[8];
-            size_t flag_len = 0;
-            const char* flag_chars = "-+ #0'";
-            while (fmt[j] && strchr(flag_chars, fmt[j]) != NULL) {
-                if (flag_len + 1 < sizeof(flags)) {
-                    flags[flag_len++] = fmt[j];
-                }
-                j++;
-            }
-            flags[flag_len] = '\0';
-            bool width_specified = false;
-            int width = 0;
-            while (isdigit((unsigned char)fmt[j])) { width_specified = true; width = builtinPrintfAccumDigit(width, fmt[j]); j++; }
-            int precision = -1;
-            if (fmt[j] == '.') {
-                j++; precision = 0;
-                while (isdigit((unsigned char)fmt[j])) { precision = builtinPrintfAccumDigit(precision, fmt[j]); j++; }
-            }
-            bool mod_h = false, mod_hh = false;
-            char length_mod[3] = {0};
-            size_t length_len = 0;
-            if (fmt[j] == 'h') {
-                mod_h = true;
-                length_mod[length_len++] = 'h';
-                j++;
-                if (fmt[j] == 'h') {
-                    mod_hh = true;
-                    mod_h = false;
-                    length_mod[length_len++] = 'h';
-                    j++;
-                }
-            } else if (fmt[j] == 'l') {
-                length_mod[length_len++] = 'l';
-                j++;
-                if (fmt[j] == 'l') {
-                    length_mod[length_len++] = 'l';
-                    j++;
-                }
-            } else {
-                const char* length_mods = "Ljzt";
-                while (fmt[j] && strchr(length_mods, fmt[j]) != NULL) {
-                    if (length_len + 1 < sizeof(length_mod)) {
-                        length_mod[length_len++] = fmt[j];
-                    }
-                    j++;
-                }
-            }
-            length_mod[length_len < sizeof(length_mod) ? length_len : (sizeof(length_mod) - 1)] = '\0';
-            char spec = fmt[j];
-            if (!spec) { runtimeError(vm, "fprintf: incomplete format specifier."); return makeInt(0); }
-            char fmtbuf[48];
-            size_t pos = 0;
-            fmtbuf[pos++] = '%';
-            if (flag_len > 0 && pos + flag_len < sizeof(fmtbuf)) {
-                memcpy(&fmtbuf[pos], flags, flag_len);
-                pos += flag_len;
-            }
-            if (width_specified) {
-                int written = snprintf(&fmtbuf[pos], sizeof(fmtbuf) - pos, "%d", width);
-                if (written > 0) {
-                    if ((size_t)written >= sizeof(fmtbuf) - pos) {
-                        pos = sizeof(fmtbuf) - 1;
-                    } else {
-                        pos += (size_t)written;
-                    }
-                }
-            }
-            if (precision >= 0 && pos < sizeof(fmtbuf)) {
-                fmtbuf[pos++] = '.';
-                int written = snprintf(&fmtbuf[pos], sizeof(fmtbuf) - pos, "%d", precision);
-                if (written > 0) {
-                    if ((size_t)written >= sizeof(fmtbuf) - pos) {
-                        pos = sizeof(fmtbuf) - 1;
-                    } else {
-                        pos += (size_t)written;
-                    }
-                }
-            }
-            // The program's length modifier is not passed on (see
-            // builtinPrintfCLength): the spec names what is actually passed.
-            const char *c_length = builtinPrintfCLength(spec);
-            size_t c_length_len = strlen(c_length);
-            if (c_length_len > 0 && pos + c_length_len < sizeof(fmtbuf)) {
-                memcpy(&fmtbuf[pos], c_length, c_length_len);
-                pos += c_length_len;
-            }
-            if (pos < sizeof(fmtbuf)) {
-                fmtbuf[pos++] = spec;
-            }
-            fmtbuf[pos < sizeof(fmtbuf) ? pos : (sizeof(fmtbuf) - 1)] = '\0';
-            if (arg_index < arg_count) {
-                Value v = args[arg_index++];
-                switch (spec) {
-                    case 'd': case 'i': {
-                        long long iv = asI64(v);
-                        if (mod_hh) iv = (signed char)iv; else if (mod_h) iv = (short)iv;
-                        fprintf(output_stream, fmtbuf, iv);
-                        break; }
-                    case 'u': case 'o': case 'x': case 'X': {
-                        unsigned long long uv = (unsigned long long)asI64(v);
-                        if (mod_hh) uv = (unsigned char)uv; else if (mod_h) uv = (unsigned short)uv;
-                        fprintf(output_stream, fmtbuf, uv);
-                        break; }
-                    case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-                        fprintf(output_stream, fmtbuf, (long double)AS_REAL(v));
-                        break; }
-                    case 'c': {
-                        char ch = (VALUE_TYPE(v) == TYPE_CHAR) ? AS_CHAR(v) : (char)asI64(v);
-                        fprintf(output_stream, fmtbuf, (int)ch);
-                        break; }
-                    case 's': {
-                        char char_text[5] = {0};
-                        const char* sv = "";
-                        if (isPascalStringType(VALUE_TYPE(v)) && AS_STRING(v)) {
-                            sv = AS_STRING(v);
-                        } else if (VALUE_TYPE(v) == TYPE_CHAR) {
-                            char_text[0] = (char)AS_CHAR(v);
-                            sv = char_text;
-                        } else if (VALUE_TYPE(v) == TYPE_WIDECHAR) {
-                            encodeUtf8Codepoint((uint32_t)AS_CHAR(v), char_text);
-                            sv = char_text;
-                        }
-                        fprintf(output_stream, fmtbuf, sv);
-                        break; }
-                    case 'p': {
-                        fprintf(output_stream, fmtbuf, (void*)(uintptr_t)asI64(v));
-                        break; }
-                    default:
-                        printValueToStream(v, output_stream);
-                        break;
-                }
-            } else {
-                fputc('%', output_stream);
-                fputc(spec, output_stream);
-            }
-            i = j;
-            continue;
-        }
-        fputc(c, output_stream);
-    }
+    long long written = vmPrintfTo(vm, output_stream, fmt, args + 2, arg_count - 2, !frontendIsClike());
+    free(owned);
     fflush(output_stream);
-    return makeInt(0);
+    return makeInt(written);
 }
 
 // fflush([file])
@@ -6811,7 +6478,9 @@ Value vmBuiltinPascalPCharToString(VM* vm, int arg_count, Value* args) {
 /* __pas_to_pchar(x, fresh): PChar(x). A string gives a pointer to its first
  * character, sharing the string (fresh: a literal, which gets its own copy
  * so a write through the pointer cannot change the program's constant); an
- * array of Char gives a pointer to its first element; a pointer is kept. */
+ * array of Char gives a pointer to its first element; a pointer is kept.
+ * CLike's char* is made with it too, and its `str` is a UnicodeString, whose
+ * bytes are always copied: a char* counts bytes. */
 Value vmBuiltinPascalToPChar(VM* vm, int arg_count, Value* args) {
     if (arg_count < 1) {
         runtimeError(vm, "PChar expects 1 argument.");
@@ -6831,9 +6500,9 @@ Value vmBuiltinPascalToPChar(VM* vm, int arg_count, Value* args) {
         freeValue(&s);
         return r;
     }
-    if (VALUE_TYPE(*x) == TYPE_STRING) {
+    if (VALUE_TYPE(*x) == TYPE_STRING || (VALUE_TYPE(*x) == TYPE_UNICODE_STRING && frontendIsClike())) {
         StringObj* so = PSCAL_VALUE_PTR(*x, StringObj);
-        if (fresh || !so || !so->buffer) {
+        if (fresh || VALUE_TYPE(*x) != TYPE_STRING || !so || !so->buffer) {
             Value s = makeString(AS_STRING(*x) ? AS_STRING(*x) : "");
             Value r = makeStringObjCharPointer(PSCAL_VALUE_PTR(s, StringObj), 0);
             freeValue(&s);

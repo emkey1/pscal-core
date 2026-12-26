@@ -1,7 +1,12 @@
 #ifndef CORE_PREPROC_H
 #define CORE_PREPROC_H
 
+#include <stdbool.h>
+
 char *preprocessConditionals(const char *source, const char **defines, int define_count);
+
+/* Whether `#ifdef <arg>` holds: a defined name, or `extended <category> [<function>]`. */
+bool preprocConditionHolds(const char *arg, const char **defines, int define_count);
 
 /* Free Pascal's conditional compilation, {$IFDEF}, {$IFNDEF}, {$IF},
  * {$ELSEIF}, {$ELSE}, {$ENDIF}/{$IFEND}, {$DEFINE}, {$UNDEF} and {$IFOPT}
