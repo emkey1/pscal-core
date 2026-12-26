@@ -243,6 +243,24 @@ static inline long double asLd(Value v) {
             return (long double)asI64(v);
     }
 }
+/* A number as a Double or a Single, rounded once. By way of asLd an integer would be rounded twice on its way to a
+ * Single where long double is no wider than double, as on Apple's chips. */
+static inline double asDbl(Value v) {
+    return isRealType(v.type) ? VAL_REAL64(v) : v.type == TYPE_UINT64 ? (double)VAL_UINT(v) : (double)asI64(v);
+}
+static inline float asFlt(Value v) {
+    return isRealType(v.type) ? VAL_REAL32(v) : v.type == TYPE_UINT64 ? (float)VAL_UINT(v) : (float)asI64(v);
+}
+/* `dest`, of a real type, takes the number `from`. */
+static inline void setRealFrom(Value *dest, Value from) {
+    if (dest->type == TYPE_FLOAT) {
+        SET_REAL_VALUE(dest, asFlt(from));
+    } else if (dest->type == TYPE_DOUBLE) {
+        SET_REAL_VALUE(dest, asDbl(from));
+    } else {
+        SET_REAL_VALUE(dest, asLd(from));
+    }
+}
 
 const char *varTypeToString(VarType type);
 const char *tokenTypeToString(TokenType type);

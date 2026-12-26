@@ -25,6 +25,9 @@ void compilerConstantsLeaveRoutine(int outer);
 void compilerSetConstantScope(const char* scope);
 const char* compilerGetConstantScope(void);
 Value evaluateCompileTimeValue(AST* node); // For parser to evaluate const expressions
+/* The value of a constant declared with `type` (TYPE_UNKNOWN: with none). A number takes the declared
+ * type: `const x: Double = 3` is 3.0, and a QWord is unsigned in q - 6. */
+Value evaluateConstantDeclaration(AST* expr, VarType type);
 
 bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk);
 bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk);

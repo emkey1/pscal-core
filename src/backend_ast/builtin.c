@@ -910,15 +910,13 @@ static bool writeBinaryElement(FILE* stream, const Value* rawValue, VarType elem
             break;
         }
         case TYPE_FLOAT: {
-            float f = isRealType(VALUE_TYPE(*value)) ? (float)AS_REAL(*value)
-                      : (IS_INTLIKE(*value) ? (float)AS_INTEGER(*value) : 0.0f);
+            float f = IS_NUMERIC(*value) ? asFlt(*value) : 0.0f;
             memcpy(buffer, &f, sizeof(f));
             bytes = sizeof(f);
             break;
         }
         case TYPE_DOUBLE: {
-            double d = isRealType(VALUE_TYPE(*value)) ? (double)AS_REAL(*value)
-                        : (IS_INTLIKE(*value) ? (double)AS_INTEGER(*value) : 0.0);
+            double d = IS_NUMERIC(*value) ? asDbl(*value) : 0.0;
             memcpy(buffer, &d, sizeof(d));
             bytes = sizeof(d);
             break;
@@ -3502,10 +3500,8 @@ static Value vmBuiltinToFloat(VM* vm, int arg_count, Value* args) {
     }
     Value v = args[0];
     float f = 0.0f;
-    if (isRealType(VALUE_TYPE(v))) {
-        f = (float)AS_REAL(v);
-    } else if (IS_INTLIKE(v)) {
-        f = VALUE_TYPE(v) == TYPE_UINT64 ? (float)VAL_UINT(v) : (float)AS_INTEGER(v);
+    if (IS_NUMERIC(v)) {
+        f = asFlt(v);
     } else if (VALUE_TYPE(v) == TYPE_BOOLEAN) {
         f = VAL_INT(v) ? 1.0f : 0.0f;
     } else if (VALUE_TYPE(v) == TYPE_CHAR) {
@@ -5722,9 +5718,8 @@ Value vmBuiltinPascalQArith(VM *vm, int arg_count, Value *args) {
     Value a = args[0], b = args[1];
     if (!isIntegerFamilyType(VALUE_TYPE(a)) || !isIntegerFamilyType(VALUE_TYPE(b))) {
         /* Not two integers after all (the compiler judged by declared types). */
-        long double x = asLd(a), y = asLd(b);
-        long double r = op == 0 ? x + y : op == 1 ? x - y : x * y;
-        return makeReal((double)r);
+        double x = asDbl(a), y = asDbl(b);
+        return makeReal(op == 0 ? x + y : op == 1 ? x - y : x * y);
     }
     bool unsigned_op = VALUE_TYPE(a) == TYPE_UINT64 || VALUE_TYPE(b) == TYPE_UINT64;
     bool overflow;

@@ -3551,7 +3551,9 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
              continue; // Skip this invalid entry
         }
         if (fieldDecl->type != AST_VAR_DECL) {
-            if (fieldDecl->type != AST_PROCEDURE_DECL && fieldDecl->type != AST_FUNCTION_DECL) {
+            /* A class's methods and constants are not fields. */
+            if (fieldDecl->type != AST_PROCEDURE_DECL && fieldDecl->type != AST_FUNCTION_DECL &&
+                fieldDecl->type != AST_CONST_DECL) {
                 fprintf(stderr,
                         "Warning: Expected VAR_DECL for field group at index %d in createEmptyRecord, found %s.\n",
                         i, astTypeToString(fieldDecl->type));

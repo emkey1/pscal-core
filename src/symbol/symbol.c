@@ -1282,19 +1282,19 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
 
         case TYPE_REAL:
             if (isRealType(VALUE_TYPE(val)) || isIntlikeType(VALUE_TYPE(val))) {
-                SET_REAL_VALUE(sym->value, asLd(val));
+                setRealFrom(sym->value, val);
             }
             break;
 
         case TYPE_FLOAT:
             if (isRealType(VALUE_TYPE(val)) || isIntlikeType(VALUE_TYPE(val))) {
-                SET_REAL_VALUE(sym->value, asLd(val));
+                setRealFrom(sym->value, val);
             }
             break;
 
         case TYPE_LONG_DOUBLE:
             if (isRealType(VALUE_TYPE(val)) || isIntlikeType(VALUE_TYPE(val))) {
-                SET_REAL_VALUE(sym->value, asLd(val));
+                setRealFrom(sym->value, val);
             }
             break;
 
@@ -1304,7 +1304,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             } else if (isIntlikeType(VALUE_TYPE(val))) {
                 SET_INT_VALUE(sym->value, asI64(val));
             } else if (isRealType(VALUE_TYPE(val))) {
-                SET_REAL_VALUE(sym->value, asLd(val));
+                setRealFrom(sym->value, val);
             }
             break;
 

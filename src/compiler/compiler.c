@@ -2326,11 +2326,10 @@ static bool pascalArrayLeafValue(AST* elemType, AST* leaf, int line, Value* out)
     }
     VarType target = et ? et->var_type : (elemType ? elemType->var_type : TYPE_UNKNOWN);
     if (isRealType(target) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev)) && VALUE_TYPE(ev) != target) {
-        long double r = isRealType(VALUE_TYPE(ev)) ? AS_REAL(ev) : (long double)AS_INTEGER(ev);
         Value rv;
         memset(&rv, 0, sizeof(rv));
         SET_VALUE_TYPE(&rv, target);
-        SET_REAL_VALUE(&rv, r);
+        setRealFrom(&rv, ev);
         freeValue(&ev);
         *out = rv;
         return true;
@@ -2537,11 +2536,10 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
             if (frontendIsPascal() && elem_vt != VALUE_TYPE(ev)) {
                 Value* cell = &AS_ARRAY(*arr_val)[j];
                 if (isRealType(elem_vt) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev))) {
-                    long double r = isRealType(VALUE_TYPE(ev)) ? AS_REAL(ev) : (long double)AS_INTEGER(ev);
                     freeValue(cell);
                     memset(cell, 0, sizeof(*cell));
                     SET_VALUE_TYPE(cell, elem_vt);
-                    SET_REAL_VALUE(cell, r);
+                    setRealFrom(cell, ev);
                 } else if (isIntegerFamilyType(elem_vt) && isIntegerFamilyType(VALUE_TYPE(ev))) {
                     long long iv = AS_INTEGER(ev);
                     freeValue(cell);
@@ -7072,6 +7070,58 @@ static int resolveUpvalue(FunctionCompilerState* fc, const char* name) {
     return -1;
 }
 
+/* `expr` is the constant's expression: a Currency takes a literal's digits exactly. */
+static void constantTakesType(Value* value, VarType type, const AST* expr) {
+    VarType have = VALUE_TYPE(*value);
+    /* What an Aether constant's declared type does is part of the language's decisions (D140). */
+    if (have == type || frontendIsAether()) return;
+    Value typed;
+    if (isRealType(type) && IS_NUMERIC(*value)) {
+        memset(&typed, 0, sizeof(typed));
+        SET_VALUE_TYPE(&typed, type);
+        bool negative = false;
+        if (expr && expr->type == AST_UNARY_OP && expr->token && expr->left &&
+            (expr->token->type == TOKEN_MINUS || expr->token->type == TOKEN_PLUS)) {
+            negative = expr->token->type == TOKEN_MINUS;
+            expr = expr->left;
+        }
+        int64_t raw = 0;
+        if (type == TYPE_CURRENCY && expr && expr->type == AST_NUMBER && expr->token &&
+            pscalCurrencyFromDecimalText(expr->token->value, negative, &raw)) {
+            typed.bits = (uint64_t)raw;
+        } else if (type == TYPE_CURRENCY && !isRealType(have)) {
+            SET_INT_VALUE(&typed, AS_INTEGER(*value));
+        } else {
+            setRealFrom(&typed, *value);
+        }
+    } else if (IS_INTLIKE(*value) && have != TYPE_BOOLEAN && have != TYPE_CHAR && have != TYPE_ENUM &&
+               (type == TYPE_UINT64 || (type == TYPE_INT64 && have != TYPE_UINT64))) {
+        typed = type == TYPE_UINT64 ? makeUInt64((unsigned long long)AS_INTEGER(*value)) : makeInt64(AS_INTEGER(*value));
+    } else {
+        return;
+    }
+    freeValue(value);
+    *value = typed;
+}
+
+/* Rea's / is real division, in a constant too: `const float DT = 1 / 60;` was 0. An integer constant and an
+ * array's bound keep the whole part. */
+static PSCAL_THREAD_LOCAL bool gSlashIsReal = false;
+
+Value evaluateConstantDeclaration(AST* expr, VarType type) {
+    bool outer = gSlashIsReal;
+    gSlashIsReal = frontendIsRea() && !isIntlikeType(type);
+    Value value = evaluateCompileTimeValue(expr);
+    gSlashIsReal = outer;
+    constantTakesType(&value, type, expr);
+    return value;
+}
+
+/* The same for the declaration `node`, whose type may be an alias. */
+static Value constDeclValue(AST* node) {
+    return evaluateConstantDeclaration(node->left, node->right ? resolveTypeAlias(node->right)->var_type : TYPE_UNKNOWN);
+}
+
 // Helper to add a constant during compilation
 void addCompilerConstant(const char* name_original_case, const Value* value, int line) {
     if (compilerConstantCount >= MAX_COMPILER_CONSTANTS) {
@@ -7628,6 +7678,24 @@ Value evaluateCompileTimeValue(AST* node) {
                     if (bits == 64 || (bits == 32 && !kCasts[c].is_signed)) return makeInt64(v);
                     return makeInt(v);
                 }
+                /* Single(0.1), Double(3), Char(13), Boolean(1). */
+                VarType target = pascalCastTargetType(node->token->value);
+                bool to_real = target == TYPE_FLOAT || target == TYPE_DOUBLE || target == TYPE_LONG_DOUBLE;
+                bool to_boolean = strcasecmp(node->token->value, "boolean") == 0 && target == TYPE_BOOLEAN;
+                if (to_real || to_boolean || target == TYPE_CHAR) {
+                    Value arg = evaluateCompileTimeValue(node->children[0]);
+                    Value result = makeVoid();
+                    if (to_real && (isRealType(VALUE_TYPE(arg)) || IS_INTLIKE(arg))) {
+                        result = target == TYPE_FLOAT    ? makeFloat(asFlt(arg))
+                                 : target == TYPE_DOUBLE ? makeReal(asDbl(arg))
+                                                         : makeLongDouble(asLd(arg));
+                    } else if (!to_real && IS_INTLIKE(arg)) {
+                        unsigned char low = (unsigned char)asI64(arg);
+                        result = to_boolean ? makeBoolean(low != 0) : makeChar((char)low);
+                    }
+                    freeValue(&arg);
+                    if (VALUE_TYPE(result) != TYPE_VOID) return result;
+                }
             }
             if (node->token) {
                 char callee_lower[MAX_SYMBOL_LENGTH];
@@ -7779,23 +7847,20 @@ Value evaluateCompileTimeValue(AST* node) {
                     fprintf(stderr, "Compile-time Error: '%s' operands must be integers in constant expressions.\n",
                             op_is_int_div ? "div" : "mod");
                 } else if ((left_is_real && right_is_real) ||
-                           /* Aether too: `const D: Real = RATE * 2;` was the uncoded
-                            * "Mixing real and integer in constant expression". */
-                           ((frontendIsPascal() || frontendIsAether()) && (left_is_real || right_is_real) &&
+                           ((left_is_real || right_is_real) &&
                             (left_is_real || (IS_INTLIKE(left_val) && left_val.type != TYPE_BOOLEAN &&
                                               left_val.type != TYPE_CHAR)) &&
                             (right_is_real || (IS_INTLIKE(right_val) && right_val.type != TYPE_BOOLEAN &&
                                                right_val.type != TYPE_CHAR)))) {
                     /* An integer beside a real is taken as a real, as at run time
                      * (4 * Sqr(Pi)). */
-                    double a = left_is_real ? (double)AS_REAL(left_val) : (double)VAL_INT(left_val);
-                    double b = right_is_real ? (double)AS_REAL(right_val) : (double)VAL_INT(right_val);
+                    double a = asDbl(left_val), b = asDbl(right_val);
                     /* Free Pascal: Single with Single or an integer is Single. */
                     bool single = frontendIsPascal() &&
                                   (left_val.type == TYPE_FLOAT || right_val.type == TYPE_FLOAT) &&
                                   (left_val.type == TYPE_FLOAT || !left_is_real) &&
                                   (right_val.type == TYPE_FLOAT || !right_is_real);
-                    float fa = (float)a, fb = (float)b;
+                    float fa = asFlt(left_val), fb = asFlt(right_val);
                     switch (node->token->type) {
                         case TOKEN_PLUS:
                             result = single ? makeFloat(fa + fb) : makeReal(a + b);
@@ -7839,7 +7904,7 @@ Value evaluateCompileTimeValue(AST* node) {
                             if (b == 0) {
                                 /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
                                 if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
-                            } else if (frontendIsPascal() || frontendIsAether()) {
+                            } else if (frontendIsPascal() || frontendIsAether() || gSlashIsReal) {
                                 /* Pascal's / is real division: const Half = 1 / 2 is 0.5.
                                  * So is Aether's (D4), in a const too since D140: it
                                  * kept the Int part, `const H: Real = 10 / 4;` was 2. */
@@ -7943,7 +8008,8 @@ Value evaluateCompileTimeValue(AST* node) {
                         // (VAL_INT(operand_val) where operand_val IS *dest) would
                         // re-evaluate against an already-mutated field partway
                         // through the macro, silently corrupting u_val/bits.
-                        long long negated = -VAL_INT(operand_val);
+                        // (Unsigned, as the smallest Int64 has no positive counterpart.)
+                        long long negated = (long long)(0ULL - (unsigned long long)VAL_INT(operand_val));
                         SET_INT_VALUE(&operand_val, negated);
                         return operand_val; // Return the modified value
                     } else if (isRealType(operand_val.type)) {
@@ -11128,27 +11194,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     const_val = evaluateCompileTimeValue(node->left);
                 }
             } else {
-                const_val = evaluateCompileTimeValue(node->left);
-            }
-
-            /* Pascal: a typed constant has its declared type, so
-             * const BigP: QWord = 9223372036854775783 is unsigned in BigP - 1. */
-            if (frontendIsPascal() && actual_type_def_node && IS_INTLIKE(const_val) &&
-                VALUE_TYPE(const_val) != TYPE_BOOLEAN && VALUE_TYPE(const_val) != TYPE_CHAR &&
-                VALUE_TYPE(const_val) != TYPE_ENUM) {
-                AST* ctd = resolveTypeAlias(actual_type_def_node);
-                if (!ctd) ctd = actual_type_def_node;   /* a built-in name (qword) */
-                VarType want = ctd ? ctd->var_type : TYPE_UNKNOWN;
-                if (want == TYPE_UINT64 && VALUE_TYPE(const_val) != TYPE_UINT64) {
-                    unsigned long long u = (unsigned long long)AS_INTEGER(const_val);
-                    freeValue(&const_val);
-                    const_val = makeUInt64(u);
-                } else if (want == TYPE_INT64 && VALUE_TYPE(const_val) != TYPE_INT64 &&
-                           VALUE_TYPE(const_val) != TYPE_UINT64) {
-                    long long v = AS_INTEGER(const_val);
-                    freeValue(&const_val);
-                    const_val = makeInt64(v);
-                }
+                const_val = constDeclValue(node);
             }
 
             if (VALUE_TYPE(const_val) == TYPE_VOID || VALUE_TYPE(const_val) == TYPE_UNKNOWN) {
@@ -12830,7 +12876,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     // does not handle AST_ARRAY_LITERAL, so this yields
                     // TYPE_VOID and the check below reports it instead of
                     // silently storing a void element (pscal-core#4).
-                    const_val = evaluateCompileTimeValue(node->left);
+                    const_val = constDeclValue(node);
                 }
 
                 if (VALUE_TYPE(const_val) == TYPE_VOID || VALUE_TYPE(const_val) == TYPE_UNKNOWN) {
@@ -17149,9 +17195,10 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     break;
                 }
                 if (isRealType(target)) {
-                    if (!isRealType(from)) {
-                        if (!isIntegerFamilyType(from)) emitPascalCastBuiltin(chunk, "ord", 1, line);
-                        emitPascalCastBuiltin(chunk, "real", 1, line);
+                    /* Single(d) rounds to a Single, and Real(s) / 3 is a Double. */
+                    if (!isRealType(from) || (from != target && (target == TYPE_FLOAT || from == TYPE_FLOAT))) {
+                        if (!isRealType(from) && !isIntegerFamilyType(from)) emitPascalCastBuiltin(chunk, "ord", 1, line);
+                        emitPascalCastBuiltin(chunk, target == TYPE_FLOAT ? "tofloat" : "real", 1, line);
                     }
                     break;
                 }

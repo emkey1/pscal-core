@@ -294,7 +294,8 @@ static int pscalValuesDeepEqualD(const Value *a, const Value *b, int depth, Psca
         return 0;
     }
     if (IS_NUMERIC(*a) && IS_NUMERIC(*b)) {
-        if (isRealType(ta) || isRealType(tb)) return asLd(*a) == asLd(*b) ? 1 : 0;
+        if (ta == TYPE_LONG_DOUBLE || tb == TYPE_LONG_DOUBLE) return asLd(*a) == asLd(*b) ? 1 : 0;
+        if (isRealType(ta) || isRealType(tb)) return asDbl(*a) == asDbl(*b) ? 1 : 0;
         return asI64(*a) == asI64(*b) ? 1 : 0;
     }
     if (IS_BOOLEAN(*a) && IS_BOOLEAN(*b)) return AS_BOOLEAN(*a) == AS_BOOLEAN(*b) ? 1 : 0;
@@ -322,6 +323,7 @@ static int pscalValuesDeepEqualD(const Value *a, const Value *b, int depth, Psca
 static bool vmHandleGlobalInterrupt(VM* vm);
 static bool vmConsumeSuspendRequest(VM* vm);
 static bool vmIsRootExecutor(const VM* vm);
+static void vmConvertToDeclared(VM* vm, Value* v, VarType want);
 
 static char* vmStringifyValueForConcat(const Value* value) {
     if (!value) {
@@ -1506,9 +1508,8 @@ static bool vmStorePointerView(VM* vm, const Value* p, VarType t, const Value* v
             runtimeError(vm, "Runtime Error: a real is written through this pointer, not a(n) %s.", varTypeToString(VALUE_TYPE(*v)));
             return false;
         }
-        long double x = isRealType(VALUE_TYPE(*v)) ? AS_REAL(*v) : (long double)AS_INTEGER(*v);
-        if (t == TYPE_FLOAT) { float f = (float)x; uint32_t w; memcpy(&w, &f, 4); u = w; }
-        else { double d = (double)x; memcpy(&u, &d, 8); }
+        if (t == TYPE_FLOAT) { float f = asFlt(*v); uint32_t w; memcpy(&w, &f, 4); u = w; }
+        else { double d = asDbl(*v); memcpy(&u, &d, 8); }
     } else if (VALUE_TYPE(*v) == TYPE_CHAR) {
         u = (uint8_t)AS_CHAR(*v);
     } else if (VALUE_TYPE(*v) == TYPE_BOOLEAN) {
@@ -2775,26 +2776,12 @@ static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char*
     }
 
     if (isRealType(VALUE_TYPE(*slot))) {
-        long double current = AS_REAL(*slot);
-        long double updated = current + (long double)delta;
-
+        // As the ADD it stands for: in the variable's own precision.
         switch (VALUE_TYPE(*slot)) {
-            case TYPE_FLOAT: {
-                float f = (float)updated;
-                SET_REAL_VALUE(slot, f);
-                break;
-            }
-            case TYPE_DOUBLE: {
-                double d = (double)updated;
-                SET_REAL_VALUE(slot, d);
-                break;
-            }
-            case TYPE_LONG_DOUBLE:
-            default:
-                SET_REAL_VALUE(slot, updated);
-                break;
+            case TYPE_FLOAT:  SET_REAL_VALUE(slot, asFlt(*slot) + (float)delta); break;
+            case TYPE_DOUBLE: SET_REAL_VALUE(slot, asDbl(*slot) + (double)delta); break;
+            default:          SET_REAL_VALUE(slot, asLd(*slot) + (long double)delta); break;
         }
-        SET_INT_VALUE(slot, (long long)updated);
         return true;
     }
 
@@ -2803,22 +2790,26 @@ static bool adjustLocalByDelta(VM* vm, Value* slot, long long delta, const char*
     return false;
 }
 
-// TYPE_DOUBLE/TYPE_FLOAT operands can be computed and compared in double
-// directly. Going through long double gives bit-identical results for them
-// (one +,-,*,/ rounded to long double and then to double is the same as
-// rounding once, since long double carries at least 2*53+2 bits wherever
-// it is wider than double) but on Linux/aarch64 long double is software
-// binary128, so every real op paid for emulated arithmetic and conversions.
-// Integers stay on the long double path: one above 2^53 would round
-// differently if converted to double first.
-static inline bool vmIsDoubleOrFloat(VarType type) {
-    return type == TYPE_DOUBLE || type == TYPE_FLOAT;
+// Reals are computed and compared in double, and an integer beside one is
+// made a Double first, as in C and Free Pascal; only an Extended takes long
+// double. By way of long double an integer above 2^53 gave other results
+// where that is wider than double (Linux) than where it isn't (Apple's
+// chips), and on Linux/aarch64 it is software binary128.
+static inline bool vmInvolvesExtended(VarType a, VarType b) {
+    return a == TYPE_LONG_DOUBLE || b == TYPE_LONG_DOUBLE;
 }
 
 static inline Value vmMakeDoubleValue(double d) {
     Value v;
     v.type = TYPE_DOUBLE;
     v.bits = pscalBoxDouble(d);
+    return v;
+}
+
+static inline Value vmMakeSingleValue(float f) {
+    Value v;
+    v.type = TYPE_FLOAT;
+    v.bits = pscalTagFloat(f);
     return v;
 }
 
@@ -4690,11 +4681,7 @@ static void* threadStart(void* arg) {
                         if (proc_symbol && proc_symbol->type_def) {
                             AST* param_ast = vmProcParamDecl(proc_symbol, i);
                             if (param_ast) {
-                                if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(v))) {
-                                    long double tmp = asLd(v);
-                                    setTypeValue(&v, param_ast->var_type);
-                                    SET_REAL_VALUE(&v, tmp);
-                                }
+                                vmConvertToDeclared(workerVm, &v, param_ast->var_type);
                             }
                         }
                         push(workerVm, v);
@@ -6800,6 +6787,24 @@ static void assignRealToIntChecked(VM* vm, Value* dest, long double real_val) {
     } else if (range_error) {
         runtimeWarning(vm, "Warning: Range check error assigning REAL %Lf to %s.",
                        real_val, varTypeToString(VALUE_TYPE(*dest)));
+    }
+}
+
+// An argument or a result takes the type its declaration has where one of the
+// two is a real. That goes for Single and Double too, or a Single would carry
+// Single arithmetic into the routine, or out of it.
+static void vmConvertToDeclared(VM* vm, Value* v, VarType want) {
+    VarType have = VALUE_TYPE(*v);
+    if (isRealType(want) && isIntlikeType(have)) {
+        Value whole = *v;
+        setTypeValue(v, want);
+        setRealFrom(v, whole);
+    } else if (isRealType(have) && have != want &&
+               (isIntlikeType(want) || (isRealType(want) && (have == TYPE_FLOAT || want == TYPE_FLOAT)))) {
+        long double x = asLd(*v);
+        setTypeValue(v, want);
+        if (isRealType(want)) SET_REAL_VALUE(v, x);
+        else assignRealToIntChecked(vm, v, x);
     }
 }
 
@@ -10946,25 +10951,7 @@ static InterpretResult returnFromCall(VM* vm, bool* halted) {
         // variable; otherwise the raw Real escapes to the caller (e.g. an
         // Int-declared mean prints "24.000000").
         VarType declared_ret = currentFrame->function_symbol->type;
-        // A result already of the declared type needs none of these.
-        if (declared_ret == VALUE_TYPE(safeReturnValue)) {
-        } else if (isRealType(declared_ret) && isIntlikeType(VALUE_TYPE(safeReturnValue))) {
-            long double tmp = asLd(safeReturnValue);
-            setTypeValue(&safeReturnValue, declared_ret);
-            SET_REAL_VALUE(&safeReturnValue, tmp);
-        } else if (isRealType(declared_ret) && isRealType(VALUE_TYPE(safeReturnValue)) &&
-                   VALUE_TYPE(safeReturnValue) != declared_ret &&
-                   (VALUE_TYPE(safeReturnValue) == TYPE_FLOAT || declared_ret == TYPE_FLOAT)) {
-            /* A Double function returns a Double even when its result was set
-             * from a Single (and a Single function a Single). */
-            long double tmp = asLd(safeReturnValue);
-            setTypeValue(&safeReturnValue, declared_ret);
-            SET_REAL_VALUE(&safeReturnValue, tmp);
-        } else if (isIntlikeType(declared_ret) && isRealType(VALUE_TYPE(safeReturnValue))) {
-            long double tmp = asLd(safeReturnValue);
-            setTypeValue(&safeReturnValue, declared_ret);
-            assignRealToIntChecked(vm, &safeReturnValue, tmp);
-        }
+        if (declared_ret != VALUE_TYPE(safeReturnValue)) vmConvertToDeclared(vm, &safeReturnValue, declared_ret);
     }
 
     if (vmCapturesToClose(vm)) {
@@ -12360,13 +12347,9 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_CURRENCY && IS_NUMERIC(*value_to_set)) {
         if (!vmStoreCurrency(vm, target_lvalue_ptr, value_to_set)) return false;
     }
-    else if (isRealType(VALUE_TYPE(*target_lvalue_ptr)) && isRealType(VALUE_TYPE(*value_to_set))) {
-        long double tmp = AS_REAL(*value_to_set);
-        SET_REAL_VALUE(target_lvalue_ptr, tmp);
-    }
-    else if (isRealType(VALUE_TYPE(*target_lvalue_ptr)) && isIntlikeType(VALUE_TYPE(*value_to_set))) {
-        long double tmp = asLd(*value_to_set);
-        SET_REAL_VALUE(target_lvalue_ptr, tmp);
+    else if (isRealType(VALUE_TYPE(*target_lvalue_ptr)) &&
+             (isRealType(VALUE_TYPE(*value_to_set)) || isIntlikeType(VALUE_TYPE(*value_to_set)))) {
+        setRealFrom(target_lvalue_ptr, *value_to_set);
     }
     else if (isIntlikeType(VALUE_TYPE(*target_lvalue_ptr)) && isRealType(VALUE_TYPE(*value_to_set))) {
         assignRealToIntChecked(vm, target_lvalue_ptr, AS_REAL(*value_to_set));
@@ -13045,59 +13028,90 @@ static inline __attribute__((always_inline)) bool vmFusedOperands(VM* vm, const 
     }
 }
 
-// vmFusedIntOp's real cases and `/`. makeReal(x) is vmMakeDoubleValue((double)x)
-// (SET_REAL_VALUE of a Double), written out so no call is made.
+// `op` on two Doubles, as BINARY_OP and the comparisons compute it. makeReal(x)
+// is vmMakeDoubleValue((double)x) (SET_REAL_VALUE of a Double), written out so
+// no call is made.
+static inline __attribute__((always_inline)) bool vmFusedDoubleOp(uint8_t op, double x, double y, Value* out) {
+    switch (op) {
+        case ADD:           *out = vmMakeDoubleValue(x + y); return true;
+        case SUBTRACT:      *out = vmMakeDoubleValue(x - y); return true;
+        case MULTIPLY:      *out = vmMakeDoubleValue(x * y); return true;
+        case DIVIDE:
+            if (y == 0.0) return false;
+            *out = vmMakeDoubleValue(x / y);
+            return true;
+        case EQUAL:         *out = makeBoolean(x == y); return true;
+        case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
+        case GREATER:       *out = makeBoolean(x >  y); return true;
+        case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
+        case LESS:          *out = makeBoolean(x <  y); return true;
+        case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
+        default:            return false;
+    }
+}
+
+// A Single with a Single, a Double or an integer; a TYPE_VOID result leaves
+// it to the unfused code. Out of line, as its callers' other cases run slower
+// with this among them, and by value, so that they can keep their operands
+// in registers.
+static __attribute__((noinline)) Value vmFusedSingleOp(uint8_t op, Value a, Value b) {
+    VarType ta = VALUE_TYPE(a), tb = VALUE_TYPE(b);
+    Value r = {0};
+    r.type = TYPE_VOID;
+    if ((ta != TYPE_FLOAT && ta != TYPE_DOUBLE && !isIntegerFamilyType(ta)) ||
+        (tb != TYPE_FLOAT && tb != TYPE_DOUBLE && !isIntegerFamilyType(tb))) {
+        return r;
+    }
+    if (ta != TYPE_DOUBLE && tb != TYPE_DOUBLE && !vmFusedIsCompare(op) && frontendHasMachineArithmetic()) {
+        // Pascal and C: without a Double among them it is Single arithmetic,
+        // the integer converted first.
+        float x = asFlt(a), y = asFlt(b);
+        switch (op) {
+            case ADD:       return vmMakeSingleValue(x + y);
+            case SUBTRACT:  return vmMakeSingleValue(x - y);
+            case MULTIPLY:  return vmMakeSingleValue(x * y);
+            case DIVIDE:    return y == 0.0f ? r : vmMakeSingleValue(x / y);
+            default:        return r;
+        }
+    }
+    vmFusedDoubleOp(op, asDbl(a), asDbl(b), &r);
+    return r;
+}
+
+// vmFusedIntOp's real cases and `/`.
 static inline __attribute__((always_inline)) bool vmFusedRealOp(uint8_t op, const Value* a, const Value* b, Value* out) {
     VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
     if (op == DIVIDE && isIntegerFamilyType(ta) && isIntegerFamilyType(tb)) {
         // `/` on two integers is a real (BINARY_OP's integer case).
         if (asI64(*b) == 0) return false;
-        *out = vmMakeDoubleValue((double)(asLd(*a) / asLd(*b)));
+        *out = vmMakeDoubleValue(asDbl(*a) / asDbl(*b));
         return true;
     }
-    // Reals: a Double with a Double (BINARY_OP's and the comparisons' double
-    // case) or with an integer (their long double case). Single, Extended
-    // and Currency are left to the unfused code, which has rules for each.
+    // Reals: a Double or a Single with another or with an integer, as
+    // BINARY_OP and the comparisons have it. Extended and Currency are left
+    // to the unfused code, which has rules for each.
     if ((ta == TYPE_DOUBLE && (tb == TYPE_DOUBLE || isIntegerFamilyType(tb))) ||
         (tb == TYPE_DOUBLE && isIntegerFamilyType(ta))) {
-        if (ta == TYPE_DOUBLE && tb == TYPE_DOUBLE) {
-            double x = VAL_REAL64(*a), y = VAL_REAL64(*b);
-            switch (op) {
-                case ADD:           *out = vmMakeDoubleValue(x + y); return true;
-                case SUBTRACT:      *out = vmMakeDoubleValue(x - y); return true;
-                case MULTIPLY:      *out = vmMakeDoubleValue(x * y); return true;
-                case DIVIDE:
-                    if (y == 0.0) return false;
-                    *out = vmMakeDoubleValue(x / y);
-                    return true;
-                case EQUAL:         *out = makeBoolean(x == y); return true;
-                case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
-                case GREATER:       *out = makeBoolean(x >  y); return true;
-                case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
-                case LESS:          *out = makeBoolean(x <  y); return true;
-                case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
-                default:            return false;
-            }
-        }
-        long double x = asLd(*a), y = asLd(*b);
-        switch (op) {
-            case ADD:           *out = vmMakeDoubleValue((double)(x + y)); return true;
-            case SUBTRACT:      *out = vmMakeDoubleValue((double)(x - y)); return true;
-            case MULTIPLY:      *out = vmMakeDoubleValue((double)(x * y)); return true;
-            case DIVIDE:
-                if (y == 0.0L) return false;
-                *out = vmMakeDoubleValue((double)(x / y));
-                return true;
-            case EQUAL:         *out = makeBoolean(x == y); return true;
-            case NOT_EQUAL:     *out = makeBoolean(x != y); return true;
-            case GREATER:       *out = makeBoolean(x >  y); return true;
-            case GREATER_EQUAL: *out = makeBoolean(x >= y); return true;
-            case LESS:          *out = makeBoolean(x <  y); return true;
-            case LESS_EQUAL:    *out = makeBoolean(x <= y); return true;
-            default:            return false;
-        }
+        return vmFusedDoubleOp(op, ta == TYPE_DOUBLE ? VAL_REAL64(*a) : asDbl(*a),
+                               tb == TYPE_DOUBLE ? VAL_REAL64(*b) : asDbl(*b), out);
+    }
+    if (ta == TYPE_FLOAT || tb == TYPE_FLOAT) {
+        Value r = vmFusedSingleOp(op, *a, *b);
+        if (VALUE_TYPE(r) == TYPE_VOID) return false;
+        *out = r;
+        return true;
     }
     return false;
+}
+
+// The same for BINARY_OP: the two values on top of the stack own nothing,
+// so the result replaces them.
+static __attribute__((noinline)) bool vmSingleOpOnStack(VM* vm, uint8_t op) {
+    Value r = vmFusedSingleOp(op, vm->stackTop[-2], vm->stackTop[-1]);
+    if (VALUE_TYPE(r) == TYPE_VOID) return false;
+    vm->stackTop[-2] = r;
+    vm->stackTop--;
+    return true;
 }
 
 static inline __attribute__((always_inline)) bool vmFusedIntlikeCompare(uint8_t op, const Value* a, const Value* b, Value* out) {
@@ -13150,6 +13164,7 @@ static inline __attribute__((always_inline)) bool vmFusedIntOp(uint8_t op, const
     }
     if (ta == TYPE_DOUBLE || tb == TYPE_DOUBLE) return vmFusedRealOp(op, a, b, out);
     if (!isIntegerFamilyType(ta) || !isIntegerFamilyType(tb)) {
+        if (ta == TYPE_FLOAT || tb == TYPE_FLOAT) return vmFusedRealOp(op, a, b, out);
         // `p = nil` / `p <> nil`: the comparisons' pointer case (nothing
         // before it takes a pointer and nil). No copy of the pointer is made.
         if ((op == EQUAL || op == NOT_EQUAL) &&
@@ -13258,12 +13273,18 @@ static inline __attribute__((always_inline)) int vmFusedCmpJumpImpl(VM* vm, int 
 }
 
 // SET_LOCAL c of a result (vm->ip at the SET_LOCAL): its store for a slot of
-// the result's own type, an integer, Boolean or Double, which SET_LOCAL's
-// SET_INT_VALUE/SET_REAL_VALUE store unchanged; anything else unfused.
-static inline __attribute__((always_inline)) bool vmFusedSetLocalOk(VM* vm, uint8_t slot, Value fr, Value** out) {
+// the result's own type, an integer, Boolean, Double or Single, which
+// SET_LOCAL's SET_INT_VALUE/SET_REAL_VALUE store unchanged. A Double for a
+// Single or the other way round is converted here; anything else unfused.
+static inline __attribute__((always_inline)) bool vmFusedSetLocalOk(VM* vm, uint8_t slot, Value* fr, Value** out) {
     if (!vmLocalSlotInFrameQuiet(vm, slot, 1) || vmPasExceptionPending(vm)) return false;
     Value* target = &vm->frames[vm->frameCount - 1].slots[slot];
-    if (VALUE_TYPE(*target) != VALUE_TYPE(fr)) return false;
+    VarType want = VALUE_TYPE(*target), have = VALUE_TYPE(*fr);
+    if (want != have) {
+        if (want == TYPE_DOUBLE && have == TYPE_FLOAT) *fr = vmMakeDoubleValue(VAL_REAL64(*fr));
+        else if (want == TYPE_FLOAT && have == TYPE_DOUBLE) *fr = vmMakeSingleValue(VAL_REAL32(*fr));
+        else return false;
+    }
     *out = target;
     return true;
 }
@@ -13277,7 +13298,7 @@ static inline __attribute__((always_inline)) int vmFusedOpStoreImpl(VM* vm, int 
     }
     if (at[3 + xlen] == SET_LOCAL) {
         Value* t;
-        if (!vmFusedSetLocalOk(vm, slot, fr, &t)) return VM_FUSED_UNFUSED;
+        if (!vmFusedSetLocalOk(vm, slot, &fr, &t)) return VM_FUSED_UNFUSED;
         __atomic_store_n(&t->bits, fr.bits, __ATOMIC_RELAXED);
         vm->ip = (uint8_t*)at + 5 + xlen;
         return VM_FUSED_NEXT;
@@ -13315,7 +13336,7 @@ static inline __attribute__((always_inline)) int vmFusedTopImpl(VM* vm, bool con
     if (!vmFusedIntOp(at[2], top, &fb, &fr)) return VM_FUSED_UNFUSED;
     if (at[3] == SET_LOCAL) {
         Value* t;
-        if (!vmFusedSetLocalOk(vm, at[4], fr, &t)) return VM_FUSED_UNFUSED;
+        if (!vmFusedSetLocalOk(vm, at[4], &fr, &t)) return VM_FUSED_UNFUSED;
         __atomic_store_n(&t->bits, fr.bits, __ATOMIC_RELAXED);
         vm->stackTop--;
         vm->ip = (uint8_t*)at + 5;
@@ -14578,27 +14599,7 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
         for (int i = 0; i < declared_arity; i++) {
             AST* param_ast = proc_symbol->type_def->children[i];
             Value* arg_val = frame->slots + i;
-            // The argument already of the parameter's type: none of the
-            // conversions below applies.
-            if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
-            if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                long double tmp = asLd(*arg_val);
-                setTypeValue(arg_val, param_ast->var_type);
-                SET_REAL_VALUE(arg_val, tmp);
-            } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                       VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                       (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                /* A Single argument for a Double parameter is a Double
-                 * there (and the other way round), or it would carry
-                 * Single arithmetic into the routine. */
-                long double tmp = asLd(*arg_val);
-                setTypeValue(arg_val, param_ast->var_type);
-                SET_REAL_VALUE(arg_val, tmp);
-            } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                long double tmp = asLd(*arg_val);
-                setTypeValue(arg_val, param_ast->var_type);
-                assignRealToIntChecked(vm, arg_val, tmp);
-            }
+            if (param_ast->var_type != VALUE_TYPE(*arg_val)) vmConvertToDeclared(vm, arg_val, param_ast->var_type);
         }
     }
 
@@ -14941,6 +14942,10 @@ native_step_resume:;
                 break; \
             } \
         } \
+        /* Likewise a Single with another real or an integer. */ \
+        if (current_instruction_code != MOD && vm->stackTop - vm->stack >= 2 && \
+            (VALUE_TYPE(vm->stackTop[-1]) == TYPE_FLOAT || VALUE_TYPE(vm->stackTop[-2]) == TYPE_FLOAT) && \
+            vmSingleOpOnStack(vm, current_instruction_code)) break; \
         Value b_val_popped = FAST_POP(); \
         Value a_val_popped = FAST_POP(); \
         Value result_val; \
@@ -15281,10 +15286,8 @@ native_step_resume:;
                     current_instruction_code != MOD && frontendHasMachineArithmetic()) { \
                     /* Free Pascal and C: Single with Single or an integer is Single \
                      * (the integer converted first); with a Double it is a Double. */ \
-                    float fa = VALUE_TYPE(a_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(a_val_popped) \
-                                                                       : (float)asLd(a_val_popped); \
-                    float fb = VALUE_TYPE(b_val_popped) == TYPE_FLOAT ? (float)VAL_REAL64(b_val_popped) \
-                                                                       : (float)asLd(b_val_popped); \
+                    float fa = asFlt(a_val_popped); \
+                    float fb = asFlt(b_val_popped); \
                     if (current_instruction_code == DIVIDE && fb == 0.0f) { \
                         /* Pascal: EZeroDivide, which a try can catch. */ \
                         if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
@@ -15307,10 +15310,9 @@ native_step_resume:;
                             return INTERPRET_RUNTIME_ERROR; \
                     } \
                 } else if ((a_real || b_real) && \
-                    vmIsDoubleOrFloat(VALUE_TYPE(a_val_popped)) && \
-                    vmIsDoubleOrFloat(VALUE_TYPE(b_val_popped))) { \
-                    double da = VAL_REAL64(a_val_popped); \
-                    double db = VAL_REAL64(b_val_popped); \
+                    !vmInvolvesExtended(VALUE_TYPE(a_val_popped), VALUE_TYPE(b_val_popped))) { \
+                    double da = asDbl(a_val_popped); \
+                    double db = asDbl(b_val_popped); \
                     if (current_instruction_code == DIVIDE && db == 0.0) { \
                         /* Pascal: EZeroDivide, which a try can catch. */ \
                         if (vmPascalRaiseRuntime(vm, "EZeroDivide", "Division by zero", false)) { \
@@ -15347,12 +15349,11 @@ native_step_resume:;
                         freeValue(&a_val_popped); freeValue(&b_val_popped); \
                         return INTERPRET_RUNTIME_ERROR; \
                     } \
-                    int useLong = (VALUE_TYPE(a_val_popped) == TYPE_LONG_DOUBLE || VALUE_TYPE(b_val_popped) == TYPE_LONG_DOUBLE); \
                     switch (current_instruction_code) { \
-                        case ADD:      result_val = useLong ? makeLongDouble(fa + fb) : makeReal(fa + fb); break; \
-                        case SUBTRACT: result_val = useLong ? makeLongDouble(fa - fb) : makeReal(fa - fb); break; \
-                        case MULTIPLY: result_val = useLong ? makeLongDouble(fa * fb) : makeReal(fa * fb); break; \
-                        case DIVIDE:   result_val = useLong ? makeLongDouble(fa / fb) : makeReal(fa / fb); break; \
+                        case ADD:      result_val = makeLongDouble(fa + fb); break; \
+                        case SUBTRACT: result_val = makeLongDouble(fa - fb); break; \
+                        case MULTIPLY: result_val = makeLongDouble(fa * fb); break; \
+                        case DIVIDE:   result_val = makeLongDouble(fa / fb); break; \
                         default: \
                             runtimeError(vm, "Runtime Error: Invalid arithmetic opcode %d for real numbers.", current_instruction_code); \
                             freeValue(&a_val_popped); freeValue(&b_val_popped); \
@@ -15388,7 +15389,7 @@ native_step_resume:;
                             } \
                             break; \
                         case DIVIDE: \
-                            result_val = makeReal(asLd(a_val_popped) / asLd(b_val_popped)); \
+                            result_val = makeReal(asDbl(a_val_popped) / asDbl(b_val_popped)); \
                             break; \
                         case MOD: \
                             iresult = (ib == 0 || ib == -1) ? 0 : ia % ib; \
@@ -16262,9 +16263,9 @@ dispatch_switch:
                     bool a_real = isRealType(VALUE_TYPE(a_val));
                     bool b_real = isRealType(VALUE_TYPE(b_val));
 
-                    if (vmIsDoubleOrFloat(VALUE_TYPE(a_val)) && vmIsDoubleOrFloat(VALUE_TYPE(b_val))) {
-                        double da = VAL_REAL64(a_val);
-                        double db = VAL_REAL64(b_val);
+                    if ((a_real || b_real) && !vmInvolvesExtended(VALUE_TYPE(a_val), VALUE_TYPE(b_val))) {
+                        double da = asDbl(a_val);
+                        double db = asDbl(b_val);
                         switch (instruction_val) {
                             case EQUAL:         result_val = makeBoolean(da == db); break;
                             case NOT_EQUAL:     result_val = makeBoolean(da != db); break;
@@ -18650,12 +18651,8 @@ comparison_error_label:
                         return INTERPRET_RUNTIME_ERROR;
                     }
                 } else if (isRealType(VALUE_TYPE(*target_slot))) {
-                    if (isRealType(VALUE_TYPE(value_from_stack))) {
-                        long double tmp = AS_REAL(value_from_stack);
-                        SET_REAL_VALUE(target_slot, tmp);
-                    } else if (isIntlikeType(VALUE_TYPE(value_from_stack))) {
-                        long double tmp = asLd(value_from_stack);
-                        SET_REAL_VALUE(target_slot, tmp);
+                    if (isRealType(VALUE_TYPE(value_from_stack)) || isIntlikeType(VALUE_TYPE(value_from_stack))) {
+                        setRealFrom(target_slot, value_from_stack);
                     } else {
                         runtimeError(vm, "Type mismatch: Cannot assign %s to real.", varTypeToString(VALUE_TYPE(value_from_stack)));
                         freeValue(&value_from_stack);
@@ -18785,8 +18782,7 @@ comparison_error_label:
                     }
                 } else if (isRealType(VALUE_TYPE(*target_slot))) {
                     if (IS_NUMERIC(value_from_stack)) {
-                        long double tmp = asLd(value_from_stack);
-                        SET_REAL_VALUE(target_slot, tmp);
+                        setRealFrom(target_slot, value_from_stack);
                     } else {
                         runtimeError(vm, "Type mismatch: Cannot assign %s to real.", varTypeToString(VALUE_TYPE(value_from_stack)));
                         freeValue(&value_from_stack);
@@ -19332,27 +19328,7 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
-                        // The argument already of the parameter's type: none of the
-                        // conversions below applies.
-                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
-                        if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                            /* A Single argument for a Double parameter is a Double
-                             * there (and the other way round), or it would carry
-                             * Single arithmetic into the routine. */
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            assignRealToIntChecked(vm, arg_val, tmp);
-                        }
+                        if (param_ast->var_type != VALUE_TYPE(*arg_val)) vmConvertToDeclared(vm, arg_val, param_ast->var_type);
                     }
                 }
 
@@ -19452,27 +19428,7 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
-                        // The argument already of the parameter's type: none of the
-                        // conversions below applies.
-                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
-                        if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                            /* A Single argument for a Double parameter is a Double
-                             * there (and the other way round), or it would carry
-                             * Single arithmetic into the routine. */
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            assignRealToIntChecked(vm, arg_val, tmp);
-                        }
+                        if (param_ast->var_type != VALUE_TYPE(*arg_val)) vmConvertToDeclared(vm, arg_val, param_ast->var_type);
                     }
                 }
 
@@ -19618,27 +19574,7 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = method_symbol->type_def->children[i + 1];
                         Value* arg_val = frame->slots + 1 + i;
-                        // The argument already of the parameter's type: none of the
-                        // conversions below applies.
-                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
-                        if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                            /* A Single argument for a Double parameter is a Double
-                             * there (and the other way round), or it would carry
-                             * Single arithmetic into the routine. */
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            assignRealToIntChecked(vm, arg_val, tmp);
-                        }
+                        if (param_ast->var_type != VALUE_TYPE(*arg_val)) vmConvertToDeclared(vm, arg_val, param_ast->var_type);
                     }
                 }
 
@@ -19736,27 +19672,7 @@ comparison_error_label:
                     for (int i = 0; i < declared_arity; i++) {
                         AST* param_ast = proc_symbol->type_def->children[i];
                         Value* arg_val = frame->slots + i;
-                        // The argument already of the parameter's type: none of the
-                        // conversions below applies.
-                        if (param_ast->var_type == VALUE_TYPE(*arg_val)) continue;
-                        if (isRealType(param_ast->var_type) && isIntlikeType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isRealType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val)) &&
-                                   VALUE_TYPE(*arg_val) != param_ast->var_type &&
-                                   (VALUE_TYPE(*arg_val) == TYPE_FLOAT || param_ast->var_type == TYPE_FLOAT)) {
-                            /* A Single argument for a Double parameter is a Double
-                             * there (and the other way round), or it would carry
-                             * Single arithmetic into the routine. */
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            SET_REAL_VALUE(arg_val, tmp);
-                        } else if (isIntlikeType(param_ast->var_type) && isRealType(VALUE_TYPE(*arg_val))) {
-                            long double tmp = asLd(*arg_val);
-                            setTypeValue(arg_val, param_ast->var_type);
-                            assignRealToIntChecked(vm, arg_val, tmp);
-                        }
+                        if (param_ast->var_type != VALUE_TYPE(*arg_val)) vmConvertToDeclared(vm, arg_val, param_ast->var_type);
                     }
                 }
 

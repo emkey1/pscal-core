@@ -1054,27 +1054,7 @@ bool pscalNativeIntOpV(uint8_t op, Value a, Value b, Value* out) {
 }
 
 bool pscalNativeIntOp(uint8_t op, const Value* a, const Value* b, Value* out) {
-    if (vmFusedIntOp(op, a, b, out)) return true;
-    // BINARY_OP's Single case (Pascal, CLike): a Single with a Single or an integer
-    // is a Single, the integer converted first. A zero divisor is left to
-    // the VM, which reports it.
-    VarType ta = VALUE_TYPE(*a), tb = VALUE_TYPE(*b);
-    if ((ta == TYPE_FLOAT || tb == TYPE_FLOAT) &&
-        (ta == TYPE_FLOAT || isIntegerFamilyType(ta)) && (tb == TYPE_FLOAT || isIntegerFamilyType(tb)) &&
-        (op == ADD || op == SUBTRACT || op == MULTIPLY || op == DIVIDE) && frontendHasMachineArithmetic()) {
-        float fa = ta == TYPE_FLOAT ? (float)VAL_REAL64(*a) : (float)asLd(*a);
-        float fb = tb == TYPE_FLOAT ? (float)VAL_REAL64(*b) : (float)asLd(*b);
-        switch (op) {
-            case ADD:      *out = makeFloat(fa + fb); return true;
-            case SUBTRACT: *out = makeFloat(fa - fb); return true;
-            case MULTIPLY: *out = makeFloat(fa * fb); return true;
-            default:
-                if (fb == 0.0f) return false;
-                *out = makeFloat(fa / fb);
-                return true;
-        }
-    }
-    return false;
+    return vmFusedIntOp(op, a, b, out);
 }
 
 bool pscalNativeInlineScalar(VarType t) {
@@ -1657,14 +1637,11 @@ static PSCAL_THREAD_LOCAL bool sTTRecMemo = false;
 // PSCAL_NATIVE_REC_MEMO_N=4 gives the first version's four.
 static PSCAL_THREAD_LOCAL int sTTRecMemoN = 8;
 // Single globals (PSCAL_NATIVE_NO_SINGLE_VARS turns them off): a TT_FLT, read
-// as the double its float is; a store converts as SET_REAL_VALUE does (a
-// real's (float), an integer's by way of long double).
+// as the double its float is; a store makes a real or an integer a float.
 static PSCAL_THREAD_LOCAL bool sNativeSingle = false;
 static PSCAL_THREAD_LOCAL bool sNativeFlSingle = false;
 static bool ttSingleTakes(uint8_t T, uint8_t v) { return sNativeSingle && T == TT_FLT && (v == TT_DBL || v == TT_I32 || v == TT_I64); }
-static const char* ttSingleConv(uint8_t T, uint8_t v) {
-    return T != TT_FLT ? "" : v == TT_I32 || v == TT_I64 ? "(double)(float)(long double)" : "(double)(float)";
-}
+static const char* ttSingleConv(uint8_t T) { return T != TT_FLT ? "" : "(double)(float)"; }
 static bool ttIsSmall(uint8_t t) { return t == TT_U8 || t == TT_U16 || t == TT_I16 || t == TT_I8; }
 static uint8_t ttSmallFromVarType(VarType t) {
     if (t == TYPE_BYTE) return TT_U8;
@@ -3806,10 +3783,8 @@ static bool ttStep(TTCtx* c, int pc, const TTState* s, TTState* o) {
             if (ttIsSmall(b)) b = TT_I32;
             if (a == TT_U64 || b == TT_U64) {
                 // Two QWords: a QWord. With a Double: a Double. With a Single
-                // in Pascal: a Single, the QWord's bits read as an Int64 first
-                // (asI64, as the VM's Single arithmetic takes an integer).
-                // With another integer: a QWord (that integer below zero is
-                // left to the VM).
+                // in Pascal and CLike: a Single. With another integer: a QWord
+                // (that integer below zero is left to the VM).
                 if (a == b || ttIsExt(a) || ttIsExt(b)) { if (op == DIVIDE) return false; r = TT_U64; }
                 else if ((a == TT_DBL || b == TT_DBL) && op != INT_DIV && op != MOD) r = TT_DBL;
                 else if ((a == TT_FLT || b == TT_FLT) && sNativeFlt && op != INT_DIV && op != MOD) r = TT_FLT;
@@ -5487,7 +5462,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 fprintf(f, "\n    ");
             }
             if (T == TT_DBL && v == TT_I32) snprintf(val, sizeof(val), "(double)%s", B);
-            else if (T == TT_FLT && v != TT_FLT) snprintf(val, sizeof(val), "%s%s", ttSingleConv(T, v), B);
+            else if (T == TT_FLT && v != TT_FLT) snprintf(val, sizeof(val), "%s%s", ttSingleConv(T), B);
             else if (T == TT_N && v == TT_N && c->fl && !(s->known & (1ULL << sl))) snprintf(val, sizeof(val), "%s", B);
             else if (T == TT_N) {
                 // As its Value's type takes an integer: that type's low bits.
@@ -5556,13 +5531,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
             }
             if (gk >= 0) {
                 ttGlobalLoad(f, c, s, pc, g, gk, false);
-                fprintf(f, "\n      gv%d_ = %s%s; gc%d_->bits = TT_TG_%s(gv%d_); }", gk, ttSingleConv(T, s->st[d - 1]), B, gk, ttSuffix(T), gk);
+                fprintf(f, "\n      gv%d_ = %s%s; gc%d_->bits = TT_TG_%s(gv%d_); }", gk, ttSingleConv(T), B, gk, ttSuffix(T), gk);
                 break;
             }
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
                        "      if (!c_ || VALUE_TYPE(*c_) != %s || %s) ", g, ttVarTypeName(T), LK);
             ttFail(f, c, s, pc);
-            fprintf(f, "\n      c_->bits = TT_TG_%s(%s%s); }", ttSuffix(T), ttSingleConv(T, s->st[d - 1]), B);
+            fprintf(f, "\n      c_->bits = TT_TG_%s(%s%s); }", ttSuffix(T), ttSingleConv(T), B);
             break;
         }
         case SET_GSLOT: {
@@ -5585,7 +5560,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 fprintf(f, "\n      if (!(gs_ & 0x%llxULL)) { Symbol* s_ = vm->chunk->global_slots[%d].symbol; if (s_->type != %s || s_->is_const) ", 1ULL << gk, g, ttVarTypeName(T));
                 ttFail(f, c, s, pc);
                 fprintf(f, " gs_ |= 0x%llxULL; }\n      gv%d_ = %s%s; gc%d_->bits = TT_TG_%s(gv%d_); }", 1ULL << gk,
-                        gk, T == TT_DBL && v == TT_I32 ? "(double)" : ttSingleConv(T, v), B, gk, ttSuffix(T), gk);
+                        gk, T == TT_DBL && v == TT_I32 ? "(double)" : ttSingleConv(T), B, gk, ttSuffix(T), gk);
                 break;
             }
             fprintf(f, "{ Symbol* s_ = vm->chunk->global_slots[%d].symbol; Value* c_ = s_ ? s_->value : NULL;\n"
@@ -5593,11 +5568,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                     g, ttVarTypeName(T), ttVarTypeName(T), LK);
             ttFail(f, c, s, pc);
             if (T == TT_DBL && v == TT_I32) fprintf(f, "\n      c_->bits = TT_TG_DBL((double)%s); }", B);
-            else fprintf(f, "\n      c_->bits = TT_TG_%s(%s%s); }", ttSuffix(T), ttSingleConv(T, v), B);
+            else fprintf(f, "\n      c_->bits = TT_TG_%s(%s%s); }", ttSuffix(T), ttSingleConv(T), B);
             break;
         }
         case ADD: case SUBTRACT: case MULTIPLY: {
             uint8_t a = s->st[d - 2], b = s->st[d - 1], r = o.st[d - 2];
+            const char* ua = a == TT_U64 ? "(uint64_t)" : "";
+            const char* ub = b == TT_U64 ? "(uint64_t)" : "";
             char sym = op == ADD ? '+' : op == SUBTRACT ? '-' : '*';
             ttStackVar(R, sizeof(R), r, d - 2);
             if (ttIsSmall(a)) a = TT_I32;
@@ -5616,9 +5593,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = (int64_t)r_; }", R);
             } else if (r == TT_FLT) {
-                fprintf(f, "%s = (double)((float)%s %c (float)%s);", R, A, sym, B);
-            } else if (a == TT_U64 || b == TT_U64) {
-                fprintf(f, "%s = (double)((long double)%s%s %c (long double)%s%s);", R, a == TT_U64 ? "(uint64_t)" : "", A, sym, b == TT_U64 ? "(uint64_t)" : "", B);
+                fprintf(f, "%s = (double)((float)%s%s %c (float)%s%s);", R, ua, A, sym, ub, B);
             } else if (ttIsExt(a) && ttIsExt(b) && (!ttIsInt(a) || !ttIsInt(b))) {
                 // The VM's integer arithmetic in 64 bits (an overflow is its
                 // to decide), an Int64 if either was, else by the result.
@@ -5644,30 +5619,24 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                         frontendHasMachineArithmetic() && !getenv("PSCAL_NATIVE_NO_I64_WRAP") ? " && vm->pascal_overflow_checks" : "");
                 ttFail(f, c, s, pc);
                 fprintf(f, " %s = r_; }", R);
-            } else if ((a == TT_DBL || a == TT_FLT) && (b == TT_DBL || b == TT_FLT)) {
-                fprintf(f, "%s = %s %c %s;", R, A, sym, B);
             } else {
-                fprintf(f, "%s = (double)((long double)%s %c (long double)%s);", R, A, sym, B);
+                fprintf(f, "%s = (double)%s%s %c (double)%s%s;", R, ua, A, sym, ub, B);
             }
             break;
         }
         case DIVIDE: {
             uint8_t a = s->st[d - 2], b = s->st[d - 1];
+            const char* ua = a == TT_U64 ? "(uint64_t)" : "";
+            const char* ub = b == TT_U64 ? "(uint64_t)" : "";
             ttStackVar(R, sizeof(R), TT_DBL, d - 2);
             if (o.st[d - 2] == TT_FLT) {
                 fprintf(f, "if ((float)%s == 0.0f) ", B);
                 ttFail(f, c, s, pc);
-                fprintf(f, " %s = (double)((float)%s / (float)%s);", R, A, B);
-            } else if ((a == TT_DBL || a == TT_FLT) && (b == TT_DBL || b == TT_FLT)) {
-                fprintf(f, "if (%s == 0.0) ", B);
-                ttFail(f, c, s, pc);
-                fprintf(f, " %s = %s / %s;", R, A, B);
+                fprintf(f, " %s = (double)((float)%s%s / (float)%s%s);", R, ua, A, ub, B);
             } else {
-                const char* ua = a == TT_U64 ? "(uint64_t)" : "";
-                const char* ub = b == TT_U64 ? "(uint64_t)" : "";
-                fprintf(f, "if ((long double)%s%s == 0.0L) ", ub, B);
+                fprintf(f, "if (%s == 0) ", B);
                 ttFail(f, c, s, pc);
-                fprintf(f, " %s = (double)((long double)%s%s / (long double)%s%s);", R, ua, A, ub, B);
+                fprintf(f, " %s = (double)%s%s / (double)%s%s;", R, ua, A, ub, B);
             }
             break;
         }
@@ -5715,17 +5684,13 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
         case EQUAL: case NOT_EQUAL: case GREATER: case GREATER_EQUAL: case LESS: case LESS_EQUAL: {
             uint8_t a = s->st[d - 2], b = s->st[d - 1];
             ttStackVar(R, sizeof(R), TT_BOOL, d - 2);
-            // An Integer is exact as a double, so with a Double it compares
-            // as the VM's long double comparison does; an Int64 need not be.
             if (a == TT_U64 && b == TT_U64)
                 fprintf(f, "%s = (uint64_t)%s %s (uint64_t)%s;", R, VA, ttCmp(op), VB);
             else if (a == TT_U64)       // b below zero is the smaller
                 fprintf(f, "%s = %s < 0 ? %d : (uint64_t)%s %s (uint64_t)%s;", R, VB, op == NOT_EQUAL || op == GREATER || op == GREATER_EQUAL, VA, ttCmp(op), VB);
             else if (b == TT_U64)
                 fprintf(f, "%s = %s < 0 ? %d : (uint64_t)%s %s (uint64_t)%s;", R, VA, op == NOT_EQUAL || op == LESS || op == LESS_EQUAL, VA, ttCmp(op), VB);
-            else if ((a == TT_DBL) != (b == TT_DBL) && (a == TT_I64 || b == TT_I64))
-                fprintf(f, "%s = (long double)%s %s (long double)%s;", R, VA, ttCmp(op), VB);
-            else
+            else   // C makes an integer beside a double a double, as the VM does
                 fprintf(f, "%s = %s %s %s;", R, VA, ttCmp(op), VB);
             break;
         }
@@ -5946,7 +5911,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                     uint8_t pt = ttParamType(cs, i), at = s->st[below + i];
                     ttStackVar(v, sizeof(v), at, below + i);
                     if (at == TT_GREC) snprintf(v, sizeof(v), "ga%d_", i);
-                    fprintf(f, ", %s%s", pt == TT_DBL && at != TT_DBL ? "(double)" : pt == TT_FLT && at != TT_FLT ? ttSingleConv(pt, at) : "", v);
+                    fprintf(f, ", %s%s", pt == TT_DBL && at != TT_DBL ? "(double)" : pt == TT_FLT && at != TT_FLT ? ttSingleConv(pt) : "", v);
                 }
                 fprintf(f, ");\n      if (__builtin_expect(r_.b != 0, 0)) { ");
                 for (int i = 0; i < below; i++) {
@@ -6006,7 +5971,7 @@ static void ttEmitOp(FILE* f, TTCtx* c, int pc) {
                 if (at == TT_GADDR && ttIsRec(ttRefOf(pt))) fprintf(f, ", (RF){ &gr%d_, %s }", i, v);
                 else if (at == TT_GADDR) fprintf(f, ", (RF){ %s, %s }", v, v);
                 else if (pt == TT_DBL && at != TT_DBL) fprintf(f, ", (double)%s", v);
-                else if (pt == TT_FLT && at != TT_FLT) fprintf(f, ", %s%s", ttSingleConv(pt, at), v);
+                else if (pt == TT_FLT && at != TT_FLT) fprintf(f, ", %s%s", ttSingleConv(pt), v);
                 else if (pt == TT_N && at != TT_N) fprintf(f, ", TT_MKN(%s, %s)", v, ttVarTypeName(at));
                 else fprintf(f, ", %s", v);
             }
