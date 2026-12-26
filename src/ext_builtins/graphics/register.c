@@ -127,10 +127,10 @@ void registerGraphicsBuiltins(void) {
     for (size_t i = 0; i < sizeof(graphics_builtins) / sizeof(graphics_builtins[0]); ++i) {
         const GraphicsBuiltin *entry = &graphics_builtins[i];
         /* Whole category (window/drawing/textures/text/input/audio/opengl)
-         * touches the screen or audio device; blanket FX_IO rather than
-         * itemizing ~70 SDL entries individually (Docs/pscal_vm2_plan.md
-         * §6.3's conservative default for ext_builtins categories). */
-        EffectMask mask = FX_IO;
+         * touches the screen or audio device: FX_IO, unless the core table
+         * gives the name another class (GetTicks reads the clock). */
+        EffectMask mask = pscalBuiltinNameEffectMask(entry->vm_name);
+        if (mask == FX_PURE) mask = FX_IO;
         if (getVmBuiltinHandler(entry->vm_name) == entry->handler) {
             /* Already a core builtin of every build (PollKeyAny, whose
              * handler reads SDL's keys too when there are any): registered

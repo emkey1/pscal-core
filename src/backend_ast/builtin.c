@@ -4561,7 +4561,10 @@ static void initBuiltinRegistryMutex(void) {
  * machinery (Docs/pscal_vm2_plan.md §6.3). Anything that touches the outside
  * world, is nondeterministic, or observes concurrent state gets a nonzero
  * mask; pure builtins (math, string, conversion, in-memory streams, TOON
- * reads, type predicates) are deliberately absent (FX_PURE). Includes both
+ * reads, type predicates) are deliberately absent (FX_PURE), and each of those
+ * is listed with its reason in the umbrella's
+ * Tests/vm_fx_policy/builtins_without_effects.txt: a new dispatch-table name
+ * must go in there or in here, or the suite fails. Includes both
  * raw VM names and the Aether-spelling aliases (ai_chat, sleep, task_*) so a
  * single check serves every front end. This is the seed classification for
  * core dispatch-table builtins (see getVmBuiltinEffectMaskById); ext_builtins
@@ -4634,6 +4637,10 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"seekeof", FX_IO}, {"seekeoln", FX_IO}, {"fileread", FX_IO}, {"__pas_md5_into", FX_IO},
     {"seek", FX_IO}, {"filepos", FX_IO}, {"settextbuf", FX_IO},
     {"assignfile", FX_IO}, {"closefile", FX_IO}, {"mstreamloadfromfile", FX_IO},
+    /* Missing, these five were FX_PURE: under --deny io, `rewrite` emptied the
+     * file and only the write that followed was refused. */
+    {"assign", FX_IO}, {"reset", FX_IO}, {"rewrite", FX_IO}, {"append", FX_IO},
+    {"close", FX_IO},
     {"mstreamsavetofile", FX_IO}, {"toon_parse_file", FX_IO},
     {"yyjsonreadfile", FX_IO}, /* canonical lowering of toon_parse_file */
     /* environment / process / CLI */
@@ -4644,11 +4651,39 @@ static const EffectClassification kEffectClassifiedNames[] = {
     {"dosgetfattr", FX_IO}, {"dosmkdir", FX_IO}, {"dosrmdir", FX_IO},
     /* nondeterminism */
     {"random", FX_RANDOM}, {"randomize", FX_RANDOM},
+    /* The same three things in a Pascal program that names RandSeed. */
+    {"__pas_randseed", FX_RANDOM}, {"__pas_mt_random", FX_RANDOM},
+    {"__pas_mt_random_real", FX_RANDOM},
     /* external clock */
     {"gettime", FX_CLOCK}, {"getdate", FX_CLOCK}, {"realtimeclock", FX_CLOCK},
     /* console input */
     {"readkey", FX_IO}, {"keypressed", FX_IO},
     {"pollkeyany", FX_IO}, /* reads the keyboard too; it was left pure, so --deny io let it through */
+    /* The window, its keys and mouse, pictures and fonts from files, and sound.
+     * The names are in every build; ext_builtins/graphics fills them in. */
+    {"cleardevice", FX_IO}, {"closegraph", FX_IO}, {"closegraph3d", FX_IO},
+    {"createtargettexture", FX_IO}, {"createtexture", FX_IO}, {"destroytexture", FX_IO},
+    {"drawcircle", FX_IO}, {"drawline", FX_IO}, {"drawpolygon", FX_IO}, {"drawrect", FX_IO},
+    {"fillcircle", FX_IO}, {"fillrect", FX_IO}, {"freesound", FX_IO}, {"getmaxx", FX_IO},
+    {"getmaxy", FX_IO}, {"getmousestate", FX_IO}, {"getpixelcolor", FX_IO},
+    {"getscreensize", FX_IO}, {"gettextsize", FX_IO}, {"getticks", FX_CLOCK},
+    {"graphloop", FX_IO}, {"initgraph", FX_IO}, {"initgraph3d", FX_IO},
+    {"initsoundsystem", FX_IO}, {"inittextsystem", FX_IO}, {"iskeydown", FX_IO},
+    {"issoundplaying", FX_IO}, {"loadimagetotexture", FX_IO}, {"loadsound", FX_IO},
+    {"outtextxy", FX_IO}, {"playsound", FX_IO}, {"pollkey", FX_IO}, {"putpixel", FX_IO},
+    {"quitsoundsystem", FX_IO}, {"quittextsystem", FX_IO}, {"rendercopy", FX_IO},
+    {"rendercopyex", FX_IO}, {"rendercopyrect", FX_IO}, {"rendertexttotexture", FX_IO},
+    {"setalphablend", FX_IO}, {"setcolor", FX_IO}, {"setrendertarget", FX_IO},
+    {"setrgbcolor", FX_IO}, {"stopallsounds", FX_IO}, {"updatescreen", FX_IO},
+    {"updatetexture", FX_IO}, {"waitkeyevent", FX_IO},
+    {"glbegin", FX_IO}, {"glclear", FX_IO}, {"glclearcolor", FX_IO}, {"glcleardepth", FX_IO},
+    {"glcolor3f", FX_IO}, {"glcullface", FX_IO}, {"gldepthfunc", FX_IO},
+    {"gldepthmask", FX_IO}, {"gldepthtest", FX_IO}, {"glend", FX_IO}, {"glfrustum", FX_IO},
+    {"gllinewidth", FX_IO}, {"glloadidentity", FX_IO}, {"glmatrixmode", FX_IO},
+    {"glperspective", FX_IO}, {"glpopmatrix", FX_IO}, {"glpushmatrix", FX_IO},
+    {"glrotatef", FX_IO}, {"glscalef", FX_IO}, {"glsetswapinterval", FX_IO},
+    {"glswapwindow", FX_IO}, {"gltranslatef", FX_IO}, {"glvertex3f", FX_IO},
+    {"glviewport", FX_IO},
     /* network */
     {"dnslookup", FX_NET}, {"apisend", FX_NET}, {"apireceive", FX_NET},
     {"httpsession", FX_NET}, {"httpclose", FX_NET}, {"httperrorcode", FX_NET},
