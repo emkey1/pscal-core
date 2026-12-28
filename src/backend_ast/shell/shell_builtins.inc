@@ -4984,7 +4984,7 @@ Value vmBuiltinShellFalse(VM *vm, int arg_count, Value *args) {
 static ssize_t shellReadSourceBytes(void *from, char *into, size_t room) {
     ssize_t got;
     do {
-        got = read(*(int *)from, into, room);
+        got = shellSleepBeforeRead(*(int *)from) ? read(*(int *)from, into, room) : -1;
     } while (got < 0 && errno == EINTR && !shellWaitEndsHere());
     return got;
 }
@@ -5591,24 +5591,36 @@ static ShellReadLineResult shellReadUntilInner(int fd, int delimiter, long limit
     }
     size_t length = 0;
     bool saw_any = false;
+#if !defined(PSCAL_TARGET_IOS)
+    const bool is_terminal = isatty(fd); /* where every key can be long in coming, and elsewhere a line's first byte */
+#endif
     ShellReadLineResult result = SHELL_READ_LINE_OK;
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
     while (limit < 0 || (long)length < limit) {
         int ready = 1;
+        double left = -1;
         if (timeout >= 0) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
-            double left = timeout - (double)(now.tv_sec - started.tv_sec) - (double)(now.tv_nsec - started.tv_nsec) / 1e9;
+            left = timeout - (double)(now.tv_sec - started.tv_sec) - (double)(now.tv_nsec - started.tv_nsec) / 1e9;
+            left = left < 0 ? 0 : left < 1e6 ? left : 1e6;
+#if defined(PSCAL_TARGET_IOS)
             struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-            ready = poll(&pfd, 1, left <= 0 ? 0 : (left < 1e6 ? (int)(left * 1000) + 1 : 1000000000));
-            if (ready == 0 && left < 1e6) {
+            ready = poll(&pfd, 1, left > 0 ? (int)(left * 1000) + 1 : 0);
+#endif
+        }
+#if !defined(PSCAL_TARGET_IOS)
+        if (left >= 0 || !saw_any || is_terminal) {
+            ready = shellSleepUntilReadable(fd, left, shellSignalsToActOn(true));
+        }
+#endif
+        if (ready == 0) {
+            if (left < 1e6) {
                 result = SHELL_READ_LINE_TIMEOUT;
                 break;
             }
-            if (ready == 0) {
-                continue;
-            }
+            continue;
         }
         char ch = '\0';
         ssize_t n = ready > 0 ? read(fd, &ch, 1) : -1;
@@ -10666,6 +10678,7 @@ static bool shellSetOptionByName(const char *name, bool enable) {
         if (strcmp(table[i].name, "monitor") == 0) {
             /* What a command's group follows, and what fg and bg ask. */
             gShellRuntime.monitor_request = enable ? 1 : -1;
+            gShellRuntime.monitor_inherited = false;
             gShellRuntime.monitor_enabled = enable;
             if (enable) {
                 gShellRuntime.job_control_gone = false;
@@ -13417,6 +13430,21 @@ static bool shellKillSignalJob(VM *vm, const char *spec_text, size_t index, int 
     return true;
 }
 
+/* The group that `kill -N` is for. N can be any process of a job, as in bash, and stands for the job's group then. In
+ * a subshell that only shows its script's `set -m`, that is the subshell's own. */
+static pid_t shellKillGroup(pid_t number) {
+    for (size_t i = 0; i < gShellJobCount; ++i) {
+        const ShellJob *job = &gShellJobs[i];
+        for (size_t j = 0; j < job->pid_count; ++j) {
+            if (job->pids[j] == number) {
+                return shellGroupIsItsOwn(job->pgid) ? job->pgid
+                       : gShellRuntime.monitor_inherited ? shellOwnGroup() : number;
+            }
+        }
+    }
+    return number;
+}
+
 Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
     shellCollectJobs();
     bool kill_dbg = SHELL_KILL_DEBUG();
@@ -13605,7 +13633,7 @@ Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
         int rc = 0;
         pid_t target_pid = (pid_t)pid_value;
         if (target_pid < 0) {
-            rc = shellJobControlSendPgid(-target_pid, signal_number);
+            rc = shellJobControlSendPgid(shellKillGroup(-target_pid), signal_number);
         }
         /* The shell's own group. shellJobControlSendPid takes 0 for a job that has no group yet. */
         else if (target_pid == 0) {

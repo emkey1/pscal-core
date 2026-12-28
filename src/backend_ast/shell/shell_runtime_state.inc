@@ -15,6 +15,7 @@ static void shellTextTooDeep(void);
 #include <dirent.h>
 #include <pwd.h>
 #include <poll.h>
+#include <sys/select.h>
 #include <time.h>
 #include "shell/function.h"
 #include "shell/builtins.h"
@@ -803,6 +804,7 @@ typedef struct ShellRuntimeState {
     bool in_subshell;
     bool started_as_command; /* a shell inside its caller: the session's jobs are not its own */
     int monitor_request; /* `set -m` is 1, `set +m` -1, otherwise 0: see shellMonitorOn */
+    bool monitor_inherited; /* a subshell shows `m` in $- and has no job control until it asks for it */
     pid_t subshell_parent_pid; /* $$ in a subshell is its shell's */
     bool body_in_loop; /* iOS: a body started inside a loop, which `break` there has only itself to leave */
     unsigned int random_seed; /* $RANDOM: a job goes on from here, and the shell does not see that */
@@ -3945,6 +3947,7 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     } while (0)
     KEEP(interrupted);
     KEEP(monitor_request);
+    KEEP(monitor_inherited);
     KEEP(errexit_enabled);
     KEEP(pipefail_enabled);
     KEEP(nounset_enabled);
@@ -6001,6 +6004,7 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
     ctx->loops_around = 0;
     ctx->started_as_command = true;
     ctx->monitor_request = 0;
+    ctx->monitor_inherited = false;
     for (size_t i = 0; i < ctx->dir_stack_count; ++i) {
         free(ctx->dir_stack[i]);
     }
@@ -6759,9 +6763,9 @@ static void shellEnsureJobControl(void) {
     }
     bool allow_headless_jc = shellJobControlAllowedHeadless();
 #if !defined(PSCAL_TARGET_IOS)
-    /* A subshell has none unless it asked with `set -m`, which a script's subshells keep. In one in
-     * the background, taking the terminal stopped it for good. */
-    if (gShellRuntime.in_subshell && gShellRuntime.monitor_request <= 0) {
+    /* A subshell has none unless it asked with `set -m`. In one in the background, taking the terminal
+     * stopped it for good. */
+    if (gShellRuntime.in_subshell && (gShellRuntime.monitor_request <= 0 || gShellRuntime.monitor_inherited)) {
         gShellRuntime.job_control_enabled = false;
         gShellRuntime.job_control_caps.has_job_control = false;
         return;
@@ -6824,7 +6828,8 @@ static void shellEnsureJobControl(void) {
             gShellRuntime.job_control_caps.has_foreground_control = false;
             return;
         }
-        if (foreground == pgid) {
+        /* Or its job has it, which the shell is still starting the rest of. */
+        if (foreground == pgid || (gShellJobControlCtx.fg_pgid > 0 && foreground == gShellJobControlCtx.fg_pgid)) {
             gShellRuntime.job_control_enabled = true;
             return;
         }
@@ -6858,7 +6863,7 @@ static bool shellMonitorShown(void) {
  * terminal knows and `kill 0` names, so a key reaches the shell and its command alike.
  * RUN_VPROC_TESTS turns on the rest of the machinery for a script, and not this. */
 static bool shellMonitorOn(void) {
-    if (gShellInBackgroundJob) {
+    if (gShellInBackgroundJob || gShellRuntime.monitor_inherited) {
         return false;
     }
     if (gShellRuntime.monitor_request == 0 && !gShellRuntime.in_subshell && shellRuntimeIsInteractive()) {

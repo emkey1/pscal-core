@@ -559,9 +559,13 @@ void *shellRuntimeProgramEnvEnter(void);
 void shellRuntimeProgramEnvLeave(void *scope);
 void shellRuntimeProcessPendingSignals(void);
 bool shellRuntimeSignalWillEndShell(void);
+/* A key for the prompt: read()'s result. -1 with EINTR if Ctrl-C was sent, or a signal that ends the shell. */
+ssize_t shellRuntimeReadKey(int fd, unsigned char *key);
 /* Whether Ctrl-C waits for this shell to act on it, which it does after the command it runs. */
 bool shellRuntimeInterruptPending(void);
-/* Ctrl-C came as a key a command read. */
+/* Whether `trap '' INT` has it do nothing. */
+bool shellRuntimeInterruptIgnored(void);
+/* Ctrl-C came as a key a command, or the prompt, read. */
 void shellRuntimeNoteInterrupt(void);
 /* At the prompt: what came while the shell waited there was not meant for the line that runs next. */
 void shellRuntimeForgetInterrupt(void);

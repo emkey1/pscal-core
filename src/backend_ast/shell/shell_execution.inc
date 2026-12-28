@@ -1706,6 +1706,14 @@ static void shellChildDefaultSignal(int signo) {
     }
 }
 
+/* Does this command, or the pipeline it is in, get the terminal? Its own process takes it then, before it runs
+ * anything: a program that sets the terminal while the shell still has it is stopped (SIGTTOU). The shell only notes
+ * whose it is. It could be late, and take the terminal from what the job has put in front meanwhile. */
+static bool shellCommandComesInFront(const ShellCommand *cmd, bool own_group) {
+    return own_group && !cmd->background && !cmd->job_tail &&
+           !(gShellRuntime.pipeline.active && gShellRuntime.pipeline.async);
+}
+
 /* 0, the error that keeps the command from starting, or that error's negative when there was no process
  * to be had for it. */
 static int shellSpawnProcess(VM *vm,
@@ -1847,6 +1855,10 @@ static int shellSpawnProcess(VM *vm,
     }
     shellFinishedJobsForgetWaited();
     bool own_group = shellMonitorOn();
+    const bool in_front = shellCommandComesInFront(cmd, own_group);
+    if (in_front) {
+        shellEnsureJobControl();
+    }
     /* The child reaches its own exit with a copy of whatever is still buffered. */
     shellFlushStandardStreams();
     /* A job's own command has nothing to come back to: it takes the job's process, which is what
@@ -1871,6 +1883,9 @@ static int shellSpawnProcess(VM *vm,
             }
             if (own_group && setpgid(0, desired_pgid) != 0) {
                 /* best-effort; ignore errors */
+            }
+            if (in_front) {
+                shellJobControlSetForeground(desired_pgid); /* All signals are held here, SIGTTOU too. */
             }
 
             if (cmd->job_tail) {
@@ -3530,6 +3545,11 @@ static void shellAbortPipeline(void) {
             } while (res < 0 && errno == EINTR);
         }
     }
+#if !defined(PSCAL_TARGET_IOS)
+    if (gShellJobControlCtx.fg_pgid > 0) {
+        shellJobControlRestoreForeground();
+    }
+#endif
 
     shellResetPipeline();
 }
@@ -3944,11 +3964,10 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
         gShellForegroundStages.pids = ctx->pids;
 #endif
 
+#if defined(PSCAL_TARGET_IOS)
         if (job_control) {
             shellJobControlSetForeground(job_pgid);
         }
-
-#if defined(PSCAL_TARGET_IOS)
 #endif
         for (size_t i = 0; i < ctx->launched; ++i) {
             pid_t pid = ctx->pids[i];
@@ -4533,6 +4552,64 @@ static void shellSignalsBreakCalls(bool on) {
             (void)siginterrupt(signo, on);
         }
     }
+#endif
+}
+
+#if !defined(PSCAL_TARGET_IOS)
+/* Sleeps until there is something to read, for so many seconds at most (-1 for no limit): 0 when they are over. One of
+ * these signals ends the sleep, with -1 and EINTR. They are held except while it sleeps: one that came just before a
+ * `read` would wait with it. */
+static int shellSleepUntilReadable(int fd, double seconds, uint64_t signals) {
+    struct stat st;
+    if (fd >= FD_SETSIZE) {
+        struct pollfd one = {.fd = fd, .events = POLLIN, .revents = 0};
+        return seconds < 0 ? 1 : poll(&one, 1, (int)(seconds * 1000) + 1);
+    }
+    if (fd < 0 || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))) {
+        return 1; /* It has no wait in it. */
+    }
+    sigset_t all;
+    sigset_t before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    int ready = -1;
+    int err = EINTR;
+    if (shellSignalThatCame(signals) == 0) {
+        fd_set asked;
+        FD_ZERO(&asked);
+        FD_SET(fd, &asked);
+        struct timespec limit = {.tv_sec = (time_t)seconds, .tv_nsec = (long)((seconds - (time_t)seconds) * 1e9)};
+        ready = pselect(fd + 1, &asked, NULL, NULL, seconds < 0 ? NULL : &limit, &before);
+        err = errno;
+    }
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = err;
+    return ready < 0 && err != EINTR ? 1 : ready; /* What else is wrong with it, the `read` says. */
+}
+#endif
+
+/* Before a `read` the shell may wait in. False, with EINTR, for what breaks into one. */
+static bool shellSleepBeforeRead(int fd) {
+#if defined(PSCAL_TARGET_IOS)
+    (void)fd; /* There the read itself sees what has come. */
+    return true;
+#else
+    return shellSleepUntilReadable(fd, -1, shellSignalsToActOn(true)) > 0;
+#endif
+}
+
+/* What comes at the prompt and has a trap waits for the next line, as under bash, unless it is Ctrl-C. */
+ssize_t shellRuntimeReadKey(int fd, unsigned char *key) {
+    const uint64_t signals = shellSignalsToActOn(false) | (uint64_t)1 << SIGINT;
+#if defined(PSCAL_TARGET_IOS)
+    vprocSetShellWaits((uint32_t)signals, false);
+    const ssize_t count = vprocReadShim(fd, key, 1);
+    const int err = errno;
+    vprocSetShellWaits(0, false);
+    errno = err;
+    return count;
+#else
+    return shellSleepUntilReadable(fd, -1, signals) > 0 ? read(fd, key, 1) : -1;
 #endif
 }
 
@@ -7112,7 +7189,7 @@ static __attribute__((noinline)) void shellCopyInputToOutput(void) {
     do {
         shellSignalsBreakCalls(true);
         do {
-            got = read(STDIN_FILENO, buffer, sizeof(buffer));
+            got = shellSleepBeforeRead(STDIN_FILENO) ? read(STDIN_FILENO, buffer, sizeof(buffer)) : -1;
         } while (got < 0 && errno == EINTR && !shellWaitEndsHere());
         shellSignalsBreakCalls(false);
     } while (got > 0 && shellWriteAllFd(STDOUT_FILENO, buffer, (size_t)got));
@@ -7636,6 +7713,11 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             }
         }
     }
+#if !defined(PSCAL_TARGET_IOS)
+    if (shellCommandComesInFront(cmd, own_group)) {
+        gShellJobControlCtx.fg_pgid = ctx->active ? ctx->pgid : child;
+    }
+#endif
 
     if (ctx->active) {
         if (!pipeline_head && stdin_fd >= 0) {
@@ -7660,9 +7742,11 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             shellEnsureJobControl();
             bool job_control = own_group;
             bool stopped = false;
+#if defined(PSCAL_TARGET_IOS)
             if (job_control) {
                 shellJobControlSetForeground(child);
             }
+#endif
             ShellWaitResult wait_res_child;
             shellWaitPidDetailed(child, job_control, &wait_res_child);
             status = wait_res_child.status_mapped;

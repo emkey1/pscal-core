@@ -1577,6 +1577,10 @@ bool shellRuntimeInterruptPending(void) {
 #endif
 }
 
+bool shellRuntimeInterruptIgnored(void) {
+    return shellRuntimeGetSignalTrapAction(SIGINT) == SHELL_TRAP_ACTION_IGNORE;
+}
+
 void shellRuntimeNoteInterrupt(void) {
     shellSignalHandler(SIGINT);
 }
@@ -2733,6 +2737,8 @@ static void shellSubshellResetState(pid_t dollar_pid) {
     gShellRuntime.job_control_enabled = false;
     gShellRuntime.job_control_initialized = true;
     gShellRuntime.job_control_gone = true;
+    gShellJobControlCtx.fg_pgid = 0;
+    gShellRuntime.monitor_inherited = gShellRuntime.monitor_request > 0;
     for (int signo = 1; signo < NSIG; ++signo) {
         if (gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_COMMAND) {
             shellTrapClearEntry(&gShellSignalTraps[signo]);
