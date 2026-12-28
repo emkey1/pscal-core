@@ -492,9 +492,15 @@ typedef struct VM_s {
     // Optional tracing: when >0, print execution of first N instructions
     int trace_head_instructions;
     int trace_executed;
-    // --step (vm/step.h): then trace_head_instructions is above 0 too, so the
-    // dispatch loop has one test for both.
+    // --step (vm/step.h) and --max-steps set trace_head_instructions to
+    // VM_WATCH_ONLY, so the dispatch loop has one test for all three and
+    // prints nothing for these two.
     struct PscalStepper* stepper;
+    // --max-steps (vmSetStepLimit): the instructions this VM may run, 0 for no
+    // limit, and how many it has run. A thread's VM gets the limit and a count
+    // of its own, so where it stops does not depend on how threads interleave.
+    unsigned long long step_limit;
+    unsigned long long steps_run;
 
     // Prototype C translation (vm_native_spike.inc): run one instruction.
     int native_step;
@@ -739,6 +745,18 @@ Symbol* vmFindClassMethod(VM* vm, const char* className, uint16_t methodIndex);
 void runtimeError(VM* vm, const char* format, ...) __attribute__((format(printf, 2, 3)));
 /* A --deny refusal of `builtin_name` (vm.c); Aether names it as the program spells it. */
 void vmReportFxDenied(VM* vm, const char* builtin_name, uint32_t fx_mask, uint32_t denied);
+
+// trace_head_instructions when the dispatch loop is to look at every
+// instruction and trace none.
+#define VM_WATCH_ONLY INT_MAX
+// --max-steps: stop the program with a run-time error once a thread of it has
+// run this many instructions; 0 is no limit. Set before the program runs. The
+// count is of the bytecode the compiler wrote (nothing is fused under a limit),
+// so one binary stops one program at the same place on every machine.
+void vmSetStepLimit(VM* vm, unsigned long long limit);
+void vmReportStepLimit(VM* vm);
+// The value of --max-steps: a whole number above 0.
+bool vmParseStepLimit(const char* text, unsigned long long* out);
 void runtimeWarning(VM* vm, const char* format, ...) __attribute__((format(printf, 2, 3)));
 void vmDumpStackInfo(VM* vm);
 void vmDumpStackInfoDetailed(VM* vm, const char* context_message);

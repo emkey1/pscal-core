@@ -44,6 +44,7 @@ typedef struct PscalStepper {
     int target;          // STEP_TO's instruction, STEP_UNTIL's line
     int line, depth;     // where the last stop was
     int last_line;       // of the instruction before
+    bool ran_on;         // the reader is gone: stop nowhere (--max-steps may still count)
 } Stepper;
 
 static PSCAL_THREAD_LOCAL const char *s_step_out = NULL;
@@ -324,6 +325,7 @@ static bool arrived(const Stepper *stepper, const VM *vm, int at, int line) {
 
 bool pscalStepAt(VM *vm) {
     Stepper *stepper = vm->stepper;
+    if (stepper->ran_on) return true;
     int at = (int)(vm->lastInstruction - vm->chunk->code);
     int line = lineAt(vm->chunk, at);
     bool stop = arrived(stepper, vm, at, line);
@@ -351,7 +353,8 @@ bool pscalStepAt(VM *vm) {
     return true;
 
 run_on:
-    vm->trace_head_instructions = 0;
+    stepper->ran_on = true;
+    if (vm->step_limit == 0) vm->trace_head_instructions = 0;
     return true;
 }
 
@@ -379,7 +382,7 @@ bool pscalStepAttach(VM *vm) {
         return false;
     }
     vm->stepper = stepper;
-    vm->trace_head_instructions = INT_MAX; // what the dispatch loop looks at
+    vm->trace_head_instructions = VM_WATCH_ONLY;
     return true;
 }
 

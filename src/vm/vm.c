@@ -4099,6 +4099,7 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         // spawned the job.
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = sourceVm->stepper ? 0 : sourceVm->trace_head_instructions;
+        vmSetStepLimit(thread->vm, sourceVm->step_limit);
         thread->vm->pascal_overflow_checks = sourceVm->pascal_overflow_checks;
         thread->vm->opt_disabled = sourceVm->opt_disabled;
     } else {
@@ -4106,6 +4107,7 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         thread->vm->mutexOwner = owner;
         thread->vm->threadOwner = owner;
         thread->vm->trace_head_instructions = owner->stepper ? 0 : owner->trace_head_instructions;
+        vmSetStepLimit(thread->vm, owner->step_limit);
         thread->vm->pascal_overflow_checks = owner->pascal_overflow_checks;
         thread->vm->opt_disabled = owner->opt_disabled;
     }
@@ -11010,6 +11012,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->trace_head_instructions = 0;
     vm->trace_executed = 0;
     vm->stepper = NULL;
+    vm->step_limit = 0;
+    vm->steps_run = 0;
     vm->opt_disabled = gPscalOptDisabled;
     memset(vm->incdec_cache_id, 0, sizeof(vm->incdec_cache_id));
     memset(&vm->borrowed_cell_address, 0, sizeof(vm->borrowed_cell_address));
@@ -12359,6 +12363,45 @@ static BuiltinRoutineType vmBuiltinTypeCached(int builtin_id, const char* fallba
     }
 
     return fallback_name ? getBuiltinType(fallback_name) : BUILTIN_TYPE_NONE;
+}
+
+void vmSetStepLimit(VM* vm, unsigned long long limit) {
+    vm->step_limit = limit;
+    vm->steps_run = 0;
+    if (limit > 0 && vm->trace_head_instructions <= 0) vm->trace_head_instructions = VM_WATCH_ONLY;
+}
+
+bool vmParseStepLimit(const char* text, unsigned long long* out) {
+    if (!text || !isdigit((unsigned char)text[0])) return false;
+    char* end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    if (errno != 0 || *end != '\0' || value == 0) return false;
+    *out = value;
+    return true;
+}
+
+/* The line a program stops at is where it was when the count ran out, which in a
+ * loop that calls something is often inside the callee: the lines of the calls
+ * that led there show the loop. Nearest first; a recursion's are one line. */
+void vmReportStepLimit(VM* vm) {
+    char calls[96] = "";
+    size_t used = 0;
+    int last = 0, named = 0;
+    for (int i = vm->frameCount - 1; i > 0 && named < 3; i--) {
+        const uint8_t* back = vm->frames[i].return_address;
+        if (!back || !vm->chunk->lines || back <= vm->chunk->code || back > vm->chunk->code + vm->chunk->count) continue;
+        int line = vm->chunk->lines[back - vm->chunk->code - 1];
+        if (line <= 0 || line == last) continue;
+        used += (size_t)snprintf(calls + used, sizeof(calls) - used, "%s%d", named ? ", from line " : ", called from line ", line);
+        last = line;
+        named++;
+    }
+    const char* coded = frontendIsAether() ? "[AETH-RUNTIME-STEP-LIMIT] the program" : "VM Error: The program";
+    runtimeError(vm, "%s had not finished after %llu steps, the limit --max-steps set; it was at this line%s.\n"
+                     "hint: a loop or a recursion that never ends is the usual cause: check that each turn "
+                     "changes what its condition tests. If the program is only slow, set a higher limit.",
+                 coded, vm->step_limit, calls);
 }
 
 /* The --deny refusal, from the dispatch gate below and from the thread-job
@@ -16167,16 +16210,23 @@ fetch_instruction:
         if (opcode_profile_enabled) {
             vmOpcodeProfileRecord(instruction_val);
         }
-        if (vm->trace_head_instructions > 0 && vm->stepper) {
-            if (!pscalStepAt(vm)) { // interrupted: the top of the loop acts on it
-                vm->ip--;
-                continue;
+        if (vm->trace_head_instructions > 0) { // tracing, --step or --max-steps
+            if (vm->stepper) {
+                if (!pscalStepAt(vm)) { // interrupted: the top of the loop acts on it
+                    vm->ip--;
+                    continue;
+                }
+            } else if (vm->trace_head_instructions != VM_WATCH_ONLY &&
+                       vm->trace_executed < vm->trace_head_instructions) {
+                int offset = (int)(vm->ip - vm->chunk->code) - 1;
+                long stacksz = (long)(vm->stackTop - vm->stack);
+                fprintf(stderr, "[VM-TRACE] IP=%04d OPC=%u STACK=%ld\n", offset, (unsigned)instruction_val, stacksz);
+                vm->trace_executed++;
             }
-        } else if (vm->trace_head_instructions > 0 && vm->trace_executed < vm->trace_head_instructions) {
-            int offset = (int)(vm->ip - vm->chunk->code) - 1;
-            long stacksz = (long)(vm->stackTop - vm->stack);
-            fprintf(stderr, "[VM-TRACE] IP=%04d OPC=%u STACK=%ld\n", offset, (unsigned)instruction_val, stacksz);
-            vm->trace_executed++;
+            if (vm->step_limit > 0 && vm->steps_run++ >= vm->step_limit) {
+                vmReportStepLimit(vm);
+                return INTERPRET_RUNTIME_ERROR;
+            }
         }
 #if VM_USE_COMPUTED_GOTO
         goto *dispatch_table[instruction_val];
