@@ -405,7 +405,7 @@ static bool shellCommandSubstitutionShouldGiveUp(const ShellCommandSubReadContex
     }
 #if !defined(PSCAL_TARGET_IOS)
     if ((ctx->stop_on_sigint && gShellPendingSignals[SIGINT]) ||
-        (ctx->stop_on_sigquit && gShellPendingSignals[SIGQUIT])) {
+        (ctx->stop_on_sigquit && gShellPendingSignals[SIGQUIT]) || shellCaughtEndingIsPending()) {
         return true;
     }
 #endif
@@ -1200,7 +1200,9 @@ static char *shellRunCommandSubstitution(const char *command) {
     /* shellRunSource ran in its own runtime context, so this is the only place its
      * status survives: reading the last status here would find this shell's own. */
     int final_status = status;
-    shellUpdateStatus(final_status);
+    if (!shellRuntimeSignalEndsCommand()) { /* or the trap for EXIT finds $? as it was */
+        shellUpdateStatus(final_status);
+    }
 
     if (!reader->buffer) {
         result = strdup("");

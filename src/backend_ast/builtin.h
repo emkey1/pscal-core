@@ -558,6 +558,7 @@ void shellRuntimeInitExports(void);
 void *shellRuntimeProgramEnvEnter(void);
 void shellRuntimeProgramEnvLeave(void *scope);
 void shellRuntimeProcessPendingSignals(void);
+bool shellRuntimeSignalWillEndShell(void);
 /* Whether Ctrl-C waits for this shell to act on it, which it does after the command it runs. */
 bool shellRuntimeInterruptPending(void);
 /* Ctrl-C came as a key a command read. */

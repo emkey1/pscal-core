@@ -336,8 +336,6 @@ static char *shellProcessSubstitution(char direction, const char *command) {
             }
         }
         gShellProcSubCount = 0;
-        /* The shell ignores it for itself. A closed reader must end this child. */
-        signal(SIGPIPE, SIG_DFL);
         dup2(direction == '<' ? fds[1] : fds[0], direction == '<' ? STDOUT_FILENO : STDIN_FILENO);
         close(fds[0]);
         close(fds[1]);
@@ -1217,6 +1215,31 @@ static void shellRunSignalTrapCommand(int signo) {
 static bool shellRuntimeSignalIsForShell(int signo);
 static void shellRuntimeEndSubstitution(int signo);
 
+#if !defined(PSCAL_TARGET_IOS)
+static void shellOutputMayStop(bool on);
+
+/* It dies of this here. The EXIT trap runs first, with $? as it was, and has no say in it. What the shell waited for
+ * goes on by itself, as under bash. */
+static void shellEndOnSignal(int signo) {
+    gShellEndingOnSignal = true;
+    shellOutputMayStop(false);
+    if (ferror(stdout)) {
+        shellDropUnwritten(stdout); /* It would end the shell before the trap has run. */
+    }
+    memset(&gShellRuntime.pipeline, 0, sizeof(gShellRuntime.pipeline));
+    gShellRuntime.pipeline.pgid = -1;
+    gShellTextDepth = 0;
+    shellRuntimeRunExitTrapInPlace();
+    shellFlushStandardStreams();
+    signal(signo, SIG_DFL);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, signo);
+    pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+    raise(signo);
+}
+#endif
+
 /*
  * POSIX specifies that foreground commands should see the shell's inherited
  * signal dispositions, except that asynchronous lists without job control must
@@ -1246,6 +1269,11 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
      * have died with it. */
     if (signo == SIGQUIT && from_status && !command_trap && !shellRuntimeInSubstitution()) {
         shellUpdateStatus(128 + signo);
+        return;
+    }
+
+    /* Nor does one at its prompt of SIGTERM. */
+    if (signo == SIGTERM && !from_status && !command_trap && shellRuntimeIsInteractive() && !gShellRuntime.in_subshell) {
         return;
     }
 
@@ -1288,6 +1316,16 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
         command_trap = false;
     }
 
+#if !defined(PSCAL_TARGET_IOS)
+    if (!command_trap && !from_status && shellSignalIsCaughtEnding(signo)) {
+        if (!gShellEndingOnSignal) {
+            shellEndOnSignal(signo);
+        }
+        return; /* Another, while the trap runs. */
+    }
+#endif
+
+    const int status_before = gShellRuntime.last_status;
     if (!command_trap) {
         shellUpdateStatus(128 + signo);
         gShellRuntime.interrupted = gShellRuntime.interrupted || signo == SIGINT;
@@ -1340,11 +1378,13 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
                     (!shellRuntimeIsInteractive() || gShellRuntime.in_subshell) && !shellRuntimeInSubstitution();
 #endif
 
-        /* It dies of this here, whatever the EXIT trap says, and that trap runs first. */
+        /* It dies of this here, whatever the EXIT trap says, and that trap runs first, with $? as it was. */
         if (ends_here && signo == SIGINT) {
             int text_depth = gShellTextDepth;
             gShellTextDepth = 0;
+            gShellRuntime.last_status = status_before;
             shellRuntimeRunExitTrapInPlace();
+            gShellRuntime.last_status = 128 + signo;
             gShellTextDepth = text_depth;
         }
 
@@ -1449,6 +1489,11 @@ static bool shellRuntimeSignalEndsSubstitution(int signo) {
         shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_DEFAULT) {
         return true;
     }
+#if !defined(PSCAL_TARGET_IOS)
+    if (shellSignalIsCaughtEnding(signo) && shellRuntimeInSubstitution()) {
+        return true;
+    }
+#endif
 #if defined(PSCAL_TARGET_IOS)
     if (shellRuntimeInSubstitution() && shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_DEFAULT &&
         signo != SIGQUIT && signo != SIGTSTP) {
@@ -1580,7 +1625,8 @@ static void shellRuntimeSettleInterrupt(bool pending_at_start, bool command_died
 }
 
 /* The signals the shell acts on at once, as 1 << n: those that end it or, at a prompt, its line, and with TRAPS
- * also those with a trap. On a host the others that have none end the process as they come. */
+ * also those with a trap. On a host the others that have none end the process as they come, unless there is a trap for
+ * EXIT to run first. */
 static uint64_t shellSignalsToActOn(bool traps) {
     const bool some_wait = gShellSignalTrapsRunning != 0 || shellRuntimeInSubstitution();
 #if defined(PSCAL_TARGET_IOS)
@@ -1593,7 +1639,8 @@ static uint64_t shellSignalsToActOn(bool traps) {
         const bool ends = action == SHELL_TRAP_ACTION_DEFAULT && signo != SIGQUIT && signo != SIGTSTP &&
                           !(signo == SIGTERM && at_prompt);
 #else
-        const bool ends = action == SHELL_TRAP_ACTION_DEFAULT && signo == SIGINT;
+        const bool ends = action == SHELL_TRAP_ACTION_DEFAULT &&
+                          (signo == SIGINT || (shellSignalIsCaughtEnding(signo) && !gShellEndingOnSignal));
 #endif
         if ((ends || (traps && action == SHELL_TRAP_ACTION_COMMAND)) &&
             !(some_wait && shellRuntimeSignalMustWait(signo) && !shellRuntimeSignalEndsSubstitution(signo))) {
@@ -1623,9 +1670,31 @@ static bool shellRuntimeSignalEndsCommand(void) {
     return shellSignalThatCame(shellSignalsToActOn(false)) != 0;
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+/* Has one come that ends the shell whatever it waits for? Ctrl-C doesn't: the command it waits for has that too. */
+static bool shellRuntimeEndingCame(void) {
+    return shellSignalThatCame(shellSignalsToActOn(false) & gShellCaughtEndings) != 0;
+}
+#endif
+
+/* For the prompt, which gives the terminal back first. */
+bool shellRuntimeSignalWillEndShell(void) {
+#if defined(PSCAL_TARGET_IOS)
+    return false;
+#else
+    return shellRuntimeEndingCame();
+#endif
+}
+
 /* What `wait` stops for: a signal with a trap, one that ends the shell, or Ctrl-C. */
 static int shellRuntimeSignalEndingWait(void) {
-    return shellSignalThatCame(shellSignalsToActOn(true));
+    const int signo = shellSignalThatCame(shellSignalsToActOn(true));
+#if !defined(PSCAL_TARGET_IOS)
+    if (shellRuntimeEndingCame()) {
+        shellRuntimeProcessPendingSignals(); /* It dies here, unless in a substitution. */
+    }
+#endif
+    return signo;
 }
 
 void shellRuntimeSetExitOnSignal(bool enabled) {
@@ -1668,6 +1737,7 @@ void shellRuntimeInitSignals(void) {
     (void)shellRuntimeInstallSignalAction(SIGINT, shellRuntimeGetSignalTrapAction(SIGINT));
     (void)shellRuntimeInstallSignalAction(SIGQUIT, shellRuntimeGetSignalTrapAction(SIGQUIT));
     (void)shellRuntimeInstallSignalAction(SIGTSTP, shellRuntimeGetSignalTrapAction(SIGTSTP));
+    (void)shellRuntimeInstallSignalAction(SIGTERM, shellRuntimeGetSignalTrapAction(SIGTERM));
 #endif
 }
 
@@ -2677,16 +2747,26 @@ static void shellSubshellResetState(pid_t dollar_pid) {
         shellTrapClearEntry(&gShellExitTrap);
     }
     gShellRuntime.exit_trap_inherited = false;
+    gShellRuntime.exit_trap_begun = false;
     gShellTextDepth = 0;
-    /* set -E and set -T hand these on to a subshell. It lists them either way. */
-    gShellErrTrap.dormant = gShellErrTrap.dormant || !gShellRuntime.errtrace_enabled;
-    gShellReturnTrap.dormant = gShellReturnTrap.dormant || !gShellRuntime.functrace_enabled;
+    /* set -E and set -T hand these on to a subshell. It lists them either way. In a trap's own text it runs only one
+     * that it sets: under bash the trap starts itself again there, without end. */
+    const unsigned running = gShellPseudoTrapsRunning;
+    gShellPseudoTrapsRunning = 0;
+    gShellErrTrap.dormant = gShellErrTrap.dormant || !gShellRuntime.errtrace_enabled || (running & SHELL_PSEUDO_ERR);
+    gShellReturnTrap.dormant =
+        gShellReturnTrap.dormant || !gShellRuntime.functrace_enabled || (running & SHELL_PSEUDO_RETURN);
+    gShellDebugTrap.dormant = gShellDebugTrap.dormant || (running & SHELL_PSEUDO_DEBUG);
     if (!gShellRuntime.functrace_enabled) {
         shellTrapClearEntry(&gShellDebugTrap);
     }
 #if !defined(PSCAL_TARGET_IOS)
     memset((void *)gShellPendingSignals, 0, sizeof(gShellPendingSignals));
     memset(&gShellSubstitutionSignals, 0, sizeof(gShellSubstitutionSignals));
+    shellRuntimeCatchEndings();
+    if (shellOutlivesTerm() && gShellSignalTraps[SIGTERM].action == SHELL_TRAP_ACTION_DEFAULT) {
+        shellChildDefaultSignal(SIGTERM);
+    }
 #endif
     gShellRuntime.in_subshell = true;
 #if !defined(PSCAL_TARGET_IOS)
@@ -3187,7 +3267,9 @@ static void shellOutputMayStop(bool on) {
 #if defined(PSCAL_TARGET_IOS)
     vprocSetShellWaits(on ? (uint32_t)shellSignalsToActOn(false) : 0, true);
 #else
-    gShellOutputMayStop = on && shellRuntimeGetSignalTrapAction(SIGINT) == SHELL_TRAP_ACTION_DEFAULT;
+    const bool key_stops = shellRuntimeGetSignalTrapAction(SIGINT) == SHELL_TRAP_ACTION_DEFAULT;
+    gShellOutputMayStop = !on ? 0 : key_stops ? SHELL_OUTPUT_STOPS_FOR_KEY | SHELL_OUTPUT_STOPS_FOR_ENDINGS
+                                              : SHELL_OUTPUT_STOPS_FOR_ENDINGS;
     if (!on && gShellOutputFlags >= 0) {
         (void)fcntl(STDOUT_FILENO, F_SETFL, gShellOutputFlags);
         gShellOutputFlags = -1;

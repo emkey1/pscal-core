@@ -1883,8 +1883,6 @@ static int shellSpawnProcess(VM *vm,
             signal(SIGTTIN, SIG_DFL);
             signal(SIGTTOU, SIG_DFL);
             signal(SIGCHLD, SIG_DFL);
-            /* The shell ignores it for itself. A closed reader must end a child. */
-            signal(SIGPIPE, SIG_DFL);
 
             if (ctx->active && ctx->pipes) {
                 size_t pipe_count = (ctx->stage_count > 0) ? (ctx->stage_count - 1) : 0;
@@ -2222,6 +2220,53 @@ static void shellWaitResultFill(ShellWaitResult *res, int status) {
     }
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+static void shellChildEnded(int signo) {
+    (void)signo;
+}
+
+/* waitpid, but one of the signals that end the shell ends it too, with EINTR. They are held except while it sleeps:
+ * one that came just before a waitpid would wait with it. */
+static pid_t shellWaitPidUntilEnding(pid_t pid, int *status, int options) {
+    struct sigaction had;
+    if (!gShellCatchesEndings || sigaction(SIGCHLD, NULL, &had) != 0 || had.sa_handler == SIG_IGN) {
+        return waitpid(pid, status, options);
+    }
+    sigset_t all;
+    sigset_t before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    if (had.sa_handler == SIG_DFL) {
+        /* Any handler, so that a child's end breaks into the sleep. */
+        struct sigaction wake;
+        memset(&wake, 0, sizeof(wake));
+        sigemptyset(&wake.sa_mask);
+        wake.sa_handler = shellChildEnded;
+        wake.sa_flags = SA_RESTART;
+        (void)sigaction(SIGCHLD, &wake, NULL);
+    }
+    sigset_t asleep = before;
+    sigdelset(&asleep, SIGCHLD);
+    pid_t waited;
+    int err = 0;
+    while ((waited = waitpid(pid, status, options | WNOHANG)) == 0) {
+        if (shellRuntimeEndingCame()) {
+            waited = -1;
+            errno = EINTR;
+            break;
+        }
+        sigsuspend(&asleep);
+    }
+    err = errno;
+    if (had.sa_handler == SIG_DFL) {
+        (void)sigaction(SIGCHLD, &had, NULL);
+    }
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = err;
+    return waited;
+}
+#endif
+
 static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out) {
     ShellWaitResult tmp;
     ShellWaitResult *res = out ? out : &tmp;
@@ -2232,7 +2277,15 @@ static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out
     int status = 0;
     pid_t waited;
     do {
+#if defined(PSCAL_TARGET_IOS)
         waited = vprocWaitPidShim(pid, &status, options);
+#else
+        waited = shellWaitPidUntilEnding(pid, &status, options);
+        if (waited < 0 && errno == EINTR && shellRuntimeEndingCame()) {
+            shellRuntimeProcessPendingSignals(); /* It dies here, unless in a substitution, which ends. */
+            return EINTR;
+        }
+#endif
     } while (waited < 0 && errno == EINTR);
     if (waited < 0) {
         return errno;
@@ -2241,12 +2294,6 @@ static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out
     shellWaitResultFill(res, status);
     return 0;
 }
-
-#if !defined(PSCAL_TARGET_IOS)
-static void shellChildEnded(int signo) {
-    (void)signo;
-}
-#endif
 
 /* For the wait builtin, which unlike a foreground command ends early: *signo_out says for which
  * signal, with no result and the job still running. A signal does not wake a blocking wait for
@@ -6672,6 +6719,45 @@ static bool shellExecParseOptions(VM *vm, char ***argv, const char **out_arg0, b
     return true;
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+/* For exec. What came for the shell until now is acted on, and what comes from here on is the program's, which starts
+ * with it at its default: only noted, it would be gone with the shell. False if that was the end of the command, or of
+ * the shell. HAD takes what to put back if there is no program. */
+static bool shellSignalsForProgram(struct sigaction had[NSIG]) {
+    sigset_t all;
+    sigset_t before;
+    sigfillset(&all);
+    for (;;) {
+        pthread_sigmask(SIG_SETMASK, &all, &before);
+        if (shellSignalThatCame(shellSignalsToActOn(true)) == 0) {
+            break;
+        }
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+        shellRuntimeProcessPendingSignals();
+        if (gShellExitRequested || (gShellCurrentVm && gShellCurrentVm->exit_requested)) {
+            return false;
+        }
+    }
+    for (int signo = 1; signo < NSIG; ++signo) {
+        if (sigaction(signo, NULL, &had[signo]) != 0) {
+            had[signo].sa_handler = SIG_DFL;
+        } else if (had[signo].sa_handler != SIG_DFL && had[signo].sa_handler != SIG_IGN) {
+            signal(signo, SIG_DFL);
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    return true;
+}
+
+static void shellSignalsBack(const struct sigaction had[NSIG]) {
+    for (int signo = 1; signo < NSIG; ++signo) {
+        if (had[signo].sa_handler != SIG_DFL && had[signo].sa_handler != SIG_IGN) {
+            (void)sigaction(signo, &had[signo], NULL);
+        }
+    }
+}
+#endif
+
 static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
     if (!shellCommandIsExecBuiltin(cmd)) {
         return false;
@@ -6777,10 +6863,16 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         argv[0] = shown;
     }
     int err = ENOENT;
+    bool gone_on = true;
     if (exec_lookup_ok) {
-        err = shellExecFound(original, &exec_found, argv);
+        struct sigaction had[NSIG];
+        gone_on = shellSignalsForProgram(had);
+        if (gone_on) {
+            err = shellExecFound(original, &exec_found, argv);
+            shellSignalsBack(had);
+        }
     }
-    if (err == ENOEXEC) {
+    if (gone_on && err == ENOEXEC) {
         /* It reads the file itself, and when that is done so is this shell, as if replaced. */
         argv[0] = exec_found ? exec_found : original;
         ShellCommand program;
@@ -6812,6 +6904,11 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
     free(exec_found);
     if (have_exec_env) {
         (void)pscalEnvSnapshotRestore(&exec_env);
+    }
+    if (!gone_on) {
+        shellRestoreExecRedirections(backups, backup_count);
+        shellFreeExecRedirBackups(backups, backup_count);
+        return true;
     }
 #endif
     struct stat st;

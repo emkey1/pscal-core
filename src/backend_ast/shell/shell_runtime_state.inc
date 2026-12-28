@@ -40,6 +40,9 @@ static void shellTextTooDeep(void);
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#if defined(__GLIBC__)
+#include <stdio_ext.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -457,6 +460,17 @@ static void __attribute__((unused)) shellCloseVprocStreams(void) {}
 static void __attribute__((unused)) shellInvalidateVprocStreamForFd(int fd) { (void)fd; }
 #endif
 
+/* What could not be written is given up. macOS keeps it, and writes it before whatever comes next. The caller names the
+ * stream: in the apps `stdout` is the task's own only from shell_command_utils.inc on. */
+static void shellDropUnwritten(FILE *stream) {
+#if defined(__GLIBC__)
+    __fpurge(stream);
+#elif defined(__APPLE__)
+    fpurge(stream);
+#endif
+    clearerr(stream);
+}
+
 static void shellFlushStandardStreams(void) {
     shellFlushVprocStreams();
 #if defined(PSCAL_TARGET_IOS)
@@ -826,7 +840,8 @@ typedef struct ShellRuntimeState {
     bool signal_ignored_on_entry[NSIG]; /* ignored when this shell started: no trap can change it */
     ShellTrapEntry exit_trap;
     bool exit_trap_inherited; /* a substitution shows the shell's, and runs only one of its own */
-    bool trap_executing;
+    bool exit_trap_begun; /* it runs, or has: once, whatever it sets itself */
+    unsigned pseudo_traps_running; /* SHELL_PSEUDO_... */
     int script_depth;
     bool ending_on_signal; /* what this shell is dying of, whatever its EXIT trap says */
     int return_scope_depth; /* functions and sourced files around what runs: where `return` means something */
@@ -902,7 +917,7 @@ static void shellSetContext(ShellRuntimeState *ctx);
 #define gShellSignalTraps (SC()->signal_traps)
 #define gShellSignalIgnoredOnEntry (SC()->signal_ignored_on_entry)
 #define gShellExitTrap (SC()->exit_trap)
-#define gShellTrapExecuting (SC()->trap_executing)
+#define gShellPseudoTrapsRunning (SC()->pseudo_traps_running)
 #define gShellScriptDepth (SC()->script_depth)
 #define gShellEndingOnSignal (SC()->ending_on_signal)
 #define gShellReturnScopeDepth (SC()->return_scope_depth)
@@ -3097,7 +3112,7 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .arg0 = NULL,
     .signal_traps = { {SHELL_TRAP_ACTION_DEFAULT, NULL} },
     .exit_trap = {SHELL_TRAP_ACTION_DEFAULT, NULL},
-    .trap_executing = false,
+    .pseudo_traps_running = 0,
     .script_depth = 0,
     .condition_depth = 0,
     .jobs = NULL,
@@ -3947,6 +3962,7 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     KEEP_OWNED(private_alias_count);
     KEEP_OWNED(private_options);
     KEEP_OWNED(exit_trap);
+    KEEP(exit_trap_begun);
     for (int i = 0; i < NSIG; ++i) {
         KEEP_OWNED(signal_traps[i]);
     }
@@ -3995,11 +4011,16 @@ static void shellHeldWordsFree(ShellHeldWords *held) {
     memset(held, 0, sizeof(*held));
 }
 
-static void shellRuntimeExecuteTrap(const char *command, const char *label) {
-    if (!command || gShellTrapExecuting || shellCallTooDeep(gShellCurrentVm, "trap", "trap", gShellTextDepth)) {
+/* The traps for what is no signal. None runs for what its own text does. For another's text it does. */
+enum { SHELL_PSEUDO_EXIT = 1, SHELL_PSEUDO_ERR = 2, SHELL_PSEUDO_DEBUG = 4, SHELL_PSEUDO_RETURN = 8 };
+
+/* PSEUDO is the trap's bit, or 0 for a signal's. */
+static void shellRuntimeExecuteTrap(const char *command, const char *label, unsigned pseudo) {
+    if (!command || (gShellPseudoTrapsRunning & pseudo) ||
+        shellCallTooDeep(gShellCurrentVm, "trap", "trap", gShellTextDepth)) {
         return;
     }
-    gShellTrapExecuting = true;
+    gShellPseudoTrapsRunning |= pseudo;
 
 #if defined(PSCAL_TARGET_IOS)
     /* A stage's thread reads and writes the running pipeline in this context, and the commands in
@@ -4024,8 +4045,7 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     /* Like eval: the locals and loops it broke into are its own. */
     opts.share_runtime_context = true;
     /* $LINENO in these is the line of the command they answer to. In a signal's or EXIT it starts at 1. */
-    if (label && (strcmp(label, "<err-trap>") == 0 || strcmp(label, "<debug-trap>") == 0 ||
-                  strcmp(label, "<return-trap>") == 0)) {
+    if (pseudo & (SHELL_PSEUDO_ERR | SHELL_PSEUDO_DEBUG | SHELL_PSEUDO_RETURN)) {
         opts.first_line = gShellCurrentCommandLine;
     }
     const char *frontend = shellRuntimeGetArg0();
@@ -4194,7 +4214,7 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
 
     shellUpdateStatus(status);
 
-    gShellTrapExecuting = false;
+    gShellPseudoTrapsRunning &= ~pseudo;
 }
 
 /* `return` in a trap's text ends what the trap broke into, and so does what drops a whole
@@ -4229,7 +4249,24 @@ static void shellLoopsOverForExitTrap(void) {
 /* A trap for EXIT that is this shell's to run: a substitution has a copy of the shell's to show. */
 bool shellRuntimeHasExitTrap(void) {
     return gShellExitTrap.action == SHELL_TRAP_ACTION_COMMAND && gShellExitTrap.command &&
-           !gShellRuntime.exit_trap_inherited && !gShellRuntime.left_for_loops_around;
+           !gShellRuntime.exit_trap_begun && !gShellRuntime.exit_trap_inherited &&
+           !gShellRuntime.left_for_loops_around;
+}
+
+#if !defined(PSCAL_TARGET_IOS)
+static void shellRuntimeCatchEndings(void);
+#endif
+
+/* A signal that comes from here on ends the shell where it is. The text may set another trap: it runs from a copy. */
+static void shellRuntimeExecuteExitTrap(void) {
+    gShellRuntime.exit_trap_begun = true;
+#if !defined(PSCAL_TARGET_IOS)
+    shellRuntimeCatchEndings();
+#endif
+    shellLoopsOverForExitTrap();
+    char *command = strdup(gShellExitTrap.command);
+    shellRuntimeExecuteTrap(command, "<exit-trap>", SHELL_PSEUDO_EXIT);
+    free(command);
 }
 
 /* Nothing unwinds under bash when a script exits or errexit ends it, so every redirection
@@ -4237,18 +4274,13 @@ bool shellRuntimeHasExitTrap(void) {
  * out, so the trap runs first, where it stands. Inside eval, source and a trap's text bash
  * does undo what that text opened, so those wait for their caller. */
 static void shellRuntimeRunExitTrapInPlace(void) {
-    if (!shellRuntimeHasExitTrap() || gShellTrapExecuting || gShellTextDepth > 0 || gShellRuntime.pipeline.stage_count > 1) {
+    if (!shellRuntimeHasExitTrap() || gShellTextDepth > 0 || gShellRuntime.pipeline.stage_count > 1) {
         return;
     }
     int status = gShellRuntime.last_status;
     bool requested = gShellExitRequested;
-    char *command = gShellExitTrap.command;
-    gShellExitTrap.command = NULL;
-    gShellExitTrap.action = SHELL_TRAP_ACTION_DEFAULT;
     gShellExitRequested = false;
-    shellLoopsOverForExitTrap();
-    shellRuntimeExecuteTrap(command, "<exit-trap>");
-    free(command);
+    shellRuntimeExecuteExitTrap();
     /* `exit` in the trap gives the status. */
     if (!gShellExitRequested) {
         gShellRuntime.last_status = status;
@@ -4290,7 +4322,7 @@ bool shellRuntimeMaybeRequestPendingExit(VM *vm) {
     gShellErrTrapSkipOnce = false;
     if (shellTrapIsLive(&gShellErrTrap) && !err_trap_skipped) {
         int failed_status = gShellRuntime.last_status;
-        shellRuntimeExecuteTrap(gShellErrTrap.command, "<err-trap>");
+        shellRuntimeExecuteTrap(gShellErrTrap.command, "<err-trap>", SHELL_PSEUDO_ERR);
         gShellRuntime.errexit_pending = false;
         gShellRuntime.errexit_defer_active = false;
         if (gShellExitRequested) {
@@ -4368,14 +4400,11 @@ void shellRuntimeRunSignalTrap(int signo) {
     bool errexit_before = gShellRuntime.errexit_pending;
     /* Another signal's trap may break into this one. Its own waits until this one is done. */
     uint64_t own_bit = (uint64_t)1 << (signo % 64);
-    bool nested = gShellTrapExecuting;
     gShellSignalTrapsRunning |= own_bit;
-    gShellTrapExecuting = false;
     /* The text outlives this call even if the trap changes itself. */
     char *command = strdup(entry->command);
-    shellRuntimeExecuteTrap(command, label);
+    shellRuntimeExecuteTrap(command, label, 0);
     free(command);
-    gShellTrapExecuting = nested;
     gShellSignalTrapsRunning &= ~own_bit;
     if (shellRuntimeTrapEndedChunk(gShellCurrentVm)) {
         return;
@@ -4396,7 +4425,7 @@ static void shellRuntimeRunDebugTrap(void) {
     }
     int status_before = gShellRuntime.last_status;
     bool returned_before = gShellReturnPending;
-    shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>");
+    shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>", SHELL_PSEUDO_DEBUG);
     /* The command it runs before sees $? as it was. */
     if (!gShellExitRequested && gShellReturnPending == returned_before) {
         gShellRuntime.last_status = status_before;
@@ -4412,7 +4441,7 @@ static void shellRuntimeRunReturnTrap(bool returned, int status) {
     if (returned) {
         gShellRuntime.last_status = gShellReturnPriorStatus;
     }
-    shellRuntimeExecuteTrap(gShellReturnTrap.command, "<return-trap>");
+    shellRuntimeExecuteTrap(gShellReturnTrap.command, "<return-trap>", SHELL_PSEUDO_RETURN);
     gShellReturnPending = false;
     gShellRuntime.last_status = status;
     gShellRuntime.errexit_pending = false;
@@ -4425,6 +4454,7 @@ typedef struct {
     ShellTrapEntry err;
     ShellTrapEntry ret;
     ShellTrapEntry debug;
+    unsigned running;
 } ShellCallerTraps;
 
 static void shellCallerTrapsPutAside(ShellCallerTraps *saved, bool traced) {
@@ -4465,9 +4495,8 @@ void shellRuntimeRunExitTrap(void) {
     if (!shellRuntimeHasExitTrap()) {
         return;
     }
-    shellLoopsOverForExitTrap();
     int status = gShellRuntime.last_status;
-    shellRuntimeExecuteTrap(gShellExitTrap.command, "<exit-trap>");
+    shellRuntimeExecuteExitTrap();
     if (gShellEndingOnSignal) {
         gShellRuntime.last_status = status;
     }
@@ -4483,6 +4512,9 @@ bool shellRuntimeSetExitTrap(ShellTrapAction action, const char *command) {
     } else if (action == SHELL_TRAP_ACTION_IGNORE) {
         gShellExitTrap.action = SHELL_TRAP_ACTION_IGNORE;
     }
+#if !defined(PSCAL_TARGET_IOS)
+    shellRuntimeCatchEndings();
+#endif
     return true;
 }
 
@@ -4730,10 +4762,59 @@ void shellRuntimeNoteIgnoredSignals(void) {
     }
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+/* With an EXIT trap a shell catches what would end it, as bash does: the trap runs, and then it dies of the signal
+ * (shellEndOnSignal). A fault of its own is not among them, and Ctrl-C has its own rules. In the apps every signal is
+ * noted, and ends the shell the same way. */
+static const int kShellEndingSignals[] = {SIGHUP,  SIGPIPE,   SIGALRM, SIGTERM, SIGXCPU,
+                                          SIGXFSZ, SIGVTALRM, SIGUSR1, SIGUSR2};
+static bool gShellCatchesEndings = false;
+/* Those that are caught for this, as 1 << n, for the handler too. */
+static volatile uint64_t gShellCaughtEndings = 0;
+
+static bool shellSignalIsCaughtEnding(int signo) {
+    return (gShellCaughtEndings & ((uint64_t)1 << (signo % 64))) != 0;
+}
+
+/* From whatever thread. */
+static bool shellCaughtEndingIsPending(void) {
+    for (size_t i = 0; i < sizeof(kShellEndingSignals) / sizeof(kShellEndingSignals[0]); ++i) {
+        if (gShellPendingSignals[kShellEndingSignals[i]] && shellSignalIsCaughtEnding(kShellEndingSignals[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A shell at its prompt outlives SIGTERM, so that `kill 0` there doesn't end it. */
+static bool shellOutlivesTerm(void) {
+    return shellRuntimeIsInteractive() && !gShellRuntime.in_subshell;
+}
+
+static bool shellSignalIsAnEnding(int signo) {
+    for (size_t i = 0; i < sizeof(kShellEndingSignals) / sizeof(kShellEndingSignals[0]); ++i) {
+        if (kShellEndingSignals[i] == signo) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static int shellRuntimeInstallSignalAction(int signo, ShellTrapAction action) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
+#if !defined(PSCAL_TARGET_IOS)
+    const bool ending = gShellCatchesEndings && action == SHELL_TRAP_ACTION_DEFAULT && shellSignalIsAnEnding(signo) &&
+                        !(signo == SIGTERM && shellOutlivesTerm());
+    const uint64_t bit = (uint64_t)1 << (signo % 64);
+    gShellCaughtEndings = ending ? gShellCaughtEndings | bit : gShellCaughtEndings & ~bit;
+    if (ending) {
+        sa.sa_handler = shellSignalHandler; /* and what it breaks into is over */
+        return sigaction(signo, &sa, NULL);
+    }
+#endif
 
     if (action == SHELL_TRAP_ACTION_COMMAND) {
         sa.sa_handler = shellSignalHandler;
@@ -4745,7 +4826,8 @@ static int shellRuntimeInstallSignalAction(int signo, ShellTrapAction action) {
 #if defined(PSCAL_TARGET_IOS)
         shell_takes_it = shell_takes_it || signo == SIGTSTP;
 #else
-        shell_takes_it = shell_takes_it || (signo == SIGTSTP && shellRuntimeIsInteractive());
+        shell_takes_it = shell_takes_it || (signo == SIGTSTP && shellRuntimeIsInteractive()) ||
+                         (signo == SIGTERM && shellOutlivesTerm());
 #endif
         if (shell_takes_it) {
             sa.sa_handler = shellSignalHandler;
@@ -4769,6 +4851,22 @@ static bool shellRuntimeInSubstitution(void) {
     return gShellSubstitutionSignals.depth > 0;
 #endif
 }
+
+#if !defined(PSCAL_TARGET_IOS)
+/* The EXIT trap has come, gone, or been left behind. */
+static void shellRuntimeCatchEndings(void) {
+    const bool wanted = gShellExitTrap.action == SHELL_TRAP_ACTION_COMMAND && !gShellRuntime.exit_trap_begun;
+    if (wanted == gShellCatchesEndings || (!wanted && shellRuntimeInSubstitution())) {
+        return; /* The shell around a substitution may have one. */
+    }
+    gShellCatchesEndings = wanted;
+    for (size_t i = 0; i < sizeof(kShellEndingSignals) / sizeof(kShellEndingSignals[0]); ++i) {
+        if (gShellSignalTraps[kShellEndingSignals[i]].action == SHELL_TRAP_ACTION_DEFAULT) {
+            (void)shellRuntimeInstallSignalAction(kShellEndingSignals[i], SHELL_TRAP_ACTION_DEFAULT);
+        }
+    }
+}
+#endif
 
 /* Returns what to hand to Leave. */
 static ShellSubstitutionSignals shellSubstitutionSignalsEnter(void) {
@@ -4803,6 +4901,9 @@ static void shellSubstitutionSignalsLeave(const ShellSubstitutionSignals *saved)
             (void)shellRuntimeInstallSignalAction(signo, gShellSignalTraps[signo].action);
         }
     }
+#if !defined(PSCAL_TARGET_IOS)
+    shellRuntimeCatchEndings();
+#endif
 }
 
 bool shellRuntimeSetSignalTrap(int signo, ShellTrapAction action, const char *command) {
@@ -4945,6 +5046,7 @@ void shellRuntimeSetInteractive(bool interactive) {
     }
     if (gShellKeySignalsInstalled) {
         (void)shellRuntimeInstallSignalAction(SIGTSTP, shellRuntimeGetSignalTrapAction(SIGTSTP));
+        (void)shellRuntimeInstallSignalAction(SIGTERM, shellRuntimeGetSignalTrapAction(SIGTERM));
     }
 #endif
 }
@@ -5616,6 +5718,7 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
     ctx->exit_trap.command =
         template_ctx->exit_trap.command ? strdup(template_ctx->exit_trap.command) : NULL;
     ctx->exit_trap_inherited = template_ctx->exit_trap_inherited;
+    ctx->exit_trap_begun = false;
 
     ctx->jobs = NULL;
     ctx->job_count = 0;
@@ -5851,6 +5954,7 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
     }
     shellTrapClearEntry(&ctx->exit_trap);
     ctx->exit_trap_inherited = false;
+    ctx->pseudo_traps_running = 0;
     /* The caller's to wait for, not this shell's. */
     for (size_t i = 0; i < ctx->job_count; ++i) {
         free(ctx->jobs[i].pids);
@@ -6331,7 +6435,8 @@ static void shellNoteEndedStages(void) {
 
 #if !defined(PSCAL_TARGET_IOS)
 /* A builtin that only writes can wait for a pipe's reader, in a call that is restarted after a signal. With
- * no trap for it Ctrl-C ends that: from then on the pipe refuses what doesn't fit. */
+ * no trap for it Ctrl-C ends that, and what ends the shell does: from then on the pipe refuses what doesn't fit. */
+enum { SHELL_OUTPUT_STOPS_FOR_KEY = 1, SHELL_OUTPUT_STOPS_FOR_ENDINGS = 2 };
 static volatile sig_atomic_t gShellOutputMayStop = 0;
 static volatile sig_atomic_t gShellOutputFlags = -1; /* to put back */
 
@@ -6360,7 +6465,20 @@ static void shellSignalHandler(int signo) {
 #else
     if (signo == SIGINT) {
         shellNoteEndedStages();
-        if (gShellOutputMayStop) {
+        if (gShellOutputMayStop & SHELL_OUTPUT_STOPS_FOR_KEY) {
+            shellStopOutput();
+        }
+    } else if (shellSignalIsCaughtEnding(signo)) {
+        static volatile time_t noted = 0;
+        const time_t now = time(NULL);
+        if (gShellPendingSignals[signo] && now > noted + 1) {
+            /* It has come before, and nothing came of it: the shell is in something that nothing breaks into. */
+            signal(signo, SIG_DFL);
+            raise(signo);
+            return;
+        }
+        noted = gShellPendingSignals[signo] ? noted : now;
+        if (gShellOutputMayStop & SHELL_OUTPUT_STOPS_FOR_ENDINGS) {
             shellStopOutput();
         }
     }
@@ -6966,20 +7084,22 @@ void *shellRuntimeSubstitutionTrapsPutAside(void) {
     saved->err = gShellErrTrap;
     saved->ret = gShellReturnTrap;
     saved->debug = gShellDebugTrap;
+    const unsigned running = saved->running = gShellPseudoTrapsRunning;
+    gShellPseudoTrapsRunning = 0;
     memset(&gShellErrTrap, 0, sizeof(gShellErrTrap));
     memset(&gShellReturnTrap, 0, sizeof(gShellReturnTrap));
     memset(&gShellDebugTrap, 0, sizeof(gShellDebugTrap));
     if (saved->debug.command) {
         (void)shellTrapSetCommand(&gShellDebugTrap, saved->debug.command);
-        gShellDebugTrap.dormant = saved->debug.dormant || !gShellRuntime.functrace_enabled;
+        gShellDebugTrap.dormant = saved->debug.dormant || !gShellRuntime.functrace_enabled || (running & SHELL_PSEUDO_DEBUG);
     }
     if (saved->err.command) {
         (void)shellTrapSetCommand(&gShellErrTrap, saved->err.command);
-        gShellErrTrap.dormant = saved->err.dormant || !gShellRuntime.errtrace_enabled;
+        gShellErrTrap.dormant = saved->err.dormant || !gShellRuntime.errtrace_enabled || (running & SHELL_PSEUDO_ERR);
     }
     if (saved->ret.command) {
         (void)shellTrapSetCommand(&gShellReturnTrap, saved->ret.command);
-        gShellReturnTrap.dormant = saved->ret.dormant || !gShellRuntime.functrace_enabled;
+        gShellReturnTrap.dormant = saved->ret.dormant || !gShellRuntime.functrace_enabled || (running & SHELL_PSEUDO_RETURN);
     }
     return saved;
 }
@@ -6994,6 +7114,7 @@ void shellRuntimeSubstitutionTrapsBack(void *saved) {
     gShellErrTrap = ((ShellCallerTraps *)saved)->err;
     gShellReturnTrap = ((ShellCallerTraps *)saved)->ret;
     gShellDebugTrap = ((ShellCallerTraps *)saved)->debug;
+    gShellPseudoTrapsRunning = ((ShellCallerTraps *)saved)->running;
     free(saved);
 }
 

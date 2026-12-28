@@ -1,8 +1,5 @@
 /* Auto-generated include: shell builtins exposed to the VM. Included from shell.c. */
 #include "shell/runner.h"
-#if defined(__GLIBC__)
-#include <stdio_ext.h>
-#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -4873,21 +4870,22 @@ static int shellFlushBuiltinOutput(VM *vm, const char *name) {
     if (fflush(stdout) == 0 && !ferror(stdout)) {
         return 0;
     }
+    const int err = errno;
+    shellDropUnwritten(stdout); /* before a trap runs, whose first output it would go out with */
     /* A reader that left: with SIGPIPE's default action the kernel has ended this shell or
      * stage by now, with no message. Ignored or trapped, it is a write error like any other. */
     int status = 128 + SIGPIPE;
+#if !defined(PSCAL_TARGET_IOS)
+    if (shellRuntimeEndingCame()) {
+        shellRuntimeProcessPendingSignals(); /* with the reader's leaving for one: it dies here, unless in a substitution */
+    }
+#endif
     if (shellRuntimeSignalEndsCommand()) {
         status = 128 + SIGINT; /* the key ended the wait for a reader (shellOutputMayStop) */
-    } else if (errno != EPIPE || shellRuntimeGetSignalTrapAction(SIGPIPE) != SHELL_TRAP_ACTION_DEFAULT) {
-        shellReportRecoverableError(vm, true, "%s: write error: %s", name, strerror(errno));
+    } else if (err != EPIPE || shellRuntimeGetSignalTrapAction(SIGPIPE) != SHELL_TRAP_ACTION_DEFAULT) {
+        shellReportRecoverableError(vm, true, "%s: write error: %s", name, strerror(err));
         status = 1;
     }
-#if defined(__GLIBC__)
-    __fpurge(stdout);
-#elif defined(__APPLE__)
-    fpurge(stdout);
-#endif
-    clearerr(stdout);
     return status;
 }
 
@@ -5129,6 +5127,12 @@ Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
     gShellReturnScopeDepth++;
     gShellTextDepth++;
     int call_line = gShellCurrentCommandLine;
+    /* Without set -T a DEBUG trap rests while the file runs, and what it does as it returns. */
+    ShellTrapEntry resting = {0};
+    if (gShellDebugTrap.command && !gShellRuntime.functrace_enabled) {
+        resting = gShellDebugTrap;
+        memset(&gShellDebugTrap, 0, sizeof(gShellDebugTrap));
+    }
     int status = shellRunSource(source, path, &opts, &exit_requested);
     gShellCurrentCommandLine = call_line;
     gShellTextDepth--;
@@ -5140,6 +5144,13 @@ Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
     gShellReturnPending = false;
     if (!exit_requested && !gShellDiscardPending) {
         shellRuntimeRunReturnTrap(returned, status);
+    }
+    if (resting.command) {
+        if (gShellDebugTrap.action == SHELL_TRAP_ACTION_DEFAULT) {
+            gShellDebugTrap = resting;
+        } else {
+            shellTrapClearEntry(&resting); /* the file has set its own */
+        }
     }
     gShellReturnScopeDepth--;
     gShellTrapStatusValid = saved_trap_status_valid;
