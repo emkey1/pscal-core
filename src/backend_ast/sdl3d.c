@@ -280,11 +280,10 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGlsetswapinterval) {
     if (gSdlGLContext != NULL) {
         if (!sdlGlSetSwapIntervalValue(interval)) {
             const char* err = SDL_GetError();
-#if defined(PSCAL_TARGET_IOS)
+            /* A virtual or remote display has no refresh to wait for. The program draws without waiting. */
             if (sdlGlSwapIntervalUnsupportedError(err)) {
                 return makeVoid();
             }
-#endif
             runtimeError(vm, "Runtime error: SDL_GL_SetSwapInterval failed: %s", err ? err : "unknown error");
         }
         return makeVoid();

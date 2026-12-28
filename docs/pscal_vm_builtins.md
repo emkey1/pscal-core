@@ -343,7 +343,7 @@ imported from each front end (Pascal, CLike, and Rea).
 | glscalef | (x: Real, y: Real, z: Real) | void | Apply a non-uniform scale to the current matrix. |
 | glfrustum | (left: Real, right: Real, bottom: Real, top: Real, near: Real, far: Real) | void | Configure a perspective frustum using `glFrustum`. |
 | glperspective | (fovY: Real, aspect: Real, near: Real, far: Real) | void | Convenience helper that computes a symmetric frustum from a field of view and aspect ratio. |
-| glsetswapinterval | (interval: Integer) | void | Set the OpenGL swap interval (0 disables vsync, 1 enables it). |
+| glsetswapinterval | (interval: Integer) | void | Set the OpenGL swap interval (0 disables vsync, 1 enables it). On a display without vsync, such as a virtual or remote one, it does nothing. |
 | glishardwareaccelerated | () | Boolean | Returns `true` when the current OpenGL context reports hardware acceleration via `SDL_GL_ACCELERATED_VISUAL`. |
 | glswapwindow | () | void | Swap the OpenGL window buffers to present the rendered frame. |
 | gltranslatef | (x: Real, y: Real, z: Real) | void | Apply a translation to the current matrix. |
