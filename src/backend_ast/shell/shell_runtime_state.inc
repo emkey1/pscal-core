@@ -2068,6 +2068,39 @@ static int shellUtf8GlobMatchInternal(const char *pattern, const char *text, She
 
 #include "shell_extglob.inc"
 
+/* fnmatch, with a `[` that nothing closes for a plain character. macOS's gives an error for one. */
+static int shellFnmatch(const char *pattern, const char *text, int fnm_flags) {
+    const char *end = pattern + strlen(pattern);
+    char *plain = NULL;
+    size_t n = 0;
+    for (const char *p = pattern; p < end;) {
+        const char *past = *p == '[' ? shellPatternBracketEnd(p, end) : *p == '\\' && p + 1 < end ? p + 2 : p + 1;
+        if (!past) {
+            past = p + 1;
+            if (!plain) {
+                plain = (char *)malloc(2 * (size_t)(end - pattern) + 1);
+                if (!plain) {
+                    break;
+                }
+                n = (size_t)(p - pattern);
+                memcpy(plain, pattern, n);
+            }
+            plain[n++] = '\\';
+        }
+        if (plain) {
+            memcpy(plain + n, p, (size_t)(past - p));
+            n += (size_t)(past - p);
+        }
+        p = past;
+    }
+    if (plain) {
+        plain[n] = '\0';
+    }
+    int rc = fnmatch(plain ? plain : pattern, text, fnm_flags);
+    free(plain);
+    return rc;
+}
+
 static int shellPatternMatchEx(const char *pattern, const char *text, ShellPatternFlags flags) {
     if (!pattern || !text) {
         return FNM_NOMATCH;
@@ -2095,7 +2128,7 @@ static int shellPatternMatchEx(const char *pattern, const char *text, ShellPatte
         fnm_flags |= FNM_CASEFOLD;
     }
 #endif
-    return fnmatch(pattern, text, fnm_flags);
+    return shellFnmatch(pattern, text, fnm_flags);
 }
 
 static int shellPatternMatch(const char *pattern, const char *text) {
