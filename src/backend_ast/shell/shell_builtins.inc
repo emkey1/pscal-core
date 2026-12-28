@@ -3461,15 +3461,16 @@ typedef struct {
     bool entry_returned;
     volatile int finished;
     volatile int worker_exited;
+    /* The waiter wakes the thread that started the tool: see shellToolWaitForEnd. */
+    pthread_mutex_t end_lock;
+    pthread_cond_t end_cond;
     pthread_t worker_thread;
-    pthread_t main_thread;
     bool use_shell_context;
 #if defined(PSCAL_TARGET_IOS)
     /* Dedicated SIGINT catcher: sits in sigwait() (SIGINT blocked everywhere) so
      * a foreground Ctrl-C is dequeued reliably and turned into a SIGUSR1 poke to
      * the worker (longjmp interrupt) plus the VM abort flag. */
     pthread_t sigint_catcher_thread;
-    volatile sig_atomic_t sigint_catcher_stop;
     bool sigint_catcher_active;
     pthread_t waiter_thread;
 #endif
@@ -3698,12 +3699,37 @@ static void *shellToolWaiterMain(void *arg) {
     if (!ctx->entry_returned && exit_value != PTHREAD_CANCELED) {
         ctx->status = (int)(intptr_t)exit_value & 0xff;
     }
+    pthread_mutex_lock(&ctx->end_lock);
     ctx->finished = 1;
-    pthread_kill(ctx->main_thread, SIGURG);
+    pthread_cond_signal(&ctx->end_cond);
+    pthread_mutex_unlock(&ctx->end_lock);
     if (SHELL_TOOL_DEBUG()) {
         fprintf(stderr, "[tool-thread] waiter signaled main\n");
     }
     return NULL;
+}
+
+/* Until the tool has ended, but not for longer than a moment: a Ctrl-Z is to be passed on meanwhile, and the
+ * waiter may have been cancelled before it could say anything. */
+static void shellToolWaitForEnd(ShellToolThreadContext *context) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 200 * 1000 * 1000;
+    if (deadline.tv_nsec >= 1000 * 1000 * 1000) {
+        deadline.tv_nsec -= 1000 * 1000 * 1000;
+        deadline.tv_sec++;
+    }
+    pthread_mutex_lock(&context->end_lock);
+    if (!context->finished && !context->worker_exited) {
+        (void)pscalCondWait(&context->end_cond, &context->end_lock, &deadline);
+    }
+    pthread_mutex_unlock(&context->end_lock);
+}
+
+static void shellToolContextFree(ShellToolThreadContext *context) {
+    pthread_cond_destroy(&context->end_cond);
+    pthread_mutex_destroy(&context->end_lock);
+    free(context);
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -3713,22 +3739,24 @@ static void *shellToolWaiterMain(void *arg) {
  * disposition that would kill the shell. Each catch (a) pokes the worker with
  * SIGUSR1 so a blocked applet read() or the VM loop unwinds via siglongjmp, and
  * (b) sets the cooperative abort flag the VM also polls per-instruction, plus a
- * poll-wake for blocked vproc waits. The owner stops it by setting
- * sigint_catcher_stop and delivering one SIGINT to break the final sigwait(). */
+ * poll-wake for blocked vproc waits.
+ *
+ * A cancel ends it, never a signal: macOS's sigwait() also takes what was sent to
+ * another thread. A SIGINT that was to end one tool's catcher reached that of the
+ * tool beside it, or of one in another tab, and was a Ctrl-C there. */
 static void *shellToolSigintCatcherMain(void *arg) {
     ShellToolThreadContext *ctx = (ShellToolThreadContext *)arg;
     sigset_t wait_set;
     sigemptyset(&wait_set);
     sigaddset(&wait_set, SIGINT);
-    while (!ctx->sigint_catcher_stop) {
+    for (;;) {
         int caught = 0;
-        if (sigwait(&wait_set, &caught) != 0) {
-            continue;
-        }
-        if (ctx->sigint_catcher_stop) {
-            break;
-        }
-        if (caught == SIGINT) {
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        int rc = sigwait(&wait_set, &caught);
+        /* Now and then a cancel makes sigwait() return as if the signal had come. */
+        pthread_testcancel();
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+        if (rc == 0 && caught == SIGINT) {
             /* Set the cooperative abort flag the VM polls per-instruction (the
              * safe path for frontends), wake any blocked vproc pipe/poll wait,
              * and poke the worker with SIGUSR1. The poke fires the longjmp
@@ -3743,43 +3771,14 @@ static void *shellToolSigintCatcherMain(void *arg) {
     return NULL;
 }
 
-static void shellToolSigintCatcherStopHandler(int signo) {
-    (void)signo;
-}
-
-/* One directed SIGINT breaks the catcher's final sigwait(). The host drops an
- * ignored signal instead of queueing it, and a process started with SIGINT ignored
- * (a script's `cmd &` does that) then waited here for ever. So the signal is caught
- * for as long as this takes. The lock stops two sessions restoring each other's
- * disposition. */
 static void shellToolStopSigintCatcher(ShellToolThreadContext *ctx) {
-    static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
-    struct sigaction stop_action;
-    struct sigaction previous;
-    memset(&stop_action, 0, sizeof(stop_action));
-    stop_action.sa_handler = shellToolSigintCatcherStopHandler;
-    stop_action.sa_flags = SA_RESTART;
-    sigemptyset(&stop_action.sa_mask);
-
-    /* The join below is a cancellation point. A kill there would leave the lock held, and every
-     * tool that ended after it would wait here for ever. */
+    /* The join is a cancellation point, and the thread is to be joined once. */
     int cancel_state = PTHREAD_CANCEL_ENABLE;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
-    pthread_mutex_lock(&stop_mu);
-    ctx->sigint_catcher_stop = 1;
-    bool ignored = vprocHostSigaction(SIGINT, NULL, &previous) == 0 &&
-                   previous.sa_handler == SIG_IGN;
-    if (ignored) {
-        vprocHostSigaction(SIGINT, &stop_action, NULL);
-    }
-    pthread_kill(ctx->sigint_catcher_thread, SIGINT);
+    pthread_cancel(ctx->sigint_catcher_thread);
     pthread_join(ctx->sigint_catcher_thread, NULL);
-    if (ignored) {
-        vprocHostSigaction(SIGINT, &previous, NULL);
-    }
-    pthread_mutex_unlock(&stop_mu);
-    pthread_setcancelstate(cancel_state, NULL);
     ctx->sigint_catcher_active = false;
+    pthread_setcancelstate(cancel_state, NULL);
 }
 #endif
 
@@ -3805,7 +3804,7 @@ static void shellToolStarterCancelled(void *arg) {
         shellToolStopSigintCatcher(context);
     }
     pthread_join(context->waiter_thread, NULL);
-    free(context);
+    shellToolContextFree(context);
 }
 #endif
 
@@ -3853,7 +3852,6 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
         context->argc = argc;
         context->status = 0;
         context->finished = 0;
-        context->main_thread = pthread_self();
         context->frontend_kind = frontend_kind;
         context->use_shell_context = use_shell_context;
         context->session_stdio = vprocSessionStdioCurrent();
@@ -3901,7 +3899,8 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
     context->argv = argv;
     context->status = 127;
     context->finished = 0;
-    context->main_thread = pthread_self();
+    pscalWaitLockInit(&context->end_lock);
+    pthread_cond_init(&context->end_cond, NULL);
     context->frontend_kind = frontend_kind;
     context->use_shell_context = use_shell_context;
     context->session_stdio = vprocSessionStdioCurrent();
@@ -3943,7 +3942,7 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
             if (stdin_termios_valid) {
                 shellToolRestoreTermios(STDIN_FILENO, &stdin_termios);
             }
-            free(context);
+            shellToolContextFree(context);
             return status;
         }
         ShellRuntimeState *ctx = shellRuntimeCreateContext();
@@ -3954,7 +3953,7 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
         if (stdin_termios_valid) {
             shellToolRestoreTermios(STDIN_FILENO, &stdin_termios);
         }
-        free(context);
+        shellToolContextFree(context);
         return status;
     }
 
@@ -3968,25 +3967,18 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
             shellToolRestoreTermios(STDIN_FILENO, &stdin_termios);
         }
         int waiter_failed_status = context->status;
-        free(context);
+        shellToolContextFree(context);
         return waiter_failed_status;
     }
 
 #if defined(PSCAL_TARGET_IOS)
     context->waiter_thread = waiter_thread;
     /* Dedicated SIGINT catcher (sigwait): owns the foreground Ctrl-C. */
-    context->sigint_catcher_stop = 0;
     context->sigint_catcher_active =
         (pthread_create(&context->sigint_catcher_thread, NULL,
                         shellToolSigintCatcherMain, context) == 0);
     pthread_cleanup_push(shellToolStarterCancelled, context);
 #endif
-
-    /* Main Loop */
-    sigset_t wait_mask;
-    sigemptyset(&wait_mask);
-    sigaddset(&wait_mask, SIGINT);
-    sigaddset(&wait_mask, SIGURG);
 
     /* The worker's own flag too: the waiter may have been cancelled before it turned that off. */
     while (!context->finished && !context->worker_exited) {
@@ -4009,11 +4001,7 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
             pthread_kill(context->worker_thread, SIGINT);
         }
 #endif
-        struct timespec ts;
-        ts.tv_sec = 0;
-        ts.tv_nsec = 200 * 1000 * 1000; /* 200ms */
-        nanosleep(&ts, NULL);
-        /* Poll for completion to avoid hanging if SIGURG never arrives. */
+        shellToolWaitForEnd(context);
     }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -4031,7 +4019,7 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
         *out_frontend_reset = context->frontend_reset_done;
     }
     int final_status = context->status;
-    free(context);
+    shellToolContextFree(context);
     return final_status;
 }
 

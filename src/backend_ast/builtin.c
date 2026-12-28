@@ -11103,34 +11103,31 @@ static VmReadSignal vmTakeReadSignal(VM *vm) {
         cur_pid = vprocGetShellSelfPid();
     }
     if (cur_pid > 0) {
-        sigset_t pending;
-        sigemptyset(&pending);
-        if (vprocSigpending(cur_pid, &pending) == 0 &&
-            (sigismember(&pending, SIGINT) || sigismember(&pending, SIGTSTP))) {
-            sigset_t watchset;
-            sigemptyset(&watchset);
-            sigaddset(&watchset, SIGINT);
-            sigaddset(&watchset, SIGTSTP);
-            int signo = 0;
-            if (vprocSigwait(cur_pid, &watchset, &signo) == 0) {
-                if (signo == SIGTSTP &&
-                    !vmShouldUseCooperativeSuspend() &&
-                    vmRequestHardSuspendCurrentVproc()) {
-                    vmWaitIfStoppedWithCheckpoint();
-                    return VM_READ_RESUMED;
-                }
-                if (signo == SIGINT) {
-                    vmInterruptHere(vm);
-                    return VM_READ_UNWIND;
-                }
-                if (vm) {
-                    vm->abort_requested = false;
-                    vm->exit_requested = true;
-                    vm->suspend_unwind_requested = true;
-                }
-                shellRuntimeSetLastStatus(128 + SIGTSTP);
+        sigset_t watchset;
+        sigemptyset(&watchset);
+        sigaddset(&watchset, SIGINT);
+        sigaddset(&watchset, SIGTSTP);
+        /* Without a wait: another thread of the program may take it first. */
+        const struct timespec at_once = {0, 0};
+        int signo = 0;
+        if (vprocSigtimedwait(cur_pid, &watchset, &at_once, &signo) > 0) {
+            if (signo == SIGTSTP &&
+                !vmShouldUseCooperativeSuspend() &&
+                vmRequestHardSuspendCurrentVproc()) {
+                vmWaitIfStoppedWithCheckpoint();
+                return VM_READ_RESUMED;
+            }
+            if (signo == SIGINT) {
+                vmInterruptHere(vm);
                 return VM_READ_UNWIND;
             }
+            if (vm) {
+                vm->abort_requested = false;
+                vm->exit_requested = true;
+                vm->suspend_unwind_requested = true;
+            }
+            shellRuntimeSetLastStatus(128 + SIGTSTP);
+            return VM_READ_UNWIND;
         }
     }
 #endif

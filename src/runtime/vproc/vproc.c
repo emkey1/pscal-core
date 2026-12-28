@@ -9005,6 +9005,7 @@ static void *vprocThreadTrampoline(void *arg) {
         vprocEnvActivate(thread_env);
     }
     void *res = NULL;
+    pthread_cleanup_push(free, ctx); /* A cancelled thread, or one that ends itself, leaves here. */
     /* Threads share the owning vproc; do not mark the process as exited on
      * thread teardown. A cancelled thread leaves its starter's list here too. */
     pthread_cleanup_push(vprocThreadLeavesStarter, (void *)(intptr_t)(vp_activated ? vp_pid : 0));
@@ -9032,7 +9033,7 @@ static void *vprocThreadTrampoline(void *arg) {
 #endif
 
     vprocScratchTlsCleanupCurrentThread();
-    free(ctx);
+    pthread_cleanup_pop(1);
     return res;
 }
 
