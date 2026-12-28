@@ -12619,6 +12619,22 @@ bool vprocCommandScopeTakeDescriptors(VProcCommandScope *scope) {
     return vprocSimForkCloneFdTable(scope->vp, scope->prev);
 }
 
+/* What ended or stopped a program with a task of its own did so to the stage it ran in, which is asked for it
+ * later (vprocTaskHadSignal). False with no stage around it: a shell decides by itself what that means for it. */
+static bool vprocTellStageOfSignal(int stage_pid, int program_pid, int sig) {
+    const int shell_pid = vprocGetShellSelfPid();
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *program = vprocTaskFindLocked(program_pid);
+    VProcTaskEntry *stage = vprocTaskFindLocked(stage_pid);
+    const bool told = program && stage && stage_pid != shell_pid && !stage->shell_task &&
+                      (program->exit_signal == sig || (program->had_signals & vprocSigMask(sig)));
+    if (told) {
+        stage->had_signals |= vprocSigMask(sig);
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return told;
+}
+
 void vprocCommandScopeEnd(VProcCommandScope *scope, int exit_code) {
     if (!scope || !scope->vp) {
         return;
@@ -12634,6 +12650,11 @@ void vprocCommandScopeEnd(VProcCommandScope *scope, int exit_code) {
             stop_status = true;
             stop_sig = sig;
         }
+    }
+    if (scope->prev && exit_code > 128 && exit_code < 128 + 32 &&
+        vprocTellStageOfSignal(vprocPid(scope->prev), pid, exit_code - 128)) {
+        /* The stage is what stays, stopped, as the job. */
+        stop_status = false;
     }
 
     vprocDeactivate();

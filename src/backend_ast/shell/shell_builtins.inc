@@ -13776,6 +13776,10 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
             return makeVoid();
         }
         size_t resumed_job_id = job->id;
+        /* It starts anew, so what was left of it stopped is over. */
+        for (size_t i = 0; i < job->pid_count; ++i) {
+            vprocDiscard((int)job->pids[i]);
+        }
         shellRemoveJobAt(index);
         shellFdPrintf(STDOUT_FILENO, "\033[2J\033[H");
         shellFdPrintf(STDOUT_FILENO, "[%zu]  + resumed  %s\n", resumed_job_id, resume_command);

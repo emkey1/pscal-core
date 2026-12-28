@@ -1384,10 +1384,11 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
      * as in bash, SIGTERM does not, though it ends a subshell of that prompt. */
     else if (!from_status && (signo != SIGTERM || !shellRuntimeIsInteractive() || gShellRuntime.in_subshell)) {
         gShellEndingOnSignal = true;
-        shellEndWithRequest();
+        /* Before the request, which holds on to the status. */
         if (vprocTaskHalting(shellRuntimeOwnPid())) {
             shellUpdateStatus(0);
         }
+        shellEndWithRequest();
     }
 #endif
 }
