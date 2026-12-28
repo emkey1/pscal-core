@@ -2,6 +2,7 @@
 #define PSCAL_CACHE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include "compiler/bytecode.h"
 #include "symbol/symbol.h"
@@ -75,5 +76,11 @@ void restoreProcedureConstructorAliases(HashTable* table);
 // call's result; replay: abort cleanly).
 bool pscalCacheWriteValueFramed(FILE* out, const Value* v);
 bool pscalCacheReadValueFramed(FILE* in, Value* out);
+
+// A hash of everything but the code that a saved file of the program would
+// hold: its constants, routines, types and globals, and the settings it was
+// compiled under. What is made from a program can be kept under this and its
+// code (vm_native.inc). A shell function's own chunk is left out.
+uint64_t pscalCacheContentsHash(const BytecodeChunk* chunk);
 
 #endif // PSCAL_CACHE_H

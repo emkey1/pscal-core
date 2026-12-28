@@ -6962,7 +6962,10 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
         return false;
     }
     char lib[PATH_MAX + 64];
-    unsigned long long hash = (unsigned long long)vmNativeProgramHash(chunk);
+    // Named by the whole program: the C depends on constants' values and on
+    // what the types are, which the hash inside the library leaves out (it is
+    // checked again in a built executable, where the tables are the loader's).
+    unsigned long long hash = (unsigned long long)(vmNativeProgramHash(chunk) * 1099511628211ULL ^ pscalCacheContentsHash(chunk));
     snprintf(lib, sizeof(lib), "%s/p%016llx.so", dir, hash);
     snprintf(path, pathlen, "%s", lib);
     if (access(lib, R_OK) == 0) {
@@ -7064,15 +7067,28 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
     return true;
 }
 
+// $PSCAL_NATIVE_LOG names a file that gets a line for every program run with
+// --native: "native", or why it runs in the VM. The tests of translated
+// programs read it, since a program that isn't translated runs all the same.
+static bool vmNativeLog(bool native, const char* line) {
+    const char* path = getenv("PSCAL_NATIVE_LOG");
+    int fd = path && *path ? open(path, O_WRONLY | O_CREAT | O_APPEND, 0600) : -1;
+    if (fd >= 0) {
+        if (write(fd, line, strlen(line)) < 0) perror(path);
+        close(fd);
+    }
+    return native;
+}
+
 bool vmNativePrepare(BytecodeChunk* chunk, HashTable* procedures, bool verbose) {
     char lib[PATH_MAX + 64], err[1024];
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (!vmNativeCompile(chunk, procedures, verbose, "--native", lib, sizeof(lib))) return false;
-        if (vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) return true;
+        if (!vmNativeCompile(chunk, procedures, verbose, "--native", lib, sizeof(lib))) return vmNativeLog(false, "VM: not compiled\n");
+        if (vmNativeAttachLibrary(chunk, lib, err, sizeof(err))) return vmNativeLog(true, "native\n");
         unlink(lib);  // a stale or damaged cache entry: build it again, once
     }
     fprintf(stderr, "--native: %s; running in the VM.\n", err);
-    return false;
+    return vmNativeLog(false, "VM: not loaded\n");
 }
 
 bool vmNativeBuildLibrary(BytecodeChunk* chunk, HashTable* procedures, bool verbose, char* path, size_t pathlen) {

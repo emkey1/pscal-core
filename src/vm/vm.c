@@ -27,6 +27,7 @@
 #include "compiler/bytecode.h"
 #include "compiler/compiler.h"
 #include "core/types.h"
+#include "core/cache.h"
 #include "core/obj_header.h" // VM 2.0 Phase 4a: pointer-width startup canary
 #include "core/utils.h"    // For runtimeError, printValueToStream, makeNil, freeValue, Type helper macros
 #include "core/wide_int.h"

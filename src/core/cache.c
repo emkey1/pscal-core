@@ -1876,11 +1876,20 @@ static bool readGlobalVarsSection(Cursor* in) {
     return true;
 }
 
+/* A name can be in the type table twice (a class's, a recursive record's), and
+ * a lookup finds the first. The others are left out of a saved program: loading
+ * puts each type in the place of the one a lookup finds, so the last one saved
+ * would be found, not the first. */
+static bool typeIsFound(const TypeEntry* entry) {
+    return lookupType(entry->name) == entry->typeAST;
+}
+
 static void writeTypesSection(ByteBuf* out) {
     int type_count = 0;
-    for (TypeEntry* entry = type_table; entry; entry = entry->next) type_count++;
+    for (TypeEntry* entry = type_table; entry; entry = entry->next) type_count += typeIsFound(entry);
     bufVarint(out, (uint64_t)type_count);
     for (TypeEntry* entry = type_table; entry; entry = entry->next) {
+        if (!typeIsFound(entry)) continue;
         bufLenPrefixedBytes(out, entry->name, strlen(entry->name));
         writeAst(out, entry->typeAST);
     }
@@ -2646,6 +2655,41 @@ static bool readValueNested(Cursor* in, Value* out) {
             return false;
     }
     return true;
+}
+
+uint64_t pscalCacheContentsHash(const BytecodeChunk* chunk) {
+    ByteBuf buf;
+    bufInit(&buf);
+    uint32_t prev_version = g_astCacheVersion;
+    g_astCacheVersion = chunk->version;
+    bufU32LE(&buf, (uint32_t)frontendGetKind());
+    bufU32LE(&buf, pscalLexerPackedSets() ? 1u : 0u);
+    bufU32LE(&buf, (uint32_t)pscalLexerPackEnum());
+    for (int i = 0; i < chunk->constants_count; ++i) {
+        const Value* v = &chunk->constants[i];
+        bufU8(&buf, (uint8_t)VALUE_TYPE(*v));
+        if (VALUE_TYPE(*v) == TYPE_POINTER && PSCAL_VALUE_PTR(*v, PointerObj) &&
+            PTR_BASE_TYPE_NODE(*v) == SHELL_FUNCTION_PTR_SENTINEL) continue;
+        writeValue(&buf, v);
+    }
+    writeProcsSection(&buf);
+    writeGlobalVarsSection(&buf);
+    uint64_t hash = FNV1A64_OFFSET;
+    fnv1aUpdate(&hash, buf.data, buf.len);
+    /* Loading a program turns its type table around, so the types are added up,
+     * each by itself: the same program must hash the same from its cache. */
+    for (TypeEntry* entry = type_table; entry; entry = entry->next) {
+        if (!typeIsFound(entry)) continue;
+        buf.len = 0;
+        bufLenPrefixedBytes(&buf, entry->name, strlen(entry->name));
+        writeAst(&buf, entry->typeAST);
+        uint64_t one = FNV1A64_OFFSET;
+        fnv1aUpdate(&one, buf.data, buf.len);
+        hash += one;
+    }
+    g_astCacheVersion = prev_version;
+    bufFree(&buf);
+    return hash;
 }
 
 /* VM 2.0 Phase 6 (Docs/pscal_vm2_plan.md §6.3): self-framed (varint
