@@ -361,7 +361,7 @@ imported from each front end (Pascal, CLike, and Rea).
 | drawcircle | (x: Integer, y: Integer, r: Integer) | void | Draw circle. |
 | fillcircle | (x: Integer, y: Integer, r: Integer) | void | Filled circle. |
 | drawpolygon | (points: Array) | void | Draw polygon. |
-| getpixelcolor | (x: Integer, y: Integer) | Integer | Read pixel color. |
+| getpixelcolor | (x: Integer, y: Integer, var r, g, b, a: Byte) | void | Read pixel color. |
 | getmaxx | () | Integer | Width of window. |
 | getmaxy | () | Integer | Height of window. |
 | getscreensize | (var width: Integer, var height: Integer) | void | Query the current SDL window dimensions. |
