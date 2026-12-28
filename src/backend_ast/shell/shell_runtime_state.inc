@@ -21,6 +21,7 @@ static void shellTextTooDeep(void);
 #include "shell/builtins.h"
 #include "shell/runner.h"
 #include "vm/vm.h"
+#include "core/bundle.h"
 #include "core/globals.h"
 #include "pscal_paths.h"
 #include "common/runtime_tty.h"
@@ -707,10 +708,8 @@ typedef struct {
 typedef struct {
     pid_t fg_job_id;
     pid_t fg_pgid;
-    bool saved_stdio_valid;
-    int saved_stdio[3];
-    bool saved_termios_valid;
-    struct termios saved_termios;
+    bool modes_kept;
+    struct termios modes; /* the terminal's: see shellJobControlTerminalBack */
 } ShellJobControlContext;
 
 typedef struct ShellLocalScopeFrame ShellLocalScopeFrame;
@@ -803,6 +802,7 @@ typedef struct ShellRuntimeState {
     bool left_stages_running;
     bool in_subshell;
     bool started_as_command; /* a shell inside its caller: the session's jobs are not its own */
+    char commands_from; /* the last letter of $-: 'c' for -c, 's' for its input, 0 for a script */
     int monitor_request; /* `set -m` is 1, `set +m` -1, otherwise 0: see shellMonitorOn */
     bool monitor_inherited; /* a subshell shows `m` in $- and has no job control until it asks for it */
     pid_t subshell_parent_pid; /* $$ in a subshell is its shell's */
@@ -859,7 +859,6 @@ typedef struct ShellRuntimeState {
     size_t array_var_count;
     size_t array_var_capacity;
     int associative_array_support;
-    int bind_interactive_status;
     ShellReadonlyEntry *readonly_vars;
     size_t readonly_var_count;
     size_t readonly_var_capacity;
@@ -909,7 +908,6 @@ static void shellSetContext(ShellRuntimeState *ctx);
 #define gShellArrayVars (SC()->array_vars)
 #define gShellArrayVarCount (SC()->array_var_count)
 #define gShellArrayVarCapacity (SC()->array_var_capacity)
-#define gShellBindInteractiveStatus (SC()->bind_interactive_status)
 #define gShellReadonlyVars (SC()->readonly_vars)
 #define gShellReadonlyVarCount (SC()->readonly_var_count)
 #define gShellReadonlyVarCapacity (SC()->readonly_var_capacity)
@@ -1111,115 +1109,8 @@ typedef struct {
     char *script_name;
 } ShellCallStack;
 
-static const char *shellResolveBashPath(void) {
-    static char resolved[PATH_MAX];
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static atomic_bool initialised;
-    if (atomic_load_explicit(&initialised, memory_order_acquire)) {
-        return resolved[0] ? resolved : "/bin/bash";
-    }
-    pthread_mutex_lock(&lock);
-    const char *env_bash = shellSafeGetenv("BASH");
-    const char *candidates[] = {
-        env_bash,
-        "/opt/homebrew/bin/bash",
-        "/usr/local/bin/bash",
-        "/bin/bash",
-    };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        const char *candidate = candidates[i];
-        if (!candidate || *candidate == '\0') {
-            continue;
-        }
-        if (access(candidate, X_OK) == 0) {
-            strncpy(resolved, candidate, sizeof(resolved) - 1);
-            resolved[sizeof(resolved) - 1] = '\0';
-            setenv("BASH", resolved, 1);
-            break;
-        }
-    }
-    if (resolved[0] == '\0') {
-        strncpy(resolved, "/bin/bash", sizeof(resolved) - 1);
-        resolved[sizeof(resolved) - 1] = '\0';
-    }
-    atomic_store_explicit(&initialised, true, memory_order_release);
-    pthread_mutex_unlock(&lock);
-    return resolved;
-}
-
 static bool shellAssociativeArraysSupported(void) {
     return shellParseEnvBool(shellSafeGetenv("PSCALSHELL_ASSOC_ARRAYS")) != 0;
-}
-
-static bool shellBindRequiresInteractive(void) {
-    if (gShellBindInteractiveStatus != -1) {
-        return gShellBindInteractiveStatus == 1;
-    }
-
-    int override_value = shellParseEnvBool(shellSafeGetenv("PSCALSHELL_BIND_INTERACTIVE"));
-    if (override_value == 0 || override_value == 1) {
-        gShellBindInteractiveStatus = override_value ? 1 : 0;
-        return gShellBindInteractiveStatus == 1;
-    }
-
-    bool requires = false;
-    const char *bash_path = shellResolveBashPath();
-    int pipe_fds[2];
-    if (pipe(pipe_fds) != 0) {
-        gShellBindInteractiveStatus = 0;
-        return false;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipe_fds[0]);
-        close(pipe_fds[1]);
-        gShellBindInteractiveStatus = 0;
-        return false;
-    }
-    if (pid == 0) {
-        close(pipe_fds[0]);
-        if (dup2(pipe_fds[1], STDERR_FILENO) < 0) {
-            _exit(127);
-        }
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            close(devnull);
-        }
-        execl(bash_path,
-              bash_path,
-              "--noprofile",
-              "--norc",
-              "-c",
-              "bind 'set show-all-if-ambiguous on'",
-              (char *)NULL);
-        _exit(127);
-    }
-    close(pipe_fds[1]);
-    char buffer[256];
-    while (true) {
-        ssize_t n = read(pipe_fds[0], buffer, sizeof(buffer));
-        if (n > 0) {
-            requires = true;
-            continue;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-    close(pipe_fds[0]);
-    int status = 0;
-    if (waitpid(pid, &status, 0) >= 0) {
-        if (!requires) {
-            requires = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-        }
-    }
-    gShellBindInteractiveStatus = requires ? 1 : 0;
-    return requires;
 }
 
 static void shellArrayVariableClear(ShellArrayVariable *var);
@@ -1385,15 +1276,6 @@ static void shellFreeParameterArray(char **values, int count) {
         free(values[i]);
     }
     free(values);
-}
-
-/* A nested exsh on iOS points $1 at its own argv. Without this, `set --` in it
- * would free that as the array the caller's `set --` allocated. What the nested
- * `set --` allocates is left to leak, as in shellRunExshShebang. */
-bool shellRuntimeExchangePositionalOwned(bool owned) {
-    bool previous = gShellPositionalOwned;
-    gShellPositionalOwned = owned;
-    return previous;
 }
 
 static void shellFreeOwnedPositionalParameters(void) {
@@ -3107,7 +2989,6 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .job_control_enabled = false,
     .job_control_initialized = false,
     .job_control_caps = {false, false, false, false, false, false},
-    .job_control_ctx = {0, 0, false, {-1, -1, -1}, false, {0}},
     .errexit_enabled = false,
     .errexit_pending = false,
     .errexit_defer_active = false,
@@ -3156,7 +3037,6 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .array_var_count = 0,
     .array_var_capacity = 0,
     .associative_array_support = -1,
-    .bind_interactive_status = -1,
     .readonly_vars = NULL,
     .readonly_var_count = 0,
     .readonly_var_capacity = 0,
@@ -5091,13 +4971,17 @@ bool shellRuntimeIsInteractive(void) {
     return gShellInteractiveMode;
 }
 
+void shellRuntimeSetCommandsFrom(char letter) {
+    gShellRuntime.commands_from = letter;
+}
+
 static bool shellMonitorShown(void);
 static bool shellMonitorOn(void);
 
 /* $-: the letters in bash's order. These are the options this shell tracks, and the
  * ones it reports as always on, as a bash script sees them (`hB`). */
 static char *shellRuntimeOptionFlags(void) {
-    char flags[16];
+    char flags[24];
     size_t count = 0;
     if (gShellRuntime.allexport_enabled) {
         flags[count++] = 'a';
@@ -5138,6 +5022,9 @@ static char *shellRuntimeOptionFlags(void) {
     }
     if (gShellRuntime.functrace_enabled) {
         flags[count++] = 'T';
+    }
+    if (gShellRuntime.commands_from) {
+        flags[count++] = gShellRuntime.commands_from;
     }
     flags[count] = '\0';
     return strdup(flags);
@@ -6003,6 +5890,7 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
     ctx->last_bg_pid = 0;
     ctx->loops_around = 0;
     ctx->started_as_command = true;
+    ctx->commands_from = 0;
     ctx->monitor_request = 0;
     ctx->monitor_inherited = false;
     for (size_t i = 0; i < ctx->dir_stack_count; ++i) {
@@ -6619,48 +6507,6 @@ static inline bool shellJobControlSupportsStops(void) {
     return gShellRuntime.job_control_caps.has_stop_signals;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define SHELL_JC_UNUSED __attribute__((unused))
-#else
-#define SHELL_JC_UNUSED
-#endif
-
-static SHELL_JC_UNUSED void shellJobControlSaveShellIo(void) {
-    ShellJobControlContext *jc = &gShellJobControlCtx;
-    if (!jc) {
-        return;
-    }
-    if (!jc->saved_stdio_valid) {
-        for (int i = 0; i < 3; ++i) {
-            jc->saved_stdio[i] = dup(i);
-            if (jc->saved_stdio[i] >= 0) {
-                shellSlotFcntl(jc->saved_stdio[i], F_SETFD, FD_CLOEXEC);
-            }
-        }
-        jc->saved_stdio_valid = true;
-    }
-    if (!jc->saved_termios_valid && gShellRuntime.tty_fd >= 0 && tcgetattr(gShellRuntime.tty_fd, &jc->saved_termios) == 0) {
-        jc->saved_termios_valid = true;
-    }
-}
-
-static SHELL_JC_UNUSED void shellJobControlRestoreShellIo(void) {
-    ShellJobControlContext *jc = &gShellJobControlCtx;
-    if (!jc) {
-        return;
-    }
-    if (jc->saved_stdio_valid) {
-        for (int i = 0; i < 3; ++i) {
-            if (jc->saved_stdio[i] >= 0) {
-                (void)dup2(jc->saved_stdio[i], i);
-            }
-        }
-    }
-    if (jc->saved_termios_valid && gShellRuntime.tty_fd >= 0) {
-        (void)tcsetattr(gShellRuntime.tty_fd, TCSADRAIN, &jc->saved_termios);
-    }
-}
-
 static int shellJobControlSendPgid(pid_t pgid, int signo);
 
 static bool shellJobControlDispatchForegroundSignal(int signo) {
@@ -6954,6 +6800,30 @@ static void shellJobControlRestoreForeground(void) {
             continue;
         }
         break;
+    }
+}
+
+static bool shellToolTcgetattr(int fd, struct termios *termios);
+static bool shellToolRestoreTermios(int fd, const struct termios *saved);
+
+typedef enum {
+    SHELL_TERMINAL_KEEP, /* the terminal's modes are right, for the time a job leaves it with others */
+    SHELL_TERMINAL_PUT_BACK
+} ShellTerminalModes;
+
+/* The terminal is the shell's again. As in bash, a job that a signal ended or stopped has its modes put back: one that
+ * was killed in raw mode left every command after it without echo and without Ctrl-C. */
+static void shellJobControlTerminalBack(ShellTerminalModes modes) {
+    shellJobControlRestoreForeground();
+    if (gShellLeavesTerminal || !shellRuntimeIsInteractive() || !gShellRuntime.job_control_enabled ||
+        gShellRuntime.tty_fd < 0) {
+        return;
+    }
+    ShellJobControlContext *jc = &gShellJobControlCtx;
+    if (modes == SHELL_TERMINAL_KEEP) {
+        jc->modes_kept = shellToolTcgetattr(gShellRuntime.tty_fd, &jc->modes);
+    } else if (jc->modes_kept) {
+        (void)shellToolRestoreTermios(gShellRuntime.tty_fd, &jc->modes);
     }
 }
 

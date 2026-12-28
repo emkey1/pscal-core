@@ -3098,6 +3098,7 @@ typedef struct {
     FrontendKind kind;
     bool *reset_flag; /* optional */
     volatile int *exited_flag; /* optional: set last, however the thread ends */
+    pthread_mutex_t *exited_lock; /* with the flag */
 #if defined(PSCAL_TARGET_IOS)
     struct VM_s *vm_before; /* what the thread ran before this program */
 #endif
@@ -3107,6 +3108,13 @@ static void shellFrontendCleanup(void *arg) {
     ShellFrontendCleanupCtx *ctx = (ShellFrontendCleanupCtx *)arg;
     if (!ctx) {
         return;
+    }
+    if (ctx->exited_flag) {
+        /* A Ctrl-C now would jump out of here. */
+        sigset_t poke;
+        sigemptyset(&poke);
+        sigaddset(&poke, SIGUSR1);
+        pthread_sigmask(SIG_BLOCK, &poke, NULL);
     }
 #if defined(PSCAL_TARGET_IOS)
     const bool all_gone = vmRunAbandoned(ctx->vm_before);
@@ -3122,7 +3130,9 @@ static void shellFrontendCleanup(void *arg) {
         }
     }
     if (ctx->exited_flag) {
+        pthread_mutex_lock(ctx->exited_lock);
         *ctx->exited_flag = 1;
+        pthread_mutex_unlock(ctx->exited_lock);
     }
 }
 
@@ -3209,7 +3219,7 @@ void shellToolSuspendCheckpointBeforeWait(void) {
     pascalPushGlobalState(&ctx->worker_state);
     ctx->worker_param_count = gParamCount;
     ctx->worker_param_values = gParamValues;
-    ctx->worker_param_owned = gParamValuesOwned;
+    ctx->worker_param_owned = gShellPositionalOwned;
     ctx->run_lock_depth = vmRunLockRelease(pscalRunVm());
 
     if (ctx->shell_state) {
@@ -3222,7 +3232,7 @@ void shellToolSuspendCheckpointBeforeWait(void) {
         gParamValues = *ctx->shell_param_values;
     }
     if (ctx->shell_param_owned) {
-        gParamValuesOwned = *ctx->shell_param_owned;
+        gShellPositionalOwned = *ctx->shell_param_owned;
     }
     ctx->swapped = true;
     if (SHELL_TOOL_DEBUG()) {
@@ -3259,13 +3269,13 @@ void shellToolSuspendCheckpointAfterWait(void) {
         *ctx->shell_param_values = gParamValues;
     }
     if (ctx->shell_param_owned) {
-        *ctx->shell_param_owned = gParamValuesOwned;
+        *ctx->shell_param_owned = gShellPositionalOwned;
     }
 
     pascalPopGlobalState(&ctx->worker_state);
     gParamCount = ctx->worker_param_count;
     gParamValues = ctx->worker_param_values;
-    gParamValuesOwned = ctx->worker_param_owned;
+    gShellPositionalOwned = ctx->worker_param_owned;
     vmRunLockRetake(pscalRunVm(), ctx->run_lock_depth);
     ctx->run_lock_depth = 0;
     ctx->swapped = false;
@@ -3460,7 +3470,7 @@ typedef struct {
     int status;
     bool entry_returned;
     volatile int finished;
-    volatile int worker_exited;
+    volatile int worker_exited; /* set under end_lock before the worker ends: see shellToolReachWorker */
     /* The waiter wakes the thread that started the tool: see shellToolWaitForEnd. */
     pthread_mutex_t end_lock;
     pthread_cond_t end_cond;
@@ -3497,6 +3507,7 @@ static void *shellToolThreadMain(void *arg) {
         .kind = ctx->frontend_kind,
         .reset_flag = &ctx->frontend_reset_done,
         .exited_flag = &ctx->worker_exited,
+        .exited_lock = &ctx->end_lock,
 #if defined(PSCAL_TARGET_IOS)
         .vm_before = pscalRunVm(),
 #endif
@@ -3726,7 +3737,24 @@ static void shellToolWaitForEnd(ShellToolThreadContext *context) {
     pthread_mutex_unlock(&context->end_lock);
 }
 
+/* Signals the worker, or with 0 cancels it, if it hasn't ended. Once it has, the waiter joins it, and its handle is
+ * another thread's or nothing's. */
+static void shellToolReachWorker(ShellToolThreadContext *context, int sig) {
+    pthread_mutex_lock(&context->end_lock);
+    if (!context->worker_exited) {
+        if (sig > 0) {
+            (void)pthread_kill(context->worker_thread, sig);
+        } else {
+            pthread_cancel(context->worker_thread);
+        }
+    }
+    pthread_mutex_unlock(&context->end_lock);
+}
+
 static void shellToolContextFree(ShellToolThreadContext *context) {
+    /* The worker may have set its flag and still be giving back the lock. */
+    pthread_mutex_lock(&context->end_lock);
+    pthread_mutex_unlock(&context->end_lock);
     pthread_cond_destroy(&context->end_cond);
     pthread_mutex_destroy(&context->end_lock);
     free(context);
@@ -3765,7 +3793,7 @@ static void *shellToolSigintCatcherMain(void *arg) {
              * poke is a harmless no-op for them. */
             pscalRuntimeRequestSigint();
             pscal_fd_poll_wakeup(NULL, 0);
-            (void)pthread_kill(ctx->worker_thread, SIGUSR1);
+            shellToolReachWorker(ctx, SIGUSR1);
         }
     }
     return NULL;
@@ -3790,10 +3818,8 @@ static void shellToolStopSigintCatcher(ShellToolThreadContext *ctx) {
  * app. So the kill goes on to the worker, and this thread outlasts it. */
 static void shellToolStarterCancelled(void *arg) {
     ShellToolThreadContext *context = (ShellToolThreadContext *)arg;
+    shellToolReachWorker(context, 0);
     /* The worker's own flag: the same kill may have cancelled the waiter that sets finished. */
-    if (!context->worker_exited) {
-        pthread_cancel(context->worker_thread);
-    }
     while (!context->worker_exited) {
         struct timespec ts;
         ts.tv_sec = 0;
@@ -3859,6 +3885,8 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
         context->runtime_ctx = PSCALRuntimeGetCurrentRuntimeContext
             ? PSCALRuntimeGetCurrentRuntimeContext()
             : NULL;
+        pscalWaitLockInit(&context->end_lock);
+        pthread_cond_init(&context->end_cond, NULL);
         /* No suspend checkpoint: it lives in the caller's frame, which ends as this returns. */
         context->stdout_fd = dup(STDOUT_FILENO);
         context->stderr_fd = dup(STDERR_FILENO);
@@ -3992,13 +4020,13 @@ static int shellRunToolInThread(ShellToolEntryFn entry,
         }
 #else
         if (pscalRuntimeConsumeSigint()) {
-            pthread_kill(context->worker_thread, SIGINT);
+            shellToolReachWorker(context, SIGINT);
         }
         if (pscalRuntimeConsumeSigtstp()) {
             (void)vprocRequestControlSignal(SIGTSTP);
         }
         if (sigpending(&pending) == 0 && sigismember(&pending, SIGINT)) {
-            pthread_kill(context->worker_thread, SIGINT);
+            shellToolReachWorker(context, SIGINT);
         }
 #endif
         shellToolWaitForEnd(context);
@@ -4124,7 +4152,7 @@ static Value shellRunToolInEnvironment(VM *vm,
 
     int saved_param_count = gParamCount;
     char **saved_param_values = gParamValues;
-    bool saved_param_owned = gParamValuesOwned;
+    bool saved_param_owned = gShellPositionalOwned;
 #if defined(PSCAL_TARGET_IOS)
     ShellToolSuspendCheckpoint suspend_checkpoint;
     shellToolSuspendCheckpointInstall(&suspend_checkpoint,
@@ -4260,7 +4288,7 @@ static Value shellRunToolInEnvironment(VM *vm,
 #endif
     gParamCount = saved_param_count;
     gParamValues = saved_param_values;
-    gParamValuesOwned = saved_param_owned;
+    gShellPositionalOwned = saved_param_owned;
     pascalPopGlobalState(&pascal_state);
 
     Value result = makeVoid();
@@ -7177,6 +7205,9 @@ Value vmBuiltinShellShift(VM *vm, int arg_count, Value *args) {
         return makeVoid();
     }
 
+    for (int i = 0; gShellPositionalOwned && i < shift_count; ++i) {
+        free(gParamValues[i]);
+    }
     for (int i = 0; i + shift_count < gParamCount; ++i) {
         gParamValues[i] = gParamValues[i + shift_count];
     }
@@ -7429,9 +7460,7 @@ Value vmBuiltinShellBind(VM *vm, int arg_count, Value *args) {
         shellBindPrintOptions();
     }
 
-    bool requires_interactive = shellBindRequiresInteractive();
-
-    if (ok && !interactive && requires_interactive) {
+    if (ok && !interactive) {
         const char *script = shellRuntimeGetArg0();
         if (!script || !*script) {
             script = "exsh";
@@ -7764,7 +7793,7 @@ static void shellExportListAdd(char ***names, size_t *count, size_t *capacity, c
  * here, though nothing in the environment holds it. */
 static char **shellVariableNamesSorted(size_t *out_count) {
     static const char *const kShellOwnVariables[] = {
-        "BASH_VERSINFO", "BASH_VERSION", "EUID", "HOSTNAME", "HOSTTYPE", "IFS", "MACHTYPE", "OPTERR", "OPTIND",
+        "BASH", "BASH_VERSINFO", "BASH_VERSION", "EUID", "HOSTNAME", "HOSTTYPE", "IFS", "MACHTYPE", "OPTERR", "OPTIND",
         "OSTYPE", "PPID", "PS4", "PWD", "UID", "_"
     };
     char **names = NULL;
@@ -10725,6 +10754,41 @@ static void shellSetPrintOptions(bool as_table) {
     fflush(stdout);
 }
 
+static const char *shellSetOptionOfLetter(char letter) {
+    switch (letter) {
+        case 'a': return "allexport";
+        case 'e': return "errexit";
+        case 'f': return "noglob";
+        case 'm': return "monitor";
+        case 'u': return "nounset";
+        case 'x': return "xtrace";
+        case 'v': return "verbose";
+        case 'C': return "noclobber";
+        case 'B': return "braceexpand";
+        case 'E': return "errtrace";
+        case 'T': return "functrace";
+        default: return NULL;
+    }
+}
+
+/* The shell's own command line, as in `exsh -eu script`: false when there is no such option. */
+bool shellRuntimeSetOption(const char *name, bool enable) {
+    return shellSetOptionByName(name, enable);
+}
+
+bool shellRuntimeSetOptionLetter(char letter, bool enable) {
+    const char *name = shellSetOptionOfLetter(letter);
+    return name && shellSetOptionByName(name, enable);
+}
+
+bool shellRuntimeSetShopt(const char *name, bool enable) {
+    ShellOptionEntry *entry = shellShoptFindOption(name);
+    if (entry) {
+        entry->enabled = enable;
+    }
+    return entry != NULL;
+}
+
 Value vmBuiltinShellSet(VM *vm, int arg_count, Value *args) {
     if (arg_count == 0) {
         shellSetPrintAll();
@@ -10763,21 +10827,7 @@ Value vmBuiltinShellSet(VM *vm, int arg_count, Value *args) {
              * takes the next word. */
             bool enable = (token[0] == '-');
             for (const char *flag = token + 1; *flag && ok; ++flag) {
-                const char *name = NULL;
-                switch (*flag) {
-                    case 'a': name = "allexport"; break;
-                    case 'e': name = "errexit"; break;
-                    case 'f': name = "noglob"; break;
-                    case 'm': name = "monitor"; break;
-                    case 'u': name = "nounset"; break;
-                    case 'x': name = "xtrace"; break;
-                    case 'v': name = "verbose"; break;
-                    case 'C': name = "noclobber"; break;
-                    case 'B': name = "braceexpand"; break;
-                    case 'E': name = "errtrace"; break;
-                    case 'T': name = "functrace"; break;
-                    default: break;
-                }
+                const char *name = shellSetOptionOfLetter(*flag);
                 if (*flag == 'o') {
                     if (i + 1 >= arg_count) {
                         shellSetPrintOptions(enable);
@@ -13874,7 +13924,7 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
         if (wait_res.stopped) {
             shellJobMarkStopped(job, wait_res.status_mapped);
             if (job_control) {
-                shellJobControlRestoreForeground();
+                shellJobControlTerminalBack(SHELL_TERMINAL_PUT_BACK);
             }
             shellUpdateStatus(job->last_status);
             return makeVoid();
@@ -13883,7 +13933,7 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
         job->pids[i] = -1;
     }
     if (job_control) {
-        shellJobControlRestoreForeground();
+        shellJobControlTerminalBack(SHELL_TERMINAL_PUT_BACK);
     }
     if (!waited_any && saw_echild) {
         /* Keep job state intact when virtual parentage has not converged yet. */

@@ -36,6 +36,9 @@ typedef struct PscalBundle {
  * is damaged or written by another frontend; the reason is on stderr. */
 int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out);
 
+/* The running executable's path (malloc'd), or NULL. */
+char *pscalExecutablePath(void);
+
 /* Loads the bundled bytecode as loadBytecodeFromFile() loads a file: link,
  * verify, and the procedure table restored. Prints the reason on failure. */
 bool pscalBundleLoadChunk(const PscalBundle *bundle, BytecodeChunk *chunk);

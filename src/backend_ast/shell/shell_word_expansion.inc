@@ -1424,6 +1424,7 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
      * as in bash, SIGTERM does not, though it ends a subshell of that prompt. */
     else if (!from_status && (signo != SIGTERM || !shellRuntimeIsInteractive() || gShellRuntime.in_subshell)) {
         gShellEndingOnSignal = true;
+        vprocTaskDiesOf(shellRuntimeOwnPid(), signo);
         /* Before the request, which holds on to the status. */
         if (vprocTaskHalting(shellRuntimeOwnPid())) {
             shellUpdateStatus(0);
@@ -2110,7 +2111,7 @@ void shellRuntimeInitJobControl(void) {
 
 void shellRuntimeRestoreForeground(void) {
     shellEnsureJobControl();
-    shellJobControlRestoreForeground();
+    shellJobControlTerminalBack(SHELL_TERMINAL_KEEP);
 }
 
 typedef enum {
@@ -2816,19 +2817,46 @@ static void shellCallStackSwap(ShellCallStack *stack) {
     *stack = had;
 }
 
+/* The first VM of this thread's shell. Its threads are that one's, and it is the one that looks at the shell's task for a
+ * stop, a kill and Ctrl-C. */
+static PSCAL_THREAD_LOCAL VM *gShellOwnerVm = NULL;
+
+VM *shellOwnerVm(void) {
+    return gShellOwnerVm;
+}
+
+void shellSetOwnerVm(VM *vm) {
+    gShellOwnerVm = vm;
+}
+
 typedef struct {
     ShellCallStack calls;
+    char **params;
+    int param_count;
+    VM *owner;
+    bool params_owned;
     bool in_background_job;
 } ShellCaller;
 
-/* A shell started as a command, on this thread: none of its caller's calls are its own, nor is it a mere
- * part of the caller's job. */
+/* A shell started as a command, on this thread: none of its caller's calls and parameters are its own, nor is it a
+ * mere part of the caller's job. In an app its task can be the caller's as well, after an exec, and then nothing
+ * but its own VM looks at that. */
 void *shellRuntimeCallerPutAside(void) {
     ShellCaller *aside = (ShellCaller *)calloc(1, sizeof(ShellCaller));
     if (aside) {
         shellCallStackSwap(&aside->calls);
         aside->in_background_job = gShellInBackgroundJob;
         gShellInBackgroundJob = false;
+        aside->params = gParamValues;
+        aside->param_count = gParamCount;
+        aside->params_owned = gShellPositionalOwned;
+        gParamValues = NULL;
+        gParamCount = 0;
+        gShellPositionalOwned = false;
+#if defined(PSCAL_TARGET_IOS)
+        aside->owner = gShellOwnerVm;
+        gShellOwnerVm = NULL;
+#endif
     }
     return aside;
 }
@@ -2839,8 +2867,38 @@ void shellRuntimeCallerBack(void *saved) {
         shellCallStackSwap(&aside->calls);
         shellCallStackFree(&aside->calls);
         gShellInBackgroundJob = aside->in_background_job;
+        shellFreeOwnedPositionalParameters();
+        gParamValues = aside->params;
+        gParamCount = aside->param_count;
+        gShellPositionalOwned = aside->params_owned;
+#if defined(PSCAL_TARGET_IOS)
+        gShellOwnerVm = aside->owner;
+#endif
         free(aside);
     }
+}
+
+/* What $1 and on are, once the caller's were put aside: copies, for `set --` and `shift` to do with as they like. */
+bool shellRuntimeSetParameters(char *const *values, int count) {
+    char **copy = NULL;
+    if (count > 0) {
+        copy = (char **)calloc((size_t)count, sizeof(char *));
+        for (int i = 0; copy && i < count; ++i) {
+            copy[i] = strdup(values[i] ? values[i] : "");
+            if (!copy[i]) {
+                shellFreeParameterArray(copy, i);
+                copy = NULL;
+            }
+        }
+        if (!copy) {
+            fprintf(stderr, "exsh: %s\n", strerror(ENOMEM));
+            return false;
+        }
+    }
+    gParamValues = copy;
+    gParamCount = copy ? count : 0;
+    gShellPositionalOwned = copy != NULL;
+    return true;
 }
 
 #if defined(PSCAL_TARGET_IOS)

@@ -3124,6 +3124,13 @@ static char *shellDefaultVariableValue(const char *name) {
     if (strcmp(name, "BASH_VERSION") == 0) {
         return strdup(SHELL_BASH_COMPAT_VERSION);
     }
+    if (strcmp(name, "BASH") == 0) {
+#if defined(PSCAL_TARGET_IOS)
+        return strdup("/bin/exsh");
+#else
+        return pscalExecutablePath();
+#endif
+    }
     if (strcmp(name, "EXSH_VERSION") == 0) {
         return strdup(EXSH_RELEASE_VERSION);
     }

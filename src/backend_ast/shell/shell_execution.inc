@@ -616,33 +616,6 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
     }
     shellDropNulls(source, length);
 
-    char **saved_params = gParamValues;
-    int saved_count = gParamCount;
-    bool saved_owned = gShellPositionalOwned;
-
-    bool replaced_params = false;
-    char **new_params = NULL;
-    int new_count = (cmd->argc > 1) ? (cmd->argc - 1) : 0;
-    if (new_count > 0) {
-        new_params = (char **)calloc((size_t)new_count, sizeof(char *));
-        if (!new_params) {
-            free(source);
-            return -1;
-        }
-        for (int i = 0; i < new_count; ++i) {
-            new_params[i] = strdup(cmd->argv[i + 1] ? cmd->argv[i + 1] : "");
-            if (!new_params[i]) {
-                shellFreeParameterArray(new_params, i);
-                free(source);
-                return -1;
-            }
-        }
-        gParamValues = new_params;
-        gParamCount = new_count;
-        gShellPositionalOwned = true;
-        replaced_params = true;
-    }
-
     ShellRunOptions opts = {0};
     opts.no_cache = 1;
     opts.quiet = true;
@@ -663,7 +636,9 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
     shellCwdScopeEnter(&cwd_scope);
     void *caller = shellRuntimeCallerPutAside();
     shellRuntimeSetScriptName(cmd->argv[0]);
-    int status = shellRunSource(source, cmd->argv[0], &opts, &exit_requested);
+    int status = shellRuntimeSetParameters(cmd->argv + 1, (int)cmd->argc - 1)
+                     ? shellRunSource(source, cmd->argv[0], &opts, &exit_requested)
+                     : 126;
     shellRuntimeCallerBack(caller);
     shellCwdScopeLeave(&cwd_scope);
     free(source);
@@ -673,18 +648,6 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
         shellRuntimeSetArg0(frontend_path);
     }
     free(frontend_path);
-
-    if (replaced_params) {
-        if (gShellPositionalOwned) {
-            shellFreeOwnedPositionalParameters();
-        } else {
-            gParamValues = NULL;
-            gParamCount = 0;
-        }
-        gParamValues = saved_params;
-        gParamCount = saved_count;
-        gShellPositionalOwned = saved_owned;
-    }
 
     /* External-style script execution should not request shell exit when the
      * script itself calls `exit`. Treat it as command termination only. */
@@ -1680,12 +1643,16 @@ static void shellRedirectionAmbiguous(const char *word) {
 /* Says why a program didn't start, and gives the status for it. */
 static int shellReportProgramNotRun(const char *name, int err) {
     bool is_path = strchr(name, '/') != NULL;
-    bool not_on_path = err == ENOENT && !is_path;
+    const char *what = err == ENOENT && !is_path ? "command not found" : NULL;
     struct stat st;
-    if (is_path && stat(name, &st) == 0 && S_ISDIR(st.st_mode)) {
-        err = EISDIR;
+    if (is_path && stat(name, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            err = EISDIR;
+        } else if (err == ENOENT) {
+            what = "cannot execute: required file not found"; /* what its first line names */
+        }
     }
-    shellReportRecoverableError(NULL, true, "%s: %s", name, not_on_path ? "command not found" : strerror(err));
+    shellReportRecoverableError(NULL, true, "%s: %s", name, what ? what : strerror(err));
     return err == ENOENT ? 127 : 126;
 }
 
@@ -2057,7 +2024,7 @@ static int shellSpawnProcess(VM *vm,
                 shebang_path = resolved;
             }
             shellEnvironmentForChild(cmd);
-            int shebang_status = shellMaybeExecShebangTool(shebang_path, cmd->argv);
+            int shebang_status = shellMaybeExecShebangTool(shebang_path, cmd->argv, NULL);
             if (resolved) {
                 free(resolved);
             }
@@ -2755,6 +2722,10 @@ static bool shellPipelineDiedOf(ShellPipelineContext *ctx, int status) {
     return status > 128 && status < 128 + 32 && (atomic_load(&ctx->died_of) & (1u << (status - 128))) != 0;
 }
 
+static ShellTerminalModes shellPipelineLeavesModes(ShellPipelineContext *ctx, bool stopped) {
+    return stopped || atomic_load(&ctx->died_of) != 0 ? SHELL_TERMINAL_PUT_BACK : SHELL_TERMINAL_KEEP;
+}
+
 /* The thread running this stage was cancelled with the stage's job. Nothing else would end the
  * stage or close what it holds, such as the write end of a pipe, or give PIPESTATUS its status. */
 static void shellInlineStageCancelled(void *arg) {
@@ -3018,7 +2989,7 @@ static void *shellShebangBackgroundMain(void *arg) {
         shellShebangThreadCtxFree(ctx);
         return NULL;
     }
-    shellMaybeExecShebangTool(ctx->argv[0], ctx->argv);
+    shellMaybeExecShebangTool(ctx->argv[0], ctx->argv, NULL);
     shellShebangThreadCtxFree(ctx);
     return NULL;
 }
@@ -3266,10 +3237,11 @@ static void *shellInProcessWorkerMain(void *arg) {
 
     pthread_cleanup_push(shellInProcessWorkerCleanup, ctx);
 
-    vprocRegisterThread(ctx->vp, pthread_self());
+    /* Killed before this thread began, it has ended, and the shell may have gone on already. */
+    const bool killed_before = vprocRegisterThread(ctx->vp, pthread_self()) < 0 && errno == ESRCH;
     vprocActivate(ctx->vp);
 #if defined(PSCAL_TARGET_IOS)
-    {
+    if (!killed_before) {
         int worker_pid = vprocPid(ctx->vp);
         if (worker_pid > 0) {
             int job_mask = 0;
@@ -3297,12 +3269,15 @@ static void *shellInProcessWorkerMain(void *arg) {
     }
 #endif
 
-    ctx->status = shellRunBuiltinInProcess(ctx->vm,
-                                           ctx->cmd,
-                                           ctx->stdin_fd,
-                                           ctx->stdout_fd,
-                                           ctx->stderr_fd,
-                                           ctx->apply_exec_redirs);
+    if (!killed_before) {
+        pthread_testcancel(); /* and nothing is run of one killed since */
+        ctx->status = shellRunBuiltinInProcess(ctx->vm,
+                                               ctx->cmd,
+                                               ctx->stdin_fd,
+                                               ctx->stdout_fd,
+                                               ctx->stderr_fd,
+                                               ctx->apply_exec_redirs);
+    }
 
     pthread_cleanup_pop(1);
     return NULL;
@@ -3785,7 +3760,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             shellRuntimeSettleInterrupt(ctx->interrupt_pending_at_start, final_status == 128 + SIGINT);
 
             if (job_control) {
-                shellJobControlRestoreForeground();
+                shellJobControlTerminalBack(shellPipelineLeavesModes(ctx, stopped_job));
             }
 
             if (stopped_job) {
@@ -3901,7 +3876,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             shellEnsureJobControl();
             job_control = shellMonitorOn() && job_pgid > 0;
             if (job_control) {
-                shellJobControlRestoreForeground();
+                shellJobControlTerminalBack(shellPipelineLeavesModes(ctx, false));
             }
             /* Any stage here: an applet may see the end of its pipe before it sees the signal. */
             bool died_of_interrupt = final_status == 128 + SIGINT;
@@ -4012,7 +3987,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
         shellRuntimeSettleInterrupt(ctx->interrupt_pending_at_start, died_of_interrupt && !dealt_with_interrupt);
 
         if (job_control) {
-            shellJobControlRestoreForeground();
+            shellJobControlTerminalBack(died_of_signal || stopped_job ? SHELL_TERMINAL_PUT_BACK : SHELL_TERMINAL_KEEP);
         }
 
         if (job_control && died_of_interrupt && !stopped_job) {
@@ -5117,6 +5092,44 @@ static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
 }
 #endif
 
+#if defined(PSCAL_TARGET_IOS)
+static bool shellProgramExists(const char *name);
+
+/* The first line of the file that CMD names wants another program for it. ARGV, which is freed here, starts that with the
+ * file as its argument, as a kernel does. Whatever such a file was written in, it was read as shell commands. */
+static int shellRunInterpreter(VM *vm, const ShellCommand *cmd, char **argv) {
+    static PSCAL_THREAD_LOCAL int depth = 0; /* the interpreter may be a script itself */
+    int status = 126;
+    ShellCommand program;
+    memset(&program, 0, sizeof(program));
+    program.argv = argv;
+    while (argv[program.argc]) {
+        program.argc++;
+    }
+    if (depth >= 4) {
+        shellReportRecoverableError(NULL, true, "%s: %s", cmd->argv[0], strerror(ELOOP));
+    } else if (shellProgramExists(argv[0])) {
+        program.ignore_functions = true;
+        program.pipeline_index = -1;
+        program.line = cmd->line;
+        program.column = cmd->column;
+        depth++;
+        shellRunBuiltinInProcess(vm, &program, -1, -1, -1, false);
+        depth--;
+        status = gShellRuntime.last_status;
+    } else if (strchr(argv[0], '/') && access(argv[0], F_OK) == 0) {
+        shellReportRecoverableError(NULL, true, "%s: %s: bad interpreter: %s", cmd->argv[0], argv[0], strerror(EACCES));
+    } else {
+        status = shellReportProgramNotRun(cmd->argv[0], ENOENT);
+    }
+    for (size_t i = 0; i < program.argc; ++i) {
+        free(argv[i]);
+    }
+    free(argv);
+    return status;
+}
+#endif
+
 static int shellRunBuiltinInProcess(VM *vm,
                                     ShellCommand *cmd,
                                     int stdin_fd,
@@ -5325,7 +5338,11 @@ static int shellRunBuiltinInProcess(VM *vm,
             shellProgramEnvEnter(&shebang_env, cmd);
             shellProgramScopeEnter(&shebang_scope);
         }
-        int shebang_status = shellMaybeExecShebangTool(shebang_path, cmd->argv);
+        char **interpreter = NULL;
+        int shebang_status = shellMaybeExecShebangTool(shebang_path, cmd->argv, &interpreter);
+        if (interpreter) {
+            shebang_status = shellRunInterpreter(vm, cmd, interpreter);
+        }
         if (has_shebang) {
             shellProgramScopeLeave(&shebang_scope);
             shellProgramEnvLeave(&shebang_env);
@@ -5785,7 +5802,8 @@ static int shellPipelineRunStage(VM *vm,
     if (ctx->stage_count == 1 && cmd && !cmd->body) {
         vprocSetSilentToParent(vprocPid(vp), true);
     }
-    vprocRegisterThread(vp, pthread_self());
+    /* Killed while it was being made, it has ended, and nothing runs. */
+    const bool killed_before = vprocRegisterThread(vp, pthread_self()) < 0 && errno == ESRCH;
     vprocActivate(vp);
     if (ctx->in_order) {
         if (ctx->pids && stage_pos < ctx->stage_count) {
@@ -5874,6 +5892,10 @@ static int shellPipelineRunStage(VM *vm,
     if (adopt_failed) {
         runtimeError(vm, "pipeline: failed to attach in-process stdio");
         status = 1;
+#if defined(PSCAL_TARGET_IOS)
+    } else if (killed_before) {
+        status = 128 + SIGKILL; /* or what it was: see below */
+#endif
     } else {
 #if defined(PSCAL_TARGET_IOS)
         ShellStageEnds ends = { pipeline_head, pipeline_tail, &stdin_fd, &stdout_fd,
@@ -6754,6 +6776,8 @@ static void shellExitUnlessInteractive(VM *vm, const char *reason) {
  * place: an applet, a frontend, a script, or a builtin that hosts also have as a file. */
 static bool shellProgramExists(const char *name) {
     char resolved[PATH_MAX];
+    char lookup[PATH_MAX];
+    name = shellCommandLookupName(name, lookup, sizeof(lookup)); /* `exec /bin/sh` */
     if (strchr(name, '/')) {
         return shellResolveExecutableCandidate(name, resolved, sizeof(resolved));
     }
@@ -7760,7 +7784,8 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             shellRuntimeSettleInterrupt(interrupt_pending, WIFSIGNALED(wait_res_child.status_raw) &&
                                                                WTERMSIG(wait_res_child.status_raw) == SIGINT);
             if (job_control) {
-                shellJobControlRestoreForeground();
+                shellJobControlTerminalBack(stopped || WIFSIGNALED(wait_res_child.status_raw) ? SHELL_TERMINAL_PUT_BACK
+                                                                                              : SHELL_TERMINAL_KEEP);
             }
             if (status >= 128 && status < 128 + NSIG &&
                 shellStatusIsSignals(cmd, WIFSIGNALED(wait_res_child.status_raw))) {

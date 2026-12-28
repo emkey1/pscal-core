@@ -130,7 +130,6 @@ void crtAttributesApply(const CrtAttributes *in);
 #define MAX_ROUTINE_LEVELS 255
 extern PSCAL_THREAD_LOCAL int gParamCount;
 extern PSCAL_THREAD_LOCAL char **gParamValues;
-extern PSCAL_THREAD_LOCAL bool gParamValuesOwned;
 extern PSCAL_THREAD_LOCAL const char *gProgramPath;
 // extern AST *globalRoot; // Defined in main.c typically
 

@@ -165,8 +165,7 @@ static uint64_t getU64(const uint8_t *p) {
     return v;
 }
 
-/* The running executable's path (malloc'd), or NULL. */
-static char *selfExecutablePath(void) {
+char *pscalExecutablePath(void) {
 #if defined(__APPLE__)
     uint32_t size = 0;
     _NSGetExecutablePath(NULL, &size);
@@ -208,7 +207,7 @@ static bool readExact(int fd, void *buf, size_t len, off_t offset) {
 
 int pscalBundleOpenSelf(int expected_frontend_kind, PscalBundle *out) {
     memset(out, 0, sizeof(*out));
-    char *exe = selfExecutablePath();
+    char *exe = pscalExecutablePath();
     if (!exe) return 0;
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -334,7 +333,7 @@ bool pscalBundleWrite(const char *out_path, const char *source_path,
                       const BytecodeChunk *chunk,
                       const char *source, size_t source_size) {
     if (!out_path || !out_path[0] || !chunk) return false;
-    char *exe = selfExecutablePath();
+    char *exe = pscalExecutablePath();
     if (!exe) {
         fprintf(stderr, "--bundle: cannot find this executable's own path on this system\n");
         return false;
