@@ -7377,17 +7377,22 @@ Value vmBuiltinPascalConcat(VM* vm, int arg_count, Value* args) {
     return out;
 }
 
-/* GetTickCount and GetTickCount64: milliseconds on a clock that never goes back, for
- * timing. Both give the whole count; fpc's GetTickCount wraps at 32 bits. */
+/* Nanoseconds on a clock that never goes back. */
+static uint64_t monotonicNs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+/* GetTickCount and GetTickCount64: milliseconds, for timing. Both give the whole count;
+ * fpc's GetTickCount wraps at 32 bits. */
 Value vmBuiltinPascalGetTickCount(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
         runtimeError(vm, "GetTickCount expects no arguments.");
         return makeInt64(0);
     }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return makeInt64((long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L));
+    return makeInt64((long long)(monotonicNs() / 1000000u));
 }
 
 /* One side of a Move: a whole variable, or the elements of a one-dimensional
@@ -17970,9 +17975,10 @@ Value vmBuiltinDelay(VM* vm, int arg_count, Value* args) {
         /* What was drawn before the pause is on the screen during it: GotoXY, colours and
          * ClrEol leave their sequences in stdout's buffer. */
         fflush(stdout);
-        const long long slice_ms = 200;
-        long long remaining = ms;
-        while (remaining > 0) {
+        const uint64_t slice_us = 200 * 1000;
+        const uint64_t wanted_us = (uint64_t)(ms < LLONG_MAX / 1000000 ? ms : LLONG_MAX / 1000000) * 1000u;
+        const uint64_t began = monotonicNs();
+        while (true) {
             /* A blocked read's checks: on iOS the key's SIGINT waits on the vproc, and the
              * runtime's own flag alone never saw it, so delay ran to its end. */
             VmReadSignal read_signal = vmTakeReadSignal(vm);
@@ -17982,9 +17988,13 @@ Value vmBuiltinDelay(VM* vm, int arg_count, Value* args) {
             if (read_signal == VM_READ_UNWIND) {
                 break;
             }
-            long long step = remaining > slice_ms ? slice_ms : remaining;
-            usleep((useconds_t)step * 1000);
-            remaining -= step;
+            /* By the clock, for a nap can last much longer than it should: three times as long on
+             * a Mac's slow cores. */
+            const uint64_t past_us = (monotonicNs() - began) / 1000u;
+            if (past_us >= wanted_us) {
+                break;
+            }
+            usleep((useconds_t)(wanted_us - past_us < slice_us ? wanted_us - past_us : slice_us));
         }
     }
     return makeVoid();

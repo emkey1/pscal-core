@@ -70,13 +70,18 @@ static bool shellWaitToFork(int error, unsigned *seconds, bool quiet) {
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     bool stop = false;
-    for (unsigned slices = *seconds * 20; slices > 0 && !stop; --slices) {
+    double waited = 0;
+    struct timespec began, now;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    while (waited < *seconds && !stop) {
         usleep(50000);
         stop = shellRuntimeInterruptPending();
 #if defined(PSCAL_TARGET_IOS)
         VProc *vp = vprocCurrent();
         stop = stop || (vp && vprocTaskExitSignal(vprocPid(vp)) > 0);
 #endif
+        clock_gettime(CLOCK_MONOTONIC, &now); /* by the clock: a nap can last longer than it should */
+        waited = (double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1e9;
     }
     pthread_setcancelstate(cancel_state, NULL);
     *seconds *= 2;
