@@ -40,6 +40,7 @@ static void vmNativeEmit(BytecodeChunk* chunk, HashTable* procedures, const char
 #else
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 
 static PSCAL_THREAD_LOCAL unsigned long* gNativeStepCounts;
@@ -6951,6 +6952,20 @@ static bool vmNativeCacheDir(char* out, size_t outlen) {
     return true;
 }
 
+// Whether Ctrl-C or Ctrl-\ ended the compiler: `status` is what system()
+// gave, which makes this process pass over both while it waits. The key was
+// for the program, which ends of it here, before it has run.
+static bool vmNativeEndedByKey(int status) {
+    int sig = 0;
+    if (status != -1 && WIFSIGNALED(status)) sig = WTERMSIG(status);
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) > 128) sig = WEXITSTATUS(status) - 128;
+    struct sigaction now;
+    if ((sig != SIGINT && sig != SIGQUIT) || sigaction(sig, NULL, &now) != 0 || now.sa_handler == SIG_IGN) return false;
+    signal(sig, SIG_DFL);
+    raise(sig);
+    return true;
+}
+
 // Compiles `chunk`'s C into the cache (or finds it there) and puts the
 // library's path in `path`. `what` names the option in notices.
 static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool verbose, const char* what,
@@ -7020,7 +7035,7 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
     // sh: each file compiled in the background, then all waited for, then
     // linked if every one succeeded.
     const char* quiet = verbose ? "" : " 2>/dev/null";
-    size_t cmdlen = (size_t)jobs * (strlen(cc) + strlen(flags) + 3 * (PATH_MAX + 64) + 96) + strlen(cc) + strlen(tmp) + 256;
+    size_t cmdlen = (size_t)jobs * (strlen(cc) + strlen(flags) + 3 * (PATH_MAX + 64) + 112) + strlen(cc) + strlen(tmp) + 320;
     char* cmd = malloc(cmdlen);
     if (!cmd) {
         for (int i = 0; i < jobs; i++) unlink(src[i]);
@@ -7029,6 +7044,12 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
         return false;
     }
     size_t at = 0;
+    // What sh starts in the background passes over Ctrl-C, so sh ends it.
+    for (int key = SIGINT; key <= SIGQUIT; key++) {
+        at += (size_t)snprintf(cmd + at, cmdlen - at, "trap 'kill");
+        for (int i = 0; i < jobs; i++) at += (size_t)snprintf(cmd + at, cmdlen - at, " $p%d", i);
+        at += (size_t)snprintf(cmd + at, cmdlen - at, " 2>/dev/null; exit %d' %d; ", 128 + key, key);
+    }
     for (int i = 0; i < jobs; i++) {
         // -fno-math-errno: the generated C reads no errno (a negative sqrt
         // or non-positive ln is checked before the call), so gcc may use the
@@ -7054,8 +7075,9 @@ static bool vmNativeCompile(BytecodeChunk* chunk, HashTable* procedures, bool ve
     }
     free(src);
     if (rc != 0) {
-        fprintf(stderr, "%s: the C compiler failed (%s)%s.\n", what, cc, tail);
         unlink(tmp);
+        if (vmNativeEndedByKey(rc)) return false;
+        fprintf(stderr, "%s: the C compiler failed (%s)%s.\n", what, cc, tail);
         return false;
     }
     if (rename(tmp, lib) != 0) {
