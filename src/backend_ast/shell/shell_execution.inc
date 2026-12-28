@@ -579,6 +579,11 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
         if (access(probes[i], R_OK) != 0) {
             continue;
         }
+        /* A file without execute permission is an error, not a script to read. Here a #! stands in for it: the files
+         * that come with the app have lost theirs. */
+        if (!(st.st_mode & 0111) && !shellPathHasShebang(probes[i])) {
+            continue;
+        }
         script_path = probes[i];
         readable = true;
         break;
