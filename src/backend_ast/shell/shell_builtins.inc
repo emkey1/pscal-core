@@ -10699,6 +10699,11 @@ static bool shellSetOptionByName(const char *name, bool enable) {
             gShellRuntime.monitor_enabled = enable;
             if (enable) {
                 gShellRuntime.job_control_gone = false;
+#if !defined(PSCAL_TARGET_IOS)
+                if (!shellIsThePrompts()) {
+                    gShellRuntime.job_control_initialized = false; /* Its terminal isn't where the prompt's is. */
+                }
+#endif
                 shellEnsureJobControl();
             }
             return true;
@@ -13321,21 +13326,71 @@ static void shellKillPrintSignalTable(void) {
     }
 }
 
-static bool shellKillSignalJob(VM *vm, const char *spec_text, size_t index, int signo) {
+/* The job that `kill PID` or `kill -- -GROUP` means, if one does. */
+static ShellJob *shellJobOfTarget(pid_t target) {
+    size_t index = 0;
+    if (target > 0) {
+        return shellFindJobIndexByPid(target, &index) ? &gShellJobs[index] : NULL;
+    }
+    for (; index < gShellJobCount && shellGroupIsItsOwn(-target); ++index) {
+        if (gShellJobs[index].pgid == -target) {
+            return &gShellJobs[index];
+        }
+    }
+    return NULL;
+}
+
+/* A signal has gone to a job's group, or to one of its processes. */
+static void shellJobSignalled(ShellJob *job, int signo, bool to_all) {
+    if (!job) {
+        return;
+    }
+    job->stop_sent = signo == SIGSTOP || signo == SIGTSTP || signo == SIGTTIN || signo == SIGTTOU;
+    if (!job->stopped) {
+        return;
+    }
+    if (signo == SIGCONT || signo == SIGKILL) {
+        shellJobMarkRunning(job); /* That it goes on is heard of later, and `wait` may come before that. */
+    } else if (to_all && (signo == SIGTERM || signo == SIGHUP)) {
+        (void)shellJobContinue(job, true); /* As in bash. It could not end of them where it is. */
+    }
+}
+
+/* A stop takes a job a moment. What comes right behind `kill -STOP` finds it stopped. But not all stop: a program can
+ * ignore the other three. */
+static void shellAwaitStopsSent(void) {
+    struct timespec began, now;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    double waited = 0;
+    while (waited < 0.1) {
+        bool pending = false;
+        for (size_t i = 0; i < gShellJobCount; ++i) {
+            pending = pending || (gShellJobs[i].stop_sent && !gShellJobs[i].stopped);
+        }
+        if (!pending) {
+            break;
+        }
+        usleep(500);
+        shellCollectJobs();
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        waited = (double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1e9;
+    }
+    for (size_t i = 0; i < gShellJobCount; ++i) {
+        gShellJobs[i].stop_sent = false;
+    }
+}
+
+/* Only sends it: what the job makes of a signal is the job's affair, and is heard of when it comes. */
+static bool shellKillSignalJob(const char *spec_text, size_t index, int signo) {
     if (index >= gShellJobCount) {
         fprintf(stderr, "kill: invalid job index\n");
         return false;
     }
     ShellJob *job = &gShellJobs[index];
-    bool sent = false;
-    bool probe = (signo == 0);
-    bool terminate = !probe &&
-                     !(signo == SIGTSTP || signo == SIGSTOP || signo == SIGTTIN || signo == SIGTTOU || signo == SIGCONT);
     bool allow_headless_jc = getenv("RUN_VPROC_TESTS") != NULL ||
                              getenv("PSCALI_SHELL_VPROC") != NULL;
-    bool own_group = shellGroupIsItsOwn(job->pgid);
-    if (probe) {
-        if (own_group && shellJobControlSendPgid(job->pgid, 0) == 0) {
+    if (signo == 0) {
+        if (shellGroupIsItsOwn(job->pgid) && shellJobControlSendPgid(job->pgid, 0) == 0) {
             return true;
         }
         for (size_t i = 0; i < job->pid_count; ++i) {
@@ -13358,113 +13413,30 @@ static bool shellKillSignalJob(VM *vm, const char *spec_text, size_t index, int 
         fprintf(stderr, "kill: %s: no associated processes\n", spec_text ? spec_text : "job");
         return false;
     }
-    bool use_group_kill = terminate && own_group;
 #if defined(PSCAL_TARGET_IOS)
-    /* iOS/vproc mode should only target tracked job members. Group-directed
-     * delivery can leak to non-job tasks when synthetic pgid mappings drift.
-     */
-    use_group_kill = false;
+    const bool forgets_the_gone = true;
+#else
+    const bool forgets_the_gone = allow_headless_jc;
 #endif
-    bool group_sent = false;
-    if (use_group_kill) {
-        /* Deliver to the whole synthetic group; safer for pipelines and job-spec parity. */
-        if (shellJobControlSendPgid(job->pgid, signo) == 0) {
-            group_sent = true;
-            sent = true;
-        }
-    }
-
-    for (size_t i = 0; i < job->pid_count; ++i) {
-        pid_t pid = job->pids[i];
-        if (pid <= 0) {
-            continue;
-        }
-        if (!terminate || !group_sent) {
-            /* If group kill failed or we are delivering non-terminating signals, send per-pid. */
-            if (shellJobControlSendPid(pid, signo) != 0) {
-#if defined(PSCAL_TARGET_IOS)
-                if (errno == ESRCH) {
-                    /* If the virtual PID is unknown, try a best-effort host kill;
-                     * if that also fails, treat the slot as gone so the job table
-                     * doesn't block shell teardown in headless test runs. */
-                    if (kill(pid, signo) == 0) {
-                        sent = true;
-                        continue;
-                    }
-                    job->pids[i] = -1;
-                    sent = true;
-                    continue;
-                }
-#endif
-                if (allow_headless_jc && errno == ESRCH) {
-                    job->pids[i] = -1;
-                    sent = true;
-                    continue;
-                }
-                fprintf(stderr, "kill: %s: %s\n",
-                        spec_text ? spec_text : "job",
-                        strerror(errno));
-                return false;
-            }
-        }
-        sent = true;
-        if (!terminate) {
-            ShellWaitResult wait_res;
-            int err = shellWaitPidDetailed(pid, true, &wait_res);
-            if (err != 0) {
-                continue;
-            }
-            if (wait_res.stopped) {
-                shellJobMarkStopped(job, wait_res.status_mapped);
-            } else if (WIFEXITED(wait_res.status_raw) || WIFSIGNALED(wait_res.status_raw)) {
-                job->pids[i] = -1;
-            } else {
+    if (forgets_the_gone) {
+        /* A task that nothing knows any more would be a job for ever. */
+        bool any_left = false;
+        for (size_t i = 0; i < job->pid_count; ++i) {
+            if (job->pids[i] > 0 && shellJobControlSendPid(job->pids[i], 0) != 0 && errno == ESRCH) {
                 job->pids[i] = -1;
             }
-        } else {
-            int status = 0;
-            (void)vprocWaitPidShim(pid, &status, WNOHANG);
+            any_left = any_left || job->pids[i] > 0;
+        }
+        if (!any_left) {
+            return true;
         }
     }
-    if (!sent) {
-        fprintf(stderr, "kill: %s: no associated processes\n",
-                spec_text ? spec_text : "job");
+    if (!shellJobSendSignal(job, signo, true)) {
+        fprintf(stderr, "kill: %s: %s\n", spec_text ? spec_text : "job", strerror(errno));
         return false;
     }
-
-    /* If every pid was cleared, hide the job so jobs/kill %N no longer see it. */
-    if (allow_headless_jc) {
-        bool any_pid = false;
-        for (size_t i = 0; i < job->pid_count; ++i) {
-            if (job->pids[i] > 0) {
-                any_pid = true;
-                break;
-            }
-        }
-        if (!any_pid) {
-            job->running = false;
-            job->stopped = false;
-            job->disowned = true;
-        }
-    }
-
-    job->last_status = 128 + signo;
-    if (signo == SIGTSTP || signo == SIGSTOP || signo == SIGTTIN || signo == SIGTTOU) {
-        shellJobMarkStopped(job, job->last_status);
-    } else {
-        job->running = false;
-        job->stopped = false;
-    }
-    if (terminate) {
-        job->term_signal = signo;
-        ShellFinishedJob *entry = shellRememberFinishedJob(job, false);
-        if (entry) {
-            entry->killed_now = true;
-        }
-        shellRemoveJobAt(index);
-        shellCollectJobs();
-        return true;
-    }
+    shellJobSignalled(job, signo, true);
+    job->killed_now = !job->stop_sent && signo != SIGCONT;
     return true;
 }
 
@@ -13641,8 +13613,7 @@ Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
                 if (found == SHELL_JOB_SPEC_FOUND) {
                     /* One that has ended is still there to be named, and takes no signal. */
                     if (row.job) {
-                        if (shellKillSignalJob(vm, AS_STRING(target), (size_t)(row.job - gShellJobs),
-                                               signal_number)) {
+                        if (shellKillSignalJob(AS_STRING(target), (size_t)(row.job - gShellJobs), signal_number)) {
                             signalled = true;
                         } else {
                             overall_ok = false;
@@ -13701,6 +13672,7 @@ Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
             overall_ok = false;
         } else {
             signalled = true;
+            shellJobSignalled(shellJobOfTarget(target_pid), signal_number, target_pid < 0);
         }
     }
     if (signalled && signal_number != 0) {
@@ -13710,6 +13682,7 @@ Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
     /* Pull in any state changes caused by the signals (stops, exits) so jobs/
      * lps reflect the new status immediately. */
     shellCollectJobs();
+    shellAwaitStopsSent();
     if (overall_ok) {
         /* kill reports success/failure of signal delivery, not the target's
          * eventual exit code. Make sure asynchronous reaping does not leak
@@ -14075,9 +14048,14 @@ static size_t shellWaitNextOperands(Value *args, int count, ShellWaitOperand *op
     return kept;
 }
 
+/* With job control `wait` is done with a job that has stopped: its end may never come. -f waits for that. */
+static bool shellWaitLeavesJob(const ShellJob *job, bool to_its_end) {
+    return job->stopped && !to_its_end && shellMonitorOn();
+}
+
 /* wait -n: a job that already ended and nothing has reported, or else the next to end. Operands
  * narrow it to those. A pid wait -n gave stays the answer to the next wait -n naming it (5.3). */
-static void shellWaitForNextJob(Value *args, int arg_count, pid_t *pid_out) {
+static void shellWaitForNextJob(Value *args, int arg_count, bool to_its_end, pid_t *pid_out) {
     ShellWaitOperand *ops = NULL;
     size_t op_count = 0;
     if (arg_count > 0) {
@@ -14140,7 +14118,7 @@ static void shellWaitForNextJob(Value *args, int arg_count, pid_t *pid_out) {
                 }
                 settled = 0;
             } else {
-                running = !job->disowned && !job->inherited;
+                running = !job->disowned && !job->inherited && !shellWaitLeavesJob(job, to_its_end);
             }
         }
         if (settled >= 0) {
@@ -14168,22 +14146,27 @@ static void shellWaitForNextJob(Value *args, int arg_count, pid_t *pid_out) {
 
 /* Waits for what is left of the job, which leaves it for the caller to take off the table.
  * Gives what the job's last command gave. A signal can end this early, with *signo_out set and
- * the job still running. */
-static int shellWaitForJobAt(size_t index, int *signo_out) {
+ * the job still running, and so can a stop, which is the status then: see shellWaitLeavesJob. */
+static int shellWaitForJobAt(size_t index, bool to_its_end, int *signo_out) {
     ShellJob *job = &gShellJobs[index];
     int status = job->last_status;
-    for (size_t i = 0; i < job->pid_count; ++i) {
+    *signo_out = 0;
+    for (size_t i = 0; i < job->pid_count && !shellWaitLeavesJob(job, to_its_end); ++i) {
         pid_t pid = job->pids[i];
         if (pid <= 0) {
             continue;
         }
         ShellWaitResult wait_res;
-        int err = shellWaitPidForBuiltin(pid, &wait_res, signo_out);
+        int err = shellWaitPidForBuiltin(pid, !to_its_end && shellMonitorOn(), &wait_res, signo_out);
         if (*signo_out > 0) {
             return status;
         }
         if (err != 0) {
             continue;
+        }
+        if (wait_res.stopped) {
+            shellJobHasStopped(job, WSTOPSIG(wait_res.status_raw));
+            break;
         }
         if (i + 1 == job->pid_count) {
             status = wait_res.status_mapped;
@@ -14191,11 +14174,16 @@ static int shellWaitForJobAt(size_t index, int *signo_out) {
         job->pids[i] = -1;
     }
     job->last_status = status;
-    return status;
+    return shellWaitLeavesJob(job, to_its_end) ? 128 + (job->stop_signal > 0 ? job->stop_signal : SIGTSTP) : status;
+}
+
+static void shellWaitTellsOfStop(VM *vm, ShellJob *job) {
+    runtimeError(vm, "wait: warning: job %zu[%ld] stopped", job->id, (long)job->last_pid);
+    job->stop_told = true;
 }
 
 /* One operand, which may have ended long ago. */
-static int shellWaitForOperand(VM *vm, Value spec, int *signo_out, pid_t *pid_out) {
+static int shellWaitForOperand(VM *vm, Value spec, bool to_its_end, int *signo_out, pid_t *pid_out) {
     ShellWaitOperand operand;
     bool parsed = shellWaitParseOperand(spec, &operand);
     long target = operand.target;
@@ -14223,8 +14211,11 @@ static int shellWaitForOperand(VM *vm, Value spec, int *signo_out, pid_t *pid_ou
             return 0;
         }
         *pid_out = job->last_pid;
-        int status = shellWaitForJobAt(i, signo_out);
-        if (*signo_out > 0) {
+        if (by_id && shellWaitLeavesJob(job, to_its_end)) {
+            shellWaitTellsOfStop(vm, job);
+        }
+        int status = shellWaitForJobAt(i, to_its_end, signo_out);
+        if (*signo_out > 0 || shellWaitLeavesJob(job, to_its_end)) {
             return status;
         }
         (void)shellRememberFinishedJob(job, true);
@@ -14272,10 +14263,10 @@ static void shellWaitSetPidVar(const char *name, pid_t pid) {
 Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
     shellCollectJobs();
     bool next = false;
+    bool to_its_end = false;
     const char *pid_var = NULL;
     pid_t pid = -1;
     int first = 0;
-    /* -f makes no difference: the job's end is what is waited for, and a stopped one stays. */
     for (; first < arg_count; ++first) {
         const char *word = VALUE_TYPE(args[first]) == TYPE_STRING ? AS_STRING(args[first]) : NULL;
         if (!word || word[0] != '-' || !word[1]) {
@@ -14288,6 +14279,8 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
         for (const char *opt = word + 1; *opt; ++opt) {
             if (*opt == 'n') {
                 next = true;
+            } else if (*opt == 'f') {
+                to_its_end = true;
             } else if (*opt == 'p') {
                 const char *value = opt[1] ? opt + 1 : NULL;
                 if (!value && first + 1 < arg_count && VALUE_TYPE(args[first + 1]) == TYPE_STRING) {
@@ -14300,7 +14293,7 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
                 }
                 pid_var = value;
                 break;
-            } else if (*opt != 'f') {
+            } else {
                 fprintf(stderr, "wait: -%c: invalid option\n", *opt);
                 shellWaitUsage();
                 return makeVoid();
@@ -14328,7 +14321,7 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
         }
     }
     if (next) {
-        shellWaitForNextJob(args, arg_count, &pid);
+        shellWaitForNextJob(args, arg_count, to_its_end, &pid);
         shellWaitSetPidVar(pid_var, pid);
         return makeVoid();
     }
@@ -14345,28 +14338,37 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
         if (keep_last) {
             last = *ended;
         }
-        while (shellJobVisibleCount() > 0) {
+        for (size_t i = 0; i < gShellJobCount; ++i) {
+            gShellJobs[i].stop_told = false;
+        }
+        while (true) {
             /* Match Bash's tendency to treat the most recent job as "current". */
-            size_t index = 0;
-            bool found = false;
+            size_t index = SIZE_MAX;
             for (size_t i = gShellJobCount; i > 0; --i) {
                 ShellJob *job = &gShellJobs[i - 1];
-                if (!job->disowned && !job->inherited) {
+                if (job->disowned || job->inherited) {
+                    continue;
+                }
+                if (shellWaitLeavesJob(job, to_its_end)) {
+                    if (!job->stop_told) {
+                        shellWaitTellsOfStop(vm, job);
+                    }
+                } else if (index == SIZE_MAX) {
                     index = i - 1;
-                    found = true;
-                    break;
                 }
             }
-            if (!found) {
+            if (index == SIZE_MAX) {
                 break;
             }
             int signo = 0;
-            shellWaitForJobAt(index, &signo);
+            shellWaitForJobAt(index, to_its_end, &signo);
             if (signo > 0) {
                 shellWaitInterrupted(signo);
                 return makeVoid();
             }
-            shellRemoveJobAt(index);
+            if (!shellWaitLeavesJob(&gShellJobs[index], to_its_end)) {
+                shellRemoveJobAt(index);
+            }
             shellCollectJobs();
         }
         gShellRuntime.finished_job_count = 0;
@@ -14380,7 +14382,7 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
     for (int i = 0; i < arg_count; ++i) {
         int signo = 0;
         pid = -1;
-        status = shellWaitForOperand(vm, args[i], &signo, &pid);
+        status = shellWaitForOperand(vm, args[i], to_its_end, &signo, &pid);
         if (signo > 0) {
             shellWaitInterrupted(signo);
             shellWaitSetPidVar(pid_var, -1);

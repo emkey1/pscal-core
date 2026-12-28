@@ -3529,6 +3529,7 @@ typedef struct {
     uint32_t blocked_signals;
     uint32_t pending_signals;
     uint32_t ignored_signals;
+    uint32_t ignored_for_itself; /* of those: see vprocIgnoreForItself */
     int pending_counts[32];
     int fg_override_pgid;
     struct sigaction actions[32];
@@ -4479,6 +4480,22 @@ static inline bool vprocSignalIgnorable(int sig) {
     return vprocSignalBlockable(sig);
 }
 
+/* `own` are the signals that the shell it comes from ignores for itself. */
+static void vprocDefaultStopsLocked(VProcTaskEntry *entry, uint32_t own) {
+    const int stops[] = {SIGTSTP, SIGTTIN, SIGTTOU};
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i) {
+        const int sig = stops[i];
+        entry->blocked_signals &= ~vprocSigMask(sig);
+        if (entry->actions[sig].sa_handler == SIG_IGN && !(own & vprocSigMask(sig))) {
+            continue;
+        }
+        sigemptyset(&entry->actions[sig].sa_mask);
+        entry->actions[sig].sa_handler = SIG_DFL;
+        entry->actions[sig].sa_flags = 0;
+        entry->ignored_signals &= ~vprocSigMask(sig);
+    }
+}
+
 static void vprocInitEntryDefaultsLocked(VProcTaskEntry *entry, int pid, const VProcTaskEntry *parent) {
     /* Whose it is, for kill's check, until a vproc says: the caller's, or the one real user's. */
     VProc *cred_source = vprocCurrent();
@@ -4536,20 +4553,8 @@ static void vprocInitEntryDefaultsLocked(VProcTaskEntry *entry, int pid, const V
         entry->sigchld_blocked = inherit_parent->sigchld_blocked;
         entry->gave_up_terminal = inherit_parent->gave_up_terminal;
         memcpy(entry->actions, inherit_parent->actions, sizeof(entry->actions));
-        if (shell_pid > 0 && inherit_parent->pid == shell_pid) {
-            int job_sigs[] = { SIGTSTP, SIGTTIN, SIGTTOU };
-            size_t sig_count = sizeof(job_sigs) / sizeof(job_sigs[0]);
-            for (size_t i = 0; i < sig_count; ++i) {
-                int sig = job_sigs[i];
-                if (!vprocSigIndexValid(sig)) {
-                    continue;
-                }
-                entry->blocked_signals &= ~vprocSigMask(sig);
-                sigemptyset(&entry->actions[sig].sa_mask);
-                entry->actions[sig].sa_handler = SIG_DFL;
-                entry->actions[sig].sa_flags = 0;
-                entry->ignored_signals &= ~vprocSigMask(sig);
-            }
+        if ((shell_pid > 0 && inherit_parent->pid == shell_pid) || inherit_parent->ignored_for_itself != 0) {
+            vprocDefaultStopsLocked(entry, inherit_parent->ignored_for_itself);
         }
         if ((shell_pid > 0 && inherit_parent->pid == shell_pid) || inherit_parent->shell_task) {
             /* A shell, the tab's or one run as a command (`sh -c cat`), blocks SIGINT for its own
@@ -11025,6 +11030,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     entry->orphaned = false;
     entry->caught_signals = 0;
     entry->ignored_signals = 0;
+    entry->ignored_for_itself = 0;
     for (int i = 0; i < 32; ++i) {
         entry->pending_counts[i] = 0;
     }
@@ -14580,6 +14586,7 @@ int vprocIgnoreSignal(int pid, int mask) {
     if (entry) {
         entry->ignored_signals &= ~unmaskable;
         entry->ignored_signals |= mask_bits;
+        entry->ignored_for_itself &= ~mask_bits;
         entry->pending_signals &= ~mask_bits;
         for (int sig = 1; sig < 32; ++sig) {
             uint32_t bit = vprocSigMask(sig);
@@ -14606,6 +14613,7 @@ int vprocDefaultSignal(int pid, int mask) {
     if (entry) {
         entry->ignored_signals &= ~unmaskable;
         entry->ignored_signals &= ~mask_bits;
+        entry->ignored_for_itself &= ~mask_bits;
         for (int sig = 1; sig < 32; ++sig) {
             uint32_t bit = vprocSigMask(sig);
             if (bit & mask_bits) {
@@ -14620,6 +14628,48 @@ int vprocDefaultSignal(int pid, int mask) {
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
     return rc;
+}
+
+int vprocIgnoreForItself(int pid, int mask) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    for (int sig = 1; entry && sig < 32; ++sig) {
+        const uint32_t bit = vprocSigMask(sig);
+        if (!(bit & (uint32_t)mask) || (entry->ignored_signals & bit)) {
+            continue; /* One that was ignored before is that for what the task starts, too. */
+        }
+        sigemptyset(&entry->actions[sig].sa_mask);
+        entry->actions[sig].sa_flags = 0;
+        entry->actions[sig].sa_handler = SIG_IGN;
+        entry->ignored_signals |= bit;
+        entry->ignored_for_itself |= bit;
+        entry->pending_signals &= ~bit;
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    if (!entry) {
+        errno = ESRCH;
+        return -1;
+    }
+    return 0;
+}
+
+bool vprocHandsOnIgnored(int pid, int sig) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    const bool ignored = entry && vprocSigIndexValid(sig) &&
+                         (entry->ignored_signals & ~entry->ignored_for_itself & vprocSigMask(sig)) != 0;
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return ignored;
+}
+
+void vprocResetStopSignals(int pid) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    if (entry) {
+        vprocDefaultStopsLocked(entry, entry->ignored_for_itself);
+        entry->ignored_for_itself = 0;
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
 static struct sigaction vprocGetSigactionLocked(VProcTaskEntry *entry, int sig) {
@@ -14648,6 +14698,7 @@ int vprocSigaction(int pid, int sig, const struct sigaction *act, struct sigacti
         }
         if (act) {
             entry->actions[sig] = *act;
+            entry->ignored_for_itself &= ~mask;
             if (act->sa_handler == SIG_IGN) {
                 entry->ignored_signals |= mask;
                 entry->pending_signals &= ~mask;
@@ -16218,7 +16269,8 @@ bool pscalTtyCurrentGroupOrphaned(void) {
 }
 
 /* The caller has just sent its own group this signal. If that stopped it, this is where it
- * stops, and what it was doing starts over when it is continued. */
+ * stops, and what it was doing starts over when it is continued: also when that has happened
+ * by now. One that can't be stopped gives up, as it would ask for ever. */
 int pscalTtyAfterJobSignal(int sig) {
     VProc *vp = vprocForThread();
     if (!vp) {
@@ -16230,9 +16282,13 @@ int pscalTtyAfterJobSignal(int sig) {
     }
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocSignalTargetLocked(vprocTaskFindLocked(vprocPid(vp)));
-    const bool restarts = entry && vprocSigIndexValid(sig) &&
-                          vprocEffectiveSignalActionLocked(entry, sig) == VPROC_SIG_HANDLER &&
-                          (entry->actions[sig].sa_flags & SA_RESTART);
+    bool restarts = false;
+    if (entry && vprocSigIndexValid(sig)) {
+        const VProcSignalAction action = vprocEffectiveSignalActionLocked(entry, sig);
+        restarts = action == VPROC_SIG_HANDLER ? (entry->actions[sig].sa_flags & SA_RESTART) != 0
+                                               : action == VPROC_SIG_STOP && !entry->exited && !entry->stop_unsupported &&
+                                                     !vprocIsShellSelfThread();
+    }
     pthread_mutex_unlock(&gVProcTasks.mu);
     return restarts ? 0 : _EINTR;
 }

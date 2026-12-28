@@ -1727,12 +1727,13 @@ void shellRuntimeInitSignals(void) {
         }
     }
     /* Off a prompt a shell stops with its commands, or nothing gives the terminal back. Except on
-     * the prompt's own thread, which cannot park: it ends, and the prompt shows it stopped. */
+     * the prompt's own thread, which cannot park: it ends, and the prompt shows it stopped. And except for one that
+     * was started with this ignored. */
     VProc *self = vprocCurrent();
-    if (shellRuntimeIsInteractive() || !self || vprocGetStopUnsupported(vprocPid(self))) {
-        sigaction(SIGTSTP, &action, NULL);
-    } else {
+    if (!shellRuntimeIsInteractive() && self && !vprocGetStopUnsupported(vprocPid(self))) {
         action.sa_handler = SIG_DFL;
+    }
+    if (shellRuntimeGetSignalTrapAction(SIGTSTP) != SHELL_TRAP_ACTION_IGNORE) {
         sigaction(SIGTSTP, &action, NULL);
     }
 #else
@@ -3681,7 +3682,7 @@ static ShellFinishedJob *shellRememberFinishedJob(const ShellJob *job, bool repo
     entry->status = job->disowned ? 0 : job->last_status;
     entry->has_id = !job->disowned;
     entry->reported = reported || job->disowned;
-    entry->killed_now = false;
+    entry->killed_now = job->killed_now;
     entry->next_repeats = false;
     entry->waits_since = 0;
     entry->term_signal = job->term_signal;
@@ -3968,12 +3969,17 @@ static void shellJobMarkRunning(ShellJob *job) {
     job->stopped = false;
 }
 
+static void shellJobHasStopped(ShellJob *job, int signo) {
+    job->running = false;
+    job->stopped = true;
+    job->stop_signal = signo;
+}
+
 static void shellJobMarkStopped(ShellJob *job, int status) {
     if (!job) {
         return;
     }
-    job->running = false;
-    job->stopped = true;
+    shellJobHasStopped(job, status > 128 ? status - 128 : 0);
     job->last_status = status;
 }
 
@@ -4187,8 +4193,7 @@ static int shellCollectJobs(void) {
                 continue;
             }
             if (WIFSTOPPED(status)) {
-                job->stopped = true;
-                job->running = false;
+                shellJobHasStopped(job, WSTOPSIG(status));
                 job_active = true;
             } else if (WIFCONTINUED(status)) {
                 job->stopped = false;
@@ -4443,8 +4448,12 @@ void shellRuntimeJobsBeforePrompt(void) {
             shellFinishedJobReported(entry);
         }
     }
+    for (size_t i = 0; i < gShellJobCount; ++i) {
+        gShellJobs[i].killed_now = false;
+    }
 }
 
+#if defined(PSCAL_TARGET_IOS)
 static size_t shellJobVisibleCount(void) {
     size_t count = 0;
     for (size_t i = 0; i < gShellJobCount; ++i) {
@@ -4455,6 +4464,7 @@ static size_t shellJobVisibleCount(void) {
     }
     return count;
 }
+#endif
 
 static bool shellJobFindVisibleIndex(size_t visible_number, size_t *out_index) {
     if (!out_index || visible_number == 0) {

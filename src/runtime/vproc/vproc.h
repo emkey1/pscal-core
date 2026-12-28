@@ -336,6 +336,13 @@ int vprocBlockSignals(int pid, int mask);
 int vprocUnblockSignals(int pid, int mask);
 int vprocIgnoreSignal(int pid, int mask);
 int vprocDefaultSignal(int pid, int mask);
+/* For what a shell turns away from itself for its job control, and not from what it starts. */
+int vprocIgnoreForItself(int pid, int mask);
+/* Is it ignored, and will be by what the task starts? */
+bool vprocHandsOnIgnored(int pid, int sig);
+/* For what a shell starts: SIGTSTP, SIGTTIN and SIGTTOU stop it, unless the shell was told to ignore them
+ * (`trap '' TSTP`). */
+void vprocResetStopSignals(int pid);
 int vprocSigaction(int pid, int sig, const struct sigaction *act, struct sigaction *old);
 
 // Shimmed syscalls: respect the active vproc on the current thread when set,

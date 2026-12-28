@@ -673,6 +673,12 @@ typedef struct ShellJob {
     int last_status;
     /* What ended it, for `jobs`: last_status cannot tell that from `exit 143`. */
     int term_signal;
+    /* What stopped it, for `wait`, which has told of it. */
+    int stop_signal;
+    bool stop_told;
+    /* What `kill` has only just told it to do. */
+    bool stop_sent;
+    bool killed_now;
     char *command;
     /* As written, from a table that keeps it: a finished job is copied as bytes. NULL for a job
      * no `&` started, which goes by command. */
@@ -756,7 +762,6 @@ typedef struct {
 
 typedef struct {
     bool has_job_control;
-    bool has_tcsetpgrp;
     bool has_pgid;
     bool has_stop_signals;
     bool has_foreground_control;
@@ -2988,7 +2993,7 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .tty_fd = -1,
     .job_control_enabled = false,
     .job_control_initialized = false,
-    .job_control_caps = {false, false, false, false, false, false},
+    .job_control_caps = {false, false, false, false, false},
     .errexit_enabled = false,
     .errexit_pending = false,
     .errexit_defer_active = false,
@@ -4657,17 +4662,12 @@ void shellRuntimeNoteIgnoredSignals(void) {
 #endif
     for (size_t i = 0; i < sizeof(kShellSignalNames) / sizeof(kShellSignalNames[0]); ++i) {
         int signo = kShellSignalNames[i].signo;
+#if defined(PSCAL_TARGET_IOS)
+        /* Nothing handed it SIGPIPE, which the app ignores in every tab's task so a write gets EPIPE. */
+        bool ignored = signo != SIGPIPE && vprocHandsOnIgnored(task, signo);
+#else
         struct sigaction current;
         memset(&current, 0, sizeof(current));
-#if defined(PSCAL_TARGET_IOS)
-        /* The keys the shell itself handles are not a disposition anything handed it, and
-         * neither is SIGPIPE, which the app ignores in every tab's task so a write gets EPIPE. */
-        if (signo == SIGTSTP || signo == SIGTTIN || signo == SIGTTOU || signo == SIGPIPE) {
-            continue;
-        }
-        bool ignored = signo > 0 && signo < NSIG && vprocSigaction(task, signo, NULL, &current) == 0 &&
-                       current.sa_handler == SIG_IGN;
-#else
         bool ignored = signo > 0 && signo < NSIG && sigaction(signo, NULL, &current) == 0 &&
                        current.sa_handler == SIG_IGN;
 #endif
@@ -4702,9 +4702,14 @@ static bool shellCaughtEndingIsPending(void) {
     return false;
 }
 
+/* The shell somebody types at, and not a subshell of it. */
+static bool shellIsThePrompts(void) {
+    return shellRuntimeIsInteractive() && !gShellRuntime.in_subshell;
+}
+
 /* A shell at its prompt outlives SIGTERM, so that `kill 0` there doesn't end it. */
 static bool shellOutlivesTerm(void) {
-    return shellRuntimeIsInteractive() && !gShellRuntime.in_subshell;
+    return shellIsThePrompts();
 }
 
 static bool shellSignalIsAnEnding(int signo) {
@@ -4740,7 +4745,9 @@ static int shellRuntimeInstallSignalAction(int signo, ShellTrapAction action) {
     } else {
         bool shell_takes_it = signo == SIGINT || signo == SIGQUIT;
 #if defined(PSCAL_TARGET_IOS)
-        shell_takes_it = shell_takes_it || signo == SIGTSTP;
+        /* See shellRuntimeInitSignals. */
+        shell_takes_it = shell_takes_it || (signo == SIGTSTP && (shellRuntimeIsInteractive() ||
+                                                                 vprocGetStopUnsupported(shellRuntimeOwnPid())));
 #else
         shell_takes_it = shell_takes_it || (signo == SIGTSTP && shellRuntimeIsInteractive()) ||
                          (signo == SIGTERM && shellOutlivesTerm());
@@ -4937,7 +4944,7 @@ void shellRuntimeSetInteractive(bool interactive) {
         action.sa_flags |= SA_RESTART;
         sigaction(SIGTSTP, &action, NULL);
         /* A prompt takes these keys whatever its task started with. */
-        const int keys[] = {SIGINT, SIGQUIT};
+        const int keys[] = {SIGINT, SIGQUIT, SIGTSTP};
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
             if (gShellSignalIgnoredOnEntry[keys[i]]) {
                 gShellSignalIgnoredOnEntry[keys[i]] = false;
@@ -5661,6 +5668,7 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
                 dst->inherited = src->inherited || gShellCommandSubFrame != NULL;
                 dst->last_status = src->last_status;
                 dst->term_signal = src->term_signal;
+                dst->stop_signal = src->stop_signal;
                 dst->text = src->text;
                 dst->first_pid = src->first_pid;
                 dst->notified = src->notified;
@@ -6487,13 +6495,11 @@ static void shellJobControlDetectCapabilities(void) {
 
     caps.has_job_control = shellRuntimeIsInteractive();
 #if defined(PSCAL_TARGET_IOS)
-    caps.has_tcsetpgrp = false;
     caps.has_pgid = true;
     caps.has_stop_signals = true;
     caps.has_foreground_control = true;
     caps.has_killpg = true;
 #else
-    caps.has_tcsetpgrp = true;
     caps.has_pgid = true;
     caps.has_stop_signals = true;
     caps.has_foreground_control = true;
@@ -6524,6 +6530,25 @@ static bool shellJobControlAllowedHeadless(void) {
            getenv("PSCALI_SHELL_VPROC") != NULL;
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+/* Puts a group in front of the terminal, itself in front or not. A shell that isn't, and takes the terminal back from
+ * its job, would be stopped for it (SIGTTOU), which only the shell at the prompt ignores. */
+static bool shellPutGroupInFront(pid_t pgid) {
+    sigset_t held;
+    sigset_t before;
+    sigemptyset(&held);
+    sigaddset(&held, SIGTTOU);
+    pthread_sigmask(SIG_BLOCK, &held, &before);
+    int rc;
+    while ((rc = tcsetpgrp(gShellRuntime.tty_fd, pgid)) != 0 && errno == EINTR) {
+    }
+    const int err = errno;
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = err;
+    return rc == 0;
+}
+#endif
+
 static void shellInitJobControlState(void) {
     if (gShellRuntime.job_control_initialized) {
         return;
@@ -6532,6 +6557,12 @@ static void shellInitJobControlState(void) {
     shellJobControlDetectCapabilities();
     gShellRuntime.job_control_initialized = true;
     gShellRuntime.tty_fd = STDIN_FILENO;
+#if !defined(PSCAL_TARGET_IOS)
+    /* A script's input is often a pipe or a file, with the terminal still there. bash asks a script's stderr. */
+    if (!shellIsThePrompts() && isatty(STDERR_FILENO)) {
+        gShellRuntime.tty_fd = STDERR_FILENO;
+    }
+#endif
 
     /* In automated harness runs we sometimes need job control without a real
      * TTY (non-interactive pipelines). Allow RUN_VPROC_TESTS/PSCALI_SHELL_VPROC
@@ -6552,12 +6583,22 @@ static void shellInitJobControlState(void) {
         return;
     }
 
-    struct sigaction ignore_action;
-    memset(&ignore_action, 0, sizeof(ignore_action));
-    sigemptyset(&ignore_action.sa_mask);
-    ignore_action.sa_handler = SIG_IGN;
-    (void)sigaction(SIGTTIN, &ignore_action, NULL);
-    (void)sigaction(SIGTTOU, &ignore_action, NULL);
+    const int terminal_signals[] = {SIGTTIN, SIGTTOU};
+    for (size_t i = 0; i < sizeof(terminal_signals) / sizeof(terminal_signals[0]); ++i) {
+        const int signo = terminal_signals[i];
+        if (shellRuntimeGetSignalTrapAction(signo) != SHELL_TRAP_ACTION_DEFAULT) {
+            continue; /* `trap … TTOU; set -m` */
+        }
+#if defined(PSCAL_TARGET_IOS)
+        (void)vprocIgnoreForItself(shellRuntimeOwnPid(), 1 << signo);
+#else
+        struct sigaction ignore_action;
+        memset(&ignore_action, 0, sizeof(ignore_action));
+        sigemptyset(&ignore_action.sa_mask);
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigaction(signo, &ignore_action, NULL);
+#endif
+    }
 
 #if defined(PSCAL_TARGET_IOS)
     /* This shell's own task, as getpgrp() means it. The shell a thread names is the tab's, also
@@ -6589,7 +6630,8 @@ static void shellInitJobControlState(void) {
     pid_t current_pgid = getpgrp();
     if (current_pgid <= 0 && allow_headless_jc) {
         current_pgid = shell_pid > 0 ? shell_pid : getpid();
-    } else if (current_pgid != shell_pid) {
+    } else if (current_pgid != shell_pid && shellIsThePrompts()) {
+        /* Not for a script with `set -m`: it stays with the pipeline or the job that it is part of. */
         if (setpgid(0, 0) == 0) {
             current_pgid = shell_pid;
         } else {
@@ -6643,9 +6685,7 @@ static void shellEnsureJobControl(void) {
             gShellRuntime.shell_pgid = shell_pid;
         }
     }
-    return;
-#endif
-
+#else
     pid_t pgid = getpgrp();
     if (pgid <= 0) {
         gShellRuntime.job_control_enabled = false;
@@ -6655,13 +6695,9 @@ static void shellEnsureJobControl(void) {
     }
 
     gShellRuntime.shell_pgid = pgid;
-#if defined(PSCAL_TARGET_IOS)
-    int shell_pid = vprocGetShellSelfPid();
-    int sid = (shell_pid > 0) ? vprocGetSid(shell_pid) : -1;
-    if (sid > 0) {
-        vprocSetForegroundPgid(sid, (int)pgid);
+    if (gShellJobControlCtx.fg_pgid > 0) {
+        return; /* The terminal is with its job, or with what the job has put in front (`(set -m; vi) | cat`). */
     }
-#endif
 
     while (true) {
         pid_t foreground = tcgetpgrp(gShellRuntime.tty_fd);
@@ -6674,26 +6710,26 @@ static void shellEnsureJobControl(void) {
             gShellRuntime.job_control_caps.has_foreground_control = false;
             return;
         }
-        /* Or its job has it, which the shell is still starting the rest of. */
-        if (foreground == pgid || (gShellJobControlCtx.fg_pgid > 0 && foreground == gShellJobControlCtx.fg_pgid)) {
+        if (foreground == pgid) {
             gShellRuntime.job_control_enabled = true;
+            gShellRuntime.job_control_caps.has_foreground_control = true;
             return;
         }
-        /* A job with job control inside it (`set -m`) stays in the background. */
-        if (gShellRuntime.in_subshell) {
+        /* A script or a subshell with `set -m` that is in the background stays there, and its commands with it.
+         * Without the terminal the shell at the prompt read an end of its input, and was gone. */
+        if (!shellIsThePrompts()) {
             gShellRuntime.job_control_enabled = true;
+            gShellRuntime.job_control_caps.has_foreground_control = false;
             return;
         }
-        if (tcsetpgrp(gShellRuntime.tty_fd, pgid) != 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+        if (!shellPutGroupInFront(pgid)) {
             gShellRuntime.job_control_enabled = false;
             gShellRuntime.job_control_caps.has_job_control = false;
             gShellRuntime.job_control_caps.has_foreground_control = false;
             return;
         }
     }
+#endif
 }
 
 /* What `$-` and `set -o` say: what was asked for, or a shell at a prompt on a terminal. */
@@ -6749,19 +6785,13 @@ static void shellJobControlSetForeground(pid_t pgid) {
     if (sid > 0) {
         vprocSetForegroundPgid(sid, (int)pgid);
     }
+#else
+    (void)shellPutGroupInFront(pgid);
 #endif
-    if (!gShellRuntime.job_control_caps.has_tcsetpgrp) {
-        return;
-    }
-    while (tcsetpgrp(gShellRuntime.tty_fd, pgid) != 0) {
-        if (errno == EINTR) {
-            continue;
-        }
-        break;
-    }
 }
 
 static void shellJobControlRestoreForeground(void) {
+    gShellJobControlCtx.fg_pgid = 0;
     if (gShellLeavesTerminal) {
         return;
     }
@@ -6769,7 +6799,6 @@ static void shellJobControlRestoreForeground(void) {
         gShellRuntime.tty_fd < 0) {
         return;
     }
-    gShellJobControlCtx.fg_pgid = 0;
 #if defined(PSCAL_TARGET_IOS)
     int shell_pid = vprocGetShellSelfPid();
     int sid = (shell_pid > 0) ? vprocGetSid(shell_pid) : -1;
@@ -6787,20 +6816,9 @@ static void shellJobControlRestoreForeground(void) {
     if (sid > 0 && gShellRuntime.shell_pgid > 0) {
         vprocSetForegroundPgid(sid, (int)gShellRuntime.shell_pgid);
     }
+#else
+    (void)shellPutGroupInFront(gShellRuntime.shell_pgid > 0 ? gShellRuntime.shell_pgid : getpgrp());
 #endif
-    if (!gShellRuntime.job_control_caps.has_tcsetpgrp) {
-        return;
-    }
-    pid_t target = gShellRuntime.shell_pgid > 0 ? gShellRuntime.shell_pgid : getpgrp();
-    if (target <= 0) {
-        return;
-    }
-    while (tcsetpgrp(gShellRuntime.tty_fd, target) != 0) {
-        if (errno == EINTR) {
-            continue;
-        }
-        break;
-    }
 }
 
 static bool shellToolTcgetattr(int fd, struct termios *termios);

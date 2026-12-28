@@ -257,8 +257,16 @@ static ShellThreadLink shellThreadLinkCapture(void) {
     link.line = gShellCurrentCommandLine;
     link.subshell = gShellRuntime.in_subshell;
     if (!link.subshell) {
-        /* A stage or a job is no part of the shell, and starts afresh, with its functions. */
+        /* A stage or a job is no part of the shell, and starts afresh, with its functions. Not with job
+         * control: starting that again takes the terminal for the shell, from the stages that have it. */
         link.ctx = shellRuntimeCreateContextFrom(&gShellRuntimeDefault, shellGetContext());
+        if (link.ctx) {
+            link.ctx->job_control_initialized = gShellRuntime.job_control_initialized;
+            link.ctx->job_control_enabled = gShellRuntime.job_control_enabled;
+            link.ctx->job_control_caps = gShellRuntime.job_control_caps;
+            link.ctx->shell_pgid = gShellRuntime.shell_pgid;
+            link.ctx->tty_fd = gShellRuntime.tty_fd;
+        }
         return link;
     }
     link.ctx = shellRuntimeCreateContext();
@@ -441,20 +449,7 @@ static VProc *shellMakeStageVProc(int stdin_host,
         if (pid > 0) {
             /* A trap is the shell's. With no job control a group signal reaches this too. */
             vprocResetCaughtSignals(pid);
-            int job_mask = 0;
-#ifdef SIGTSTP
-            job_mask |= (1 << SIGTSTP);
-#endif
-#ifdef SIGTTIN
-            job_mask |= (1 << SIGTTIN);
-#endif
-#ifdef SIGTTOU
-            job_mask |= (1 << SIGTTOU);
-#endif
-            if (job_mask != 0) {
-                (void)vprocDefaultSignal(pid, job_mask);
-                (void)vprocUnblockSignals(pid, job_mask);
-            }
+            vprocResetStopSignals(pid);
         }
     }
 #endif
@@ -1673,6 +1668,11 @@ static void shellChildDefaultSignal(int signo) {
     }
 }
 
+/* For job control the shell ignores these itself. What it was told to ignore (`trap '' TSTP`) its programs do too. */
+static void shellChildDefaultStop(int signo) {
+    signal(signo, gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_IGNORE ? SIG_IGN : SIG_DFL);
+}
+
 /* Does this command, or the pipeline it is in, get the terminal? Its own process takes it then, before it runs
  * anything: a program that sets the terminal while the shell still has it is stopped (SIGTTOU). The shell only notes
  * whose it is. It could be late, and take the terminal from what the job has put in front meanwhile. */
@@ -1680,6 +1680,27 @@ static bool shellCommandComesInFront(const ShellCommand *cmd, bool own_group) {
     return own_group && !cmd->background && !cmd->job_tail &&
            !(gShellRuntime.pipeline.active && gShellRuntime.pipeline.async);
 }
+
+#if !defined(PSCAL_TARGET_IOS)
+/* The first stage of a pipeline takes the terminal, and the others wait until it has. One that took it as well took it
+ * from what a stage before had put in front meanwhile. */
+static void shellStageAwaitsTerminal(pid_t pgid) {
+    if (gShellLeavesTerminal || !gShellRuntime.job_control_enabled ||
+        !gShellRuntime.job_control_caps.has_foreground_control || gShellRuntime.tty_fd < 0) {
+        return;
+    }
+    struct timespec began, now;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    while (tcgetpgrp(gShellRuntime.tty_fd) == gShellRuntime.shell_pgid) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - began.tv_sec > 1) {
+            shellJobControlSetForeground(pgid); /* The first was killed before it came to that. */
+            return;
+        }
+        usleep(100);
+    }
+}
+#endif
 
 /* 0, the error that keeps the command from starting, or that error's negative when there was no process
  * to be had for it. */
@@ -1851,9 +1872,13 @@ static int shellSpawnProcess(VM *vm,
             if (own_group && setpgid(0, desired_pgid) != 0) {
                 /* best-effort; ignore errors */
             }
-            if (in_front) {
+#if !defined(PSCAL_TARGET_IOS)
+            if (in_front && ctx->active && ctx->pgid > 0) {
+                shellStageAwaitsTerminal(desired_pgid);
+            } else if (in_front) {
                 shellJobControlSetForeground(desired_pgid); /* All signals are held here, SIGTTOU too. */
             }
+#endif
 
             if (cmd->job_tail) {
                 /* Set when the job was forked. */
@@ -1866,9 +1891,9 @@ static int shellSpawnProcess(VM *vm,
                 shellChildDefaultSignal(SIGINT);
                 shellChildDefaultSignal(SIGQUIT);
             }
-            signal(SIGTSTP, SIG_DFL);
-            signal(SIGTTIN, SIG_DFL);
-            signal(SIGTTOU, SIG_DFL);
+            shellChildDefaultStop(SIGTSTP);
+            shellChildDefaultStop(SIGTTIN);
+            shellChildDefaultStop(SIGTTOU);
             signal(SIGCHLD, SIG_DFL);
 
             if (ctx->active && ctx->pipes) {
@@ -2285,7 +2310,7 @@ static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out
 /* For the wait builtin, which unlike a foreground command ends early: *signo_out says for which
  * signal, with no result and the job still running. A signal does not wake a blocking wait for
  * this: its handler restarts it, and on iOS nothing reaches it. */
-static int shellWaitPidForBuiltin(pid_t pid, ShellWaitResult *res, int *signo_out) {
+static int shellWaitPidForBuiltin(pid_t pid, bool allow_stop, ShellWaitResult *res, int *signo_out) {
     *signo_out = 0;
     memset(res, 0, sizeof(*res));
     res->pid = pid;
@@ -2306,7 +2331,7 @@ static int shellWaitPidForBuiltin(pid_t pid, ShellWaitResult *res, int *signo_ou
     useconds_t delay = 200;
     while (true) {
         int status = 0;
-        pid_t waited = vprocWaitPidShim(pid, &status, WNOHANG);
+        pid_t waited = vprocWaitPidShim(pid, &status, WNOHANG | (allow_stop ? WUNTRACED : 0));
         if (waited > 0) {
             shellWaitResultFill(res, status);
             break;
@@ -3244,20 +3269,7 @@ static void *shellInProcessWorkerMain(void *arg) {
     if (!killed_before) {
         int worker_pid = vprocPid(ctx->vp);
         if (worker_pid > 0) {
-            int job_mask = 0;
-#ifdef SIGTSTP
-            job_mask |= (1 << SIGTSTP);
-#endif
-#ifdef SIGTTIN
-            job_mask |= (1 << SIGTTIN);
-#endif
-#ifdef SIGTTOU
-            job_mask |= (1 << SIGTTOU);
-#endif
-            if (job_mask != 0) {
-                (void)vprocDefaultSignal(worker_pid, job_mask);
-                (void)vprocUnblockSignals(worker_pid, job_mask);
-            }
+            vprocResetStopSignals(worker_pid);
         }
     }
     /*
@@ -3520,11 +3532,9 @@ static void shellAbortPipeline(void) {
             } while (res < 0 && errno == EINTR);
         }
     }
-#if !defined(PSCAL_TARGET_IOS)
-    if (gShellJobControlCtx.fg_pgid > 0) {
+    if (gShellJobControlCtx.fg_pgid > 0 && gShellJobControlCtx.fg_pgid == ctx->pgid) {
         shellJobControlRestoreForeground();
     }
-#endif
 
     shellResetPipeline();
 }
@@ -5779,7 +5789,9 @@ static int shellPipelineRunStage(VM *vm,
         group = vprocPid(vp);
     }
     vprocSetPgid(vprocPid(vp), group);
-    ctx->pgid = group;
+    if (ctx->pgid != group) {
+        ctx->pgid = group;
+    }
     if (cmd && cmd->argv && cmd->argc > 0) {
         char label[96] = {0};
         shellVprocFormatLabel(cmd, label, sizeof(label));
@@ -5792,8 +5804,8 @@ static int shellPipelineRunStage(VM *vm,
         }
     }
 #if defined(PSCAL_TARGET_IOS)
-    /* Keep foreground stage groups aligned with job control state. */
-    if (!in_shell && !ctx->background && !cmd->background && shellMonitorOn() && ctx->pgid > 0) {
+    /* Keep foreground stage groups aligned with job control state. For more stages than one: shellPipelineSetGroup. */
+    if (!in_shell && ctx->stage_count == 1 && !ctx->background && !cmd->background && shellMonitorOn() && ctx->pgid > 0) {
         shellJobControlSetForeground(ctx->pgid);
     }
 #endif
@@ -6240,6 +6252,24 @@ static void shellJobLeaveStdin(void) {
     }
 }
 
+#if defined(PSCAL_TARGET_IOS)
+/* With job control the first stage leads a group, which has the terminal before anything in it runs: see
+ * shellCommandComesInFront. That is settled here, by the thread that starts the stages. They run side by side: two could
+ * make a group each, and a late one put the group in front again, before what an early one had put there. */
+static void shellPipelineSetGroup(ShellPipelineContext *ctx, const ShellCommand *cmd) {
+    const int leader = ctx->pgid <= 0 && ctx->pids ? vprocReservePid() : -1;
+    if (leader <= 0) {
+        return;
+    }
+    ctx->pids[0] = leader;
+    ctx->pgid = leader;
+    if (!ctx->background && !cmd->background) {
+        shellEnsureJobControl();
+        shellJobControlSetForeground(leader);
+    }
+}
+#endif
+
 static bool shellPipelineExecuteStageInProcess(VM *vm,
                                                ShellPipelineContext *ctx,
                                                ShellCommand *cmd,
@@ -6637,6 +6667,11 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
         if (async_tail) {
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         }
+#if defined(PSCAL_TARGET_IOS)
+        if (stage_pos == 0 && !async_tail) {
+            shellPipelineSetGroup(ctx, cmd);
+        }
+#endif
         pthread_t *thread_slot = async_tail ? &stage_thread : &ctx->threads[stage_pos];
         int rc;
         unsigned fork_wait = 1;
@@ -6656,6 +6691,10 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             }
 #if defined(PSCAL_TARGET_IOS)
             shellThreadLinkDrop(&tctx->link);
+            if (stage_pos == 0 && !async_tail) {
+                vprocDiscard((int)ctx->pids[0]);
+                ctx->pids[0] = 0;
+            }
 #endif
             free(tctx);
             shellReportRecoverableError(vm, true, "fork: %s", strerror(rc));
