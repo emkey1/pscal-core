@@ -275,18 +275,42 @@ static bool socketWaits(int fd, int *flags) {
     return *flags != -1 && !(*flags & O_NONBLOCK);
 }
 
+/* Held while a listening socket's flags are not what the program made them. */
+static pthread_mutex_t g_accept_flags_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Whether SocketAccept and SocketReceive are to wait: not on a socket that SocketSetBlocking told not to. */
+static bool socketToWaitFor(int fd) {
+    int flags;
+    int kills = vprocKillsWait();
+    pthread_mutex_lock(&g_accept_flags_mu);
+    bool waits = socketWaits(fd, &flags);
+    pthread_mutex_unlock(&g_accept_flags_mu);
+    vprocKillsAct(kills);
+    return waits || flags == -1; /* The wait says what is wrong with a socket that is none. */
+}
+
 /* Several threads may wait for one socket, and the first to run takes what has come. The others wait on:
  * this gives -1 and EAGAIN then, where accept() alone would wait and hear of nothing else. */
 static int socketAccept(int fd) {
     int flags;
-    if (socketWaits(fd, &flags)) {
+    int kills = vprocKillsWait();
+    pthread_mutex_lock(&g_accept_flags_mu);
+    bool waits = socketWaits(fd, &flags);
+    if (waits) {
         (void)fcntl(vprocTagHostFd(fd), F_SETFL, flags | O_NONBLOCK);
     }
     int r = (int)accept(fd, NULL, NULL);
+    int error = errno;
+    if (waits) {
+        (void)fcntl(vprocTagHostFd(fd), F_SETFL, flags);
+    }
+    pthread_mutex_unlock(&g_accept_flags_mu);
     /* On Apple's systems the new socket has the listening one's flags. */
     if (r >= 0 && (flags = fcntl(vprocTagHostFd(r), F_GETFL, 0)) != -1 && (flags & O_NONBLOCK)) {
         (void)fcntl(vprocTagHostFd(r), F_SETFL, flags & ~O_NONBLOCK);
     }
+    vprocKillsAct(kills);
+    errno = error;
     return r;
 }
 
@@ -2417,9 +2441,12 @@ Value vmBuiltinSocketAccept(VM* vm, int arg_count, Value* args) {
     }
     int s = (int)AS_INTEGER(args[0]);
     int r = -1;
+#ifndef _WIN32
+    const bool waits = socketToWaitFor(s);
+#endif
     for (;;) {
 #ifndef _WIN32
-        if (socketWaitReadable(vm, s) != 0) {
+        if (waits && socketWaitReadable(vm, s) != 0) {
             return makeInt(-1);
         }
         r = socketAccept(s);
@@ -2439,10 +2466,11 @@ Value vmBuiltinSocketAccept(VM* vm, int arg_count, Value* args) {
         }
         setSocketError(err);
 #else
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        const bool nothing_yet = errno == EAGAIN || errno == EWOULDBLOCK;
+        if (errno == EINTR || (nothing_yet && waits)) {
             continue;
         }
-        setSocketError(errno);
+        if (nothing_yet) g_socket_last_error = 0; else setSocketError(errno);
 #endif
         return makeInt(-1);
     }
@@ -2542,9 +2570,12 @@ Value vmBuiltinSocketReceive(VM* vm, int arg_count, Value* args) {
         return makeMStream(NULL);
     }
     int n = -1;
+#ifndef _WIN32
+    const bool waits = socketToWaitFor(s);
+#endif
     for (;;) {
 #ifndef _WIN32
-        if (socketWaitReadable(vm, s) != 0) {
+        if (waits && socketWaitReadable(vm, s) != 0) {
             releaseMStream(ms);
             return makeMStream(NULL);
         }
@@ -2566,10 +2597,11 @@ Value vmBuiltinSocketReceive(VM* vm, int arg_count, Value* args) {
         }
         setSocketError(e);
 #else
-        if (errno == EINTR || errno == EWOULDBLOCK || errno == EAGAIN) {
+        const bool nothing_yet = errno == EAGAIN || errno == EWOULDBLOCK;
+        if (errno == EINTR || (nothing_yet && waits)) {
             continue;
         }
-        setSocketError(errno);
+        if (nothing_yet) g_socket_last_error = 0; else setSocketError(errno);
 #endif
         releaseMStream(ms);
         return makeMStream(NULL);
@@ -2582,22 +2614,25 @@ Value vmBuiltinSocketReceive(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinSocketSetBlocking(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 2 || !IS_INTLIKE(args[0]) || VALUE_TYPE(args[1]) != TYPE_BOOLEAN) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1])) { /* CLike has no boolean. */
         runtimeError(vm, "socketSetBlocking expects (socket, boolean).");
         return makeInt(-1);
     }
     int s = (int)AS_INTEGER(args[0]);
-    int blocking = VAL_INT(args[1]) != 0;
+    int blocking = AS_INTEGER(args[1]) != 0;
 #ifdef _WIN32
     u_long mode = blocking ? 0 : 1;
     int r = ioctlsocket(s, FIONBIO, &mode);
     if (r != 0) setSocketError(WSAGetLastError());
 #else
+    int kills = vprocKillsWait();
+    pthread_mutex_lock(&g_accept_flags_mu);
     int flags = fcntl(vprocTagHostFd(s), F_GETFL, 0);
-    if (flags < 0) { setSocketError(errno); return makeInt(-1); }
-    if (blocking) flags &= ~O_NONBLOCK; else flags |= O_NONBLOCK;
-    int r = fcntl(vprocTagHostFd(s), F_SETFL, flags);
-    if (r != 0) setSocketError(errno);
+    int r = flags < 0 ? -1 : fcntl(vprocTagHostFd(s), F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
+    int error = errno;
+    pthread_mutex_unlock(&g_accept_flags_mu);
+    vprocKillsAct(kills);
+    if (r != 0) setSocketError(error);
 #endif
     if (r != 0) return makeInt(-1);
     g_socket_last_error = 0;

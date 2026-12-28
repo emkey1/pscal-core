@@ -308,8 +308,8 @@ cores.
 | SocketAccept | (s: Integer) | Integer | Accept connection; returns new socket or -1. |
 | SocketSend | (s: Integer, data: String\|MStream) | Integer | Send data; returns bytes sent or -1. |
 | SocketReceive | (s: Integer, maxLen: Integer) | MStream | Receive up to maxLen bytes. Returns memory stream or nil. |
-| SocketClose | (s: Integer) | Integer | Close socket. Returns 0 or -1. |
-| SocketSetBlocking | (s: Integer, blocking: Boolean) | Integer | Toggle blocking mode (0 on success). |
+| SocketClose | (s: Integer) | void | Close socket. SocketLastError is 0 if that worked. |
+| SocketSetBlocking | (s: Integer, blocking: Boolean) | void | Let calls on the socket wait, or not; CLike passes 1 or 0. SocketLastError is 0 if that worked. A call that would have to wait then gives -1 (SocketReceive nil), and SocketLastError stays 0. |
 | SocketPoll | (s: Integer, timeoutMs: Integer, flags: Integer) | Integer | Poll for read (1) or write (2); returns bitmask or -1. |
 | SocketLastError | () | Integer | Last socket/DNS error code. |
 
@@ -353,7 +353,7 @@ imported from each front end (Pascal, CLike, and Rea).
 | cleardevice | () | void | Clear renderer. |
 | setcolor | (color: Integer) | void | Set drawing color. |
 | setrgbcolor | (r: Integer, g: Integer, b: Integer) | void | Set drawing color by RGB. |
-| setalphablend | (enable: Boolean) | void | Configure alpha blending. |
+| setalphablend | (enable: Boolean) | void | Turn alpha blending on or off; CLike passes 1 or 0. |
 | putpixel | (x: Integer, y: Integer) | void | Draw pixel. |
 | drawline | (x1: Integer, y1: Integer, x2: Integer, y2: Integer) | void | Draw line. |
 | drawrect | (x1: Integer, y1: Integer, x2: Integer, y2: Integer) | void | Draw rectangle. |

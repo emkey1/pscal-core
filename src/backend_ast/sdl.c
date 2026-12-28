@@ -1691,8 +1691,9 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopyrect) {
 }
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinSetalphablend) {
-    if (arg_count != 1 || VALUE_TYPE(args[0]) != TYPE_BOOLEAN) { runtimeError(vm, "SetAlphaBlend expects 1 boolean argument."); return makeVoid(); }
-    SDL_BlendMode mode = AS_BOOLEAN(args[0]) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE;
+    /* CLike has no boolean. */
+    if (arg_count != 1 || !IS_INTLIKE(args[0])) { runtimeError(vm, "SetAlphaBlend expects 1 boolean argument."); return makeVoid(); }
+    SDL_BlendMode mode = AS_INTEGER(args[0]) != 0 ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE;
     if (gSdlRenderer) SDL_SetRenderDrawBlendMode(gSdlRenderer, mode);
     return makeVoid();
 }
