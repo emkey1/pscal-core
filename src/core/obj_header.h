@@ -62,9 +62,9 @@ void pscalObjRelease(ObjHeader *header);
 // exponent==0x7FF) and never +/-Infinity (mantissa all-zero, which this
 // pattern excludes via the qnan bit). A genuine IEEE NaN produced by real
 // Pascal REAL arithmetic (0.0/0.0, Sqrt(-1), ...) can collide with this
-// exact pattern -- the canonical quiet-NaN bit pattern real hardware
-// produces typically has sign=0 and bit 51 set -- so it must be pushed out
-// of the reserved region before ever being stored in a tagged word.
+// exact pattern -- ARM64 produces a NaN with sign=0 and bit 51 set, x86_64
+// one with sign=1 -- so it must be pushed out of the reserved region
+// before ever being stored in a tagged word.
 #define PSCAL_NANBOX_HEADER_MASK (((uint64_t)0x1FFFu) << 51)
 #define PSCAL_NANBOX_HEADER      (((uint64_t)0x0FFFu) << 51)
 

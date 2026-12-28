@@ -27,12 +27,6 @@ option(PSCAL_SDL "Enable the SDL graphics/audio backend (sdl/gl/audio + 3D)" OFF
 option(PSCAL_CURL "Enable libcurl-based networking (apiSend/HTTP session builtins)" OFF)
 option(PSCAL_SQLITE "Enable the SQLite builtins (sqliteopen, ...); links the system libsqlite3" OFF)
 option(PSCAL_OPENAI "Enable the OpenAI chat builtin (openaichatcompletions); needs PSCAL_CURL" OFF)
-option(PSCAL_VALUE_ACCESS_LINT
-    "Poison raw Value payload field names outside the representation layer (VM 2.0 Phase 0 accessor-sweep lint)" OFF)
-if(PSCAL_VALUE_ACCESS_LINT)
-    add_compile_definitions(PSCAL_VALUE_ACCESS_LINT)
-    message(STATUS "pscal-core: Value access lint ENABLED")
-endif()
 
 # VM 2.0 Phase 2a (plan Docs/pscal_vm2_plan.md §5.6, goal G2): mprotect(PROT_READ)
 # a chunk's CODE buffer once it's prepared for execution, so any code path that

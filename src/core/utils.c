@@ -1,7 +1,5 @@
-/* Value constructors, freeValue, makeCopyOfValue etc. ARE the Value
- * representation layer, so this file keeps raw field access and opts out
- * of the PSCAL_VALUE_ACCESS_LINT poison (see core/utils.h). */
-#define PSCAL_VALUE_REPRESENTATION_LAYER 1
+/* Value constructors, freeValue, makeCopyOfValue and the like are the Value representation layer: they alone use its
+ * fields as they are. */
 
 #include "utils.h"
 #include "core/globals.h"

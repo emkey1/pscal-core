@@ -1,7 +1,5 @@
-/* The bytecode-cache serializer reads/writes Value fields at the byte
- * level, so this file is part of the Value representation layer and opts
- * out of the PSCAL_VALUE_ACCESS_LINT poison (see core/utils.h). */
-#define PSCAL_VALUE_REPRESENTATION_LAYER 1
+/* The bytecode-cache serializer reads and writes a Value's words as they are, so this file is part of the Value
+ * representation layer. */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* dl_iterate_phdr */
