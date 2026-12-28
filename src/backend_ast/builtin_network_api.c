@@ -321,10 +321,21 @@ static int socketConnectTo(VM *vm, int fd, const struct sockaddr *addr, socklen_
     return error == 0 ? 0 : -1;
 }
 
+/* The other side may have left: that is an error to report, and no reason for the program to die of SIGPIPE. */
+#if defined(MSG_NOSIGNAL) && !defined(__APPLE__)
+#define SOCKET_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SOCKET_SEND_FLAGS 0
+#endif
+
 static ssize_t socketSendAll(VM *vm, int fd, const char *data, size_t len) {
+#if defined(SO_NOSIGPIPE)
+    const int on = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
     int flags;
     if (!socketWaits(fd, &flags)) {
-        return send(fd, data, len, 0);
+        return send(fd, data, len, SOCKET_SEND_FLAGS);
     }
 #if defined(__APPLE__)
     /* send() takes no notice of MSG_DONTWAIT there. It gives up after this time, and says what it has sent. */
@@ -333,7 +344,7 @@ static ssize_t socketSendAll(VM *vm, int fd, const char *data, size_t len) {
 #endif
     size_t sent = 0;
     for (;;) {
-        ssize_t n = send(fd, data + sent, len - sent, MSG_DONTWAIT);
+        ssize_t n = send(fd, data + sent, len - sent, MSG_DONTWAIT | SOCKET_SEND_FLAGS);
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             return sent > 0 ? (ssize_t)sent : -1;
         }
