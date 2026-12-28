@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <time.h>
 #include <signal.h>
+#include <sched.h>
 
 #include "vm/vm.h"
 #include "vm/step.h"
@@ -28,6 +29,7 @@
 #include "core/types.h"
 #include "core/obj_header.h" // VM 2.0 Phase 4a: pointer-width startup canary
 #include "core/utils.h"    // For runtimeError, printValueToStream, makeNil, freeValue, Type helper macros
+#include "core/wide_int.h"
 #include "symbol/symbol.h" // For HashTable, createHashTable, hashTableLookup, hashTableInsert
 #include "core/globals.h"
 #include "common/frontend_kind.h"
@@ -316,9 +318,7 @@ static int pscalValuesDeepEqualD(const Value *a, const Value *b, int depth, Psca
 #if defined(PSCAL_TARGET_IOS)
 #include <os/log.h>
 #endif
-#if defined(PSCAL_TARGET_IOS)
 #include "runtime/vproc/vproc.h"
-#endif
 
 static bool vmHandleGlobalInterrupt(VM* vm);
 static bool vmConsumeSuspendRequest(VM* vm);
@@ -742,6 +742,9 @@ static void vmOpcodeProfileInitOnce(void) {
     } else {
         FILE *fp = fopen(spec, "a");
         if (fp) {
+#if defined(PSCAL_TARGET_IOS)
+            vprocStreamForget(fp);
+#endif
             gVmOpcodeProfileStream = fp;
             gVmOpcodeProfileStreamOwned = true;
             atexit(vmOpcodeProfileAtExit);
@@ -3012,6 +3015,7 @@ typedef struct ThreadJob {
     int uppercaseBooleans;
     bool verboseErrors;
     EffectMask fxDeniedMask;
+    PscalRun* run;
     CrtAttributes crt;
 #endif
     Thread* assignedThread;
@@ -3042,6 +3046,7 @@ typedef struct {
     VM* owner;
     int threadId;
     ThreadJob* initialJob;
+    void* streams;  // pscalRuntimeVmShareStreams
 } ThreadStartArgs;
 
 static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job);
@@ -3058,6 +3063,91 @@ static VM* vmThreadPool(VM* vm) {
     return (vm && vm->threadOwner) ? vm->threadOwner : vm;
 }
 
+// ---- What the threads of a run share ----
+//
+// The run's lock is held to change what has no lock of its own: global slots, the text screen, a file's
+// record. It is the root VM's, so no other program ever waits for it, and a run with one thread does
+// without: only a running thread starts another, so a lone one stays alone until its call is back.
+
+static bool vmRunHasThreads(const VM* vm) {
+    return vm->owningThread || atomic_load_explicit(&vm->threadCount, memory_order_relaxed) > 1;
+}
+
+// False, without the lock, when this thread is to end. Whoever holds the lock may be writing to a full
+// pipe, and end there with a stop or a kill, so this keeps looking.
+static bool vmRunLock(VM* vm) {
+    if (vm->run_lock_depth == 0 && vmRunHasThreads(vm)) {
+        pthread_mutex_t* lock = &vmThreadPool(vm)->runLock;
+        for (unsigned turn = 0; pthread_mutex_trylock(lock) != 0; turn++) {
+            if (turn < 100) {
+                sched_yield();
+            } else if (vmCallInterrupted(vm)) {
+                return false;
+            } else {
+                usleep(turn < 200 ? 50 : 1000);
+            }
+        }
+        vm->run_lock_held = true;
+    }
+    vm->run_lock_depth++;
+    return true;
+}
+
+static void vmRunUnlock(VM* vm) {
+    if (vm->run_lock_depth > 0 && --vm->run_lock_depth == 0 && vm->run_lock_held) {
+        vm->run_lock_held = false;
+        pthread_mutex_unlock(&vmThreadPool(vm)->runLock);
+    }
+}
+
+int vmRunLockRelease(VM* vm) {
+    int depth = vm ? vm->run_lock_depth : 0;
+    if (depth > 0) {
+        vm->run_lock_depth = 1;
+        vmRunUnlock(vm);
+    }
+    return depth;
+}
+
+void vmRunLockRetake(VM* vm, int depth) {
+    if (depth > 0 && vmRunLock(vm)) {
+        vm->run_lock_depth = depth;
+    }
+}
+
+// The VM's loop returns before its next instruction, without a message.
+static InterpretResult vmStopHere(VM* vm) {
+    vm->runtime_error_raised = true;
+    vm->abort_requested = true;
+    return INTERPRET_RUNTIME_ERROR;
+}
+
+enum { VM_NOT_WAITING, VM_WAITING, VM_WAKING };
+
+bool vmWaitBegin(VM* vm) {
+    if (!vm || !vmRunHasThreads(vm)) {
+        return true;
+    }
+    atomic_store(&vm->waiting, VM_WAITING);
+    if (!vmIsEnding(vm)) {
+        return true;
+    }
+    vmWaitEnd(vm);
+    errno = EINTR;
+    return false;
+}
+
+void vmWaitEnd(VM* vm) {
+    int error = errno;
+    while (vm && atomic_load(&vm->waiting) != VM_NOT_WAITING) {
+        int seen = VM_WAITING;
+        if (!atomic_compare_exchange_strong(&vm->waiting, &seen, VM_NOT_WAITING)) {
+            sched_yield();  // vmWake is sending its signal to this thread, which must not end before that
+        }
+    }
+    errno = error;
+}
+
 // True once the pool is shutting down (program exit or an interrupt): a
 // spawn refused then is not a limit error to report.
 static bool vmThreadPoolStopping(VM* vm) {
@@ -3070,7 +3160,7 @@ static ThreadJobQueue* vmThreadJobQueueCreate(void) {
     if (!queue) {
         return NULL;
     }
-    pthread_mutex_init(&queue->mutex, NULL);
+    pscalWaitLockInit(&queue->mutex);
     pthread_cond_init(&queue->cond, NULL);
     queue->head = NULL;
     queue->tail = NULL;
@@ -3166,6 +3256,9 @@ static void vmThreadJobDestroy(ThreadJob* job) {
         }
         free(job->args);
     }
+#if defined(PSCAL_TARGET_IOS)
+    pscalRunDrop(job->run);
+#endif
     free(job->builtin_name);
     free(job);
 }
@@ -3187,7 +3280,7 @@ static void vmThreadJobAwaitConsumedAndDestroy(ThreadJob* job) {
     if (job->assignmentSyncInitialized) {
         pthread_mutex_lock(&job->assignmentMutex);
         while (!job->assignmentConsumed) {
-            pthread_cond_wait(&job->assignmentCond, &job->assignmentMutex);
+            pscalCondWait(&job->assignmentCond, &job->assignmentMutex, NULL);
         }
         pthread_mutex_unlock(&job->assignmentMutex);
     }
@@ -3248,7 +3341,7 @@ static ThreadJob* vmThreadJobQueuePop(ThreadJobQueue* queue,
             pthread_mutex_unlock(&queue->mutex);
             return job;
         }
-        pthread_cond_wait(&queue->cond, &queue->mutex);
+        pscalCondWait(&queue->cond, &queue->mutex, NULL);
         if (shuttingDownFlag && atomic_load(shuttingDownFlag)) {
             queue->shuttingDown = true;
         }
@@ -3345,6 +3438,7 @@ static ThreadJob* vmThreadJobCreate(VM* vm,
     job->uppercaseBooleans = gUppercaseBooleans;
     job->verboseErrors = s_vmVerboseErrors;
     job->fxDeniedMask = pscalFxGetDeniedMask();
+    job->run = pscalRunHold();
     crtAttributesCapture(&job->crt);
 #endif
     job->closureEnv = NULL;
@@ -3358,7 +3452,7 @@ static ThreadJob* vmThreadJobCreate(VM* vm,
     job->next = NULL;
     clock_gettime(CLOCK_REALTIME, &job->queuedAt);
 
-    if (pthread_mutex_init(&job->assignmentMutex, NULL) == 0 &&
+    if (pscalWaitLockInit(&job->assignmentMutex) == 0 &&
         pthread_cond_init(&job->assignmentCond, NULL) == 0) {
         job->assignmentSyncInitialized = true;
     }
@@ -3979,6 +4073,9 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
             return false;
         }
         initVM(fresh);
+#ifdef SUPPRESS_EXIT
+        pscalRunOnVm(fresh);  // a builtin run as a task has no interpretBytecode to say so
+#endif
         // Published under stateMutex: vmThreadRequestStop reads thread->vm
         // from other threads.
         pthread_mutex_lock(&thread->stateMutex);
@@ -4025,6 +4122,7 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
         gUppercaseBooleans = job->uppercaseBooleans;
         s_vmVerboseErrors = job->verboseErrors;
         pscalFxSetDeniedMask(job->fxDeniedMask);
+        pscalRunJoin(job->run);
         crtAttributesApply(&job->crt);
     }
 #endif
@@ -4058,7 +4156,7 @@ static bool vmThreadAwaitResume(Thread* thread) {
     bool continueWork = true;
     pthread_mutex_lock(&thread->stateMutex);
     while (atomic_load(&thread->paused) && !atomic_load(&thread->killRequested)) {
-        pthread_cond_wait(&thread->stateCond, &thread->stateMutex);
+        pscalCondWait(&thread->stateCond, &thread->stateMutex, NULL);
     }
     if (atomic_load(&thread->cancelRequested) || atomic_load(&thread->killRequested)) {
         continueWork = false;
@@ -4155,12 +4253,12 @@ static void vmThreadInitSlot(Thread* thread) {
         return;
     }
     if (!thread->syncInitialized) {
-        pthread_mutex_init(&thread->resultMutex, NULL);
+        pscalWaitLockInit(&thread->resultMutex);
         pthread_cond_init(&thread->resultCond, NULL);
         thread->syncInitialized = true;
     }
     if (!thread->stateSyncInitialized) {
-        pthread_mutex_init(&thread->stateMutex, NULL);
+        pscalWaitLockInit(&thread->stateMutex);
         pthread_cond_init(&thread->stateCond, NULL);
         thread->stateSyncInitialized = true;
     }
@@ -4427,7 +4525,7 @@ static bool vmThreadAwaitRelease(Thread* thread, VM* owner) {
     pthread_mutex_lock(&thread->stateMutex);
     pthread_cond_broadcast(&thread->stateCond);
     while (!thread->readyForReuse && !atomic_load(&thread->killRequested) && !atomic_load(&owner->shuttingDownWorkers)) {
-        pthread_cond_wait(&thread->stateCond, &thread->stateMutex);
+        pscalCondWait(&thread->stateCond, &thread->stateMutex, NULL);
     }
     bool exitLoop = atomic_load(&thread->killRequested) || atomic_load(&owner->shuttingDownWorkers);
     thread->readyForReuse = false;
@@ -4461,24 +4559,31 @@ static bool vmThreadAwaitRelease(Thread* thread, VM* owner) {
     return !exitLoop;
 }
 
-static void* threadStart(void* arg) {
-    ThreadStartArgs* args = (ThreadStartArgs*)arg;
-    if (!args) {
-        return NULL;
-    }
+static bool vmThreadStopPending(const Thread* thread);
+static void vmWakeSetUp(void);
+static void vmThreadWake(Thread* thread, bool force);
 
+/* A run-time error has ended a thread that ran the program's own code. Its message is out and the
+ * main program goes on, but the run must not end as if all had gone well: vmRunExitStatus gives the
+ * first such error's status, the one it would have had in the main program. A thread that was asked
+ * to stop has not failed, and a builtin run as a task reports through its own status. */
+static void vmNoteThreadFailure(VM* owner, Thread* thread, VM* workerVm) {
+    if (vmThreadStopPending(thread) || atomic_load(&owner->shuttingDownWorkers) ||
+        atomic_load(&owner->ended_by_call) != 0) {
+        return;
+    }
+    int number = vmPascalExitStatus(workerVm) & 0xFF;
+    int none = 0;
+    atomic_compare_exchange_strong(&owner->thread_failure_status, &none, number ? number : EXIT_FAILURE);
+}
+
+static void vmRunWorker(ThreadStartArgs* args) {
+    pscalRuntimeVmTakeStreams(args->streams);
     Thread* thread = args->thread;
     VM* owner = args->owner;
     int threadId = args->threadId;
     ThreadJob* job = args->initialJob;
     free(args);
-
-    if (!thread || !owner) {
-        if (job) {
-            vmThreadJobDestroy(job);
-        }
-        return NULL;
-    }
 
     while (!atomic_load(&owner->shuttingDownWorkers) && !atomic_load(&thread->killRequested)) {
         (void)vmHandleGlobalInterrupt(owner);
@@ -4708,6 +4813,7 @@ static void* threadStart(void* arg) {
                         }
                         frame->owns_upvalues = false;
                         workerVm->frameCount--;
+                        vmNoteThreadFailure(owner, thread, workerVm);
                         vmThreadStoreResultDirect(thread, NULL, false);
                     } else {
                         InterpretResult jobResult = interpretBytecode(workerVm, workerVm->chunk, workerVm->vmGlobalSymbols,
@@ -4752,6 +4858,7 @@ static void* threadStart(void* arg) {
                             // itself crashed) -- silently turning a crashed
                             // task into what looked like a normal nil-
                             // returning success to TaskAwait.
+                            vmNoteThreadFailure(owner, thread, workerVm);
                             vmThreadStoreResultDirect(thread, NULL, false);
                         }
                         // else: jobResult == INTERPRET_OK but nothing to pop
@@ -4848,10 +4955,10 @@ static void* threadStart(void* arg) {
     thread->vm = NULL;
     thread->ownsVm = false;
     pthread_mutex_unlock(&thread->stateMutex);
-    if (exitedVm) {
-        freeVM(exitedVm);
-        free(exitedVm);
-    }
+    vmDelete(exitedVm);
+#ifdef SUPPRESS_EXIT
+    pscalRunOnVm(NULL);
+#endif
     pthread_mutex_lock(&thread->stateMutex);
     vmThreadResetResult(thread);
     pthread_mutex_unlock(&thread->stateMutex);
@@ -4867,8 +4974,21 @@ static void* threadStart(void* arg) {
     // could write currentJob=job for the new job concurrently with this
     // thread still writing currentJob=NULL for the one it just finished).
     thread->currentJob = NULL;
+#if defined(PSCAL_TARGET_IOS)
+    pscalRunJoin(NULL);
+#endif
     atomic_store(&thread->inPool, false);
+}
 
+static void vmWorkerGone(void* gone) {
+    pscalRuntimeVmFlushOutput();  // what it printed before it was killed
+    atomic_store((atomic_bool*)gone, true);
+}
+
+static void* threadStart(void* args) {
+    pthread_cleanup_push(vmWorkerGone, &((ThreadStartArgs*)args)->thread->gone);
+    vmRunWorker((ThreadStartArgs*)args);
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -4895,6 +5015,7 @@ static void vmThreadAbandonClaimedSlot(VM* pool, Thread* assignedThread, int ori
 }
 
 static bool vmConsumeInterruptRequest(VM* vm);
+static bool vmConsumeInterruptFlags(VM* vm);
 
 static int createThreadJob(VM* vm,
                            ThreadJobKind kind,
@@ -4985,7 +5106,14 @@ claim_worker:;
                 // pthread's handle is lost forever. This join returns
                 // immediately since the thread has already exited.
                 if (atomic_load(&candidate->needsJoin)) {
+#if defined(PSCAL_TARGET_IOS)
+                    int kills;  // not here, with the registry's lock
+                    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &kills);
+#endif
                     pthread_join(candidate->handle, NULL);
+#if defined(PSCAL_TARGET_IOS)
+                    pthread_setcancelstate(kills, NULL);
+#endif
                     atomic_store(&candidate->needsJoin, false);
                 }
                 assignedThread = candidate;
@@ -5034,8 +5162,12 @@ claim_worker:;
         args->owner = pool;
         args->threadId = assignedId;
         args->initialJob = job;
+        args->streams = pscalRuntimeVmShareStreams();
 
+        vmWakeSetUp();
+        atomic_store(&assignedThread->gone, false);
         if (pthread_create(&assignedThread->handle, NULL, threadStart, args) != 0) {
+            pscalRuntimeVmDropStreams(args->streams);
             free(args);
             vmThreadAbandonClaimedSlot(pool, assignedThread, originalGeneration);
             vmThreadJobDestroy(job);
@@ -5083,7 +5215,7 @@ claim_worker:;
     while (!job->assignmentSatisfied) {
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        int rc = pthread_cond_timedwait(&job->assignmentCond, &job->assignmentMutex, &deadline);
+        int rc = pscalCondWait(&job->assignmentCond, &job->assignmentMutex, &deadline);
         if (job->assignmentSatisfied || (rc != ETIMEDOUT && rc != EINTR && rc != 0)) {
             break;
         }
@@ -5122,7 +5254,7 @@ await_assignment:
     // see vmThreadJobAwaitConsumedAndDestroy().
     pthread_mutex_lock(&job->assignmentMutex);
     while (!job->assignmentSatisfied) {
-        pthread_cond_wait(&job->assignmentCond, &job->assignmentMutex);
+        pscalCondWait(&job->assignmentCond, &job->assignmentMutex, NULL);
     }
     assignedThread = job->assignedThread;
     assignedId = job->assignedThreadId;
@@ -5198,6 +5330,9 @@ bool vmTaskIsDone(VM* vm, int threadId, uint32_t generation) {
     bool current = thread->currentJob != NULL && vmThreadGenerationMatchesLocked(thread, generation);
     bool stopping = current && (atomic_load(&thread->cancelRequested) || atomic_load(&thread->killRequested));
     pthread_mutex_unlock(&thread->stateMutex);
+    if (stopping) {
+        vmThreadWake(thread, false);
+    }
     if (!current || stopping) {
         return true;
     }
@@ -5221,6 +5356,9 @@ bool vmThreadIsRunning(VM* vm, int threadId) {
     pthread_mutex_lock(&thread->resultMutex);
     bool running = atomic_load(&thread->active) && !thread->awaitingReuse;
     pthread_mutex_unlock(&thread->resultMutex);
+    if (running && vmThreadStopPending(thread)) {
+        vmThreadWake(thread, false);
+    }
     return running;
 }
 
@@ -5360,6 +5498,13 @@ int vmSpawnBuiltinThread(VM* vm, int builtinId, const char* builtinName, int arg
 //    spawn assignment wait) poll vmConsumeInterruptRequest and so see the
 //    request within their 100ms poll interval. Native jobs poll
 //    vmThreadStopRequested themselves.
+//  * A thread that waits in the system can look at nothing. In a call that
+//    vmWaitBegin marks (a file's open, a read) it is woken: on a host by a
+//    signal that does nothing but end the call, in the app by vproc's waits,
+//    which ask vmWaitState now and then. A signal that arrives just before
+//    the call begins is lost, so whoever waits for the thread wakes it again
+//    (vmStopWorkers, vmEndRun, the joins). A write is let finish: its text
+//    would be lost. Ctrl-C breaks it off all the same.
 // Previously cancel/kill/shutdown only set the slot flags, which nothing
 // running bytecode ever read: TaskCancel on a busy task did nothing (and a
 // following TaskAwait hung), and program exit hung in freeVM's join on any
@@ -5367,6 +5512,67 @@ int vmSpawnBuiltinThread(VM* vm, int builtinId, const char* builtinName, int arg
 
 static bool vmThreadStopPending(const Thread* thread) {
     return thread && (atomic_load(&thread->cancelRequested) || atomic_load(&thread->killRequested));
+}
+
+#if defined(PSCAL_TARGET_IOS)
+static void vmWakeSetUp(void) {
+}
+#else
+static void vmWakeHandler(int signo) {
+    (void)signo;
+}
+
+static void vmWakeInstall(void) {
+    struct sigaction now;
+    if (sigaction(SIGURG, NULL, &now) != 0 || (now.sa_flags & SA_SIGINFO) ||
+        (now.sa_handler != SIG_DFL && now.sa_handler != SIG_IGN)) {
+        return;
+    }
+    memset(&now, 0, sizeof(now));  // and so without SA_RESTART
+    now.sa_handler = vmWakeHandler;
+    sigemptyset(&now.sa_mask);
+    sigaction(SIGURG, &now, NULL);
+}
+
+static void vmWakeSetUp(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, vmWakeInstall);
+}
+
+// Ends the marked wait the VM's thread is in, or with FORCE whatever call it is in. The thread must not
+// have ended. A script's own trap for the signal is not to run for this.
+static void vmWake(VM* vm, bool force) {
+    struct sigaction now;
+    if (sigaction(SIGURG, NULL, &now) != 0 || (now.sa_flags & SA_SIGINFO) || now.sa_handler != vmWakeHandler) {
+        return;
+    }
+    int seen = VM_WAITING;
+    if (atomic_compare_exchange_strong(&vm->waiting, &seen, VM_WAKING)) {
+        pthread_kill(vm->runner, SIGURG);
+        atomic_store(&vm->waiting, VM_WAITING);
+    } else if (force) {
+        pthread_kill(vm->runner, SIGURG);
+    }
+}
+#endif
+
+// The same for a worker, if it has been asked to stop. Call without its locks.
+static void vmThreadWake(Thread* thread, bool force) {
+    pthread_mutex_lock(&thread->stateMutex);
+    // The VM leaves the slot, under this lock, before the thread ends.
+    const bool here = thread->vm && thread->currentJob && vmThreadStopPending(thread) &&
+                      (force || atomic_load(&thread->vm->waiting) != VM_NOT_WAITING);
+#if !defined(PSCAL_TARGET_IOS)
+    if (here) {
+        vmWake(thread->vm, force);
+    }
+#endif
+    pthread_mutex_unlock(&thread->stateMutex);
+#if defined(PSCAL_TARGET_IOS)
+    if (here) {
+        vprocWakeWaits();
+    }
+#endif
 }
 
 // Caller holds thread->stateMutex.
@@ -5377,7 +5583,7 @@ static void vmThreadRequestStopLocked(Thread* thread, bool kill) {
         atomic_store(&thread->cancelRequested, true);
     }
     if (thread->vm && thread->currentJob) {
-        __atomic_store_n(&thread->vm->abort_requested, true, __ATOMIC_RELEASE);
+        atomic_store_explicit(&thread->vm->abort_requested, true, memory_order_release);
     }
     pthread_cond_broadcast(&thread->stateCond);
 }
@@ -5389,6 +5595,7 @@ static void vmThreadRequestStop(Thread* thread, bool kill) {
     pthread_mutex_lock(&thread->stateMutex);
     vmThreadRequestStopLocked(thread, kill);
     pthread_mutex_unlock(&thread->stateMutex);
+    vmThreadWake(thread, false);
     if (thread->syncInitialized) {
         pthread_mutex_lock(&thread->resultMutex);
         pthread_cond_broadcast(&thread->resultCond);
@@ -5435,25 +5642,46 @@ static void vmTaskWaitWhilePaused(VM* vm) {
     while (atomic_load(&thread->paused) && !vmThreadStopPending(thread)) {
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        pthread_cond_timedwait(&thread->stateCond, &thread->stateMutex, &deadline);
+        pscalCondWait(&thread->stateCond, &thread->stateMutex, &deadline);
     }
     pthread_mutex_unlock(&thread->stateMutex);
 }
 
 static void vmMarkAbortRequested(VM* vm) {
+    VM* each[2] = {vm, vm ? vm->threadOwner : NULL};
+    for (int i = 0; i < 2; i++) {
+        if (each[i]) {
+            atomic_store(&each[i]->ended_by_interrupt, true);
+            each[i]->abort_requested = true;
+            each[i]->exit_requested = true;
+            each[i]->suspend_unwind_requested = false;
+        }
+    }
+}
+
+// A shell's line is not over with Ctrl-C the way a program is: a trap may run, and what the line
+// leaves behind is the shell's to undo.
+static bool vmEndedByInterrupt(VM* vm) {
+    return atomic_load(&vm->ended_by_interrupt) && !frontendIsShell();
+}
+
+void vmInterruptRun(VM* vm) {
+    if (vm) {
+        vmMarkAbortRequested(vm);
+        (void)vmHandleGlobalInterrupt(vm);
+    }
+}
+
+void vmInterruptFromHandler(VM* vm) {
     if (!vm) {
         return;
     }
+    atomic_store(&vm->ended_by_interrupt, true);  // before the others: see vm.h
     vm->abort_requested = true;
     vm->exit_requested = true;
-    vm->suspend_unwind_requested = false;
-    vm->ended_by_interrupt = true;
-    if (vm->threadOwner) {
-        vm->threadOwner->abort_requested = true;
-        vm->threadOwner->exit_requested = true;
-        vm->threadOwner->suspend_unwind_requested = false;
-        vm->threadOwner->ended_by_interrupt = true;
-    }
+#if !defined(PSCAL_TARGET_IOS)
+    vmLetGoOfPipes(true);
+#endif
 }
 
 static bool vmIsRootExecutor(const VM* vm) {
@@ -5464,7 +5692,240 @@ static bool vmIsRootExecutor(const VM* vm) {
     return vm == root;
 }
 
+// A SIGINT that waits on the program's own task: Ctrl-C reached its group, or a `kill -INT`. A host
+// has the signal's handler instead. A shell has both, sees to its signals itself after the command,
+// and only has to stop waiting for it.
+static bool vmTakeTaskInterrupt(VM* vm) {
+    if (!vmIsRootExecutor(vm)) {
+        return false;
+    }
+    if (frontendIsShell()) {
+        return shellRuntimeInterruptPending();
+    }
+    if (!vprocTakeInterrupt()) {
+        return false;
+    }
+    vmInterruptRun(vm);
+    return true;
+}
+
+// The same where nothing but Ctrl-C is asked for, with what a host's handler has noted. The main program
+// takes it for all of its threads.
+static bool vmTakePendingInterrupt(VM* vm) {
+    if (!vmIsRootExecutor(vm) || frontendIsShell()) {
+        return false;
+    }
+#if !defined(PSCAL_TARGET_IOS)
+    if (pscalRuntimeSigintPending() && pscalRuntimeConsumeSigint()) {
+        vmInterruptRun(vm);
+        return true;
+    }
+#endif
+    return vmTakeTaskInterrupt(vm);
+}
+
+bool vmIsEnding(VM* vm) {
+    VM* root = vmThreadPool(vm);
+    return root && (atomic_load(&root->ended_by_call) != 0 || vmEndedByInterrupt(root) ||
+                    vmThreadStopPending(vm->owningThread));
+}
+
+bool vmFailedAtItsEnd(VM* vm) {
+    if (!vm || frontendIsShell()) {
+        return false;
+    }
+    (void)vmTakePendingInterrupt(vm);
+    if (!vmIsEnding(vm)) {
+        return false;
+    }
+    (void)vmStopHere(vm);
+    return true;
+}
+
+#if defined(PSCAL_TARGET_IOS)
+// Ctrl-C has ended this thread's last run (vmForgetInterrupt).
+static PSCAL_THREAD_LOCAL bool gVmRunWasInterrupted = false;
+
+int vmWaitState(void) {
+    VM* vm = pscalRunVm();
+    VM* root = vmThreadPool(vm);
+    if (frontendIsShell() && !(vm && vm->owningThread)) {
+        return VPROC_WAIT_IS_NOT_A_PROGRAMS;
+    }
+    if (!vm) {  // a front end that reads the source, or closes what the program has left open
+        return gVmRunWasInterrupted ? VPROC_WAIT_IS_OVER : VPROC_WAIT_ENDS_WITH_INTERRUPT;
+    }
+    if (vm->owningThread && !vmThreadStopPending(vm->owningThread)) {
+        return VPROC_WAIT_IS_NOT_A_PROGRAMS;  // the main program sees to Ctrl-C
+    }
+    if (vmEndedByInterrupt(root) || (atomic_load(&vm->waiting) != VM_NOT_WAITING && vmIsEnding(vm))) {
+        return VPROC_WAIT_IS_OVER;
+    }
+    return VPROC_WAIT_ENDS_WITH_INTERRUPT;
+}
+#else
+// Every print holds the stream's lock.
+static bool vmNobodyPrints(void) {
+    if (ftrylockfile(stdout) != 0) {
+        return false;
+    }
+    funlockfile(stdout);
+    return true;
+}
+#endif
+
+#define VM_HALT_WAIT_MS 1000
+
+// Asks the run's workers to stop and waits until they have ended. One that writes ends its write first,
+// however long the reader takes, as a C program's exit() has it. With LIMIT_MS (after a halt; else -1) that
+// is broken off after so long, and with Ctrl-C at once. False when a worker doesn't end even so.
+static bool vmStopWorkers(VM* vm, int limit_ms) {
+#if defined(PSCAL_TARGET_IOS)
+    (void)limit_ms;  // the workers' waits look for Ctrl-C themselves, and a kill ends the join
+#else
+    const bool program = vmIsRootExecutor(vm) && !frontendIsShell();
+    long waited_us = 0, pressed_us = 0;
+#endif
+    atomic_store(&vm->shuttingDownWorkers, true);
+    if (vm->jobQueue) {
+        pthread_mutex_lock(&vm->jobQueue->mutex);
+        vm->jobQueue->shuttingDown = true;
+        pthread_cond_broadcast(&vm->jobQueue->cond);
+        pthread_mutex_unlock(&vm->jobQueue->mutex);
+    }
+#if !defined(PSCAL_TARGET_IOS)
+    bool let_go = false;
+#endif
+    // A worker that was starting another one when the pool closed makes a second round necessary.
+    for (bool again = true; again;) {
+        again = false;
+        pthread_mutex_lock(&vm->threadRegistryLock);
+        const size_t slots = vm->threadsCommittedCount;
+        pthread_mutex_unlock(&vm->threadRegistryLock);
+        // All of them before the first wait: each may take a while to notice.
+        for (size_t i = 1; i < slots; ++i) {
+            if (atomic_load(&vm->threads[i].inPool)) {
+                // Reaches a job that is still running, too: setting killRequested alone left a busy or
+                // channel-blocked task running and this wait lasting forever.
+                vmThreadRequestStop(&vm->threads[i], true);
+            }
+        }
+        for (size_t i = 1; i < slots; ++i) {
+            Thread* thread = &vm->threads[i];
+            // Gate on needsJoin, not inPool/active: an idle worker may have woken and left (clearing
+            // inPool/active) before this loop reaches its slot, so reading those here would skip the join
+            // and leak the finished OS thread (see needsJoin's vm.h comment).
+            if (!atomic_load(&thread->needsJoin)) {
+                again = again || atomic_load(&thread->inPool);
+                continue;
+            }
+#if !defined(PSCAL_TARGET_IOS)
+            useconds_t pause_us = 50;
+            while (atomic_load(&thread->inPool)) {
+                usleep(pause_us);
+                waited_us += pause_us;
+                bool force = false;
+                if (program && (vmEndedByInterrupt(vm) || vmTakePendingInterrupt(vm))) {
+                    force = true;
+                    pressed_us += pause_us;
+                } else if (limit_ms >= 0 && waited_us >= limit_ms * 1000L && vmNobodyPrints()) {
+                    force = true;
+                }
+                if (force && (pressed_us > VM_HALT_WAIT_MS * 1000L ||
+                              (limit_ms >= 0 && waited_us >= 2 * limit_ms * 1000L))) {
+                    return false;
+                }
+                if (force && !let_go) {
+                    vmLetGoOfPipes(false);
+                    let_go = true;
+                }
+                vmThreadWake(thread, force);
+                if (pause_us < 20000) {
+                    pause_us *= 2;
+                }
+            }
+#endif
+            pthread_join(thread->handle, NULL);
+            atomic_store(&thread->active, false);
+            atomic_store(&thread->needsJoin, false);
+            atomic_store(&thread->inPool, false);
+            again = true;
+        }
+        if (again) {
+            sched_yield();
+        }
+    }
+    return true;
+}
+
+// HOW is what ended_by_call gets, unless another call or Ctrl-C has ended the run before.
+static bool vmEndRun(VM* vm, int how) {
+    VM* root = vmThreadPool(vm);
+    (void)vmRunLockRelease(vm);  // the main program may be waiting for it
+    int running = 0;
+    if (!vmEndedByInterrupt(root)) {
+        atomic_compare_exchange_strong(&root->ended_by_call, &running, how);
+    }
+    // After that: the main program looks why when it sees its flags.
+    (void)vmStopHere(root);
+    if (vm == root) {
+        return true;
+    }
+    (void)vmStopHere(vm);
+#if defined(PSCAL_TARGET_IOS)
+    if (atomic_load(&root->waiting) != VM_NOT_WAITING) {
+        vprocWakeWaits();
+    }
+#else
+    // Its answer is to ask this thread to stop (vmStopWorkers).
+    useconds_t pause_us = 50;
+    for (long waited_us = 0; !vmThreadStopPending(vm->owningThread); waited_us += pause_us) {
+        const bool force = waited_us >= VM_HALT_WAIT_MS * 1000L && vmNobodyPrints();
+        if (force && waited_us >= 2 * VM_HALT_WAIT_MS * 1000L) {
+            return false;
+        }
+        if (force) {
+            vmLetGoOfPipes(false);
+        }
+        vmWake(root, force);
+        if (pause_us < 20000) {
+            pause_us *= 2;
+        }
+        usleep(pause_us);
+    }
+#endif
+    return true;
+}
+
+bool vmRaiseEndsRun(VM* vm) {
+    return vmEndRun(vm, -1);
+}
+
+bool vmHaltRun(VM* vm, int status) {
+    if (!vm || frontendIsShell()) {
+        return false;
+    }
+    VM* root = vmThreadPool(vm);
+    if (atomic_load(&root->ended_by_call) != 0 || (vm != root && vmIsEnding(vm))) {
+        (void)vmStopHere(vm);
+        return true;
+    }
+#if !defined(PSCAL_TARGET_IOS)
+    if (vm == root) {
+        // glibc's exit() waits for a stream that another thread is reading.
+        (void)vmRunLockRelease(vm);
+        (void)vmStopWorkers(vm, VM_HALT_WAIT_MS);
+        return false;
+    }
+#endif
+    return vmEndRun(vm, 1 + (status & 0xFF));
+}
+
 static bool vmConsumeInterruptRequest(VM* vm) {
+    return vmConsumeInterruptFlags(vm) || vmTakeTaskInterrupt(vm);
+}
+
+static bool vmConsumeInterruptFlags(VM* vm) {
     // A worker's own job: stop and pause requests (see the stop contract
     // above vmThreadRequestStop).
     if (vm && vm->owningThread) {
@@ -5513,8 +5974,7 @@ static bool vmConsumeInterruptRequest(VM* vm) {
         allow_runtime_signal &&
         pscalRuntimeSigintPending() &&
         pscalRuntimeConsumeSigint()) {
-        vmMarkAbortRequested(root ? root : vm);
-        (void)vmHandleGlobalInterrupt(root);
+        vmInterruptRun(root);
         return true;
     }
     if (root && root == vm && (root->abort_requested || root->exit_requested)) {
@@ -5526,6 +5986,7 @@ static bool vmConsumeInterruptRequest(VM* vm) {
     // cancel the task they wait for when interrupted. Stopping the workers
     // at shutdown or on an interrupt goes through vmThreadRequestStop.
     if (root && root != vm && root->abort_requested) {
+        (void)vmStopHere(vm);  // it must not go on without what it waited for until the request comes
         return true;
     }
     if (vm && vm != root && (vm->abort_requested || vm->exit_requested)) {
@@ -5591,12 +6052,12 @@ static bool vmHandleGlobalInterrupt(VM* vm) {
 
     VM* root = vm ? (vm->threadOwner ? vm->threadOwner : vm) : NULL;
     if (root) {
+        if (from_signal) {
+            atomic_store(&root->ended_by_interrupt, true);
+        }
         root->abort_requested = true;
         root->exit_requested = true;
         root->suspend_unwind_requested = false;
-        if (from_signal) {
-            root->ended_by_interrupt = true;
-        }
         atomic_store(&root->shuttingDownWorkers, true);
         if (root->jobQueue) {
             pthread_mutex_lock(&root->jobQueue->mutex);
@@ -5694,6 +6155,9 @@ static void vmThreadReleaseForReuse(VM* owner, Thread* thread, uint32_t generati
 static bool vmJoinPollInterruptUnlocked(VM* vm, Thread* thread) {
     pthread_mutex_unlock(&thread->resultMutex);
     bool interrupted = vmConsumeInterruptRequest(vm);
+    if (vmThreadStopPending(thread)) {
+        vmThreadWake(thread, false);
+    }
     pthread_mutex_lock(&thread->resultMutex);
     return interrupted;
 }
@@ -5745,7 +6209,7 @@ static VmJoinOutcome vmThreadWaitFinishedLocked(VM* pool, VM* caller, int thread
         }
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        int wait_status = pthread_cond_timedwait(&thread->resultCond, &thread->resultMutex, &deadline);
+        int wait_status = pscalCondWait(&thread->resultCond, &thread->resultMutex, &deadline);
         if (wait_status != 0 && wait_status != ETIMEDOUT && wait_status != EINTR) {
             return VM_JOIN_FAILED;
         }
@@ -5882,7 +6346,7 @@ VmChannelStatus vmChannelSend(VM* vm, ChannelObj* ch, Value value) {
         }
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        int wait_status = pthread_cond_timedwait(&ch->notFull, &ch->lock, &deadline);
+        int wait_status = pscalCondWait(&ch->notFull, &ch->lock, &deadline);
         if (wait_status == ETIMEDOUT || wait_status == EINTR) {
             continue;
         }
@@ -5922,7 +6386,7 @@ VmChannelStatus vmChannelReceive(VM* vm, ChannelObj* ch, Value* outValue) {
         }
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        int wait_status = pthread_cond_timedwait(&ch->notEmpty, &ch->lock, &deadline);
+        int wait_status = pscalCondWait(&ch->notEmpty, &ch->lock, &deadline);
         if (wait_status == ETIMEDOUT || wait_status == EINTR) {
             continue;
         }
@@ -6158,6 +6622,7 @@ static bool vmThreadStopJob(VM* pool, int threadId, uint32_t generation, bool ki
         pthread_cond_broadcast(&thread->stateCond);
         pthread_mutex_unlock(&thread->stateMutex);
         vmThreadWakeStateWaiters(thread);
+        vmThreadWake(thread, false);
         return true;
     }
     if (kill) {
@@ -6362,7 +6827,7 @@ static int createMutex(VM* vm, bool recursive) {
     }
     Mutex* m = &owner->mutexes[id];
     if (!m->initialized) {
-        if (pthread_mutex_init(&m->guard, NULL) != 0) {
+        if (pscalWaitLockInit(&m->guard) != 0) {
             pthread_mutex_unlock(&owner->mutexRegistryLock);
             return -1;
         }
@@ -6389,8 +6854,8 @@ static int createMutex(VM* vm, bool recursive) {
 // whose job was cancelled or killed (pool shutdown included), or the root VM
 // on an interrupt. Called with no locks held.
 static bool vmMutexWaitInterrupted(VM* vm) {
-    (void)vmConsumeInterruptRequest(vm);
-    return vm->abort_requested;
+    (void)vmConsumeInterruptFlags(vm);
+    return vmTakeTaskInterrupt(vm) || vm->abort_requested;
 }
 
 bool vmStepInterrupted(VM* vm) {
@@ -6425,7 +6890,7 @@ static VmMutexStatus lockMutex(VM* vm, int id) {
         m->waiters++;
         struct timespec deadline;
         vmComputeDeadline(&deadline, 100);
-        int rc = pthread_cond_timedwait(&m->released, &m->guard, &deadline);
+        int rc = pscalCondWait(&m->released, &m->guard, &deadline);
         m->waiters--;
         if (m->holder == NULL) {
             break;
@@ -7003,30 +7468,6 @@ static int vmSetIsSubset(const Value* sub, const Value* super) {
     return result;
 }
 
-// --- Integer arithmetic with a UINT64 operand ---
-//
-// asI64() reads a UINT64 as its two's-complement bit pattern, so a qword of
-// 2^63 or more turns negative in signed arithmetic and compares. These
-// helpers carry each operand as sign + magnitude instead: a UINT64 is never
-// negative, and every other integer keeps the sign asI64() gives it.
-typedef struct {
-    bool neg;
-    unsigned long long mag;
-} VmWideInt;
-
-static inline VmWideInt vmWideIntOf(Value v) {
-    VmWideInt w;
-    if (VALUE_TYPE(v) == TYPE_UINT64) {
-        w.neg = false;
-        w.mag = VAL_UINT(v);
-        return w;
-    }
-    long long s = asI64(v);
-    w.neg = s < 0;
-    w.mag = w.neg ? 0ULL - (unsigned long long)s : (unsigned long long)s;
-    return w;
-}
-
 // Three-way compare of two integer-like Values, exact over both the INT64
 // and the UINT64 range.
 static inline int vmCompareIntlike(Value a, Value b) {
@@ -7035,85 +7476,27 @@ static inline int vmCompareIntlike(Value a, Value b) {
         long long ib = asI64(b);
         return (ia > ib) - (ia < ib);
     }
-    VmWideInt x = vmWideIntOf(a);
-    VmWideInt y = vmWideIntOf(b);
-    if (x.neg != y.neg) {
-        return x.neg ? -1 : 1;
-    }
-    int c = (x.mag > y.mag) - (x.mag < y.mag);
-    return x.neg ? -c : c;
-}
-
-// Packs a result back into the 64-bit word a UINT64 result is stored in.
-// Like every other integer op, the result only has to fit 64 bits read one
-// way or the other, [INT64_MIN, UINT64_MAX]: a negative result wraps (qword
-// 0 - 1 is high(qword)) the way a narrower unsigned type wraps at its store.
-static inline bool vmWideIntToBits(VmWideInt r, unsigned long long* out) {
-    if (r.mag == 0) {
-        r.neg = false;
-    }
-    if (r.neg && r.mag > (1ULL << 63)) {
-        return false;
-    }
-    *out = r.neg ? 0ULL - r.mag : r.mag;
-    return true;
+    return wideIntCompare(wideIntOf(a), wideIntOf(b));
 }
 
 // a + b, a - b or a * b when either side is UINT64. False on overflow.
 static bool vmUInt64Arith(int op, Value a, Value b, unsigned long long* out) {
-    VmWideInt x = vmWideIntOf(a);
-    VmWideInt y = vmWideIntOf(b);
-    VmWideInt r = { false, 0 };
-    if (op == SUBTRACT) {
-        y.neg = !y.neg && y.mag != 0;
-        op = ADD;
-    }
-    if (op == ADD) {
-        if (x.neg == y.neg) {
-            if (__builtin_add_overflow(x.mag, y.mag, &r.mag)) {
-                return false;
-            }
-            r.neg = x.neg;
-        } else if (x.mag >= y.mag) {
-            r.mag = x.mag - y.mag;
-            r.neg = x.neg;
-        } else {
-            r.mag = y.mag - x.mag;
-            r.neg = y.neg;
-        }
-    } else if (op == MULTIPLY) {
-        if (__builtin_mul_overflow(x.mag, y.mag, &r.mag)) {
-            return false;
-        }
-        r.neg = x.neg != y.neg;
-    } else {
-        return false;
-    }
-    return vmWideIntToBits(r, out);
+    WideInt x = wideIntOf(a), y = wideIntOf(b), r;
+    bool fits = op == ADD ? wideIntAdd(x, y, &r) : op == SUBTRACT ? wideIntSubtract(x, y, &r) : wideIntMultiply(x, y, &r);
+    return fits && wideIntToBits(r, out);
 }
 
 // a div b, or a mod b when want_mod, when either side is UINT64 (b != 0).
-// Both truncate, as for the signed types: the quotient's sign combines the
-// operands' signs and the remainder takes the dividend's. False on overflow
-// (high(qword) div -1).
+// False on overflow (high(qword) div -1).
 static bool vmUInt64DivMod(Value a, Value b, bool want_mod, unsigned long long* out) {
-    VmWideInt x = vmWideIntOf(a);
-    VmWideInt y = vmWideIntOf(b);
-    VmWideInt r;
-    if (want_mod) {
-        r.mag = x.mag % y.mag;
-        r.neg = x.neg;
-    } else {
-        r.mag = x.mag / y.mag;
-        r.neg = x.neg != y.neg;
-    }
-    return vmWideIntToBits(r, out);
+    WideInt x = wideIntOf(a), y = wideIntOf(b);
+    return wideIntToBits(want_mod ? wideIntModulo(x, y) : wideIntDivide(x, y), out);
 }
 
 // Scans all global symbols and the entire VM value stack to find and nullify
 // any pointers that are aliases of a memory address that is being disposed.
 //
-// The caller must hold `globals_mutex` before invoking this function to ensure
+// The caller must hold the run's lock before invoking this function to ensure
 // thread-safe access to global interpreter state.
 void vmNullifyAliases(VM* vm, uintptr_t disposedAddrValue) {
     // 1. Scan global symbols using the existing hash table helper
@@ -8034,11 +8417,25 @@ bool vmRunWasDenied(const VM* vm) {
     return vm && vm->ended_by_fx_denial;
 }
 
-/* Whether Ctrl-C or a kill ended the run, rather than its end or an error. On a host the
- * unwind halts with INTERPRET_OK and the abort flag cleared, so the mark carries it. */
+/* Whether Ctrl-C or a kill ended the run, rather than its end or an error. A wait that Ctrl-C ended
+ * may have counted as failed: that is not why the program is over. */
 bool vmRunWasInterrupted(const VM* vm) {
-    return vm && !vm->runtime_error_raised && !atomic_load(&vm->pas_unhandled_in_thread) &&
-           (vm->abort_requested || vm->ended_by_interrupt);
+    return vm && atomic_load(&vm->ended_by_call) == 0 &&
+           (atomic_load(&vm->ended_by_interrupt) || (vm->abort_requested && !vm->runtime_error_raised));
+}
+
+/* What a front end gives back when the run is over. One place decides, so that the same program
+ * ends alike in every language: 130 after Ctrl-C, 1 for a run-time error (in Pascal its number, as
+ * in Free Pascal), and 0 for a run that got to its end, unless a run-time error ended one of its
+ * threads on the way. A halt(n) or exit(n) has the last word; on a host the main program's ends the
+ * process itself and never gets here. */
+int vmRunExitStatus(VM* vm, InterpretResult result) {
+    const int ended_by_call = vm ? atomic_load(&vm->ended_by_call) : 0;
+    if (ended_by_call > 0) return ended_by_call - 1;
+    if (vmRunWasInterrupted(vm)) return 128 + SIGINT;
+    if (result == INTERPRET_OK) return vm ? atomic_load(&vm->thread_failure_status) : EXIT_SUCCESS;
+    int number = vmPascalExitStatus(vm) & 0xFF;
+    return number ? number : EXIT_FAILURE;
 }
 
 void runtimeError(VM* vm, const char* format, ...) {
@@ -8050,6 +8447,14 @@ void runtimeError(VM* vm, const char* format, ...) {
         // flag alone can't tell it so, because interrupts and exits set it
         // too, and those unwind a single frame and carry on.
         vm->runtime_error_raised = true;
+    }
+#ifdef SUPPRESS_EXIT
+    if (pscalRunStopped(vm)) {
+        return;
+    }
+#endif
+    if (vmFailedAtItsEnd(vm)) {
+        return;
     }
 
 #ifdef SDL
@@ -10041,11 +10446,18 @@ static long long vmPrintfStarField(const Value* args, int arg_count, int* arg_in
 // long double under `L`. Output goes straight to `out`, so no conversion
 // is cut short by a fixed buffer. With `escapes`, a backslash in the format
 // is read as in a C literal, for languages whose literals keep it as it is.
-// Returns how many characters were written, as C's printf does.
+// The stream is locked for the whole call, so what several threads print comes
+// out call by call. Returns how many characters were written, as C's printf does.
+static void vmPrintfUnlock(void* out) {
+    funlockfile((FILE*)out);
+}
+
 long long vmPrintfTo(VM* vm, FILE* out, const char* fmt, const Value* args, int arg_count, bool escapes) {
     int arg_index = 0;
     long long written = 0;
     size_t flen = fmt ? strlen(fmt) : 0;
+    flockfile(out);
+    pthread_cleanup_push(vmPrintfUnlock, out);
     for (size_t i = 0; i < flen; ++i) {
         if (escapes && fmt[i] == '\\' && i + 1 < flen) {
             char esc = fmt[++i];
@@ -10228,6 +10640,7 @@ long long vmPrintfTo(VM* vm, FILE* out, const char* fmt, const Value* args, int 
         if (put > 0) written += put;
         i = j;
     }
+    pthread_cleanup_pop(1);
     return written;
 }
 
@@ -10245,18 +10658,7 @@ static Value vmHostPrintf(VM* vm) {
         args[arg_count - 1 - i] = pop(vm);
     }
 
-    // stdout is unbuffered on iOS (vproc_stdio_shim.h), so each fputc in the formatter was a
-    // system call, and frontends sharing a descriptor interleaved mid-line. One
-    // write per call, which is what a host's buffered stdout gives.
-    FILE* out = stdout;
-#if defined(PSCAL_TARGET_IOS)
-    char* pending = NULL;
-    size_t pending_len = 0;
-    FILE* pending_stream = open_memstream(&pending, &pending_len);
-    if (pending_stream) {
-        out = pending_stream;
-    }
-#endif
+    FILE* out = pscalRuntimeVmOutput();
 
     // A format that is a char* or an array of char is read up to its zero.
     char* from_pointer = NULL;
@@ -10273,19 +10675,10 @@ static Value vmHostPrintf(VM* vm) {
         freeValue(&args[k]);
     }
     free(args);
-#if defined(PSCAL_TARGET_IOS)
-    if (pending_stream) {
-        fclose(pending_stream);
-        if (pending_len > 0) {
-            fwrite(pending, 1, pending_len, stdout);
-        }
-        free(pending);
-    }
-#endif
     /* CLike's printf. Each call was flushed, to a pipe or a file too: a write per call where
      * C's stdout keeps a buffer. A terminal still sees each one at once. */
     if (vmStdoutFlushEachWrite()) {
-        fflush(stdout);
+        fflush(out);
     }
     return makeInt(written);
 }
@@ -10381,10 +10774,7 @@ static void vmThreadFreeOwnedVm(Thread* thread) {
     if (thread->stateSyncInitialized) {
         pthread_mutex_unlock(&thread->stateMutex);
     }
-    if (owned) {
-        freeVM(owned);
-        free(owned);
-    }
+    vmDelete(owned);
 }
 
 // --- VM Initialization and Cleanup ---
@@ -10404,6 +10794,11 @@ static bool vmThreadPoolIsUntouched(VM* vm) {
 void vmResetExecutionState(VM* vm) {
     if (!vm) return;
 
+    // Its threads end before anything they may still look at goes.
+    const bool untouched = vmThreadPoolIsUntouched(vm);
+    if (!untouched) {
+        (void)vmStopWorkers(vm, -1);
+    }
     vmReleaseExecutionResources(vm);
 
     vm->chunk = NULL;
@@ -10425,6 +10820,7 @@ void vmResetExecutionState(VM* vm) {
     vm->suspend_unwind_requested = false;
     vm->pascal_addr_one_past = false;
     vm->pas_unwind_after_builtin = false;
+    vm->pas_unwound = false;
     vm->pas_output_closed = false;
     vm->pas_input_closed = false;
     vm->pas_strict_string_index = false;
@@ -10434,34 +10830,13 @@ void vmResetExecutionState(VM* vm) {
     vm->threadMyself = makeNil();
     vmPasExcReset(vm);
     vm->pas_try_depth = 0;
-    atomic_store(&vm->pas_unhandled_in_thread, false);
+    atomic_store(&vm->ended_by_call, 0);
+    atomic_store(&vm->uses_screen, 0);
+    vm->run_lock_depth = 0;
 
-    if (!vmThreadPoolIsUntouched(vm)) {
-        atomic_store(&vm->shuttingDownWorkers, true);
-        if (vm->jobQueue) {
-            pthread_mutex_lock(&vm->jobQueue->mutex);
-            vm->jobQueue->shuttingDown = true;
-            pthread_cond_broadcast(&vm->jobQueue->cond);
-            pthread_mutex_unlock(&vm->jobQueue->mutex);
-        }
+    if (!untouched) {
         for (size_t i = 1; i < vm->threadsCommittedCount; ++i) {
             Thread* thread = &vm->threads[i];
-            if (atomic_load(&thread->inPool)) {
-                // Reaches a job that is still running, too (see
-                // vmThreadRequestStop): setting killRequested alone left a busy
-                // or channel-blocked task running and this join waiting forever.
-                vmThreadRequestStop(thread, true);
-            }
-            // Gate on needsJoin, not inPool/active: the global shutdown flags
-            // just set above already let any idle worker wake and fully exit
-            // (clearing inPool/active) before this loop reaches its slot, so
-            // reading those here would race and skip the join, leaking the
-            // already-finished OS thread (see needsJoin's vm.h comment).
-            if (atomic_load(&thread->needsJoin)) {
-                pthread_join(thread->handle, NULL);
-                atomic_store(&thread->active, false);
-                atomic_store(&thread->needsJoin, false);
-            }
             vmThreadFreeOwnedVm(thread);
             vmThreadDestroySlot(thread);
             memset(thread, 0, sizeof(*thread));
@@ -10496,9 +10871,9 @@ void vmResetExecutionState(VM* vm) {
 
 void initVM(VM* vm) { // As in all.txt, with frameCount
     if (!vm) return;
-    // Every field starts zero: clike, rea and the tools put the VM on the
-    // stack, and fields this function never names (pascal_overflow_checks,
-    // pascal_addr_one_past) kept stack garbage, which thread VMs copied.
+    // Every field starts zero, wherever the caller has the VM: fields this
+    // function never names (pascal_overflow_checks, pascal_addr_one_past)
+    // kept what was there before, and thread VMs copied it.
     memset(vm, 0, sizeof(*vm));
     vmResetStdoutFlushMode();
     // VM 2.0 Phase 4a (Docs/pscal_vm2_plan.md §5.10.1): one-time check that
@@ -10508,7 +10883,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     // before any other VM state is built, not partway through.
     pscalObjRunPointerWidthCanary();
 
-    vm->ended_by_interrupt = false;
+    atomic_store(&vm->ended_by_interrupt, false);
     vm->stack = NULL;
     vm->stackTop = NULL;
     vm->stackMappedBytes = 0;
@@ -10565,8 +10940,8 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vm->pas_try_depth = 0;
     vm->pas_try_stack = NULL;
     vm->pas_try_capacity = 0;
-    atomic_store(&vm->pas_unhandled_in_thread, false);
 
+    vm->runner = pthread_self();
     vm->threadCount = 1; // main thread occupies index 0
     vm->threadOwner = vm;
     vm->threads = NULL;
@@ -10579,6 +10954,7 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
         EXIT_FAILURE_HANDLER();
     }
     vm->threads[0].vm = vm;
+    pthread_mutex_init(&vm->runLock, NULL);
     pthread_mutex_init(&vm->threadRegistryLock, NULL);
     vm->jobQueue = vmThreadJobQueueCreate();
     vm->workerCount = 0;
@@ -10641,11 +11017,124 @@ void initVM(VM* vm) { // As in all.txt, with frameCount
     vmProcRegister(vm);
 }
 
+VM* vmNew(void) {
+    VM* vm = (VM*)calloc(1, sizeof(VM));
+    if (!vm) {
+        fprintf(stderr, "Out of memory while creating VM.\n");
+        return NULL;
+    }
+    initVM(vm);
+    return vm;
+}
+
+void vmDelete(VM* vm) {
+    if (vm) {
+        freeVM(vm);
+        free(vm);
+    }
+}
+
+static const char vmNoRun = 0;
+static _Atomic(uintptr_t) vmRunEndFns[8];
+
+const void* vmRunKey(const VM* vm) {
+    if (!vm || frontendIsShell()) {
+        return &vmNoRun;
+    }
+    return vm->threadOwner ? vm->threadOwner : vm;
+}
+
+void vmAtRunEnd(void (*fn)(const void* run)) {
+    for (size_t i = 0; i < sizeof(vmRunEndFns) / sizeof(vmRunEndFns[0]); i++) {
+        uintptr_t held = 0;
+        if (atomic_compare_exchange_strong(&vmRunEndFns[i], &held, (uintptr_t)fn) || held == (uintptr_t)fn) {
+            return;
+        }
+    }
+}
+
+static void vmRunEnded(const VM* root) {
+    for (size_t i = 0; i < sizeof(vmRunEndFns) / sizeof(vmRunEndFns[0]); i++) {
+        uintptr_t fn = atomic_load(&vmRunEndFns[i]);
+        if (fn) {
+            ((void (*)(const void*))fn)(root);
+        }
+    }
+}
+
+#ifdef SUPPRESS_EXIT
+// Asks the run's workers to stop and waits until they are gone, however they end. False when one is still
+// there after two seconds, in a call that takes long.
+static bool vmWorkersGone(VM* root) {
+    atomic_store(&root->shuttingDownWorkers, true);
+    useconds_t pause_us = 50;
+    for (long waited_us = 0;; waited_us += pause_us) {
+        bool left = false;
+        for (size_t i = 1; i < __atomic_load_n(&root->threadsCommittedCount, __ATOMIC_ACQUIRE); i++) {
+            Thread* thread = &root->threads[i];
+            if (!atomic_load(&thread->needsJoin)) {
+                left = left || atomic_load(&thread->inPool);  // another one is about to start it
+            } else if (!atomic_load(&thread->gone)) {
+                left = true;
+                if (!atomic_load(&thread->killRequested)) {
+                    vmThreadRequestStop(thread, true);
+                }
+            } else {
+                pthread_join(thread->handle, NULL);
+                atomic_store(&thread->needsJoin, false);
+                atomic_store(&thread->inPool, false);
+            }
+        }
+        if (!left || waited_us > 2000000) {
+            return !left;
+        }
+        usleep(pause_us);
+        if (pause_us < 10000) {
+            pause_us *= 2;
+        }
+    }
+}
+
+bool vmRunAbandoned(VM* before) {
+    VM* vm = pscalRunOnVm(before);
+    if (!vm || vm == before) {
+        return true;
+    }
+    VM* root = vmThreadPool(vm);
+    pscalRuntimeVmFlushOutput();
+    // A task of the program that is in a request or a query sees this and ends it.
+    atomic_store(&root->abort_requested, true);
+    const bool gone = vmWorkersGone(root);
+    if (gone) {
+        pscalRuntimeVmFlushOutput();  // what its threads printed since
+    }
+    vmRunEnded(root);
+    return gone;
+}
+#endif
+
+bool vmCallInterrupted(VM* vm) {
+    if (vprocCurrentDyingSignal() != 0) {
+        return true;
+    }
+    if (vmIsRootExecutor(vm)) {
+        return vmConsumeInterruptRequest(vm);
+    }
+    if (!VM_FLAG(vm, abort_requested) && !VM_FLAG(vm->threadOwner, abort_requested) && !vmThreadStopRequested(vm)) {
+        return false;
+    }
+    (void)vmStopHere(vm);
+    return true;
+}
+
 void freeVM(VM* vm) {
     if (!vm) return;
     const void* run = vm->owningThread ? NULL : vm->procedureTable;  // a worker's table is its root's
     pscalStepDetach(vm);
     pscalRuntimeVmFlushOutput();
+    if (!vmThreadPoolIsUntouched(vm)) {
+        (void)vmStopWorkers(vm, -1);  // before anything they may still look at goes
+    }
     vmProcUnregister(vm);
     vmReleaseExecutionResources(vm);
     freeValue(&vm->threadMyself);
@@ -10655,7 +11144,6 @@ void freeVM(VM* vm) {
     free(vm->pas_try_stack);
     vm->pas_try_stack = NULL;
     vm->pas_try_capacity = 0;
-    atomic_store(&vm->pas_unhandled_in_thread, false);
     // The VM holds references to global symbol tables that are owned and
     // managed by the caller (e.g. vm_main.c). Freeing them here would lead to
     // double-free errors when the caller performs its own cleanup. Simply
@@ -10674,39 +11162,18 @@ void freeVM(VM* vm) {
     vm->procedureByAddressSize = 0;
     vmFreeUserProcSiteCache(vm);
 
-    atomic_store(&vm->shuttingDownWorkers, true);
-    if (vm->jobQueue) {
-        pthread_mutex_lock(&vm->jobQueue->mutex);
-        vm->jobQueue->shuttingDown = true;
-        pthread_cond_broadcast(&vm->jobQueue->cond);
-        pthread_mutex_unlock(&vm->jobQueue->mutex);
-    }
     for (size_t i = 1; i < vm->threadsCommittedCount; i++) {
-        Thread* thread = &vm->threads[i];
-        if (atomic_load(&thread->inPool)) {
-            // Reaches a job that is still running, too (see
-            // vmThreadRequestStop): setting killRequested alone left a busy
-            // or channel-blocked task running and this join waiting forever.
-            vmThreadRequestStop(thread, true);
-        }
-        // Gate on needsJoin, not inPool/active: the global shutdown flags
-        // just set above already let any idle worker wake and fully exit
-        // (clearing inPool/active) before this loop reaches its slot, so
-        // reading those here would race and skip the join, leaking the
-        // already-finished OS thread (see needsJoin's vm.h comment).
-        if (atomic_load(&thread->needsJoin)) {
-            pthread_join(thread->handle, NULL);
-            atomic_store(&thread->active, false);
-            atomic_store(&thread->needsJoin, false);
-        }
-        vmThreadFreeOwnedVm(thread);
-        atomic_store(&thread->inPool, false);
+        vmThreadFreeOwnedVm(&vm->threads[i]);
     }
     if (vm->jobQueue) {
         vmThreadJobQueueDestroy(vm->jobQueue);
         vm->jobQueue = NULL;
     }
+    if (!vm->owningThread) {
+        vmRunEnded(vm);
+    }
     pthread_mutex_destroy(&vm->threadRegistryLock);
+    pthread_mutex_destroy(&vm->runLock);
 
     vm->frontendContext = NULL;
 
@@ -11110,12 +11577,9 @@ static Value* vmPascalExceptionGlobal(VM* vm, const char* name) {
     return slot >= 0 ? vmPasExcCell(vm, slot) : NULL;
 }
 
-static PSCAL_THREAD_LOCAL bool sVmPascalUnwound = false;
-
 bool vmPascalTakeUnwound(VM* vm) {
-    (void)vm;
-    bool unwound = sVmPascalUnwound;
-    sVmPascalUnwound = false;
+    bool unwound = vm->pas_unwound;
+    vm->pas_unwound = false;
     return unwound;
 }
 
@@ -11187,7 +11651,7 @@ bool vmPascalRaiseRuntime(VM* vm, const char* className, const char* message, bo
     if (!vmPascalUnwindToTry(vm)) {
         return false;
     }
-    sVmPascalUnwound = true;
+    vm->pas_unwound = true;
     return true;
 }
 
@@ -11774,23 +12238,21 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
     }
 
     // Mirror into the per-chunk slot table (non-owning: vm->vmGlobalSymbols
-    // remains the sole owner of `sym`). Caller holds globals_mutex.
+    // remains the sole owner of `sym`). Caller holds the run's lock.
     vm->chunk->global_slots[slot].symbol = sym;
     vm->chunk->global_slots[slot].define_pc = define_pc;
     return INTERPRET_OK;
 }
 
-// Determine if a core VM builtin requires access to global interpreter
-// structures protected by globals_mutex. Builtins that do not touch such
-// structures can execute without acquiring the global lock.
+// Whether a builtin changes what the threads of a run share without a lock of
+// its own. It then runs under the run's lock.
 static bool builtinUsesGlobalStructures(const char* name) {
     if (!name) return false;
 
     /*
      * Builtins listed here read or modify interpreter globals declared in
-     * Pascal/globals.c (symbol tables, IO state, CRT state, etc.). They must
-     * execute while holding globals_mutex to avoid races with other
-     * interpreter threads touching the same shared state.
+     * Pascal/globals.c (symbol tables, IO state, CRT state, etc.), which the
+     * run's other threads may be touching.
      */
     static const char* const needs_lock[] = {
         "append",         "assign",        "biblinktext",   "biboldtext",
@@ -11798,13 +12260,13 @@ static bool builtinUsesGlobalStructures(const char* name) {
         "biwherex",       "biwherey",      "blinktext",     "boldtext",
         "close",          "clreol",        "clrscr",        "cursoroff",
         "cursoron",       "deline",        "dispose",       "eof",
-        "erase",          "gotoxy",        "hidecursor",    "highvideo",
-        "ioresult",       "insline",       "invertcolors",  "lowvideo",
-        "normvideo",      "normalcolors",  "paramcount",    "paramstr",
-        "rename",         "reset",
-        "rewrite",        "screenrows",    "screencols",    "showcursor",
-        "textbackground", "textbackgrounde","textcolor",     "textcolore",
-        "underlinetext",  "window",        "wherex",        "wherey",
+        "erase",          "freemem",       "gotoxy",        "hidecursor",
+        "highvideo",      "ioresult",      "insline",       "invertcolors",
+        "lowvideo",       "normvideo",     "normalcolors",  "paramcount",
+        "paramstr",       "rename",        "reset",         "rewrite",
+        "screenrows",     "screencols",    "showcursor",    "textbackground",
+        "textbackgrounde","textcolor",     "textcolore",    "underlinetext",
+        "window",         "wherex",        "wherey",
     };
 
     for (size_t i = 0; i < sizeof(needs_lock)/sizeof(needs_lock[0]); i++) {
@@ -11835,7 +12297,7 @@ static pthread_mutex_t gVmBuiltinMetadataCacheMutex = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint8_t gVmBuiltinNeedsLockCache[UINT16_MAX + 1];
 static _Atomic uint8_t gVmBuiltinTypeCache[UINT16_MAX + 1];
 
-static bool vmBuiltinNeedsGlobalLockCached(int builtin_id, const char* fallback_name) {
+static bool vmBuiltinNeedsRunLock(int builtin_id, const char* fallback_name) {
     if (builtin_id >= 0 && builtin_id <= UINT16_MAX) {
         uint8_t cached = atomic_load(&gVmBuiltinNeedsLockCache[builtin_id]);
         if (cached == VM_BUILTIN_CACHE_TRUE) {
@@ -12583,7 +13045,7 @@ static int vmIncDecBuiltinKind(VM* vm, uint16_t builtin_id, uint16_t name_const_
         // is registered: look them up once.
         VmBuiltinFn fn = getVmBuiltinHandlerById((int)builtin_id);
         if (fn != (want > 0 ? vmBuiltinInc : vmBuiltinDec) ||
-            vmBuiltinNeedsGlobalLockCached((int)builtin_id, name)) {
+            vmBuiltinNeedsRunLock((int)builtin_id, name)) {
             return 0;
         }
         vm->incdec_cache_pure[e] = getVmBuiltinEffectMaskById((int)builtin_id) == FX_PURE;
@@ -14286,8 +14748,14 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
         gVmBuiltinCallCounts[effective_id]++;
     }
 
-    bool needs_lock = vmBuiltinNeedsGlobalLockCached(effective_id, effective_name);
-    if (needs_lock) pthread_mutex_lock(&globals_mutex);
+    bool needs_lock = vmBuiltinNeedsRunLock(effective_id, effective_name);
+    if (needs_lock && !vmRunLock(vm)) {
+        vm->stackTop -= arg_count;
+        for (int i = 0; i < arg_count; i++) {
+            freeValue(&args[i]);
+        }
+        return vmStopHere(vm);
+    }
 
     const char* context_name = encoded_name && *encoded_name ? encoded_name : effective_name;
     if (!context_name) {
@@ -14302,7 +14770,7 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
     InterpretResult fx_status = vmApplyFxPolicy(vm, effective_id, effective_name, arg_count, args,
                                                 &result, &fx_replayed, &fx_mask);
     if (fx_status != INTERPRET_OK) {
-        if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+        if (needs_lock) vmRunUnlock(vm);
         vm->current_builtin_name = previous_builtin_name;
         vm->stackTop -= arg_count;
         for (int i = 0; i < arg_count; i++) {
@@ -14317,7 +14785,7 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
         }
     }
 
-    if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+    if (needs_lock) vmRunUnlock(vm);
     vm->current_builtin_name = previous_builtin_name;
 
     vm->stackTop -= arg_count;
@@ -14325,7 +14793,7 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
         freeValue(&args[i]);
     }
 
-    if (vm->abort_requested) {
+    if (VM_FLAG(vm, abort_requested)) {
         freeValue(&result);
         return INTERPRET_RUNTIME_ERROR;
     }
@@ -14339,7 +14807,7 @@ static InterpretResult vmCallBuiltinProcOp(VM* vm, uint16_t builtin_id, uint16_t
         return INTERPRET_OK;
     }
 
-    if (vm->exit_requested) {
+    if (VM_FLAG(vm, exit_requested)) {
         bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
         bool halted = false;
         InterpretResult res = returnFromCall(vm, &halted);
@@ -14435,9 +14903,15 @@ static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM*
     }
 
     if (handler) {
-        bool needs_lock = vmBuiltinNeedsGlobalLockCached(mapped_builtin_id,
+        bool needs_lock = vmBuiltinNeedsRunLock(mapped_builtin_id,
             canonical_name ? canonical_name : builtin_name_original_case);
-        if (needs_lock) pthread_mutex_lock(&globals_mutex);
+        if (needs_lock && !vmRunLock(vm)) {
+            vm->stackTop -= arg_count;
+            for (int i = 0; i < arg_count; i++) {
+                freeValue(&args[i]);
+            }
+            return vmStopHere(vm);
+        }
 
         const char* context_name = builtin_name_original_case && *builtin_name_original_case
             ? builtin_name_original_case
@@ -14451,7 +14925,7 @@ static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM*
         InterpretResult fx_status = vmApplyFxPolicy(vm, mapped_builtin_id, context_name, arg_count, args,
                                                     &result, &fx_replayed, &fx_mask);
         if (fx_status != INTERPRET_OK) {
-            if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+            if (needs_lock) vmRunUnlock(vm);
             vm->current_builtin_name = previous_builtin_name;
             vm->stackTop -= arg_count;
             for (int i = 0; i < arg_count; i++) {
@@ -14466,7 +14940,7 @@ static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM*
             }
         }
 
-        if (needs_lock) pthread_mutex_unlock(&globals_mutex);
+        if (needs_lock) vmRunUnlock(vm);
         vm->current_builtin_name = previous_builtin_name;
 
         vm->stackTop -= arg_count;
@@ -14474,7 +14948,7 @@ static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM*
             freeValue(&args[i]);
         }
 
-        if (vm->abort_requested) {
+        if (VM_FLAG(vm, abort_requested)) {
             freeValue(&result);
             return INTERPRET_RUNTIME_ERROR;
         }
@@ -14511,7 +14985,10 @@ static inline __attribute__((always_inline)) InterpretResult vmCallBuiltinOp(VM*
         }
         return INTERPRET_RUNTIME_ERROR;
     }
-    if (vm->exit_requested) {
+    if (VM_FLAG(vm, exit_requested)) {
+        if (vmEndedByInterrupt(vm)) {
+            return INTERPRET_RUNTIME_ERROR;
+        }
         bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
         bool halted = false;
         InterpretResult res = returnFromCall(vm, &halted);
@@ -14679,9 +15156,63 @@ static PSCAL_THREAD_LOCAL uint32_t gNativeRunLo, gNativeRunHi;
 static InterpretResult vmInterpretStep(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
                                        HashTable* procedures, uint32_t entry);
 
+// Taken for a chunk's first preparation and for the stream globals: short work that never waits.
+static pthread_mutex_t vmPrepareLock = PTHREAD_MUTEX_INITIALIZER;
+
 #define VM_STEP_MODE 0
-#define VM_INTERPRET_NAME interpretBytecode
-#define VM_INTERPRET_STORAGE
+static InterpretResult vmInterpretProgram(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
+                                          HashTable* procedures, uint32_t entry);
+
+// The run is over with its last thread, and Ctrl-C works until then.
+static InterpretResult vmEndProgram(VM* vm, InterpretResult result) {
+    bool ended = true;
+    if (!vmThreadPoolIsUntouched(vm)) {
+        ended = vmStopWorkers(vm, atomic_load(&vm->ended_by_call) != 0 ? VM_HALT_WAIT_MS : -1);
+        (void)vmTakeTaskInterrupt(vm);  // it may have ended a worker's write, and waits on the task still
+    }
+#if defined(PSCAL_TARGET_IOS)
+    gVmRunWasInterrupted = vmEndedByInterrupt(vm);
+    pscalRuntimeVmGiveBackInput();
+#else
+    if (vmEndedByInterrupt(vm)) {
+        vmLetGoOfPipes(true);
+        vmLeaveOutputPipes();
+    }
+#endif
+    if (!ended) {
+        vmHaltProcess(vmRunExitStatus(vm, result));
+    }
+    return atomic_load(&vm->ended_by_call) > 0 ? INTERPRET_OK : result;
+}
+
+void vmForgetInterrupt(void) {
+#if defined(PSCAL_TARGET_IOS)
+    gVmRunWasInterrupted = false;
+#endif
+}
+
+InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
+                                  HashTable* procedures, uint32_t entry) {
+#ifdef SUPPRESS_EXIT
+    VM* previous = pscalRunOnVm(vm);
+#endif
+    InterpretResult result = vmInterpretProgram(vm, chunk, globals, const_globals, procedures, entry);
+    if (vm && vmIsRootExecutor(vm) && !frontendIsShell()) {
+        result = vmEndProgram(vm, result);
+    }
+#ifdef SUPPRESS_EXIT
+    pscalRunOnVm(previous);
+#endif
+    return result;
+}
+
+#ifdef SUPPRESS_EXIT
+void vmStopAfterError(VM* vm) {
+    (void)vmStopHere(vm);
+}
+#endif
+#define VM_INTERPRET_NAME vmInterpretProgram
+#define VM_INTERPRET_STORAGE static
 #endif /* !VM_INTERPRET_SECOND_PASS */
 
 VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry) {
@@ -14709,14 +15240,14 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
     }
 
     vm->chunk = chunk;
+    atomic_store(&vm->uses_screen, 0);
 
     // VM 2.0 Phase 2a (plan §5.6): one-time-per-chunk prep before any
     // instruction runs. `chunk` can be shared across multiple interpretBytecode()
     // calls (THREAD_CREATE spawns a new VM against the *same* chunk pointer;
     // an embedded shell closure's own chunk can likewise be invoked more than
     // once, potentially from different threads), so this is guarded by
-    // globals_mutex -- the same lock already used for other per-chunk shared
-    // state. By this point the VM 2.0 Phase 2b link step (compiler/
+    // vmPrepareLock. By this point the VM 2.0 Phase 2b link step (compiler/
     // bytecode_link.c) has already run -- either in cache.c's
     // loadBytecodeFromCache()/loadBytecodeFromFile() (loaded chunk, before
     // verification) or, for a fresh compile, in the calling frontend's
@@ -14735,7 +15266,7 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
     // release store below, so a thread that sees `true` also sees the
     // caches table and the protected code it guards.
     if (!atomic_load_explicit(&chunk->prepared_for_execution, memory_order_acquire)) {
-        pthread_mutex_lock(&globals_mutex);
+        pthread_mutex_lock(&vmPrepareLock);
         if (!atomic_load_explicit(&chunk->prepared_for_execution, memory_order_relaxed)) {
             if (chunk->cache_count > 0 && !chunk->caches) {
                 chunk->caches = (CacheSlot*)calloc((size_t)chunk->cache_count, sizeof(CacheSlot));
@@ -14772,7 +15303,7 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
             if (caches_ok && protect_ok) {
                 atomic_store_explicit(&chunk->prepared_for_execution, true, memory_order_release);
             }
-            pthread_mutex_unlock(&globals_mutex);
+            pthread_mutex_unlock(&vmPrepareLock);
             if (!caches_ok) {
                 runtimeError(vm, "VM Error: out of memory allocating global-access cache table.");
                 return INTERPRET_RUNTIME_ERROR;
@@ -14782,7 +15313,7 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
                 return INTERPRET_RUNTIME_ERROR;
             }
         } else {
-            pthread_mutex_unlock(&globals_mutex);
+            pthread_mutex_unlock(&vmPrepareLock);
         }
     }
 
@@ -14813,16 +15344,25 @@ native_step_resume:;
     // 0x00-0x63 published page, and the whole 0x64-0xFF reserved space) point
     // at LABEL_INVALID so `goto *dispatch_table[instruction_val]` is always
     // safe for any uint8_t opcode byte with no bounds check on the hot path.
+    // Filled by the first thread to come here: with a constant table GCC made
+    // integer loops 6 % slower on ARM.
     static void *dispatch_table[256];
-    static bool dispatch_table_ready = false;
-    if (!dispatch_table_ready) {
-        for (int dt_i = 0; dt_i < 256; ++dt_i) {
-            dispatch_table[dt_i] = &&LABEL_INVALID;
-        }
+    static atomic_int dispatch_table_state; // 0 empty, 1 being filled, 2 ready
+    if (atomic_load_explicit(&dispatch_table_state, memory_order_acquire) != 2) {
+        int empty = 0;
+        if (atomic_compare_exchange_strong(&dispatch_table_state, &empty, 1)) {
+            for (int dt_i = 0; dt_i < 256; ++dt_i) {
+                dispatch_table[dt_i] = &&LABEL_INVALID;
+            }
 #define OP(name, value, operands, stack_in, stack_out) dispatch_table[value] = &&LABEL_##name;
 #include "compiler/opcodes.def"
 #undef OP
-        dispatch_table_ready = true;
+            atomic_store_explicit(&dispatch_table_state, 2, memory_order_release);
+        } else {
+            while (atomic_load_explicit(&dispatch_table_state, memory_order_acquire) != 2) {
+                sched_yield();
+            }
+        }
     }
 #endif
 
@@ -14850,13 +15390,13 @@ native_step_resume:;
     goto fetch_instruction;
 #endif
 
-    // Initialize stream globals lazily. These are shared symbols, so avoid
-    // per-run/per-thread rebinding that can race across concurrent VMs.
-    if (vm->vmGlobalSymbols) {
+    // Initialize stream globals lazily. These are the run's, and its threads
+    // find them set: one starting after Close(Output) opened it again.
+    if (vm->vmGlobalSymbols && !vm->owningThread) {
         FILE* runtime_stdin = pscalRuntimeVmStdin();
         FILE* runtime_stdout = pscalRuntimeVmStdout();
         FILE* runtime_stderr = pscalRuntimeVmStderr();
-        pthread_mutex_lock(&globals_mutex);
+        pthread_mutex_lock(&vmPrepareLock);
         Symbol* stdinSym = hashTableLookup(vm->vmGlobalSymbols, "stdin");
         if (stdinSym && stdinSym->value &&
             VALUE_TYPE(*stdinSym->value) == TYPE_FILE &&
@@ -14891,7 +15431,7 @@ native_step_resume:;
             AS_FILE(*outputSym->value) == NULL) {
             AS_FILE(*outputSym->value) = runtime_stdout;
         }
-        pthread_mutex_unlock(&globals_mutex);
+        pthread_mutex_unlock(&vmPrepareLock);
     }
 
     // Establish a base call frame for the main program if none has been
@@ -15443,13 +15983,13 @@ native_step_resume:;
     // them, and any instruction that can set an exit or abort flag ends in a
     // plain `break`. Those checks took 10% to 13% of the time in compute loops.
 #define VM_NEXT_SIMPLE() \
-    if (!__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
+    if (!__builtin_expect(VM_FLAG(vm, runtime_error_raised), 0)) goto fetch_instruction
 // VM_NEXT_SIMPLE for an opcode that took the loop-top checks before the hot
 // path work (element and indirect access, integer division, INC_LOCAL):
 // like VM_NEXT_SIMPLE it is only for an opcode that can stop the program
 // through runtimeError alone. -O0 keeps the checks after it.
 #define VM_NEXT_OPT() \
-    if (!vm->opt_disabled && !__builtin_expect(vm->runtime_error_raised, 0)) goto fetch_instruction
+    if (!vm->opt_disabled && !__builtin_expect(VM_FLAG(vm, runtime_error_raised), 0)) goto fetch_instruction
 
 #if !VM_STEP_MODE
     if (gPscalNativeMain && chunk == gPscalNativeChunk && entry == 0) {
@@ -15457,6 +15997,13 @@ native_step_resume:;
     }
 #endif
     uint8_t instruction_val;
+#if defined(PSCAL_TARGET_IOS)
+    // A program looks at its task when any task was sent a signal, and now and then in any case. A shell's
+    // commands have tasks of their own, so it always looks.
+    const bool always_look = frontendIsShell();
+    unsigned signal_news = 0;
+    int passes_to_look = 0;
+#endif
     for (;;) {
 #if VM_STEP_MODE
 native_attend_top:;
@@ -15465,7 +16012,10 @@ native_attend_top:;
         /* `kill` cancels a job's thread, and a loop that makes no calls has no other place to
          * stop. Between instructions it holds no lock. */
         pthread_testcancel();
-        if (vmIsRootExecutor(vm)) {
+        if (vmIsRootExecutor(vm) && (always_look || passes_to_look-- == 0 ||
+                                     signal_news != __atomic_load_n(&gVprocSignalNews, __ATOMIC_RELAXED))) {
+            signal_news = __atomic_load_n(&gVprocSignalNews, __ATOMIC_RELAXED);
+            passes_to_look = 0;  // until nothing was found
             if (vprocWaitIfStopped(vprocCurrent())) {
                 if (vmIosDebugEnabled()) {
                     long ip_offset = -1;
@@ -15486,34 +16036,33 @@ native_attend_top:;
                 vm->exit_requested = true;
                 vm->current_builtin_name = "signal";
             }
+            if (vprocTaskInterruptedHere()) {
+                (void)vmTakeTaskInterrupt(vm);
+            } else if (!vprocTaskKilledHere()) {
+                passes_to_look = 1000;
+            }
         }
 #endif
-#if !defined(PSCAL_TARGET_IOS)
         // Both consumers below are no-ops unless a signal flag or one of
         // these VM flags is set, so test those inline first: this check runs
         // before every instruction. A task's cancel/kill arrives as its VM's
         // abort_requested (vmThreadRequestStop); a pause has no such flag,
         // so its slot's `paused` is tested here too.
-        if (pscalRuntimeSignalAttention() ||
-            vm->abort_requested || vm->exit_requested ||
-            (vm->threadOwner && (vm->threadOwner->abort_requested ||
-                                 vm->threadOwner->exit_requested)) ||
+        if (pscalRuntimeSignalAttention() || vmStopFlags(vm) ||
+            (vm->threadOwner && vmStopFlags(vm->threadOwner)) ||
             (vm->owningThread &&
-             atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)))
-#endif
-        {
-            // A thread's uncaught Pascal raise (vmBuiltinPascalRaiseCheck):
-            // the message is printed, this is the root VM stopping. Tested
-            // before anything can take abort_requested for an interrupt.
-            if (atomic_load(&vm->pas_unhandled_in_thread)) {
-                vm->abort_requested = true;
-                vm->runtime_error_raised = true;
-                return INTERPRET_RUNTIME_ERROR;
+             atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed))) {
+            // A halt, or a thread's uncaught Pascal raise, whose message is
+            // printed (vmBuiltinPascalRaiseCheck): this is the root VM
+            // stopping. Tested before anything can take abort_requested for
+            // an interrupt.
+            if (atomic_load(&vm->ended_by_call) != 0) {
+                return vmStopHere(vm);
             }
             if (vmConsumeSuspendRequest(vm)) {
                 /* Marked as a cooperative stop request; unwind below via exit_requested. */
             }
-            if (vmConsumeInterruptRequest(vm)) {
+            if (vmConsumeInterruptFlags(vm)) {
                 /* VM abort flag is set; let the normal exit/abort handling run. */
             }
         }
@@ -15528,19 +16077,17 @@ native_attend_top:;
         // Code that clears abort_requested after reporting has handled the
         // error itself (the shell recovers from some builtin failures that
         // way), so that case carries on as before.
-        if (vm->runtime_error_raised) {
+        if (VM_FLAG(vm, runtime_error_raised)) {
             if (vm->abort_requested) {
                 return INTERPRET_RUNTIME_ERROR;
             }
             vm->runtime_error_raised = false;
         }
-        if (vm->exit_requested || vm->abort_requested) {
+        if (vmStopFlags(vm) && (vm->exit_requested || vm->abort_requested)) {
             // The flag can also land between the test above and this one;
             // here it would be unwound as an interrupt and cleared.
-            if (atomic_load(&vm->pas_unhandled_in_thread)) {
-                vm->abort_requested = true;
-                vm->runtime_error_raised = true;
-                return INTERPRET_RUNTIME_ERROR;
+            if (atomic_load(&vm->ended_by_call) != 0) {
+                return vmStopHere(vm);
             }
             // A stop request for this worker's job (which may land after the
             // check above) ends the job; it is not an Exit that leaves one
@@ -15550,6 +16097,11 @@ native_attend_top:;
             }
             if (shellRuntimeShouldDeferExit(vm)) {
                 continue;
+            }
+            // Ctrl-C ends the program, and not only the routine it is in.
+            if (vmEndedByInterrupt(vm)) {
+                vm->abort_requested = true;
+                return INTERPRET_RUNTIME_ERROR;
             }
             bool suspend_unwind = vm->suspend_unwind_requested && !vm->abort_requested;
             bool halted = false;
@@ -18386,9 +18938,9 @@ comparison_error_label:
                 // tell a loop body's re-run apart from a second declaration.
                 int define_pc = (int)(vm->ip - vm->chunk->code) - 1;
                 uint16_t slot = READ_SHORT(vm);
-                pthread_mutex_lock(&globals_mutex);
+                if (!vmRunLock(vm)) return vmStopHere(vm);
                 InterpretResult r = handleDefineGlobalSlot(vm, slot, define_pc);
-                pthread_mutex_unlock(&globals_mutex);
+                vmRunUnlock(vm);
                 if (r != INTERPRET_OK) return r;
                 break;
             }
@@ -18488,10 +19040,10 @@ comparison_error_label:
                     break;
                 }
 
-                pthread_mutex_lock(&globals_mutex);
+                if (!vmRunLock(vm)) return vmStopHere(vm);
                 Symbol* sym = vm->chunk->global_slots[slot].symbol;
                 if (!sym) {
-                    pthread_mutex_unlock(&globals_mutex);
+                    vmRunUnlock(vm);
                     const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[slot] : "?";
                     runtimeError(vm, "Runtime Error: Global variable '%s' not defined for assignment.", name);
                     return INTERPRET_RUNTIME_ERROR;
@@ -18500,7 +19052,7 @@ comparison_error_label:
                 if (!sym->value) {
                     sym->value = (Value*)malloc(sizeof(Value));
                     if (!sym->value) {
-                        pthread_mutex_unlock(&globals_mutex);
+                        vmRunUnlock(vm);
                         runtimeError(vm, "VM Error: Malloc failed for symbol value in SET_GSLOT.");
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -18509,7 +19061,7 @@ comparison_error_label:
 
                 Value value_from_stack = pop(vm);
                 updateSymbolDirect(sym, sym->name, value_from_stack);
-                pthread_mutex_unlock(&globals_mutex);
+                vmRunUnlock(vm);
                 break;
             }
             case GET_LOCAL: {
@@ -19729,7 +20281,7 @@ comparison_error_label:
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 HostFn func = vm->host_functions[host_id];
-                // Do not hold globals_mutex around host calls that may block (e.g., thread waits),
+                // Do not hold the run's lock around host calls that may block (e.g., thread waits),
                 // or that start threads which immediately need to access globals during VM init.
                 // Individual host functions should lock as needed.
                 Value result = func(vm);

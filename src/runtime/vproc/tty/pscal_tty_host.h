@@ -42,8 +42,12 @@ int pscalTtyCheckGroup(int sid, int pgid);
 /* A signal may have come for the caller while it waited on a terminal (L10). Delivers it:
  * a handler runs, a stop stops here until continued. 0 to go on waiting, which is no
  * signal, an ignored one, a stop now continued or a handler with SA_RESTART; _EINTR for the
- * call to give up. Called holding no terminal lock. */
+ * call to give up, PSCAL_TTY_START_OVER for it to look at everything again, job control too, as
+ * it was stopped for a while. Called holding no terminal lock. */
 int pscalTtySignalCheck(void);
+#define PSCAL_TTY_START_OVER (-512)
+/* Is the caller stopped? Then it stops here until it is continued, and this is true. */
+bool pscalTtyStopHere(void);
 /* TIOCNOTTY by a process that doesn't lead its session: only that process lets go. */
 void pscalTtyCallerGiveUpTerminal(void);
 bool pscalTtyCallerGaveUpTerminal(void);

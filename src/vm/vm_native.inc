@@ -970,7 +970,7 @@ int pscalNativeCallHost(VM* vm, uint32_t pc) {
     vm->lastInstruction = at;
     vm->ip = at + 2;
     Value result = vm->host_functions[id](vm);
-    if (vm->abort_requested) {
+    if (VM_FLAG(vm, abort_requested)) {
         freeValue(&result);
         return 1;
     }
@@ -6286,7 +6286,7 @@ static bool vmNativeEmitParts(BytecodeChunk* chunk, HashTable* procedures, FILE*
     // What the VM's loop top tests before every instruction. Tested here on
     // backward jumps and at dispatch; a hit runs the instruction in the VM,
     // which then acts on it exactly as the VM would.
-    fprintf(f, "#define ATTN() __builtin_expect(pscalRuntimeSignalAttention() || vm->abort_requested || vm->exit_requested || vm->runtime_error_raised || (vm->threadOwner && (vm->threadOwner->abort_requested || vm->threadOwner->exit_requested)) || (vm->owningThread && atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)), 0)\n\n");
+    fprintf(f, "#define ATTN() __builtin_expect(pscalRuntimeSignalAttention() || vmStopFlags(vm) || (vm->threadOwner && vmStopFlags(vm->threadOwner)) || (vm->owningThread && atomic_load_explicit(&vm->owningThread->paused, memory_order_relaxed)), 0)\n\n");
     // In typed code, which calls nothing that could raise one of those: the
     // whole test once in 256 loop turns (tk_, the function's own) or calls
     // between frameless routines (the VM's count), so a signal or an abort

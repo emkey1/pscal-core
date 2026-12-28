@@ -13,6 +13,70 @@
 
 #if defined(PSCAL_TARGET_IOS)
 #include <dlfcn.h>
+#include "runtime/vproc/vproc.h"
+
+typedef struct {
+    int (*lookup)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+    void (*release)(struct addrinfo *);
+    char *node;
+    char *service;
+    struct addrinfo hints;
+    bool hinted;
+    struct addrinfo *found;
+    int rc;
+    int error;
+} HostsSystemLookup;
+
+static void hostsSystemLookupRun(void *arg) {
+    HostsSystemLookup *work = (HostsSystemLookup *)arg;
+    work->rc = work->lookup(work->node, work->service, work->hinted ? &work->hints : NULL, &work->found);
+    work->error = errno;
+}
+
+static void hostsSystemLookupDrop(void *arg) {
+    HostsSystemLookup *work = (HostsSystemLookup *)arg;
+    if (work->found) {
+        work->release(work->found);
+    }
+    free(work->node);
+    free(work->service);
+    free(work);
+}
+
+int pscalHostsSystemLookup(int (*lookup)(const char *, const char *, const struct addrinfo *, struct addrinfo **),
+                           void (*release)(struct addrinfo *),
+                           const char *node, const char *service,
+                           const struct addrinfo *hints, struct addrinfo **res) {
+    HostsSystemLookup *work = (HostsSystemLookup *)calloc(1, sizeof(*work));
+    if (!work) {
+        return EAI_MEMORY;
+    }
+    work->lookup = lookup;
+    work->release = release;
+    work->node = node ? strdup(node) : NULL;
+    work->service = service ? strdup(service) : NULL;
+    if (hints) {
+        work->hints = *hints;
+        work->hinted = true;
+    }
+    if ((node && !work->node) || (service && !work->service)) {
+        hostsSystemLookupDrop(work);
+        return EAI_MEMORY;
+    }
+    if (!vprocRunApart(hostsSystemLookupRun, hostsSystemLookupDrop, work)) {
+        errno = EINTR;
+        return EAI_SYSTEM;
+    }
+    int rc = work->rc;
+    int error = work->error;
+    *res = work->found;
+    work->found = NULL;
+    hostsSystemLookupDrop(work);
+    errno = error;
+    return rc;
+}
+#else
+#define pscalHostsSystemLookup(lookup, release, node, service, hints, res) (lookup)((node), (service), (hints), (res))
 #endif
 
 #ifndef PSCAL_HOSTS_CUSTOM_IMPL
@@ -75,7 +139,7 @@ static bool buildHostsPath(const char *root, char *out, size_t out_size) {
 
 static const char *pscalHostsPath(void) {
 #if defined(PSCAL_TARGET_IOS)
-    static char path[PATH_MAX];
+    static _Thread_local char path[PATH_MAX];
     const char *candidates[7] = {0};
     size_t count = 0;
     const char *etc_root = getenv("PSCALI_ETC_ROOT");
@@ -156,7 +220,7 @@ static bool resolveServicePort(const char *service,
     service_hints.ai_flags &= ~(AI_NUMERICHOST | AI_CANONNAME);
 
     struct addrinfo *tmp = NULL;
-    int rc = sys(NULL, service, &service_hints, &tmp);
+    int rc = pscalHostsSystemLookup(sys, sys_free, NULL, service, &service_hints, &tmp);
     if (rc != 0 || !tmp) {
         if (tmp) {
             sys_free(tmp);
@@ -410,7 +474,7 @@ int pscalHostsGetAddrInfo(const char *node, const char *service,
             return EAI_FAIL;
         }
         struct addrinfo *tmp = NULL;
-        int rc = sys(node, service, hints, &tmp);
+        int rc = pscalHostsSystemLookup(sys, sys_free, node, service, hints, &tmp);
         if (rc != 0) {
             return rc;
         }
@@ -435,7 +499,7 @@ int pscalHostsGetAddrInfo(const char *node, const char *service,
     }
 
     struct addrinfo *tmp = NULL;
-    int rc = sys(node, service, hints, &tmp);
+    int rc = pscalHostsSystemLookup(sys, sys_free, node, service, hints, &tmp);
     if (rc != 0) {
         return rc;
     }

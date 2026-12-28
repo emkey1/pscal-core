@@ -15,11 +15,13 @@ static inline const char *pscalPathVirtualized_hostPath(const char *path, char e
 #else
 #include <dirent.h>
 #include <glob.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 
 int pscalPathVirtualized_chdir(const char *path);
 char *pscalPathVirtualized_getcwd(char *buffer, size_t size);
@@ -45,6 +47,9 @@ int pscalPathVirtualized_unlink(const char *path);
 int pscalPathVirtualized_remove(const char *path);
 int pscalPathVirtualized_rename(const char *oldpath, const char *newpath);
 DIR *pscalPathVirtualized_opendir(const char *name);
+/* A walk through a tree of directories reads and writes no file, so this is where a kill can end it. */
+struct dirent *pscalPathVirtualized_readdir(DIR *dir);
+int pscalPathVirtualized_closedir(DIR *dir);
 int pscalPathVirtualized_glob(const char *pattern,
                               int flags,
                               int (*errfunc)(const char *, int),
@@ -53,12 +58,21 @@ int pscalPathVirtualized_symlink(const char *target, const char *linkpath);
 int pscalPathVirtualized_link(const char *oldpath, const char *newpath);
 ssize_t pscalPathVirtualized_readlink(const char *path, char *buf, size_t size);
 char *pscalPathVirtualized_realpath(const char *path, char *resolved_path);
+/* A file's extended attributes, but for the one that records its owner, which only chown writes: a
+ * copy that took it along would be root's when a user copied root's file. */
+ssize_t pscalPathVirtualized_getxattr(const char *path, const char *name, void *value, size_t size,
+                                      uint32_t position, int options);
+ssize_t pscalPathVirtualized_listxattr(const char *path, char *names, size_t size, int options);
+int pscalPathVirtualized_setxattr(const char *path, const char *name, const void *value, size_t size,
+                                  uint32_t position, int options);
 /* For a library that opens the file itself, which the macros below cannot reach: the host
  * path to hand it. A relative path starts from the vproc's directory, not the process's. */
 const char *pscalPathVirtualized_hostPath(const char *path, char expanded[PATH_MAX]);
 /* The vproc slot behind a stream pscalPathVirtualized_fopen made on a device, whose fileno is
  * -1 because it has no host descriptor. -1 for any other stream. */
 int pscalPathVirtualized_streamSlot(FILE *stream);
+/* Closing such a stream leaves its slot open from here on. */
+void pscalPathVirtualized_streamLeaveSlot(FILE *stream);
 
 #if !defined(PATH_VIRTUALIZATION_NO_MACROS)
 #define chdir(path) pscalPathVirtualized_chdir(path)
@@ -101,10 +115,17 @@ int pscalPathVirtualized_streamSlot(FILE *stream);
 #define remove(path) pscalPathVirtualized_remove(path)
 #define rename(oldpath, newpath) pscalPathVirtualized_rename(oldpath, newpath)
 #define opendir(name) pscalPathVirtualized_opendir(name)
+#define readdir(dir) pscalPathVirtualized_readdir(dir)
+#define closedir(dir) pscalPathVirtualized_closedir(dir)
 #define symlink(target, linkpath) pscalPathVirtualized_symlink(target, linkpath)
 #define link(oldpath, newpath) pscalPathVirtualized_link(oldpath, newpath)
 #define readlink(path, buf, size) pscalPathVirtualized_readlink(path, buf, size)
 #define realpath(path, resolved_path) pscalPathVirtualized_realpath(path, resolved_path)
+#define getxattr(path, name, value, size, position, options) \
+    pscalPathVirtualized_getxattr(path, name, value, size, position, options)
+#define listxattr(path, names, size, options) pscalPathVirtualized_listxattr(path, names, size, options)
+#define setxattr(path, name, value, size, position, options) \
+    pscalPathVirtualized_setxattr(path, name, value, size, position, options)
 #endif /* PATH_VIRTUALIZATION_NO_MACROS */
 
 #endif /* PSCAL_TARGET_IOS */

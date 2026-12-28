@@ -570,6 +570,7 @@ Value vmBuiltinShellPipeline(VM *vm, int arg_count, Value *args) {
         if (!shellEnsurePipeline(stages, negated)) {
             runtimeError(vm, "shell pipeline: unable to allocate context");
             free(merge_pattern);
+            shellGiveUpCommand(1);
             goto cleanup;
         }
         ctx->async = async;
@@ -810,18 +811,12 @@ Value vmHostShellScopeIsReady(VM *vm) {
 /* A body's own redirections are final: nothing runs after them, not even its EXIT trap,
  * so what they replaced is let go of now. A saved copy would keep the caller's stdout open
  * for as long as the body runs, and whoever reads that pipe would wait for a background job
- * that sent its output elsewhere. A host runs a body in a forked child. On iOS the redirections
- * of a worker reach only the slots of its own vproc, which end with it; other threads
- * also change the process's descriptors, and those must be put back. */
+ * that sent its output elsewhere. A host runs a body in a forked child. On iOS it has a vproc of
+ * its own, whose slots end with it. */
 static void shellDropFinalRedirBackups(const char *meta, ShellExecRedirBackup **backups, size_t *count) {
     if (!meta || !strstr(meta, "final=1")) {
         return;
     }
-#if defined(PSCAL_TARGET_IOS)
-    if (!gShellBackgroundWorkerActive) {
-        return;
-    }
-#endif
     shellFreeExecRedirBackups(*backups, *count);
     *backups = NULL;
     *count = 0;
@@ -1193,6 +1188,8 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
         if (frame->kind == SHELL_LOOP_KIND_CFOR) {
             shellLoopCForFailed(frame);
         } else {
+            /* Without its parts a loop would go round for ever. */
+            frame->skip_body = true;
             frame->status = 1;
             shellUpdateStatus(1);
         }
@@ -1410,11 +1407,12 @@ static Value shellCaseClauseCall(VM *vm, int arg_count, Value *args) {
             shellUpdateStatus(1);
             goto cleanup;
         }
-        if (shellWordShouldGlob(pattern_flags, expanded_pattern)) {
+        bool extglob = shellWordHasExtglob(pattern_text, expanded_pattern);
+        if (shellWordShouldGlob(pattern_flags, expanded_pattern, extglob)) {
             ShellPatternFlags match_flags = shellShoptOptionEnabled("nocasematch")
                 ? SHELL_PATTERN_NOCASE
                 : SHELL_PATTERN_NONE;
-            char *glob_pattern = shellGlobPatternFromField(expanded_pattern);
+            char *glob_pattern = shellGlobPatternFromField(expanded_pattern, extglob);
             int match_rc = glob_pattern ? shellPatternMatchEx(glob_pattern, subject, match_flags) : FNM_NOMATCH;
             free(glob_pattern);
             if (match_rc == 0) {
@@ -1652,49 +1650,45 @@ static bool shellTestTryFastEvaluation(const char **argv, int argc, bool *out_re
         return false;
     }
 
-    if (argc == 0) {
-        *out_result = false;
-        return true;
-    }
-
-    if (argc == 1) {
-        *out_result = (argv[0] && argv[0][0] != '\0');
-        return true;
-    }
-
-    /* With three words a binary operator comes first, so a value that happens to be ! is a value. */
-    if (argc == 3) {
-        bool binary_result = false;
-        if (shellTestApplyBinary(argv[0], argv[1], argv[2], &binary_result)) {
-            *out_result = binary_result;
+    bool negate = false;
+    while (true) {
+        if (argc <= 1) {
+            *out_result = (argc == 1 && argv[0] && argv[0][0] != '\0') != negate;
             return true;
         }
-        if (strcmp(argv[1], "-a") == 0) {
-            *out_result = (argv[0][0] != '\0' && argv[2][0] != '\0');
-            return true;
-        }
-        if (strcmp(argv[1], "-o") == 0) {
-            *out_result = (argv[0][0] != '\0' || argv[2][0] != '\0');
-            return true;
-        }
-        if (shellTestIsBinaryOperator(argv[1])) {
-            return false;
-        }
-    }
 
-    if (strcmp(argv[0], "!") == 0) {
-        bool inner = false;
-        if (!shellTestTryFastEvaluation(argv + 1, argc - 1, &inner)) {
-            return false;
+        /* With three words a binary operator comes first, so a value that happens to be ! is a value. */
+        if (argc == 3) {
+            bool binary_result = false;
+            if (shellTestApplyBinary(argv[0], argv[1], argv[2], &binary_result)) {
+                *out_result = binary_result != negate;
+                return true;
+            }
+            if (strcmp(argv[1], "-a") == 0) {
+                *out_result = (argv[0][0] != '\0' && argv[2][0] != '\0') != negate;
+                return true;
+            }
+            if (strcmp(argv[1], "-o") == 0) {
+                *out_result = (argv[0][0] != '\0' || argv[2][0] != '\0') != negate;
+                return true;
+            }
+            if (shellTestIsBinaryOperator(argv[1])) {
+                return false;
+            }
         }
-        *out_result = !inner;
-        return true;
+
+        if (strcmp(argv[0], "!") != 0) {
+            break;
+        }
+        negate = !negate;
+        argv++;
+        argc--;
     }
 
     if (argc == 2) {
         bool unary_result = false;
         if (shellTestApplyUnary(argv[0], argv[1], &unary_result)) {
-            *out_result = unary_result;
+            *out_result = unary_result != negate;
             return true;
         }
     }
@@ -1739,6 +1733,10 @@ static bool shellTestParsePrimary(ShellTestParser *parser, bool *out_result) {
     }
     const char *token = parser->argv[parser->pos];
     if (strcmp(token, "(") == 0) {
+        if (pscalStackLow()) {
+            shellTestReportError(parser, "the expression is nested too deeply");
+            return false;
+        }
         parser->pos++;
         bool inner = false;
         if (!shellTestParseExpression(parser, &inner)) {
@@ -2014,7 +2012,14 @@ static bool shellParseLong(const char *text, long *out_value) {
     errno = 0;
     char *end = NULL;
     long value = strtol(text, &end, 10);
-    if (errno != 0 || !end || *end != '\0') {
+    if (errno != 0 || !end || end == text) {
+        return false;
+    }
+    /* Blanks may stand on both sides of a number. */
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end != '\0') {
         return false;
     }
     *out_value = value;
@@ -2419,6 +2424,13 @@ static bool shellCondParsePrimary(ShellCondParser *parser) {
         return false;
     }
     if (strcmp(first, "(") == 0) {
+        if (pscalStackLow()) {
+            if (!parser->error) {
+                shellReportRecoverableError(gShellCurrentVm, true, "[[: the expression is nested too deeply");
+            }
+            parser->error = true;
+            return false;
+        }
         parser->pos++;
         bool result = shellCondParseOr(parser);
         if (!shellCondPeekIs(parser, ")")) {
@@ -2467,11 +2479,12 @@ static bool shellCondParsePrimary(ShellCondParser *parser) {
 }
 
 static bool shellCondParseNot(ShellCondParser *parser) {
-    if (shellCondPeekIs(parser, "!")) {
+    bool negate = false;
+    while (shellCondPeekIs(parser, "!")) {
         parser->pos++;
-        return !shellCondParseNot(parser);
+        negate = !negate;
     }
-    return shellCondParsePrimary(parser);
+    return shellCondParsePrimary(parser) != negate;
 }
 
 static bool shellCondParseAnd(ShellCondParser *parser) {
@@ -3088,6 +3101,9 @@ typedef struct {
     FrontendKind kind;
     bool *reset_flag; /* optional */
     volatile int *exited_flag; /* optional: set last, however the thread ends */
+#if defined(PSCAL_TARGET_IOS)
+    struct VM_s *vm_before; /* what the thread ran before this program */
+#endif
 } ShellFrontendCleanupCtx;
 
 static void shellFrontendCleanup(void *arg) {
@@ -3095,8 +3111,15 @@ static void shellFrontendCleanup(void *arg) {
     if (!ctx) {
         return;
     }
+#if defined(PSCAL_TARGET_IOS)
+    const bool all_gone = vmRunAbandoned(ctx->vm_before);
+#else
+    const bool all_gone = true;
+#endif
     if (!ctx->reset_flag || !*ctx->reset_flag) {
-        shellInvalidateFrontendState(ctx->kind);
+        if (all_gone) {
+            shellInvalidateFrontendState(ctx->kind);
+        }
         if (ctx->reset_flag) {
             *ctx->reset_flag = true;
         }
@@ -3132,7 +3155,7 @@ typedef struct ShellToolSuspendCheckpoint {
     int worker_param_count;
     char **worker_param_values;
     bool worker_param_owned;
-    int released_globals_lock_count;
+    int run_lock_depth;
     bool swapped;
     struct ShellToolSuspendCheckpoint *previous;
 } ShellToolSuspendCheckpoint;
@@ -3190,10 +3213,7 @@ void shellToolSuspendCheckpointBeforeWait(void) {
     ctx->worker_param_count = gParamCount;
     ctx->worker_param_values = gParamValues;
     ctx->worker_param_owned = gParamValuesOwned;
-    ctx->released_globals_lock_count = 0;
-    while (pthread_mutex_unlock(&globals_mutex) == 0) {
-        ctx->released_globals_lock_count++;
-    }
+    ctx->run_lock_depth = vmRunLockRelease(pscalRunVm());
 
     if (ctx->shell_state) {
         pascalPopGlobalState(ctx->shell_state);
@@ -3249,10 +3269,8 @@ void shellToolSuspendCheckpointAfterWait(void) {
     gParamCount = ctx->worker_param_count;
     gParamValues = ctx->worker_param_values;
     gParamValuesOwned = ctx->worker_param_owned;
-    for (int i = 0; i < ctx->released_globals_lock_count; ++i) {
-        pthread_mutex_lock(&globals_mutex);
-    }
-    ctx->released_globals_lock_count = 0;
+    vmRunLockRetake(pscalRunVm(), ctx->run_lock_depth);
+    ctx->run_lock_depth = 0;
     ctx->swapped = false;
     if (SHELL_TOOL_DEBUG()) {
         fprintf(stderr,
@@ -3337,6 +3355,9 @@ static int shellRunToolInlineWithRestore(ShellToolEntryFn entry,
     ShellFrontendCleanupCtx cleanup_ctx = {
         .kind = target_kind,
         .reset_flag = &frontend_reset,
+#if defined(PSCAL_TARGET_IOS)
+        .vm_before = pscalRunVm(),
+#endif
     };
     pthread_cleanup_push(shellFrontendCleanup, &cleanup_ctx);
     status = entry(argc, argv);
@@ -3478,6 +3499,9 @@ static void *shellToolThreadMain(void *arg) {
         .kind = ctx->frontend_kind,
         .reset_flag = &ctx->frontend_reset_done,
         .exited_flag = &ctx->worker_exited,
+#if defined(PSCAL_TARGET_IOS)
+        .vm_before = pscalRunVm(),
+#endif
     };
     pthread_cleanup_push(shellFrontendCleanup, &cleanup_ctx);
     bool dbg = SHELL_TOOL_DEBUG();
@@ -3606,6 +3630,13 @@ static void *shellToolThreadMain(void *arg) {
             ctx->stderr_fd = -1;
         }
         ctx->status = ctx->entry(ctx->argc, ctx->argv);
+#if defined(PSCAL_TARGET_IOS)
+        /* A Ctrl-C that came where no program ran, while the source was read or a file closed: it would
+         * have ended a process. */
+        if (vm_frontend && vprocTakeInterrupt()) {
+            ctx->status = 128 + SIGINT;
+        }
+#endif
     } else {
         /* Interrupted */
         ctx->status = 130;
@@ -4845,7 +4876,9 @@ static int shellFlushBuiltinOutput(VM *vm, const char *name) {
     /* A reader that left: with SIGPIPE's default action the kernel has ended this shell or
      * stage by now, with no message. Ignored or trapped, it is a write error like any other. */
     int status = 128 + SIGPIPE;
-    if (errno != EPIPE || shellRuntimeGetSignalTrapAction(SIGPIPE) != SHELL_TRAP_ACTION_DEFAULT) {
+    if (shellRuntimeSignalEndsCommand()) {
+        status = 128 + SIGINT; /* the key ended the wait for a reader (shellOutputMayStop) */
+    } else if (errno != EPIPE || shellRuntimeGetSignalTrapAction(SIGPIPE) != SHELL_TRAP_ACTION_DEFAULT) {
         shellReportRecoverableError(vm, true, "%s: write error: %s", name, strerror(errno));
         status = 1;
     }
@@ -4950,6 +4983,32 @@ Value vmBuiltinShellFalse(VM *vm, int arg_count, Value *args) {
     return makeVoid();
 }
 
+static ssize_t shellReadSourceBytes(void *from, char *into, size_t room) {
+    ssize_t got;
+    do {
+        got = read(*(int *)from, into, room);
+    } while (got < 0 && errno == EINTR && !shellWaitEndsHere());
+    return got;
+}
+
+/* The text to source. A FIFO's other end may be long in coming, and what ends a `read` ends this: NULL then,
+ * with EINTR. */
+static char *shellReadSource(const char *path, size_t *length) {
+    int fd;
+    shellSignalsBreakCalls(true);
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR && !shellWaitEndsHere());
+    char *text = fd >= 0 ? pscalReadTextWith(shellReadSourceBytes, &fd, length) : NULL;
+    int err = errno;
+    shellSignalsBreakCalls(false);
+    if (fd >= 0) {
+        close(fd);
+    }
+    errno = err;
+    return text;
+}
+
 Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
     if (arg_count < 1 || VALUE_TYPE(args[0]) != TYPE_STRING || !AS_STRING(args[0])) {
         runtimeError(vm, "source: expected path to script");
@@ -4982,10 +5041,25 @@ Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
             search = colon ? colon + 1 : NULL;
         }
     }
-    char *source = shellLoadFile(path);
+    if (shellCallTooDeep(vm, path, "source", gShellTextDepth)) {
+        return makeVoid();
+    }
+    size_t length = 0;
+    char *source = shellReadSource(path, &length);
     if (!source) {
-        runtimeError(vm, "source: unable to read '%s'", path);
-        shellUpdateStatus(1);
+        if (errno == EINTR) {
+            shellUpdateStatus(128 + SIGINT);
+        } else {
+            runtimeError(vm, "%s: %s", path, strerror(errno));
+            shellUpdateStatus(1);
+        }
+        return makeVoid();
+    }
+    /* bash looks only at how many NULs there are here. */
+    if (shellDropNulls(source, length) > 256) {
+        runtimeError(vm, "source: %s: cannot execute binary file", path);
+        shellUpdateStatus(126);
+        free(source);
         return makeVoid();
     }
 
@@ -5112,6 +5186,9 @@ Value vmBuiltinShellSource(VM *vm, int arg_count, Value *args) {
 Value vmBuiltinShellEval(VM *vm, int arg_count, Value *args) {
     if (arg_count == 0) {
         shellUpdateStatus(0);
+        return makeVoid();
+    }
+    if (shellCallTooDeep(vm, "eval", "eval", gShellTextDepth)) {
         return makeVoid();
     }
 
@@ -5463,23 +5540,32 @@ Value vmBuiltinShellReturn(VM *vm, int arg_count, Value *args) {
     return makeVoid();
 }
 
-#if defined(PSCAL_TARGET_IOS)
-static bool shellReadTakeInterrupt(void) {
-    int pid = vprocGetPidShim();
-    sigset_t pending;
-    sigemptyset(&pending);
-    if (pid <= 0 || vprocSigpending(pid, &pending) != 0 || !sigismember(&pending, SIGINT)) {
+/* As bash reads it: a sign, digits, a point and digits. Nothing is 0, and there is no exponent. */
+static bool shellReadParseTimeout(const char *text, double *out) {
+    if (!text) {
         return false;
     }
-    sigset_t watch;
-    sigemptyset(&watch);
-    sigaddset(&watch, SIGINT);
-    int signo = 0;
-    return vprocSigwait(pid, &watch, &signo) == 0;
+    const char *digits = text + (*text == '+' || *text == '-');
+    const char *rest = digits + strspn(digits, "0123456789");
+    if (*rest == '.') {
+        rest += 1 + strspn(rest + 1, "0123456789");
+    }
+    if (*rest) {
+        return false;
+    }
+    *out = strtod(digits, NULL);
+    return *text != '-' || *out == 0;
 }
-#endif
 
-/* Up to a delimiter (-1 for none) or a number of bytes (-1 for no limit). */
+/* $TMOUT is the limit of a `read` that names none. */
+static double shellReadDefaultTimeout(void) {
+    ShellLocalVariable *local = shellLocalScopeFind("TMOUT");
+    double seconds = 0;
+    return shellReadParseTimeout(local ? local->value : shellSafeGetenv("TMOUT"), &seconds) && seconds > 0 ? seconds : -1;
+}
+
+/* Up to a delimiter (-1 for none) or a number of bytes (-1 for no limit), for so many seconds in all (-1 for
+ * no limit). With the time up, what has come by then is the text. */
 static ShellReadLineResult shellReadUntilInner(int fd, int delimiter, long limit, double timeout, char **out_line,
                                                size_t *out_length) {
     *out_line = NULL;
@@ -5494,39 +5580,34 @@ static ShellReadLineResult shellReadUntilInner(int fd, int delimiter, long limit
     }
     size_t length = 0;
     bool saw_any = false;
+    ShellReadLineResult result = SHELL_READ_LINE_OK;
+    struct timespec started;
+    clock_gettime(CLOCK_MONOTONIC, &started);
     while (limit < 0 || (long)length < limit) {
+        int ready = 1;
         if (timeout >= 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            double left = timeout - (double)(now.tv_sec - started.tv_sec) - (double)(now.tv_nsec - started.tv_nsec) / 1e9;
             struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-            int ready = poll(&pfd, 1, (int)(timeout * 1000));
+            ready = poll(&pfd, 1, left <= 0 ? 0 : (left < 1e6 ? (int)(left * 1000) + 1 : 1000000000));
+            if (ready == 0 && left < 1e6) {
+                result = SHELL_READ_LINE_TIMEOUT;
+                break;
+            }
             if (ready == 0) {
-                free(buffer);
-                return SHELL_READ_LINE_TIMEOUT;
+                continue;
             }
         }
         char ch = '\0';
-        ssize_t n = read(fd, &ch, 1);
+        ssize_t n = ready > 0 ? read(fd, &ch, 1) : -1;
         if (n < 0) {
-            if (errno == EINTR) {
-#if defined(PSCAL_TARGET_IOS)
-                /* Out of line mode (read -n) the key does not end the read. */
-                if (shellReadTakeInterrupt()) {
-                    free(buffer);
-                    return SHELL_READ_LINE_INTERRUPTED;
-                }
-#else
-                /* A trap runs and the read goes on, as under bash. Anything else ends it. */
-                if (gShellPendingSignals[SIGINT]) {
-                    shellRuntimeProcessPendingSignals();
-                    if (gShellExitRequested || (gShellCurrentVm && gShellCurrentVm->exit_requested)) {
-                        free(buffer);
-                        return SHELL_READ_LINE_INTERRUPTED;
-                    }
-                }
-#endif
+            bool interrupted = errno == EINTR;
+            if (interrupted && !shellWaitEndsHere()) {
                 continue;
             }
             free(buffer);
-            return SHELL_READ_LINE_ERROR;
+            return interrupted ? SHELL_READ_LINE_INTERRUPTED : SHELL_READ_LINE_ERROR;
         }
         if (n == 0) {
             if (!saw_any) {
@@ -5553,19 +5634,14 @@ static ShellReadLineResult shellReadUntilInner(int fd, int delimiter, long limit
     buffer[length] = '\0';
     *out_line = buffer;
     *out_length = length;
-    return SHELL_READ_LINE_OK;
+    return result;
 }
 
 static ShellReadLineResult shellReadUntil(int fd, int delimiter, long limit, double timeout, char **out_line,
                                           size_t *out_length) {
-#if !defined(PSCAL_TARGET_IOS)
-    /* The handler restarts calls, which would leave Ctrl-C waiting for a line. */
-    siginterrupt(SIGINT, 1);
-#endif
+    shellSignalsBreakCalls(true);
     ShellReadLineResult result = shellReadUntilInner(fd, delimiter, limit, timeout, out_line, out_length);
-#if !defined(PSCAL_TARGET_IOS)
-    siginterrupt(SIGINT, 0);
-#endif
+    shellSignalsBreakCalls(false);
     return result;
 }
 
@@ -6343,7 +6419,7 @@ Value vmBuiltinShellPrintf(VM *vm, int arg_count, Value *args) {
                     fflush(out);
                     char count[32];
                     snprintf(count, sizeof(count), "%zu", captured_size - pass_start);
-                    if (!shellSetTrackedVariable(arg_text, count, false)) {
+                    if (!shellAssignVariable(arg_text, count, false)) {
                         ok = false;
                     }
                     break;
@@ -6377,7 +6453,7 @@ printf_done:
     }
     if (variable) {
         char *value = captured ? captured : strdup("");
-        if (!value || !shellSetTrackedVariable(variable, value, false)) {
+        if (!value || !shellAssignVariable(variable, value, false)) {
             ok = false;
         }
         free(value);
@@ -6484,7 +6560,10 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
                                 read_chars = strtol(operand, NULL, 10);
                                 read_exact = opt == 'N';
                             } else if (opt == 't') {
-                                read_timeout = strtod(operand, NULL);
+                                if (!shellReadParseTimeout(operand, &read_timeout)) {
+                                    runtimeError(vm, "read: %s: invalid timeout specification", operand);
+                                    ok = false;
+                                }
                             } else if (opt == 'u') {
                                 read_fd = (int)strtol(operand, NULL, 10);
                             }
@@ -6582,6 +6661,9 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
             write(STDOUT_FILENO, prompt, strlen(prompt));
         }
         fflush(stdout);
+        if (read_timeout < 0) {
+            read_timeout = shellReadDefaultTimeout();
+        }
         if (read_timeout == 0) {
             /* Reads nothing: says whether there is something to read. */
             struct pollfd pfd = {.fd = read_fd, .events = POLLIN, .revents = 0};
@@ -6622,6 +6704,7 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
     }
 
     bool assign_ok = ok;
+    bool has_text = read_result == SHELL_READ_LINE_OK || read_result == SHELL_READ_LINE_TIMEOUT;
     char *cursor = line;
     if (ok && array_name) {
         char *array_cursor = line;
@@ -6637,7 +6720,7 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
                 }
             }
         }
-        if (read_result == SHELL_READ_LINE_OK && array_cursor) {
+        if (has_text && array_cursor) {
             while (*array_cursor) {
                 char *value_copy = shellReadExtractField(&array_cursor, false, raw_mode, ifs);
                 if (!value_copy) {
@@ -6680,16 +6763,16 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
         }
         shellFreeArrayValues(array_values, array_count);
         array_values = NULL;
-        if (read_result == SHELL_READ_LINE_OK) {
+        if (has_text) {
             cursor = array_cursor;
         }
     }
 
-    if (ok && (read_result == SHELL_READ_LINE_OK || read_result == SHELL_READ_LINE_EOF)) {
+    if (ok && (has_text || read_result == SHELL_READ_LINE_EOF)) {
         for (size_t i = 0; i < variable_count; ++i) {
             bool last = (i + 1 == variable_count);
             char *value_copy = NULL;
-            if (read_result == SHELL_READ_LINE_OK) {
+            if (has_text) {
                 value_copy = shellReadExtractField(&cursor, last, raw_mode, ifs);
             } else {
                 value_copy = strdup("");
@@ -6699,7 +6782,7 @@ Value vmBuiltinShellRead(VM *vm, int arg_count, Value *args) {
                 assign_ok = false;
                 break;
             }
-            if (!shellSetTrackedVariable(variables[i], value_copy, false)) {
+            if (!shellAssignVariable(variables[i], value_copy, false)) {
                 runtimeError(vm, "read: unable to set '%s': %s", variables[i], strerror(errno));
                 free(value_copy);
                 assign_ok = false;
@@ -6860,7 +6943,7 @@ Value vmBuiltinShellGetopts(VM *vm, int arg_count, Value *args) {
         const char *match = strchr(optstring, option);
         if (!match || option == ':') {
             char optbuf[2] = {option ? option : '?', '\0'};
-            shellSetTrackedVariable(name, "?", false);
+            shellAssignVariable(name, "?", false);
             shellGetoptsSetOptarg(optbuf);
             if (!silent_errors && option) {
                 fprintf(stderr, "getopts: illegal option -- %c\n", option);
@@ -6892,9 +6975,9 @@ Value vmBuiltinShellGetopts(VM *vm, int arg_count, Value *args) {
             } else {
                 char optbuf[2] = {option, '\0'};
                 if (silent_errors) {
-                    shellSetTrackedVariable(name, ":", false);
+                    shellAssignVariable(name, ":", false);
                 } else {
-                    shellSetTrackedVariable(name, "?", false);
+                    shellAssignVariable(name, "?", false);
                     fprintf(stderr, "getopts: option requires an argument -- %c\n", option);
                 }
                 shellGetoptsSetOptarg(optbuf);
@@ -6915,7 +6998,7 @@ Value vmBuiltinShellGetopts(VM *vm, int arg_count, Value *args) {
         }
 
         char optchar[2] = {option, '\0'};
-        shellSetTrackedVariable(name, optchar, false);
+        shellAssignVariable(name, optchar, false);
         if (optarg_value) {
             shellGetoptsSetOptarg(optarg_value);
             free(optarg_value);
@@ -6999,11 +7082,17 @@ Value vmBuiltinShellMapfile(VM *vm, int arg_count, Value *args) {
     size_t count = 0;
     size_t capacity = 0;
     bool ok = true;
+    int status = 0;
 
+    shellSignalsBreakCalls(true);
     for (;;) {
         char *line = NULL;
         size_t line_length = 0;
-        ShellReadLineResult result = shellReadLineFromFd(STDIN_FILENO, &line, &line_length);
+        ShellReadLineResult result = shellReadUntilInner(STDIN_FILENO, '\n', -1, -1, &line, &line_length);
+        if (result == SHELL_READ_LINE_INTERRUPTED) {
+            status = 128 + SIGINT; /* the lines so far stay, as under bash */
+            break;
+        }
         if (result == SHELL_READ_LINE_ERROR) {
             runtimeError(vm, "mapfile: failed to read input");
             ok = false;
@@ -7027,6 +7116,7 @@ Value vmBuiltinShellMapfile(VM *vm, int arg_count, Value *args) {
             break;
         }
     }
+    shellSignalsBreakCalls(false);
 
     if (ok) {
         if (!shellMapfileStoreArray(array_name, values, count)) {
@@ -7036,7 +7126,7 @@ Value vmBuiltinShellMapfile(VM *vm, int arg_count, Value *args) {
     }
 
     shellFreeArrayValues(values, count);
-    shellUpdateStatus(ok ? 0 : 1);
+    shellUpdateStatus(ok ? status : 1);
     return makeVoid();
 }
 
@@ -8166,7 +8256,7 @@ Value vmBuiltinShellDeclare(VM *vm, int arg_count, Value *args) {
                 if (mark_exported || mark_unexported) {
                     shellLocalScopeFind(name)->exported = mark_exported;
                 }
-            } else if (!shellSetTrackedVariable(name, value_to_store, array_literal)) {
+            } else if (!shellAssignVariable(name, value_to_store, array_literal)) {
                 const char *readonly = shellReadonlyGetErrorName();
                 if (errno == EPERM && readonly && *readonly) {
                     runtimeError(vm, "declare: %s: readonly variable", readonly);
@@ -8270,7 +8360,7 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
             if (literal) {
                 value++;
             }
-            if (!shellSetTrackedVariable(name, value, literal)) {
+            if (!shellAssignVariable(name, value, literal)) {
                 const char *readonly = shellReadonlyGetErrorName();
                 if (errno == EPERM && readonly && *readonly) {
                     runtimeError(vm, "readonly: %s: readonly variable", readonly);
@@ -9014,7 +9104,7 @@ Value vmBuiltinShellExport(VM *vm, int arg_count, Value *args) {
             if (literal) {
                 value++;
             }
-            if (!shellSetTrackedVariable(name, value, literal)) {
+            if (!shellAssignVariable(name, value, literal)) {
                 runtimeError(vm, "export: %s: readonly variable", name);
                 free(name);
                 shellUpdateStatus(1);
@@ -10551,8 +10641,6 @@ static size_t shellSetOptionTable(ShellSetOption *out) {
     return count;
 }
 
-static bool gShellSetRemembered[32];
-
 static bool shellSetOptionByName(const char *name, bool enable) {
     ShellSetOption table[32];
     size_t count = shellSetOptionTable(table);
@@ -10575,7 +10663,7 @@ static bool shellSetOptionByName(const char *name, bool enable) {
             return true;
         }
         if (!table[i].flag) {
-            gShellSetRemembered[i] = enable;
+            gShellRuntime.set_remembered[i] = enable;
             return true;
         }
         *table[i].flag = table[i].inverted ? !enable : enable;
@@ -10595,7 +10683,7 @@ static bool shellSetOptionEntryIsOn(const ShellSetOption *table, size_t i) {
     if (strcmp(table[i].name, "posix") == 0) {
         return shellRuntimePosixMode();
     }
-    return gShellSetRemembered[i];
+    return gShellRuntime.set_remembered[i];
 }
 
 /* test -o: a name `set -o` does not know is simply not on. */
@@ -10997,6 +11085,7 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
     }
 
     bool ok = true;
+    bool refused = false;
     bool parsing_options = true;
     bool integer_attribute = false;
     bool lower_attribute = false;
@@ -11068,6 +11157,12 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
         if (literal) {
             value++;
         }
+        if (shellReadonlyContains(name) && !shellLocalScopeFind(name)) {
+            runtimeError(vm, "local: %s: readonly variable", name);
+            free(name);
+            refused = true;
+            continue;
+        }
         /* One already in this function keeps its value. */
         ShellLocalVariable *already = shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name);
         if (!eq && already) {
@@ -11121,13 +11216,14 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
     }
 
     gShellRuntime.local_scope_active = false;
-    shellUpdateStatus(ok ? 0 : 1);
+    shellUpdateStatus(ok && !refused ? 0 : 1);
     return makeVoid();
 }
 
 /* Asked to leave a loop around a command substitution: it ends there, and the loop goes on. */
-static void shellLoopControlEndSubstitution(VM *vm) {
-    shellUpdateStatus(0);
+static void shellLoopControlEndSubstitution(VM *vm, int status) {
+    shellUpdateStatus(status);
+    gShellRuntime.left_for_loops_around = true;
     shellRuntimeRequestExit();
     if (vm) {
         vm->exit_requested = true;
@@ -11139,15 +11235,16 @@ static void shellLoopControlEndSubstitution(VM *vm) {
 static bool shellLoopControlLevels(VM *vm, const char *name, int arg_count, Value *args, int *levels) {
     *levels = 1;
     size_t loops_around = gShellRuntime.loops_around;
-    if (gShellLoopStackSize == 0 && loops_around == 0) {
+    size_t loops = gShellLoopStackSize - gShellCallersLoops;
+    if (loops == 0 && loops_around == 0) {
         runtimeError(vm, "%s: only meaningful in a `for', `while', or `until' loop", name);
         shellUpdateStatus(0);
         return false;
     }
     int first = shellSkipDoubleDash(arg_count, args);
     if (arg_count <= first) {
-        if (gShellLoopStackSize == 0) {
-            shellLoopControlEndSubstitution(vm);
+        if (loops == 0) {
+            shellLoopControlEndSubstitution(vm, 0);
             return false;
         }
         return true;
@@ -11174,22 +11271,21 @@ static bool shellLoopControlLevels(VM *vm, const char *name, int arg_count, Valu
         /* Every loop ends, continue or not. */
         runtimeError(vm, "%s: %s: loop count out of range", name, text);
         if (loops_around > 0) {
-            shellLoopControlEndSubstitution(vm);
-            shellUpdateStatus(1);
+            shellLoopControlEndSubstitution(vm, 1);
             return false;
         }
         gShellRuntime.break_requested = true;
-        gShellRuntime.break_requested_levels = (int)gShellLoopStackSize;
-        shellLoopRequestBreakLevels((int)gShellLoopStackSize);
+        gShellRuntime.break_requested_levels = (int)loops;
+        shellLoopRequestBreakLevels((int)loops);
         shellUpdateStatus(1);
         return false;
     }
-    if (value > (long)gShellLoopStackSize && loops_around > 0) {
-        shellLoopControlEndSubstitution(vm);
+    if (value > (long)loops && loops_around > 0) {
+        shellLoopControlEndSubstitution(vm, 0);
         return false;
     }
     /* More than there are means them all. What is left over would stay asked for. */
-    *levels = value > (long)gShellLoopStackSize ? (int)gShellLoopStackSize : (int)value;
+    *levels = value > (long)loops ? (int)loops : (int)value;
     return true;
 }
 
@@ -11198,10 +11294,10 @@ Value vmBuiltinShellBreak(VM *vm, int arg_count, Value *args) {
     if (!shellLoopControlLevels(vm, "break", arg_count, args, &levels)) {
         return makeVoid();
     }
+    shellUpdateStatus(0);
     gShellRuntime.break_requested = true;
     gShellRuntime.break_requested_levels = levels;
     shellLoopRequestBreakLevels(levels);
-    shellUpdateStatus(0);
     return makeVoid();
 }
 
@@ -13765,6 +13861,10 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
     }
     shellRemoveJobAt(index);
     shellUpdateStatus(final_status);
+    /* It had the terminal, so Ctrl-C reached only the job. */
+    if (final_status >= 128 && final_status < 128 + NSIG) {
+        shellHandleStatusSignal(final_status - 128);
+    }
     return makeVoid();
 }
 
@@ -14075,17 +14175,16 @@ static void shellWaitUsage(void) {
     shellUpdateStatus(2);
 }
 
-/* wait -p name: the pid that gave the status, or unset if none did. */
+/* wait -p name: the pid that gave the status, or unset if none did. An array does not stay one. */
 static void shellWaitSetPidVar(const char *name, pid_t pid) {
     if (!name) {
         return;
     }
+    shellUnsetTrackedVariable(name);
     if (pid > 0) {
         char text[32];
         snprintf(text, sizeof(text), "%ld", (long)pid);
-        shellSetTrackedVariable(name, text, false);
-    } else {
-        shellUnsetTrackedVariable(name);
+        shellAssignVariable(name, text, false);
     }
 }
 
@@ -14536,7 +14635,7 @@ Value vmBuiltinShellBuiltin(VM *vm, int arg_count, Value *args) {
         }
     }
 
-    unsigned long status_version = gShellStatusVersion;
+    unsigned long status_version = gShellRuntime.status_version;
     int previous_status = shellRuntimeLastStatus();
     const char *previous_name = shellRuntimeCurrentCommandName();
     if (is_bracket) {
@@ -14564,7 +14663,7 @@ Value vmBuiltinShellBuiltin(VM *vm, int arg_count, Value *args) {
      * so we normalise the status to success afterwards when the handler didn't
      * touch it.
      */
-    bool status_untouched = (gShellStatusVersion == status_version);
+    bool status_untouched = (gShellRuntime.status_version == status_version);
     int status = shellRuntimeLastStatus();
     if (vm && vm->abort_requested && (status_untouched || status == previous_status)) {
         status = 1;

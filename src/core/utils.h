@@ -788,6 +788,32 @@ bool isShellIdentifierStartCodepoint(uint32_t codepoint);
 bool isShellIdentifierContinueCodepoint(uint32_t codepoint, bool allow_hash);
 bool consumeShellIdentifier(const char *text, size_t len, size_t *out_advance, bool allow_hash);
 void writePascalText(FILE *stream, const char *text, size_t len);
+/* A lock that is waited with, and the wait: pthread_cond_timedwait, or pthread_cond_wait with no DEADLINE. When a
+ * kill ends the thread in there, as it can in the app, the lock is free again. The caller holds no other, and
+ * looks again at what it waits for: also a wait with no DEADLINE comes back now and then with nothing new. */
+#if defined(PSCAL_TARGET_IOS)
+#define PSCAL_WAIT_LOCK PTHREAD_ERRORCHECK_MUTEX_INITIALIZER
+#else
+#define PSCAL_WAIT_LOCK PTHREAD_MUTEX_INITIALIZER
+#endif
+int pscalWaitLockInit(pthread_mutex_t *lock);
+int pscalCondWait(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *deadline);
+#ifdef SUPPRESS_EXIT
+/* The VM this thread runs now, or NULL, and the one before it: what pscalRunFail stops. */
+struct VM_s *pscalRunOnVm(struct VM_s *vm);
+struct VM_s *pscalRunVm(void);
+/* Whether it has stopped `vm`: what went wrong is on the screen already. */
+bool pscalRunStopped(const struct VM_s *vm);
+/* Whether it was called on this thread while none ran, as in a compiler. Asking forgets it. */
+bool pscalRunFailed(void);
+#endif
+
+/* All that is left to read from `stream`, or a whole file: malloc'd, with a NUL after its `*length`
+ * bytes (NULL when they are not asked for). NULL with errno set when it cannot be read, which for a
+ * folder is EISDIR. */
+char *pscalReadTextStream(FILE *stream, size_t *length);
+char *pscalReadTextWith(ssize_t (*get)(void *from, char *into, size_t room), void *from, size_t *length); // get as read()
+char *pscalReadTextFile(const char *path, size_t *length);
 bool pascalStreamTakesRawBytes(FILE *stream);
 int calculateArrayTotalSize(const Value* array_val);
 

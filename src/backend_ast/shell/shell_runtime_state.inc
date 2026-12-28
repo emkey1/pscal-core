@@ -3,6 +3,14 @@
 #include "core/utils.h"
 #include "shell/word_encoding.h"
 #include "shell/quote_markers.h"
+#include "common/stack_guard.h"
+/* What a function, eval, source, a trap and `$( )` run, they run on the stack of the command that
+ * called them, and each can call itself without end. With less room than this left it is refused, in
+ * bash's words for a call past FUNCNEST, and everything that is running goes. */
+#define SHELL_CALL_ROOM ((size_t)128 * 1024)
+static bool shellCallTooDeep(VM *vm, const char *name, const char *kind, size_t level);
+static void shellTextTooDeep(void);
+#define SHELL_SCAN_TOO_DEEP() shellTextTooDeep()
 #include "shell/word_scan.h"
 #include <dirent.h>
 #include <pwd.h>
@@ -58,6 +66,7 @@ typedef struct {
 } ShellVprocStream;
 
 typedef struct {
+    FILE *stream;
     int std_fd;
     bool can_read;
     bool can_write;
@@ -189,14 +198,7 @@ static int shellVprocShimRead(void *cookie, char *buf, int len) {
         errno = EBADF;
         return -1;
     }
-    ssize_t res = vprocReadShim(ctx->std_fd, buf, (size_t)len);
-    if (res < 0) {
-        return -1;
-    }
-    if (res > INT_MAX) {
-        res = INT_MAX;
-    }
-    return (int)res;
+    return vprocStreamRead(ctx->stream, ctx->std_fd, buf, len);
 }
 
 static int shellVprocShimWrite(void *cookie, const char *buf, int len) {
@@ -263,6 +265,7 @@ static FILE *shellVprocStreamOpenShim(int std_fd,
         free(cookie);
         return shellVprocStreamFallback(std_fd);
     }
+    cookie->stream = fp;
     if (buf_mode >= 0) {
         setvbuf(fp, NULL, buf_mode, 0);
     }
@@ -341,11 +344,12 @@ static FILE *shellVprocStreamOpen(int std_fd,
         return shellVprocStreamFallback(std_fd);
     }
 
-    FILE *fp = fdopen(dup_fd, mode);
+    FILE *fp = (fdopen)(dup_fd, mode); /* the thread's, not the task's */
     if (!fp) {
         vprocHostClose(dup_fd);
         return shellVprocStreamFallback(std_fd);
     }
+    vprocStreamUseShims(fp); /* `echo` into a FIFO nobody reads has to end with a key or a kill */
     if (buf_mode >= 0) {
         setvbuf(fp, NULL, buf_mode, 0);
     }
@@ -563,6 +567,15 @@ static void shellDebugSwitchesNoteName(const char *name) {
     }
 }
 
+/* Set once a shell here has given FUNCNEST a value: until then a call need not look for one. */
+static atomic_bool gShellFuncNestSeen = false;
+
+static void shellFuncNestNoteName(const char *name) {
+    if (name[0] == 'F' && strcmp(name, "FUNCNEST") == 0) {
+        atomic_store_explicit(&gShellFuncNestSeen, true, memory_order_relaxed);
+    }
+}
+
 static bool shellDebugSwitch(atomic_uint *slot, const char *name) {
     unsigned generation = atomic_load_explicit(&gShellDebugSwitchGeneration, memory_order_relaxed);
     unsigned state = atomic_load_explicit(slot, memory_order_relaxed);
@@ -688,20 +701,6 @@ typedef struct {
 typedef struct ShellLocalScopeFrame ShellLocalScopeFrame;
 typedef struct ShellLoopFrame ShellLoopFrame;
 
-#if defined(PSCAL_TARGET_IOS)
-typedef struct {
-    int spool_fd;
-    size_t spool_size;
-    bool spool_owned;
-    int stdin_fd;
-    int stdout_fd;
-    int stderr_fd;
-    bool stdin_owned;
-    bool stdout_owned;
-    bool stderr_owned;
-} ShellPipelineSession;
-#endif
-
 typedef struct {
     bool active;
     size_t stage_count;
@@ -720,19 +719,24 @@ typedef struct {
     bool in_process;
     bool in_process_worker;
     VProcSessionStdio *session_stdio;
-    ShellPipelineSession session;
     pthread_t *threads;
     bool *thread_started;
     int *stage_status;
     /* The interrupt key ended a stage's input: the whole job ends as if the key's SIGINT
      * had reached every stage, as it does on Linux. */
     bool key_interrupted;
+    bool in_shell;       /* its one command is a builtin, a function or `eval`: the shell itself at work */
+    atomic_uint died_of; /* the signals that ended its stages, as 1u << n */
     struct pscal_fd **pscal_pipe_read;
     struct pscal_fd **pscal_pipe_write;
     struct pscal_fd **pscal_pipe_write_hold;
     int window_cols;
     int window_rows;
     bool sigpipe_ignored; /* by the shell's trap, which a stage's own thread can't read */
+    bool in_order;         /* there isn't room for all stages at once, so each waits for the one before */
+    atomic_size_t settled; /* how many of them, from the first on, have a process or won't get one */
+    atomic_bool fork_retry_told;   /* one stage says for all that it waits for a process */
+    atomic_bool fork_failure_told; /* or that there is none */
 #endif
 } ShellPipelineContext;
 
@@ -821,13 +825,13 @@ typedef struct ShellRuntimeState {
     ShellTrapEntry signal_traps[NSIG];
     bool signal_ignored_on_entry[NSIG]; /* ignored when this shell started: no trap can change it */
     ShellTrapEntry exit_trap;
+    bool exit_trap_inherited; /* a substitution shows the shell's, and runs only one of its own */
     bool trap_executing;
     int script_depth;
     bool ending_on_signal; /* what this shell is dying of, whatever its EXIT trap says */
     int return_scope_depth; /* functions and sourced files around what runs: where `return` means something */
     int text_depth; /* eval, source and a trap's text around what runs; a substitution counts as one */
     int condition_depth;
-    size_t job_next_id;
     ShellJob *jobs;
     size_t job_count;
     /* Oldest first. When it is full the oldest goes, so a long script cannot grow it. */
@@ -849,12 +853,26 @@ typedef struct ShellRuntimeState {
     size_t local_scope_capacity;
     ShellLoopFrame *loop_stack;
     size_t loop_stack_size;
+    size_t callers_loops; /* of those, the ones around the function that runs */
     size_t loop_stack_capacity;
     /* The loops around a command substitution. They are the shell's, and it cannot leave them. */
     size_t loops_around;
+    /* break or continue asked for one of those, which ends the substitution. Not as `exit` does: what
+     * stands around it on the way out still sets $?, as in `! break`, and no trap for EXIT runs. */
+    bool left_for_loops_around;
+    /* Ctrl-C ended what runs here. What it cut short may still have changed $? on its way out, as a
+     * loop does whose condition it was. */
+    bool interrupted;
     /* What the next `&` was written as: __shell_job_text comes just before it. */
     const char *pending_job_text;
-    /* A subshell's own definitions: on iOS no fork gives it a copy of these. */
+    /* Counts what sets $?, so a builtin that left it alone can be told from one that set the same. */
+    unsigned long status_version;
+    /* `set -o` names this shell only remembers, and what `bind` was told. */
+    bool set_remembered[32];
+    struct ShellBindOption *bind_options;
+    size_t bind_option_count;
+    /* This shell's definitions. In the app every shell has its own: a tab is a shell, and no
+     * fork gives a subshell a copy of these. */
     bool has_private_tables;
     struct ShellFunctionEntry *private_functions;
     size_t private_function_count;
@@ -936,6 +954,7 @@ typedef struct ShellFunctionEntry {
     char *source; /* the file it was defined in: its entry in BASH_SOURCE */
 } ShellFunctionEntry;
 
+static pthread_mutex_t gShellFunctionTableMutex = PTHREAD_MUTEX_INITIALIZER;
 static ShellFunctionEntry *gShellFunctionTable = NULL;
 static size_t gShellFunctionTableCount = 0;
 /* Counts definitions and `unset -f`, in every table, so a loop need not look a name up each pass. */
@@ -1046,6 +1065,15 @@ static void shellRuntimePopCallFrame(void) {
     }
 }
 
+/* How many functions are running here, one inside another. */
+static size_t shellRuntimeFunctionLevel(void) {
+    size_t level = 0;
+    for (size_t i = 0; i < gShellCallStackCount; ++i) {
+        level += gShellCallStack[i].is_function ? 1 : 0;
+    }
+    return level;
+}
+
 static size_t shellRuntimeCallStackDepth(void) {
     return gShellCallStackCount;
 }
@@ -1068,10 +1096,12 @@ typedef struct {
 
 static const char *shellResolveBashPath(void) {
     static char resolved[PATH_MAX];
-    static bool initialised = false;
-    if (initialised) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static atomic_bool initialised;
+    if (atomic_load_explicit(&initialised, memory_order_acquire)) {
         return resolved[0] ? resolved : "/bin/bash";
     }
+    pthread_mutex_lock(&lock);
     const char *env_bash = shellSafeGetenv("BASH");
     const char *candidates[] = {
         env_bash,
@@ -1095,7 +1125,8 @@ static const char *shellResolveBashPath(void) {
         strncpy(resolved, "/bin/bash", sizeof(resolved) - 1);
         resolved[sizeof(resolved) - 1] = '\0';
     }
-    initialised = true;
+    atomic_store_explicit(&initialised, true, memory_order_release);
+    pthread_mutex_unlock(&lock);
     return resolved;
 }
 
@@ -1187,6 +1218,7 @@ static void shellArrayRegistryRemove(const char *name);
 static const ShellArrayVariable *shellArrayRegistryLookup(const char *name, size_t len);
 static void shellArrayRegistryAssignFromText(const char *name, const char *value);
 static bool shellSetTrackedVariable(const char *name, const char *value, bool is_array_literal);
+static bool shellAssignVariable(const char *name, const char *value, bool is_array_literal);
 static void shellUnsetTrackedVariable(const char *name);
 static bool shellFdVarAssign(const char *name, int fd);
 static char *shellLookupRawEnvironmentValue(const char *name, size_t len);
@@ -1220,7 +1252,6 @@ static void shellExportPrintEnvironment(void);
 static bool shellParseReturnStatus(const char *text, int *out_status);
 static void shellMarkArithmeticError(void);
 static const char *shellCurrentIfs(void);
-static bool shellArrayRegistryIndexedExists(const char *name);
 static char *shellParamSubscriptKey(const char *name, size_t name_len, const char *subscript, size_t subscript_len);
 static void shellArraySortSparse(ShellArrayVariable *var);
 
@@ -1297,13 +1328,13 @@ static const size_t gShellOptionCount = sizeof(gShellOptionTable) / sizeof(gShel
 static bool shellShoptOptionEnabled(const char *name);
 static ShellOptionEntry *shellShoptFindOption(const char *name);
 
-typedef struct {
+typedef struct ShellBindOption {
     char *name;
     char *value;
 } ShellBindOption;
 
-static ShellBindOption *gShellBindOptions = NULL;
-static size_t gShellBindOptionCount = 0;
+#define gShellBindOptions (SC()->bind_options)
+#define gShellBindOptionCount (SC()->bind_option_count)
 static PSCAL_THREAD_LOCAL int gShellCurrentCommandLine = 0;
 static PSCAL_THREAD_LOCAL int gShellCurrentCommandColumn = 0;
 static PSCAL_THREAD_LOCAL const char *gShellCurrentCommandName = NULL;
@@ -1371,6 +1402,13 @@ static int shellPatternMatchEx(const char *pattern, const char *text, ShellPatte
 static int shellPatternMatch(const char *pattern, const char *text);
 static int shellExpandGlobPattern(const char *pattern, char ***out_matches, size_t *out_count);
 static const char *shellExtglobFind(const char *pattern);
+typedef enum {
+    SHELL_MATCH_ALL,
+    SHELL_MATCH_LONGEST,
+    SHELL_MATCH_SHORTEST
+} ShellMatchExtent;
+static size_t shellExtglobMatch(const char *pattern, const char *text, size_t len, ShellPatternFlags flags,
+                                ShellMatchExtent extent);
 
 static int shellCompareGlobMatches(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
@@ -1579,6 +1617,11 @@ static char *shellRemovePatternPrefix(const char *value, const char *pattern, bo
         return strdup(value);
     }
     size_t len = strlen(value);
+    if (shellExtglobFind(pattern)) {
+        size_t end = shellExtglobMatch(pattern, value, len, SHELL_PATTERN_NONE,
+                                       longest ? SHELL_MATCH_LONGEST : SHELL_MATCH_SHORTEST);
+        return strdup(end == SIZE_MAX ? value : value + end);
+    }
     char *work = strdup(value);
     if (!work) {
         return NULL;
@@ -1942,236 +1985,86 @@ static int shellUtf8GlobMatchBracket(const char *pattern,
     return -1;
 }
 
+/* 1 for a match and 0 for none; -1 for bytes or a pattern this can't read. */
 static int shellUtf8GlobMatchInternal(const char *pattern, const char *text, ShellPatternFlags flags) {
-    while (pattern && *pattern) {
-        uint32_t pat_cp = 0;
-        size_t pat_advance = 0;
-        bool wildcard_any = false;
-        bool wildcard_single = false;
-        bool bracket = false;
-
-        if (*pattern == '[') {
-            bracket = true;
-            pat_advance = 1;
-        } else if (!shellUtf8GlobConsumeToken(pattern,
-                                              &pat_cp,
-                                              &pat_advance,
-                                              &wildcard_any,
-                                              &wildcard_single)) {
-            return -1;
-        }
-        if (wildcard_any) {
-            pattern += pat_advance;
+    /* The pattern after the last `*`, and where in the text it is being tried. When it does not fit
+     * there the `*` takes one more character. No earlier `*` has to: whatever it could take
+     * instead, the last one can. */
+    const char *after_star = NULL;
+    const char *star_text = NULL;
+    while (true) {
+        if (*pattern == '*') {
             while (*pattern == '*') {
                 pattern++;
             }
             if (*pattern == '\0') {
                 return 1;
             }
-            const char *cursor = text;
-            while (true) {
-                int nested = shellUtf8GlobMatchInternal(pattern, cursor, flags);
-                if (nested > 0) {
-                    return 1;
-                }
-                if (nested < 0) {
-                    return -1;
-                }
-                if (!cursor || *cursor == '\0') {
-                    break;
-                }
-                uint32_t text_cp = 0;
-                size_t text_advance = 0;
-                if (!decodeUtf8Codepoint(cursor, strnlen(cursor, 4), &text_cp, &text_advance)) {
-                    return -1;
-                }
-                cursor += text_advance;
-            }
-            return 0;
-        }
-        if (!text || *text == '\0') {
-            return 0;
+            after_star = pattern;
+            star_text = text;
         }
         uint32_t text_cp = 0;
         size_t text_advance = 0;
-        if (!decodeUtf8Codepoint(text, strnlen(text, 4), &text_cp, &text_advance)) {
-            return -1;
-        }
-        if (bracket) {
-            int bracket_match = shellUtf8GlobMatchBracket(pattern, text_cp, &pat_advance, flags);
-            if (bracket_match < 0) {
+        if (*pattern == '\0') {
+            if (*text == '\0') {
+                return 1;
+            }
+        } else {
+            uint32_t pat_cp = 0;
+            size_t pat_advance = 1;
+            bool wildcard_any = false;
+            bool wildcard_single = false;
+            bool bracket = *pattern == '[';
+            if (!bracket &&
+                !shellUtf8GlobConsumeToken(pattern, &pat_cp, &pat_advance, &wildcard_any, &wildcard_single)) {
                 return -1;
             }
-            if (bracket_match == 0) {
+            if (*text == '\0') {
                 return 0;
             }
-        } else if (!wildcard_single &&
-                   !shellUtf8CodepointsEqual(text_cp, pat_cp, (flags & SHELL_PATTERN_NOCASE) != 0)) {
+            if (!decodeUtf8Codepoint(text, strnlen(text, 4), &text_cp, &text_advance)) {
+                return -1;
+            }
+            int same = wildcard_single ||
+                       (!bracket && shellUtf8CodepointsEqual(text_cp, pat_cp, (flags & SHELL_PATTERN_NOCASE) != 0));
+            if (bracket) {
+                same = shellUtf8GlobMatchBracket(pattern, text_cp, &pat_advance, flags);
+                if (same < 0) {
+                    return -1;
+                }
+            }
+            if (same) {
+                pattern += pat_advance;
+                text += text_advance;
+                continue;
+            }
+        }
+        if (!after_star) {
             return 0;
         }
-        pattern += pat_advance;
-        text += text_advance;
+        if (!decodeUtf8Codepoint(star_text, strnlen(star_text, 4), &text_cp, &text_advance)) {
+            return -1;
+        }
+        star_text += text_advance;
+        text = star_text;
+        pattern = after_star;
     }
-    return (!text || *text == '\0') ? 1 : 0;
 }
 
-/* The opening of an extended pattern at or after this point, or NULL: @( ?( *( +( !( */
-static const char *shellExtglobFind(const char *pattern) {
-    bool in_bracket = false;
-    for (const char *p = pattern; *p; ++p) {
-        if (*p == '\\' && p[1]) {
-            ++p;
-        } else if (in_bracket) {
-            in_bracket = *p != ']';
-        } else if (*p == '[') {
-            in_bracket = true;
-        } else if (strchr("@?*+!", *p) && p[1] == '(') {
-            return p;
-        }
-    }
-    return NULL;
-}
-
-static const char *shellExtglobClose(const char *open) {
-    int depth = 0;
-    for (const char *p = open; *p; ++p) {
-        if (*p == '\\' && p[1]) {
-            ++p;
-        } else if (*p == '(') {
-            depth++;
-        } else if (*p == ')' && --depth == 0) {
-            return p;
-        }
-    }
-    return NULL;
-}
-
-static int shellPatternMatchEx(const char *pattern, const char *text, ShellPatternFlags flags);
-
-/* Whether one of the | alternatives in [start, end) matches all of text. */
-static bool shellExtglobAnyAlternative(const char *start, const char *end, const char *text, ShellPatternFlags flags) {
-    const char *piece = start;
-    int depth = 0;
-    for (const char *p = start; p <= end; ++p) {
-        bool done = p == end;
-        if (!done && *p == '\\' && p + 1 < end) {
-            ++p;
-            continue;
-        }
-        if (!done && *p == '(') {
-            depth++;
-        } else if (!done && *p == ')') {
-            depth--;
-        }
-        if (done || (*p == '|' && depth == 0)) {
-            size_t n = (size_t)(p - piece);
-            char *alternative = strndup(piece, n);
-            if (!alternative) {
-                return false;
-            }
-            bool matched = shellPatternMatchEx(alternative, text, flags) == 0;
-            free(alternative);
-            if (matched) {
-                return true;
-            }
-            piece = p + 1;
-        }
-    }
-    return false;
-}
-
-/* op(alternatives)rest against text from here on. times is how many repeats so far. */
-static bool shellExtglobMatchFrom(char op, const char *alt_start, const char *alt_end, const char *rest, char *work,
-                                  size_t pos, size_t len, ShellPatternFlags flags, int times);
-
-static bool shellExtglobRepeat(char op, const char *alt_start, const char *alt_end, const char *rest, char *work,
-                               size_t pos, size_t len, ShellPatternFlags flags, int times) {
-    bool may_stop = op == '*' || (op == '+' && times > 0) || (op == '?' );
-    if (may_stop && shellPatternMatchEx(rest, work + pos, flags) == 0) {
-        return true;
-    }
-    if (op == '?' && times > 0) {
-        return false;
-    }
-    for (size_t end = pos + 1; end <= len; ++end) {
-        char saved = work[end];
-        work[end] = '\0';
-        bool matched = shellExtglobAnyAlternative(alt_start, alt_end, work + pos, flags);
-        work[end] = saved;
-        if (matched && shellExtglobRepeat(op, alt_start, alt_end, rest, work, end, len, flags, times + 1)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool shellExtglobMatchFrom(char op, const char *alt_start, const char *alt_end, const char *rest, char *work,
-                                  size_t pos, size_t len, ShellPatternFlags flags, int times) {
-    if (op == '@') {
-        for (size_t end = pos; end <= len; ++end) {
-            char saved = work[end];
-            work[end] = '\0';
-            bool matched = shellExtglobAnyAlternative(alt_start, alt_end, work + pos, flags);
-            work[end] = saved;
-            if (matched && shellPatternMatchEx(rest, work + end, flags) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (op == '!') {
-        for (size_t end = pos; end <= len; ++end) {
-            char saved = work[end];
-            work[end] = '\0';
-            bool matched = shellExtglobAnyAlternative(alt_start, alt_end, work + pos, flags);
-            work[end] = saved;
-            if (!matched && shellPatternMatchEx(rest, work + end, flags) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-    return shellExtglobRepeat(op, alt_start, alt_end, rest, work, pos, len, flags, times);
-}
-
-/* prefix op(alternatives) rest: try every place the prefix could end. */
-static int shellExtglobMatch(const char *pattern, const char *open, const char *text, ShellPatternFlags flags) {
-    const char *close = shellExtglobClose(open + 1);
-    if (!close) {
-        return FNM_NOMATCH;
-    }
-    char *prefix = strndup(pattern, (size_t)(open - pattern));
-    char *work = strdup(text);
-    if (!prefix || !work) {
-        free(prefix);
-        free(work);
-        return FNM_NOMATCH;
-    }
-    size_t len = strlen(work);
-    bool matched = false;
-    for (size_t pos = 0; pos <= len && !matched; ++pos) {
-        char saved = work[pos];
-        work[pos] = '\0';
-        bool prefix_ok = shellPatternMatchEx(prefix, work, flags) == 0;
-        work[pos] = saved;
-        if (prefix_ok) {
-            matched = shellExtglobMatchFrom(*open, open + 2, close, close + 1, work, pos, len, flags, 0);
-        }
-    }
-    free(prefix);
-    free(work);
-    return matched ? 0 : FNM_NOMATCH;
-}
+#include "shell_extglob.inc"
 
 static int shellPatternMatchEx(const char *pattern, const char *text, ShellPatternFlags flags) {
     if (!pattern || !text) {
         return FNM_NOMATCH;
     }
-    const char *extglob = shellExtglobFind(pattern);
-    if (extglob) {
-        return shellExtglobMatch(pattern, extglob, text, flags);
+    if (pscalStackLow()) {
+        shellTextTooDeep();
+        return FNM_NOMATCH;
     }
     size_t text_len = strlen(text);
+    if (shellExtglobFind(pattern)) {
+        return shellExtglobMatch(pattern, text, text_len, flags, SHELL_MATCH_ALL) == SIZE_MAX ? FNM_NOMATCH : 0;
+    }
     size_t pattern_len = strlen(pattern);
     bool utf8_text = text_len > 0 && isValidUtf8Bytes(text, text_len);
     bool utf8_pattern = pattern_len > 0 && isValidUtf8Bytes(pattern, pattern_len);
@@ -2288,6 +2181,10 @@ static int shellExpandUtf8GlobRecursive(const char *fs_base,
                                         ShellGlobMatchList *results,
                                         ShellPatternFlags flags) {
     if (!pattern || !results) {
+        return GLOB_NOMATCH;
+    }
+    if (pscalStackLow()) {
+        shellTextTooDeep();
         return GLOB_NOMATCH;
     }
 
@@ -2549,7 +2446,7 @@ static char *shellRemovePatternSuffix(const char *value, const char *pattern, bo
     }
     size_t len = strlen(value);
     size_t start = longest ? 0 : len;
-    bool first_literal = !strchr("*?[\\", pattern[0]);
+    bool first_literal = !strchr("*?[\\", pattern[0]) && pattern[1] != '(';
     while (true) {
         if ((start == len || shellIsCharBoundary(value, start)) && (!first_literal || value[start] == pattern[0])) {
             if (shellPatternMatch(pattern, value + start) == 0) {
@@ -2626,10 +2523,11 @@ typedef struct {
 } ShellBodyState;
 
 /* What a thread started by a shell takes from it, beyond the vproc every new thread starts
- * under. Outside a subshell that is only interactive. */
+ * under. Outside a subshell its context has only the shell's definitions. */
 typedef struct {
     bool interactive;
     ShellRuntimeState *ctx;
+    bool subshell; /* it goes on with the subshell's environment and pid */
     VProcEnv *env;
     int subshell_pid;
     int return_scope; /* this one always */
@@ -2917,6 +2815,9 @@ static size_t shellLocalScopeDepth(void) {
 }
 
 static bool shellLocalScopeSetOnCurrentFrame(const char *name, const char *value, bool is_array_literal) {
+    if (name) {
+        shellFuncNestNoteName(name);
+    }
     if (!name || gShellLocalScopeDepth == 0) {
         return false;
     }
@@ -3067,20 +2968,11 @@ typedef struct {
     int saved_fd;
     bool saved_valid;
     bool was_closed;
-    bool use_vproc;
-    /* Slot in the current vproc's fd table holding a dup of the entry as it
-     * was before the redirection. The host descriptor alone is not enough on
-     * iOS: a session's stdio can be a PTY-backed pscal_fd that has no
-     * meaningful host-fd equivalent, so restoring only the host side leaves
-     * the vproc pointing at the redirection target. -1 when unused. */
-    int vproc_saved_fd;
-    /* iOS, above stdio: the slot is the whole descriptor. Nothing of the host's
-     * was saved, and an entry that was closed before goes back to closed. */
+    /* iOS: the descriptor is a slot of the current vproc, and so is the copy of what it held, or
+     * -1 when it held nothing, which it goes back to. The three above are the host's, for a shell
+     * without a vproc: the process's own descriptors belong to every tab. */
     bool slot_only;
-    /* iOS, a stdio slot with nothing in it, which means closed. The host's descriptor of that
-     * number goes back to what it was, and the slot goes back to empty: it must not become a
-     * copy of the host's. */
-    bool slot_empty;
+    int vproc_saved_fd;
 } ShellExecRedirBackup;
 
 /* A command substitution runs in the shell's own process, because `tid=$(builtin
@@ -3153,6 +3045,7 @@ typedef struct ShellLoopFrame {
 
 #define gShellLoopStack (SC()->loop_stack)
 #define gShellLoopStackSize (SC()->loop_stack_size)
+#define gShellCallersLoops (SC()->callers_loops)
 #define gShellLoopStackCapacity (SC()->loop_stack_capacity)
 
 static ShellRuntimeState gShellRuntimeDefault = {
@@ -3207,7 +3100,6 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .trap_executing = false,
     .script_depth = 0,
     .condition_depth = 0,
-    .job_next_id = 1,
     .jobs = NULL,
     .job_count = 0,
     .array_vars = NULL,
@@ -3230,13 +3122,18 @@ static __thread ShellRuntimeState **gShellContextStack = NULL;
 static __thread size_t gShellContextCapacity = 0;
 static __thread size_t gShellContextDepth = 0;
 static __thread bool gShellCurrentBuiltinBackground = false;
+#if defined(PSCAL_TARGET_IOS)
 static __thread bool gShellBackgroundWorkerActive = false;
+#endif
 /* This thread runs a background job, the whole of it. Such a job has job control off, as a background
- * process does on Linux: it never takes the terminal or gives it back. Taking it back for the shell
- * when a background job finished gave the terminal to the tab's shell while a script still ran in
- * the foreground, so Ctrl-C reached the tab's shell and the script went on. */
+ * process does on Linux. Another shell that it runs (`sh script &`) has it when it asks (`set -m`). */
 static __thread bool gShellInBackgroundJob = false;
-static __thread bool gShellSkipHostStdio = false;
+/* The same, for whatever it runs: it never takes the terminal or gives it back. Taking it back for the
+ * shell when a background job finished gave the terminal to the tab's shell while a script still ran in
+ * the foreground, so Ctrl-C reached the tab's shell and the script went on. */
+static __thread bool gShellLeavesTerminal = false;
+/* On a host the shell's own descriptors live from here on, well above what a script names for itself. */
+#define SHELL_OWN_FD_MIN 64
 /* Per-thread to avoid cross-session stdio restoration on iOS. */
 static __thread int gShellSavedStdFds[3] = { -1, -1, -1 };
 
@@ -3246,11 +3143,10 @@ static bool shellVariableAllExportEnabled(void) {
     return gShellRuntime.allexport_enabled;
 }
 
-static unsigned long gShellStatusVersion = 0;
 static PSCAL_THREAD_LOCAL bool gShellStatusSticky = false;
 
 static PSCAL_THREAD_LOCAL bool gShellExitRequested = false;
-static volatile sig_atomic_t gShellExitOnSignalFlag = 0;
+static PSCAL_THREAD_LOCAL volatile sig_atomic_t gShellExitOnSignalFlag = 0;
 static PSCAL_THREAD_LOCAL bool gShellArithmeticErrorPending = false;
 static PSCAL_THREAD_LOCAL bool gShellExpansionFailed = false;
 static PSCAL_THREAD_LOCAL bool gShellExpandingJobWords = false;
@@ -3611,8 +3507,11 @@ static _Thread_local uint64_t gShellSignalTrapsRunning = 0;
 /* A substitution runs in this process, where under bash it is a process of its own: what is sent
  * to the shell waits until it is done, and the shell takes it then, so what the trap prints and its
  * `exit` are the shell's. `held` is what the shell around it has a trap for, `own` what it has set
- * one for itself, and `touched` what it has changed the disposition of. On iOS a shell run as a
- * command, or a subshell, may share this thread, and `task` says which shell this is about. */
+ * one for itself, and `touched` what it has changed the disposition of. `file` is how far `$(<file)` is,
+ * which bash does itself: what the shell has a trap for ends the wait in the open, with status 1, and what is
+ * being read is read to its end. On iOS a shell run as a command, or a subshell, may share this thread, and
+ * `task` says which shell this is about. */
+typedef enum { SHELL_FILE_NONE, SHELL_FILE_OPENS, SHELL_FILE_READS } ShellFileRead;
 typedef struct {
     int depth;
 #if defined(PSCAL_TARGET_IOS)
@@ -3621,15 +3520,9 @@ typedef struct {
     uint64_t held;
     uint64_t own;
     uint64_t touched;
+    ShellFileRead file;
 } ShellSubstitutionSignals;
 static _Thread_local ShellSubstitutionSignals gShellSubstitutionSignals;
-void shellResetJobIds(void) {
-    gShellRuntimeDefault.job_next_id = 1;
-    if (SC()) {
-        SC()->job_next_id = 1;
-    }
-}
-
 static ShellRuntimeState *shellGetContext(void) {
     static __thread bool resolving = false;
     if (resolving) {
@@ -3944,7 +3837,12 @@ static void shellMirrorLastStatus(int status) {
 }
 
 void shellRuntimeSetLastStatus(int status) {
-    gShellStatusVersion++;
+    if (gShellExitRequested && !gShellRuntime.left_for_loops_around) {
+        /* The shell ends with the status `exit` gave it, also in a trap: the command that the trap broke
+         * into has its own to tell on the way out. */
+        return;
+    }
+    gShellRuntime.status_version++;
     /* The pipeline it was in finishes with the same status. */
     if (status != gShellRuntime.last_status) {
         gShellErrTrapSkipOnce = false;
@@ -3997,6 +3895,7 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
         shell->field = line_ctx->field; \
         line_ctx->field = held; \
     } while (0)
+    KEEP(interrupted);
     KEEP(monitor_request);
     KEEP(errexit_enabled);
     KEEP(pipefail_enabled);
@@ -4013,7 +3912,6 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     KEEP(errtrace_enabled);
     KEEP(functrace_enabled);
     KEEP(last_bg_pid);
-    KEEP(job_next_id);
     KEEP(getopts_index);
     KEEP(getopts_offset);
     KEEP(trap_enabled);
@@ -4039,6 +3937,15 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     memcpy(shell->finished_jobs, line_ctx->finished_jobs,
            line_ctx->finished_job_count * sizeof(line_ctx->finished_jobs[0]));
     KEEP_OWNED(history);
+    memcpy(shell->set_remembered, line_ctx->set_remembered, sizeof(shell->set_remembered));
+    KEEP_OWNED(bind_options);
+    KEEP_OWNED(bind_option_count);
+    KEEP_OWNED(has_private_tables);
+    KEEP_OWNED(private_functions);
+    KEEP_OWNED(private_function_count);
+    KEEP_OWNED(private_aliases);
+    KEEP_OWNED(private_alias_count);
+    KEEP_OWNED(private_options);
     KEEP_OWNED(exit_trap);
     for (int i = 0; i < NSIG; ++i) {
         KEEP_OWNED(signal_traps[i]);
@@ -4089,7 +3996,7 @@ static void shellHeldWordsFree(ShellHeldWords *held) {
 }
 
 static void shellRuntimeExecuteTrap(const char *command, const char *label) {
-    if (!command || gShellTrapExecuting) {
+    if (!command || gShellTrapExecuting || shellCallTooDeep(gShellCurrentVm, "trap", "trap", gShellTextDepth)) {
         return;
     }
     gShellTrapExecuting = true;
@@ -4160,6 +4067,11 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     gShellReturnPending = false;
     gShellTrapStatusValid = true;
     gShellTrapStatus = gShellRuntime.last_status;
+    /* The commands in the trap leave PIPESTATUS as it was. */
+    int saved_pipe_status[SHELL_PIPESTATUS_MAX];
+    size_t saved_pipe_status_count = gShellPipeStatusCount;
+    bool saved_pipe_status_fresh = gShellPipeStatusFresh;
+    memcpy(saved_pipe_status, gShellPipeStatus, saved_pipe_status_count * sizeof(int));
 
     bool exit_requested = false;
     int status = EXIT_FAILURE;
@@ -4226,6 +4138,9 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label) {
     gShellReturnPending = saved_return_pending || gShellReturnPending;
     gShellTrapStatusValid = saved_trap_status_valid;
     gShellTrapStatus = saved_trap_status;
+    memcpy(gShellPipeStatus, saved_pipe_status, saved_pipe_status_count * sizeof(int));
+    gShellPipeStatusCount = saved_pipe_status_count;
+    gShellPipeStatusFresh = saved_pipe_status_fresh;
 
     bool trap_exit_requested = gShellExitRequested;
     bool trap_break_requested = gShellRuntime.break_requested;
@@ -4311,13 +4226,18 @@ static void shellLoopsOverForExitTrap(void) {
     }
 }
 
+/* A trap for EXIT that is this shell's to run: a substitution has a copy of the shell's to show. */
+bool shellRuntimeHasExitTrap(void) {
+    return gShellExitTrap.action == SHELL_TRAP_ACTION_COMMAND && gShellExitTrap.command &&
+           !gShellRuntime.exit_trap_inherited && !gShellRuntime.left_for_loops_around;
+}
+
 /* Nothing unwinds under bash when a script exits or errexit ends it, so every redirection
  * around that point holds while the EXIT trap runs. Here the frames undo them on the way
  * out, so the trap runs first, where it stands. Inside eval, source and a trap's text bash
  * does undo what that text opened, so those wait for their caller. */
 static void shellRuntimeRunExitTrapInPlace(void) {
-    if (gShellExitTrap.action != SHELL_TRAP_ACTION_COMMAND || !gShellExitTrap.command ||
-        gShellTrapExecuting || gShellTextDepth > 0 || gShellRuntime.pipeline.stage_count > 1) {
+    if (!shellRuntimeHasExitTrap() || gShellTrapExecuting || gShellTextDepth > 0 || gShellRuntime.pipeline.stage_count > 1) {
         return;
     }
     int status = gShellRuntime.last_status;
@@ -4471,8 +4391,15 @@ void shellRuntimeRunSignalTrap(int signo) {
 }
 
 static void shellRuntimeRunDebugTrap(void) {
-    if (shellTrapIsLive(&gShellDebugTrap)) {
-        shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>");
+    if (!shellTrapIsLive(&gShellDebugTrap)) {
+        return;
+    }
+    int status_before = gShellRuntime.last_status;
+    bool returned_before = gShellReturnPending;
+    shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>");
+    /* The command it runs before sees $? as it was. */
+    if (!gShellExitRequested && gShellReturnPending == returned_before) {
+        gShellRuntime.last_status = status_before;
     }
 }
 
@@ -4535,7 +4462,7 @@ static void shellCallerTrapsBack(ShellCallerTraps *saved) {
 }
 
 void shellRuntimeRunExitTrap(void) {
-    if (gShellExitTrap.action != SHELL_TRAP_ACTION_COMMAND || !gShellExitTrap.command) {
+    if (!shellRuntimeHasExitTrap()) {
         return;
     }
     shellLoopsOverForExitTrap();
@@ -4548,6 +4475,7 @@ void shellRuntimeRunExitTrap(void) {
 
 bool shellRuntimeSetExitTrap(ShellTrapAction action, const char *command) {
     shellTrapClearEntry(&gShellExitTrap);
+    gShellRuntime.exit_trap_inherited = false;
     if (action == SHELL_TRAP_ACTION_COMMAND) {
         if (!shellTrapSetCommand(&gShellExitTrap, command)) {
             return false;
@@ -4860,6 +4788,7 @@ static ShellSubstitutionSignals shellSubstitutionSignalsEnter(void) {
     }
     gShellSubstitutionSignals.own = 0;
     gShellSubstitutionSignals.touched = 0;
+    gShellSubstitutionSignals.file = SHELL_FILE_NONE;
     return saved;
 }
 
@@ -5088,10 +5017,15 @@ static int shellSlotFcntl(int fd, int cmd, int arg) {
 }
 
 static void shellRuntimeRememberStandardFds(void) {
-    if (gShellSavedStdFds[0] < 0) gShellSavedStdFds[0] = dup(STDIN_FILENO);
-    if (gShellSavedStdFds[1] < 0) gShellSavedStdFds[1] = dup(STDOUT_FILENO);
-    if (gShellSavedStdFds[2] < 0) gShellSavedStdFds[2] = dup(STDERR_FILENO);
     for (int i = 0; i < 3; ++i) {
+#if !defined(PSCAL_TARGET_IOS)
+        if (gShellSavedStdFds[i] < 0) {
+            gShellSavedStdFds[i] = fcntl(i, F_DUPFD, SHELL_OWN_FD_MIN);
+        }
+#endif
+        if (gShellSavedStdFds[i] < 0) {
+            gShellSavedStdFds[i] = dup(i);
+        }
         if (gShellSavedStdFds[i] >= 0) {
             shellSlotFcntl(gShellSavedStdFds[i], F_SETFD, FD_CLOEXEC);
         }
@@ -5162,6 +5096,9 @@ static bool shellHandleSpecialAssignment(const char *name, const char *value) {
         gShellSecondsBase = time(NULL) - (value ? strtol(value, NULL, 10) : 0);
         return true;
     }
+    if (strcmp(name, "EPOCHSECONDS") == 0 || strcmp(name, "EPOCHREALTIME") == 0) {
+        return true;
+    }
     return false;
 }
 
@@ -5225,11 +5162,6 @@ static ShellArrayVariable *shellArrayRegistryFindMutable(const char *name) {
         }
     }
     return NULL;
-}
-
-static bool shellArrayRegistryIndexedExists(const char *name) {
-    const ShellArrayVariable *var = shellArrayRegistryFindConst(name);
-    return var && var->kind == SHELL_ARRAY_KIND_INDEXED;
 }
 
 static const ShellArrayVariable *shellArrayRegistryFindConst(const char *name) {
@@ -5539,11 +5471,38 @@ static void shellCopyDefinitionTables(ShellRuntimeState *ctx,
     }
 }
 
-ShellRuntimeState *shellRuntimeCreateContext(void) {
-    const ShellRuntimeState *template_ctx = shellRuntimeCurrentContext();
-    if (!template_ctx) {
-        template_ctx = &gShellRuntimeDefault;
+/* Not the functions' bodies, which another shell may be running. */
+static void shellFreeDefinitions(ShellRuntimeState *ctx) {
+    for (size_t i = 0; i < ctx->private_function_count; ++i) {
+        free(ctx->private_functions[i].name);
+        free(ctx->private_functions[i].parameter_metadata);
+        free(ctx->private_functions[i].source);
     }
+    free(ctx->private_functions);
+    ctx->private_functions = NULL;
+    ctx->private_function_count = 0;
+    for (size_t i = 0; i < ctx->private_alias_count; ++i) {
+        free(ctx->private_aliases[i].name);
+        free(ctx->private_aliases[i].value);
+    }
+    free(ctx->private_aliases);
+    ctx->private_aliases = NULL;
+    ctx->private_alias_count = 0;
+    free(ctx->private_options);
+    ctx->private_options = NULL;
+    ctx->has_private_tables = false;
+    for (size_t i = 0; i < ctx->bind_option_count; ++i) {
+        free(ctx->bind_options[i].name);
+        free(ctx->bind_options[i].value);
+    }
+    free(ctx->bind_options);
+    ctx->bind_options = NULL;
+    ctx->bind_option_count = 0;
+}
+
+/* A copy of template_ctx, with the functions, aliases and options of definitions. */
+static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState *template_ctx,
+                                                        const ShellRuntimeState *definitions) {
     ShellRuntimeState *ctx = (ShellRuntimeState *)calloc(1, sizeof(ShellRuntimeState));
     if (!ctx) {
         return NULL;
@@ -5656,6 +5615,7 @@ ShellRuntimeState *shellRuntimeCreateContext(void) {
     ctx->exit_trap.action = template_ctx->exit_trap.action;
     ctx->exit_trap.command =
         template_ctx->exit_trap.command ? strdup(template_ctx->exit_trap.command) : NULL;
+    ctx->exit_trap_inherited = template_ctx->exit_trap_inherited;
 
     ctx->jobs = NULL;
     ctx->job_count = 0;
@@ -5771,7 +5731,10 @@ ShellRuntimeState *shellRuntimeCreateContext(void) {
     ctx->loop_stack = NULL;
     ctx->loop_stack_size = 0;
     ctx->loop_stack_capacity = 0;
+    ctx->callers_loops = 0;
     ctx->loops_around = template_ctx->loops_around;
+    ctx->left_for_loops_around = false;
+    ctx->interrupted = false;
 
     ctx->has_private_tables = false;
     ctx->private_functions = NULL;
@@ -5779,15 +5742,44 @@ ShellRuntimeState *shellRuntimeCreateContext(void) {
     ctx->private_aliases = NULL;
     ctx->private_alias_count = 0;
     ctx->private_options = NULL;
-    if (template_ctx->has_private_tables) {
+    if (definitions->has_private_tables) {
         shellCopyDefinitionTables(ctx,
-                                  template_ctx->private_functions,
-                                  template_ctx->private_function_count,
-                                  template_ctx->private_aliases,
-                                  template_ctx->private_alias_count,
-                                  template_ctx->private_options);
+                                  definitions->private_functions,
+                                  definitions->private_function_count,
+                                  definitions->private_aliases,
+                                  definitions->private_alias_count,
+                                  definitions->private_options);
+    }
+#if defined(PSCAL_TARGET_IOS)
+    else {
+        pthread_mutex_lock(&gShellFunctionTableMutex);
+        shellCopyDefinitionTables(ctx,
+                                  gShellFunctionTable,
+                                  gShellFunctionTableCount,
+                                  gShellAliasTable,
+                                  gShellAliasTableCount,
+                                  gShellOptionTable);
+        pthread_mutex_unlock(&gShellFunctionTableMutex);
+    }
+#endif
+    ctx->bind_options = NULL;
+    ctx->bind_option_count = 0;
+    if (definitions->bind_option_count > 0) {
+        ctx->bind_options = (ShellBindOption *)calloc(definitions->bind_option_count, sizeof(ShellBindOption));
+        for (size_t i = 0; ctx->bind_options && i < definitions->bind_option_count; ++i) {
+            const ShellBindOption *from = &definitions->bind_options[i];
+            ShellBindOption *to = &ctx->bind_options[ctx->bind_option_count];
+            to->name = from->name ? strdup(from->name) : NULL;
+            to->value = from->value ? strdup(from->value) : NULL;
+            ctx->bind_option_count++;
+        }
     }
     return ctx;
+}
+
+ShellRuntimeState *shellRuntimeCreateContext(void) {
+    const ShellRuntimeState *current = shellGetContext();
+    return shellRuntimeCreateContextFrom(current, current);
 }
 
 /* For a shell started as a command where nothing execs: what a new process would not have
@@ -5858,6 +5850,7 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
         }
     }
     shellTrapClearEntry(&ctx->exit_trap);
+    ctx->exit_trap_inherited = false;
     /* The caller's to wait for, not this shell's. */
     for (size_t i = 0; i < ctx->job_count; ++i) {
         free(ctx->jobs[i].pids);
@@ -5879,24 +5872,8 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
     ctx->dir_stack_count = 0;
     ctx->dir_stack_capacity = 0;
     ctx->dir_stack_initialised = false;
-    for (size_t i = 0; i < ctx->private_function_count; ++i) {
-        free(ctx->private_functions[i].name);
-        free(ctx->private_functions[i].parameter_metadata);
-        free(ctx->private_functions[i].source);
-    }
-    free(ctx->private_functions);
-    ctx->private_functions = NULL;
-    ctx->private_function_count = 0;
-    for (size_t i = 0; i < ctx->private_alias_count; ++i) {
-        free(ctx->private_aliases[i].name);
-        free(ctx->private_aliases[i].value);
-    }
-    free(ctx->private_aliases);
-    ctx->private_aliases = NULL;
-    ctx->private_alias_count = 0;
-    free(ctx->private_options);
-    ctx->private_options = NULL;
-    ctx->has_private_tables = false;
+    shellFreeDefinitions(ctx);
+    memset(ctx->set_remembered, 0, sizeof(ctx->set_remembered));
     shellCopyDefinitionTables(ctx, NULL, 0, NULL, 0, gShellOptionTable);
     return ctx;
 }
@@ -6002,24 +5979,7 @@ void shellRuntimeDestroyContext(ShellRuntimeState *ctx) {
     ctx->local_scope_stack = NULL;
     ctx->local_scope_depth = 0;
     ctx->local_scope_capacity = 0;
-    for (size_t i = 0; i < ctx->private_function_count; ++i) {
-        free(ctx->private_functions[i].name);
-        free(ctx->private_functions[i].parameter_metadata);
-        free(ctx->private_functions[i].source);
-    }
-    free(ctx->private_functions);
-    ctx->private_functions = NULL;
-    ctx->private_function_count = 0;
-    for (size_t i = 0; i < ctx->private_alias_count; ++i) {
-        free(ctx->private_aliases[i].name);
-        free(ctx->private_aliases[i].value);
-    }
-    free(ctx->private_aliases);
-    ctx->private_aliases = NULL;
-    ctx->private_alias_count = 0;
-    free(ctx->private_options);
-    ctx->private_options = NULL;
-    ctx->has_private_tables = false;
+    shellFreeDefinitions(ctx);
     if (ctx->history.entries) {
         for (size_t i = 0; i < ctx->history.count; ++i) {
             free(ctx->history.entries[i]);
@@ -6135,73 +6095,6 @@ typedef enum {
     SHELL_READ_LINE_ERROR
 } ShellReadLineResult;
 
-static ShellReadLineResult shellReadLineFromFd(int fd,
-                                               char **out_line,
-                                               size_t *out_length) {
-    if (out_line) {
-        *out_line = NULL;
-    }
-    if (out_length) {
-        *out_length = 0;
-    }
-    if (fd < 0) {
-        return SHELL_READ_LINE_ERROR;
-    }
-
-    size_t capacity = 128;
-    char *buffer = (char *)malloc(capacity);
-    if (!buffer) {
-        return SHELL_READ_LINE_ERROR;
-    }
-
-    size_t length = 0;
-    bool saw_any = false;
-    while (true) {
-        char ch = '\0';
-        ssize_t n = read(fd, &ch, 1);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            free(buffer);
-            return SHELL_READ_LINE_ERROR;
-        }
-        if (n == 0) {
-            if (!saw_any) {
-                free(buffer);
-                return SHELL_READ_LINE_EOF;
-            }
-            break;
-        }
-        saw_any = true;
-        if (length + 1 >= capacity) {
-            size_t new_capacity = capacity * 2;
-            char *resized = (char *)realloc(buffer, new_capacity);
-            if (!resized) {
-                free(buffer);
-                return SHELL_READ_LINE_ERROR;
-            }
-            buffer = resized;
-            capacity = new_capacity;
-        }
-        buffer[length++] = ch;
-        if (ch == '\n') {
-            break;
-        }
-    }
-
-    buffer[length] = '\0';
-    if (out_line) {
-        *out_line = buffer;
-    } else {
-        free(buffer);
-    }
-    if (out_length) {
-        *out_length = length;
-    }
-    return SHELL_READ_LINE_OK;
-}
-
 static ShellReadLineResult __attribute__((unused))
 shellReadLineFromStream(FILE *stream,
                         char **out_line,
@@ -6271,7 +6164,7 @@ static bool shellAssignLoopVariable(const char *name, const char *value) {
     if (!name) {
         return false;
     }
-    return shellSetTrackedVariable(name, value, false);
+    return shellAssignVariable(name, value, false);
 }
 
 /* A loop's or case's own words have no command to say which line they are on. */
@@ -6410,6 +6303,52 @@ static void shellLoopPopFrame(void) {
     }
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+/* The stages of the pipeline the shell waits for. When Ctrl-C comes, the ones that have ended are marked:
+ * they did not have it. */
+static struct {
+    const pid_t *volatile pids;
+    volatile size_t count;
+    volatile uint64_t ended;
+} gShellForegroundStages;
+
+/* In a signal handler. */
+static void shellNoteEndedStages(void) {
+    const pid_t *pids = gShellForegroundStages.pids;
+    size_t count = pids ? gShellForegroundStages.count : 0;
+    int saved_errno = errno;
+    for (size_t i = 0; i < count && i < 64; ++i) {
+        siginfo_t info;
+        memset(&info, 0, sizeof(info));
+        if (pids[i] <= 0 || waitid(P_PID, (id_t)pids[i], &info, WEXITED | WNOHANG | WNOWAIT) != 0 ||
+            info.si_pid == pids[i]) {
+            gShellForegroundStages.ended |= (uint64_t)1 << i;
+        }
+    }
+    errno = saved_errno;
+}
+#endif
+
+#if !defined(PSCAL_TARGET_IOS)
+/* A builtin that only writes can wait for a pipe's reader, in a call that is restarted after a signal. With
+ * no trap for it Ctrl-C ends that: from then on the pipe refuses what doesn't fit. */
+static volatile sig_atomic_t gShellOutputMayStop = 0;
+static volatile sig_atomic_t gShellOutputFlags = -1; /* to put back */
+
+/* In a signal handler. */
+static void shellStopOutput(void) {
+    int saved_errno = errno;
+    struct stat st;
+    if (gShellOutputFlags < 0 && fstat(STDOUT_FILENO, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+        int flags = fcntl(STDOUT_FILENO, F_GETFL);
+        if (flags >= 0 && !(flags & O_NONBLOCK) && fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) == 0) {
+            gShellOutputFlags = flags;
+        }
+    }
+    errno = saved_errno;
+}
+#endif
+
 static void shellSignalHandler(int signo) {
     if (signo <= 0 || signo >= NSIG) {
         return;
@@ -6419,6 +6358,12 @@ static void shellSignalHandler(int signo) {
     int task = (signo == SIGINT || signo == SIGQUIT) ? 0 : vprocHandlerTaskPid();
     vprocNoteCaughtSignal(task > 0 ? task : shellRuntimeOwnPid(), signo);
 #else
+    if (signo == SIGINT) {
+        shellNoteEndedStages();
+        if (gShellOutputMayStop) {
+            shellStopOutput();
+        }
+    }
     gShellPendingSignals[signo] = 1;
 #endif
 }
@@ -6658,7 +6603,7 @@ static void shellInitJobControlState(void) {
 static void shellEnsureJobControl(void) {
     /* A background job's thread starts a runtime of its own, and starting job control in it took
      * the terminal for the tab's shell (on iOS the shell this thread names is the tab's). */
-    if (gShellInBackgroundJob) {
+    if (gShellLeavesTerminal) {
         return;
     }
     bool allow_headless_jc = shellJobControlAllowedHeadless();
@@ -6788,7 +6733,7 @@ static bool shellGroupIsItsOwn(pid_t pgid) {
 }
 
 static void shellJobControlSetForeground(pid_t pgid) {
-    if (gShellInBackgroundJob) {
+    if (gShellLeavesTerminal) {
         return;
     }
     if (!gShellRuntime.job_control_enabled || !gShellRuntime.job_control_caps.has_foreground_control ||
@@ -6815,7 +6760,7 @@ static void shellJobControlSetForeground(pid_t pgid) {
 }
 
 static void shellJobControlRestoreForeground(void) {
-    if (gShellInBackgroundJob) {
+    if (gShellLeavesTerminal) {
         return;
     }
     if (!gShellRuntime.job_control_enabled || !gShellRuntime.job_control_caps.has_foreground_control ||
@@ -7064,6 +7009,11 @@ void shellRuntimeContextSetTextDepth(ShellRuntimeState *ctx, int depth) {
     if (ctx) {
         ctx->text_depth = depth;
     }
+}
+
+void shellRuntimeContextIsSubstitution(ShellRuntimeState *ctx) {
+    ctx->text_depth = 1; /* what it had open is closed again before its trap for EXIT runs */
+    ctx->exit_trap_inherited = true;
 }
 
 typedef enum {

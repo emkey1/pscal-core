@@ -109,6 +109,9 @@ void initBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     chunk->file_spans = NULL;
     chunk->file_span_count = 0;
     chunk->emit_file = NULL;
+    chunk->constant_index = NULL;
+    chunk->constant_index_size = 0;
+    chunk->constant_index_count = 0;
   //  chunk->lines = 0;
 }
 
@@ -143,6 +146,7 @@ void freeBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
         freeValue(&chunk->constants[i]);
     }
     free(chunk->constants);
+    free(chunk->constant_index);
     free(chunk->builtin_lowercase_indices);
     free(chunk->builtin_resolved_ids);
     free(chunk->caches);
@@ -163,6 +167,24 @@ void freeBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     free(chunk->global_slots);
     free(chunk->global_slot_is_const);
     initBytecodeChunk(chunk);
+}
+
+BytecodeChunk* newBytecodeChunk(void) {
+    BytecodeChunk* chunk = (BytecodeChunk*)calloc(1, sizeof(BytecodeChunk));
+    if (!chunk) {
+        fprintf(stderr, "Out of memory for the program's bytecode.\n");
+        EXIT_FAILURE_HANDLER();
+        return NULL;
+    }
+    initBytecodeChunk(chunk);
+    return chunk;
+}
+
+void deleteBytecodeChunk(BytecodeChunk* chunk) {
+    if (chunk) {
+        freeBytecodeChunk(chunk);
+        free(chunk);
+    }
 }
 
 const char* bytecodeDisplayNameForPath(const char* path) {
@@ -296,6 +318,80 @@ void writeBytecodeChunk(BytecodeChunk* chunk, uint8_t byte, int line) { // From 
     chunk->count++;
 }
 
+// With fewer constants than this a look at each of them is as quick as the index.
+#define CONSTANTS_BEFORE_INDEX 16
+
+static bool sameConstant(const Value* a, const Value* b) {
+    VarType type = VALUE_TYPE(*a);
+    if (type != VALUE_TYPE(*b)) return false;
+    if (type == TYPE_INTEGER) return VAL_INT(*a) == VAL_INT(*b);
+    /* -0.0 == 0.0, but they print apart: one slot for both printed the
+     * first one's sign for the other (Aether D144). */
+    if (isRealType(type)) return AS_REAL(*a) == AS_REAL(*b) && signbit(AS_REAL(*a)) == signbit(AS_REAL(*b));
+    if (type == TYPE_STRING) return AS_STRING(*a) && AS_STRING(*b) && strcmp(AS_STRING(*a), AS_STRING(*b)) == 0;
+    if (type == TYPE_CHAR) return AS_CHAR(*a) == AS_CHAR(*b);
+    return false;
+}
+
+// The place in a table of `size` to start looking at, the same for all that sameConstant() calls the same.
+static int constantPlace(const Value* value, int size) {
+    VarType type = VALUE_TYPE(*value);
+    uint64_t hash = 14695981039346656037ull ^ (uint64_t)type;
+    if (type == TYPE_STRING) {
+        for (const unsigned char* s = (const unsigned char*)AS_STRING(*value); *s; s++) hash = (hash ^ *s) * 1099511628211ull;
+    } else if (isRealType(type)) {
+        double real = (double)AS_REAL(*value);
+        uint64_t bits;
+        memcpy(&bits, &real, sizeof(bits));
+        hash ^= bits;
+    } else {
+        hash ^= type == TYPE_CHAR ? (uint64_t)AS_CHAR(*value) : (uint64_t)VAL_INT(*value);
+    }
+    hash = (hash ^ (hash >> 33)) * 0xff51afd7ed558ccdull;
+    return (int)((hash ^ (hash >> 33)) & (uint64_t)(size - 1));
+}
+
+// Puts the constants added since the last time into the index. False when there is no memory for it.
+static bool indexConstants(BytecodeChunk* chunk) {
+    int count = chunk->constants_count;
+    if (chunk->constant_index_count > count || chunk->constant_index_size / 2 < count) {
+        int size = 64;
+        while (size / 4 < count) size *= 2;
+        int* table = (int*)malloc(sizeof(int) * (size_t)size);
+        if (!table) return false;
+        for (int i = 0; i < size; i++) table[i] = -1;
+        free(chunk->constant_index);
+        chunk->constant_index = table;
+        chunk->constant_index_size = size;
+        chunk->constant_index_count = 0;
+    }
+    for (int i = chunk->constant_index_count; i < count; i++) {
+        const Value* value = &chunk->constants[i];
+        if (!sameConstant(value, value)) continue; // no other is the same either: a NaN, a type that isn't shared
+        int place = constantPlace(value, chunk->constant_index_size);
+        while (chunk->constant_index[place] >= 0) place = (place + 1) & (chunk->constant_index_size - 1);
+        chunk->constant_index[place] = i;
+    }
+    chunk->constant_index_count = count;
+    return true;
+}
+
+// The first constant that is the same as `value`, or -1.
+static int findConstant(BytecodeChunk* chunk, const Value* value) {
+    if (!sameConstant(value, value)) return -1;
+    if (chunk->constants_count >= CONSTANTS_BEFORE_INDEX && indexConstants(chunk)) {
+        int place = constantPlace(value, chunk->constant_index_size);
+        for (int i; (i = chunk->constant_index[place]) >= 0; place = (place + 1) & (chunk->constant_index_size - 1)) {
+            if (sameConstant(&chunk->constants[i], value)) return i;
+        }
+        return -1;
+    }
+    for (int i = 0; i < chunk->constants_count; i++) {
+        if (sameConstant(&chunk->constants[i], value)) return i;
+    }
+    return -1;
+}
+
 int addConstantToChunk(BytecodeChunk* chunk, const Value* value) {
 #ifdef DEBUG
     fprintf(stderr, "[DEBUG addConstantToChunk] ENTER. Adding value type %s. chunk ptr: %p\n", varTypeToString(value->type), (void*)chunk);
@@ -306,19 +402,8 @@ int addConstantToChunk(BytecodeChunk* chunk, const Value* value) {
 #endif
 
     // First, check if an identical constant already exists to avoid duplicates.
-    for (int i = 0; i < chunk->constants_count; i++) {
-        Value* existing = &chunk->constants[i];
-        if (VALUE_TYPE(*existing) == VALUE_TYPE(*value)) {
-            if (VALUE_TYPE(*existing) == TYPE_INTEGER && VAL_INT(*existing) == VAL_INT(*value)) return i;
-            /* -0.0 == 0.0, but they print apart: one slot for both printed the
-             * first one's sign for the other (Aether D144). */
-            if (isRealType(VALUE_TYPE(*existing)) && AS_REAL(*existing) == AS_REAL(*value) &&
-                signbit(AS_REAL(*existing)) == signbit(AS_REAL(*value)))
-                return i;
-            if (VALUE_TYPE(*existing) == TYPE_STRING && AS_STRING(*existing) && AS_STRING(*value) && strcmp(AS_STRING(*existing), AS_STRING(*value)) == 0) return i;
-            if (VALUE_TYPE(*existing) == TYPE_CHAR && AS_CHAR(*existing) == AS_CHAR(*value)) return i;
-        }
-    }
+    int existing = findConstant(chunk, value);
+    if (existing >= 0) return existing;
 
     if (chunk->constants_capacity < chunk->constants_count + 1) {
         int oldCapacity = chunk->constants_capacity;

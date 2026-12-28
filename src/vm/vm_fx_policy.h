@@ -2,10 +2,11 @@
 #define PSCAL_VM_FX_POLICY_H
 
 /* VM 2.0 Phase 6 (Docs/pscal_vm2_plan.md §6.3): the --deny sandbox and the
- * record/replay journal. Both are opt-in, process-wide, and checked at the
- * single CALL_BUILTIN/CALL_BUILTIN_PROC dispatch point in vm.c; when neither
- * is active the checks are one cheap comparison against a zero mask / null
- * FILE*, so this is a no-op for every program that doesn't ask for it. */
+ * record/replay journal. Both are opt-in, hold for one run of a program and
+ * the threads it starts, and are checked at the single
+ * CALL_BUILTIN/CALL_BUILTIN_PROC dispatch point in vm.c; when neither is
+ * active the checks are one cheap comparison against a zero mask / null
+ * pointer, so this is a no-op for every program that doesn't ask for it. */
 
 #include "core/effect_mask.h"
 #include "core/types.h"
@@ -41,7 +42,16 @@ bool pscalFxBeginRecord(const char *path);
 bool pscalFxBeginReplay(const char *path);
 bool pscalFxRecordActive(void);
 bool pscalFxReplayActive(void);
+/* The end of a run: closes its journal, prints its --check-cost warnings, forgets its --deny. */
 void pscalFxEndSession(void);
+
+/* The journal and cost tally of the calling thread's run, held for a thread it is about to start;
+ * NULL if it has neither. In the app, where runs share a process, a VM worker joins its spawner's
+ * run by it, and leaves it with NULL. */
+typedef struct PscalRun PscalRun;
+PscalRun *pscalRunHold(void);
+void pscalRunDrop(PscalRun *run);
+void pscalRunJoin(PscalRun *run);
 
 /* True for an effectful builtin that the --deny sandbox gates but the
  * record/replay journal must skip, so it runs live on both record and
@@ -54,9 +64,11 @@ void pscalFxEndSession(void);
 bool pscalFxBuiltinIsJournalExempt(const char *canonical_name);
 /* Aether's --check-cost (D118): the front end times each call of a function
  * with an @cost budget in ms or s, and the engine prints a summary of the
- * budgets that ran over when the process exits. Off unless the flag is given. */
+ * budgets that ran over when the run ends. Off unless the flag is given. */
 void pscalSetCheckCost(bool on);
 bool pscalCheckCostRequested(void);
+/* One timed call of such a function, from any of the run's threads. */
+void pscalCostNote(const char *name, long long budget_ms, long long elapsed_ms);
 /* halt and exit: ending the program is never denied by --deny. */
 bool pscalFxBuiltinIsDenyExempt(const char *canonical_name);
 /* The Aether spelling of an engine builtin, or NULL (ext_builtins/query_builtin.c). */

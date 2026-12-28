@@ -164,6 +164,22 @@ static bool shellParseInlineBacktickCommand(const char *text,
 
 static void shellSubshellResetState(pid_t dollar_pid);
 
+/* fork, with every signal held back in the child until it calls sigprocmask with `before`. One that
+ * came while the child still had the shell's handlers ran them there and was gone, so that after
+ * `trap ... TERM` most of `cmd & kill $!` never reached cmd. */
+static pid_t shellForkHoldingSignals(sigset_t *before) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, before);
+    pid_t child = fork();
+    if (child != 0) {
+        int err = errno;
+        pthread_sigmask(SIG_SETMASK, before, NULL);
+        errno = err;
+    }
+    return child;
+}
+
 #include "shell_parameter.inc"
 
 static char *shellExpandHereDocument(const char *body, bool quoted) {
@@ -296,13 +312,17 @@ static char *shellProcessSubstitution(char direction, const char *command) {
      * when the command is done must not be 3. Not close-on-exec, as what the command starts opens
      * the path too. */
     for (int i = 0; i < 2; ++i) {
-        int high = fcntl(fds[i], F_DUPFD, SHELL_COMMAND_SUB_READ_FD_MIN);
+        int high = fcntl(fds[i], F_DUPFD, SHELL_OWN_FD_MIN);
         if (high >= 0) {
             close(fds[i]);
             fds[i] = high;
         }
     }
-    pid_t pid = fork();
+    pid_t pid;
+    unsigned fork_wait = 1;
+    sigset_t mask;
+    while ((pid = shellForkHoldingSignals(&mask)) < 0 && shellWaitToFork(errno, &fork_wait, false)) {
+    }
     if (pid < 0) {
         shellReportRecoverableError(gShellCurrentVm, true, "process substitution: %s", strerror(errno));
         close(fds[0]);
@@ -335,6 +355,7 @@ static char *shellProcessSubstitution(char direction, const char *command) {
         for (size_t i = 0; i < job_count; ++i) {
             jobs[i].inherited = true;
         }
+        sigprocmask(SIG_SETMASK, &mask, NULL);
         int status = shellProcSubRun(command, "<process-substitution>");
         fflush(stdout);
         fflush(stderr);
@@ -553,6 +574,10 @@ static char *shellExpandWordEx(const char *text,
         *out_array_zero = false;
     }
     if (!text) {
+        return strdup("");
+    }
+    if (pscalStackLow()) {
+        shellTextTooDeep();
         return strdup("");
     }
 
@@ -1190,6 +1215,7 @@ static void shellRunSignalTrapCommand(int signo) {
 }
 
 static bool shellRuntimeSignalIsForShell(int signo);
+static void shellRuntimeEndSubstitution(int signo);
 
 /*
  * POSIX specifies that foreground commands should see the shell's inherited
@@ -1216,8 +1242,55 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
         return;
     }
 
+    /* What died of Ctrl-\ is over, as after any other signal, and the line goes on. A substitution would
+     * have died with it. */
+    if (signo == SIGQUIT && from_status && !command_trap && !shellRuntimeInSubstitution()) {
+        shellUpdateStatus(128 + signo);
+        return;
+    }
+
+    /* A shell at a prompt does not stop. A command in the foreground may. */
+    if (signo == SIGTSTP && !from_status && !command_trap && shellRuntimeIsInteractive() && !gShellRuntime.in_subshell) {
+        if (shellMonitorOn() && shellJobControlSupportsStops()) {
+            (void)shellJobControlDispatchForegroundSignal(signo);
+        }
+        return;
+    }
+
+    /* What a substitution runs died of the key, and so does the substitution. The shell around it has the
+     * key too, and takes it next. */
+    if (signo == SIGINT && from_status && !command_trap && shellRuntimeInSubstitution()) {
+        shellSignalHandler(signo);
+        shellRuntimeEndSubstitution(signo);
+        return;
+    }
+
+    /* With job control what runs in the foreground is a job of its own. The shell was not sent what that
+     * died of, so its trap does not run. After Ctrl-C nothing more of a loop runs, nor of what was read
+     * with it, as without a trap. A script then reads on. */
+    if (command_trap && from_status && !shellRuntimeInSubstitution()) {
+        shellUpdateStatus(128 + signo);
+        if (signo != SIGINT) {
+            return;
+        }
+        if (shellRuntimeIsInteractive() && gShellLoopStackSize == gShellCallersLoops) {
+            fputc('\n', stderr); /* What follows would otherwise stand right after the terminal's ^C. */
+            return;
+        }
+        if (!shellRuntimeIsInteractive()) {
+            gShellDiscardPending = true;
+            if (gShellCurrentVm) {
+                gShellCurrentVm->exit_requested = true;
+                gShellCurrentVm->current_builtin_name = "signal";
+            }
+            return;
+        }
+        command_trap = false;
+    }
+
     if (!command_trap) {
         shellUpdateStatus(128 + signo);
+        gShellRuntime.interrupted = gShellRuntime.interrupted || signo == SIGINT;
     }
 #if defined(PSCAL_TARGET_IOS)
     /* A process ends on these with nothing more run: bash catches the others to run its EXIT trap. */
@@ -1239,11 +1312,12 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
             gShellCurrentVm->current_builtin_name = "signal";
         }
 
-        /* A shell at a prompt goes on to the next line. RUN_VPROC_TESTS turns on job_control_enabled
-         * for a script, which ends here all the same. */
-        if ((!gShellRuntime.job_control_enabled || !shellRuntimeIsInteractive() || gShellRuntime.in_subshell) &&
-            !stop_request && !command_trap) {
+        /* A shell at a prompt goes on to the next line, with or without job control. Of this one nothing
+         * more runs, in whatever function, eval or sourced file it is. */
+        if ((!shellRuntimeIsInteractive() || gShellRuntime.in_subshell) && !stop_request && !command_trap) {
             shellRuntimeRequestExit();
+        } else if (signo == SIGINT && !command_trap) {
+            gShellDiscardPending = true;
         }
 
         if (gShellLoopStackSize > 0 && !stop_request && !command_trap) {
@@ -1339,8 +1413,9 @@ static uint32_t shellRuntimeCaughtSignals(int owner) {
     if (fatal > 0) {
         vprocNoteCaughtSignal(owner, fatal);
     }
-    /* Off a prompt Ctrl-C is this shell's as much as its command's. */
-    if ((!shellRuntimeIsInteractive() || gShellRuntime.in_subshell) && vprocTakePendingSignal(owner, SIGINT)) {
+    /* Ctrl-C is only queued for a shell. It gets one with nothing in front of it, or with a command
+     * that shares its group. */
+    if (vprocTakePendingSignal(owner, SIGINT)) {
         vprocNoteCaughtSignal(owner, SIGINT);
     }
     return vprocCaughtSignals(owner);
@@ -1364,12 +1439,19 @@ static bool shellRuntimeSignalMustWait(int signo) {
  * the task for someone to act on it. */
 static bool shellRuntimeSignalEndsSubstitution(int signo) {
     if (shellRuntimeSignalIsForShell(signo)) {
+        if (gShellSubstitutionSignals.file != SHELL_FILE_NONE) {
+            return gShellSubstitutionSignals.file == SHELL_FILE_OPENS && signo != SIGCHLD;
+        }
         return signo == SIGINT || signo == SIGQUIT;
+    }
+    if (signo == SIGINT && shellRuntimeInSubstitution() &&
+        shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_DEFAULT) {
+        return true;
     }
 #if defined(PSCAL_TARGET_IOS)
     if (shellRuntimeInSubstitution() && shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_DEFAULT &&
         signo != SIGQUIT && signo != SIGTSTP) {
-        return (signo != SIGTERM && signo != SIGINT) || !shellRuntimeIsInteractive();
+        return signo != SIGTERM || !shellRuntimeIsInteractive();
     }
 #endif
     return false;
@@ -1377,7 +1459,9 @@ static bool shellRuntimeSignalEndsSubstitution(int signo) {
 
 static void shellRuntimeEndSubstitution(int signo) {
     if (!gShellExitRequested) {
-        shellUpdateStatus(128 + signo);
+        bool open_failed = gShellSubstitutionSignals.file == SHELL_FILE_OPENS &&
+                           shellRuntimeSignalIsForShell(signo);
+        shellUpdateStatus(open_failed ? 1 : 128 + signo);
         shellEndWithRequest();
     }
 }
@@ -1439,12 +1523,47 @@ void shellRuntimeProcessPendingSignals(void) {
     }
 }
 
-static bool shellRuntimeInterruptPending(void) {
+bool shellRuntimeInterruptPending(void) {
 #if defined(PSCAL_TARGET_IOS)
     return (shellRuntimeCaughtSignals(shellRuntimeOwnPid()) & (1u << SIGINT)) != 0;
 #else
     return gShellPendingSignals[SIGINT] != 0;
 #endif
+}
+
+void shellRuntimeNoteInterrupt(void) {
+    shellSignalHandler(SIGINT);
+}
+
+static void shellRuntimeDropInterrupt(void) {
+#if defined(PSCAL_TARGET_IOS)
+    if (shellRuntimeInterruptPending()) {
+        (void)vprocTakeCaughtSignal(shellRuntimeOwnPid(), SIGINT);
+    }
+#else
+    gShellPendingSignals[SIGINT] = 0;
+#endif
+}
+
+void shellRuntimeForgetInterrupt(void) {
+    (void)pscalRuntimeConsumeSigint();
+    pscalRuntimeClearInterruptFlag();
+    gShellRuntime.interrupted = false;
+    (void)shellRuntimeConsumeDiscard();
+    /* A trap is for whenever it comes. */
+    if (shellRuntimeGetSignalTrapAction(SIGINT) != SHELL_TRAP_ACTION_COMMAND) {
+        shellRuntimeDropInterrupt();
+    }
+}
+
+bool shellRuntimeLineInterrupted(void) {
+    return gShellRuntime.interrupted;
+}
+
+bool shellRuntimeTakeLineInterrupt(void) {
+    bool interrupted = gShellRuntime.interrupted;
+    gShellRuntime.interrupted = false;
+    return interrupted;
 }
 
 /* The command the shell waited for has ended, and with no job control Ctrl-C reached them both. If
@@ -1456,50 +1575,56 @@ static void shellRuntimeSettleInterrupt(bool pending_at_start, bool command_died
         shellRuntimeGetSignalTrapAction(SIGINT) == SHELL_TRAP_ACTION_COMMAND) {
         return;
     }
+    shellRuntimeDropInterrupt();
+}
+
+/* The signals the shell acts on at once, as 1 << n: those that end it or, at a prompt, its line, and with TRAPS
+ * also those with a trap. On a host the others that have none end the process as they come. */
+static uint64_t shellSignalsToActOn(bool traps) {
+    const bool some_wait = gShellSignalTrapsRunning != 0 || shellRuntimeInSubstitution();
 #if defined(PSCAL_TARGET_IOS)
-    if (shellRuntimeInterruptPending()) {
-        (void)vprocTakeCaughtSignal(shellRuntimeOwnPid(), SIGINT);
-    }
-#else
-    gShellPendingSignals[SIGINT] = 0;
+    const bool at_prompt = shellRuntimeIsInteractive() && !gShellRuntime.in_subshell;
 #endif
+    uint64_t signals = 0;
+    for (int signo = 1; signo < NSIG; ++signo) {
+        const ShellTrapAction action = shellRuntimeGetSignalTrapAction(signo);
+#if defined(PSCAL_TARGET_IOS)
+        const bool ends = action == SHELL_TRAP_ACTION_DEFAULT && signo != SIGQUIT && signo != SIGTSTP &&
+                          !(signo == SIGTERM && at_prompt);
+#else
+        const bool ends = action == SHELL_TRAP_ACTION_DEFAULT && signo == SIGINT;
+#endif
+        if ((ends || (traps && action == SHELL_TRAP_ACTION_COMMAND)) &&
+            !(some_wait && shellRuntimeSignalMustWait(signo) && !shellRuntimeSignalEndsSubstitution(signo))) {
+            signals |= (uint64_t)1 << (signo % 64);
+        }
+    }
+    return signals;
+}
+
+/* The first of these signals that has come, or 0. */
+static int shellSignalThatCame(uint64_t signals) {
+#if defined(PSCAL_TARGET_IOS)
+    const uint32_t came = shellRuntimeCaughtSignals(shellRuntimeOwnPid()) & (uint32_t)signals;
+    return came != 0 ? __builtin_ctz(came) : 0;
+#else
+    for (int signo = 1; signo < NSIG; ++signo) {
+        if (gShellPendingSignals[signo] && (signals & ((uint64_t)1 << (signo % 64)))) {
+            return signo;
+        }
+    }
+    return 0;
+#endif
+}
+
+/* Has a signal with no trap come that ends this shell or, at a prompt, its line? */
+static bool shellRuntimeSignalEndsCommand(void) {
+    return shellSignalThatCame(shellSignalsToActOn(false)) != 0;
 }
 
 /* What `wait` stops for: a signal with a trap, one that ends the shell, or Ctrl-C. */
 static int shellRuntimeSignalEndingWait(void) {
-#if defined(PSCAL_TARGET_IOS)
-    uint32_t caught = shellRuntimeCaughtSignals(shellRuntimeOwnPid());
-    for (int signo = 1; caught != 0 && signo < 32; ++signo) {
-        if (!(caught & (1u << signo))) {
-            continue;
-        }
-        ShellTrapAction action = shellRuntimeGetSignalTrapAction(signo);
-        if (shellRuntimeSignalMustWait(signo) && !shellRuntimeSignalEndsSubstitution(signo)) {
-            continue;
-        }
-        if (action == SHELL_TRAP_ACTION_COMMAND ||
-            (action == SHELL_TRAP_ACTION_DEFAULT && signo != SIGQUIT && signo != SIGTSTP)) {
-            return signo;
-        }
-    }
-#else
-    for (int signo = 1; signo < NSIG; ++signo) {
-        if (gShellPendingSignals[signo] && shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_COMMAND &&
-            (!shellRuntimeSignalMustWait(signo) || shellRuntimeSignalEndsSubstitution(signo))) {
-            return signo;
-        }
-    }
-#endif
-    return 0;
-}
-
-static bool shellRuntimeAnySignalTrapped(void) {
-    for (int signo = 1; signo < NSIG; ++signo) {
-        if (gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_COMMAND) {
-            return true;
-        }
-    }
-    return false;
+    return shellSignalThatCame(shellSignalsToActOn(true));
 }
 
 void shellRuntimeSetExitOnSignal(bool enabled) {
@@ -2310,6 +2435,28 @@ static bool shellIsRuntimeBuiltin(const char *name) {
     return shellIsBuiltinName(name);
 }
 
+/* FUNCNEST: a call at this level is refused. 0 for no limit, which is also what a value that is no
+ * number means. */
+static bool shellParseLong(const char *text, long *out_value);
+static size_t shellFuncNestLimit(void) {
+    static PSCAL_THREAD_LOCAL bool looked = false;
+    if (looked && !atomic_load_explicit(&gShellFuncNestSeen, memory_order_relaxed)) {
+        return 0;
+    }
+    looked = true;
+    char *text = shellLookupParameterValue("FUNCNEST", 8);
+    if (!text) {
+        return 0;
+    }
+    shellFuncNestNoteName("FUNCNEST");
+    long limit = 0;
+    if (!shellParseLong(text, &limit) || limit < 0) {
+        limit = 0;
+    }
+    free(text);
+    return (size_t)limit;
+}
+
 static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
     if (!cmd || cmd->argc == 0) {
         return false;
@@ -2318,6 +2465,11 @@ static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
     ShellCompiledFunction *compiled = shellFindCompiledFunction(name);
     if (!compiled) {
         return false;
+    }
+    size_t most_levels = shellFuncNestLimit();
+    if (pscalStackLacks(SHELL_CALL_ROOM) || (most_levels > 0 && shellRuntimeFunctionLevel() >= most_levels)) {
+        shellRefuseCall(vm, name, "function", shellRuntimeFunctionLevel());
+        return true;
     }
     char **saved_params = gParamValues;
     int saved_count = gParamCount;
@@ -2378,6 +2530,11 @@ static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
     InterpretResult result = INTERPRET_OK;
     size_t redirect_scope_depth = shellRuntimeRedirectScopeDepth();
     size_t loop_depth = gShellLoopStackSize;
+    /* The loops around the call are not the function's to break. */
+    size_t callers_loops = gShellCallersLoops;
+    size_t callers_loops_around = gShellRuntime.loops_around;
+    gShellCallersLoops = loop_depth;
+    gShellRuntime.loops_around = 0;
     size_t case_depth = gShellCaseStack.count;
     int condition_depth = gShellConditionDepth;
     bool err_trap_at_call = shellTrapIsLive(&gShellErrTrap);
@@ -2453,6 +2610,8 @@ invoke_cleanup:
     }
     shellRuntimeUnwindRedirectScopes(redirect_scope_depth);
     shellUnwindChunk(loop_depth, case_depth);
+    gShellCallersLoops = callers_loops;
+    gShellRuntime.loops_around = callers_loops_around;
     if (pipeline_saved) {
         if (!shellRuntimeChunkLeftStages()) {
             shellResetPipeline();
@@ -2477,6 +2636,10 @@ invoke_cleanup:
     gShellPositionalOwned = saved_owned;
     return true;
 }
+
+#if !defined(PSCAL_TARGET_IOS)
+static void shellChildDefaultSignal(int signo);
+#endif
 
 /* What a subshell does not inherit, or must not touch: the parent's pipeline (its pipe
  * ends are closed here or are not ours), jobs, job control and traps. */
@@ -2503,13 +2666,16 @@ static void shellSubshellResetState(pid_t dollar_pid) {
         if (gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_COMMAND) {
             shellTrapClearEntry(&gShellSignalTraps[signo]);
 #if !defined(PSCAL_TARGET_IOS)
-            signal(signo, SIG_DFL);
+            /* A job ignores Ctrl-C and Ctrl-\, whatever the shell does about them. */
+            shellChildDefaultSignal(signo);
 #endif
         }
     }
+    shellRuntimeRefreshTrapEnabled(); /* Without one it dies of the signal, not with a status like it. */
     if (gShellExitTrap.action == SHELL_TRAP_ACTION_COMMAND) {
         shellTrapClearEntry(&gShellExitTrap);
     }
+    gShellRuntime.exit_trap_inherited = false;
     gShellTextDepth = 0;
     /* set -E and set -T hand these on to a subshell. It lists them either way. */
     gShellErrTrap.dormant = gShellErrTrap.dormant || !gShellRuntime.errtrace_enabled;
@@ -2524,18 +2690,6 @@ static void shellSubshellResetState(pid_t dollar_pid) {
     gShellRuntime.in_subshell = true;
 #if !defined(PSCAL_TARGET_IOS)
     shellCommandSubForgetFrames();
-#endif
-#if defined(PSCAL_TARGET_IOS)
-    if (!gShellRuntime.has_private_tables) {
-        pthread_mutex_lock(&gShellFunctionTableMutex);
-        shellCopyDefinitionTables(&gShellRuntime,
-                                  gShellFunctionTable,
-                                  gShellFunctionTableCount,
-                                  gShellAliasTable,
-                                  gShellAliasTableCount,
-                                  gShellOptionTable);
-        pthread_mutex_unlock(&gShellFunctionTableMutex);
-    }
 #endif
 }
 
@@ -2575,20 +2729,29 @@ static void shellCallStackSwap(ShellCallStack *stack) {
     *stack = had;
 }
 
-/* A shell started as a command, on this thread: none of its caller's calls are its own. */
-void *shellRuntimeCallStackPutAside(void) {
-    ShellCallStack *aside = (ShellCallStack *)calloc(1, sizeof(ShellCallStack));
+typedef struct {
+    ShellCallStack calls;
+    bool in_background_job;
+} ShellCaller;
+
+/* A shell started as a command, on this thread: none of its caller's calls are its own, nor is it a mere
+ * part of the caller's job. */
+void *shellRuntimeCallerPutAside(void) {
+    ShellCaller *aside = (ShellCaller *)calloc(1, sizeof(ShellCaller));
     if (aside) {
-        shellCallStackSwap(aside);
+        shellCallStackSwap(&aside->calls);
+        aside->in_background_job = gShellInBackgroundJob;
+        gShellInBackgroundJob = false;
     }
     return aside;
 }
 
-void shellRuntimeCallStackBack(void *saved) {
-    ShellCallStack *aside = (ShellCallStack *)saved;
+void shellRuntimeCallerBack(void *saved) {
+    ShellCaller *aside = (ShellCaller *)saved;
     if (aside) {
-        shellCallStackSwap(aside);
-        shellCallStackFree(aside);
+        shellCallStackSwap(&aside->calls);
+        shellCallStackFree(&aside->calls);
+        gShellInBackgroundJob = aside->in_background_job;
         free(aside);
     }
 }
@@ -2639,22 +2802,12 @@ static ShellBodyState *shellBodyStateCapture(void) {
     if (!state) {
         return NULL;
     }
+    /* Now, not when the thread gets going: `f & unset -f f` still runs f. */
     state->ctx = shellRuntimeCreateContext();
     state->env = vprocEnvCapture();
     if (!state->ctx || !state->env) {
         shellBodyStateFree(state);
         return NULL;
-    }
-    /* Now, not when the thread gets going: `f & unset -f f` still runs f. */
-    if (!state->ctx->has_private_tables) {
-        pthread_mutex_lock(&gShellFunctionTableMutex);
-        shellCopyDefinitionTables(state->ctx,
-                                  gShellFunctionTable,
-                                  gShellFunctionTableCount,
-                                  gShellAliasTable,
-                                  gShellAliasTableCount,
-                                  gShellOptionTable);
-        pthread_mutex_unlock(&gShellFunctionTableMutex);
     }
     shellRuntimeContextInheritLocals(state->ctx, 0);
     /* <(cmd) or >(cmd): copies of the shell's jobs, as in a command substitution. */
@@ -2694,7 +2847,7 @@ static ShellBodyState *shellBodyStateCapture(void) {
         state->traps_dormant_return = gShellReturnTrap.dormant;
     }
     shellCallStackCapture(&state->calls);
-    state->in_loop = gShellLoopStackSize > 0 || gShellRuntime.loops_around > 0;
+    state->in_loop = gShellLoopStackSize > gShellCallersLoops || gShellRuntime.loops_around > 0;
     if (gShellVariableAttributeCount > 0) {
         state->attributes = (ShellVariableAttribute *)calloc(gShellVariableAttributeCount, sizeof(ShellVariableAttribute));
         if (!state->attributes) {
@@ -2838,6 +2991,9 @@ static bool shellRunBody(VM *vm, ShellCommand *cmd) {
         body_vm->frontendContext = state->ctx;
     }
 #endif
+    /* The loops around it are the shell's: `( break; echo on )` in one says so and goes on. */
+    gShellCallersLoops = gShellLoopStackSize;
+    gShellRuntime.loops_around = 0;
     size_t redirect_scope_depth = shellRuntimeRedirectScopeDepth();
     InterpretResult result = interpretBytecode(body_vm, &cmd->body->chunk,
                                                globalSymbols, constGlobalSymbols, procedure_table, 0);
@@ -2851,6 +3007,9 @@ static bool shellRunBody(VM *vm, ShellCommand *cmd) {
     shellRuntimeRunExitTrap();
     if (shellRuntimeConsumeExitRequested()) {
         status = shellRuntimeLastStatus();
+    }
+    if (shellRuntimeTakeLineInterrupt()) {
+        status = 128 + SIGINT;
     }
     bool left_stages = shellRuntimeChunkLeftStages();
     if (!left_stages) {
@@ -3009,6 +3168,31 @@ static bool shellRunShellCodeStage(VM *vm, ShellCommand *cmd) {
     return ran;
 }
 #endif
+
+/* Builtins that only write. One can wait for a pipe's reader, and a signal that ends the command ends that. */
+static bool shellBuiltinOnlyWrites(const char *name) {
+    static const char *const kNames[] = {"echo",    "printf", "pwd",  "type",  "help",  "alias", "set",
+                                         "declare", "typeset", "export", "readonly", "history", "dirs", "jobs",
+                                         "times",   "shopt",  "bind", "trap",  "kill",  "ulimit", "umask"};
+    for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
+        if (strcmp(name, kNames[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void shellOutputMayStop(bool on) {
+#if defined(PSCAL_TARGET_IOS)
+    vprocSetShellWaits(on ? (uint32_t)shellSignalsToActOn(false) : 0, true);
+#else
+    gShellOutputMayStop = on && shellRuntimeGetSignalTrapAction(SIGINT) == SHELL_TRAP_ACTION_DEFAULT;
+    if (!on && gShellOutputFlags >= 0) {
+        (void)fcntl(STDOUT_FILENO, F_SETFL, gShellOutputFlags);
+        gShellOutputFlags = -1;
+    }
+#endif
+}
 
 static bool shellInvokeBuiltin(VM *vm, ShellCommand *cmd) {
     if (!cmd || cmd->argc == 0 || !cmd->argv[0] || *cmd->argv[0] == '\0') {
@@ -3209,8 +3393,15 @@ static bool shellInvokeBuiltin(VM *vm, ShellCommand *cmd) {
                 }
             }
         }
+        bool only_writes = shellBuiltinOnlyWrites(canonical ? canonical : name);
+        if (only_writes) {
+            shellOutputMayStop(true);
+        }
         handler(vm, total_args, args);
         shellCheckBuiltinOutput(vm, name);
+        if (only_writes) {
+            shellOutputMayStop(false);
+        }
     }
     gShellCurrentBuiltinBackground = previous_background;
     shellRuntimeSetCurrentCommandName(previous_name);
@@ -3463,10 +3654,6 @@ static size_t shellAllocateJobId(void) {
             highest = ctx->finished_jobs[i].id;
         }
     }
-    gShellRuntimeDefault.job_next_id = highest + 2;
-    if (SC()) {
-        SC()->job_next_id = gShellRuntimeDefault.job_next_id;
-    }
     return highest + 1;
 }
 
@@ -3575,14 +3762,6 @@ static ShellJob *shellRegisterJob(pid_t pgid, const pid_t *pids, size_t pid_coun
             for (size_t i = 0; i < pid_count; ++i) {
                 vprocSetJobId(pids[i], job_id);
             }
-        }
-    } else {
-        size_t next_id = (size_t)job_id + 1;
-        if (gShellRuntimeDefault.job_next_id < next_id) {
-            gShellRuntimeDefault.job_next_id = next_id;
-        }
-        if (SC() && SC()->job_next_id < next_id) {
-            SC()->job_next_id = next_id;
         }
     }
     job->id = (size_t)job_id;
@@ -3910,9 +4089,6 @@ static int shellCollectJobs(void) {
         }
 
         ++i;
-    }
-    if (gShellJobCount == 0) {
-        shellResetJobIds();
     }
     if (prompt_dbg) {
         fprintf(stderr, "[jobs] collect end reaped=%d count=%zu\n", reaped, gShellJobCount);
@@ -4455,10 +4631,12 @@ static bool shellExpandWordFields(const char *text,
             continue;
         }
         bool appended = false;
-        if (!gShellRuntime.noglob_enabled && shellWordShouldGlob(flags, field) && shellFieldIsGlobPattern(field)) {
+        bool extglob = shellWordHasExtglob(text, field);
+        if (!gShellRuntime.noglob_enabled && shellWordShouldGlob(flags, field, extglob) &&
+            shellFieldIsGlobPattern(field, extglob)) {
             char **glob_matches = NULL;
             size_t glob_count = 0;
-            char *glob_pattern = shellGlobPatternFromField(field);
+            char *glob_pattern = shellGlobPatternFromField(field, extglob);
             int glob_status = glob_pattern ? shellExpandGlobWithOptions(glob_pattern, &glob_matches, &glob_count)
                                            : GLOB_NOSPACE;
             free(glob_pattern);

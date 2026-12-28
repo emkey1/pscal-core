@@ -257,6 +257,9 @@ static inline size_t pscalFwrite(const void *ptr, size_t size, size_t nmemb, FIL
 /* A write went past the stream and failed there, so the stream knows nothing of it. Tools check
  * these two when they finish, as they must where stdio buffers. */
 static inline int pscalFflush(FILE *stream) {
+    if (!stream) {
+        return vprocFlushStreams();
+    }
     int result = pscalLibcFflush(stream);
     if (result == 0 && pscalStdioIsStdStream(stream)) {
         int err = vprocStdioWriteError(pscalStdioFdForStream(stream));

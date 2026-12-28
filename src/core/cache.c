@@ -3,6 +3,17 @@
  * out of the PSCAL_VALUE_ACCESS_LINT poison (see core/utils.h). */
 #define PSCAL_VALUE_REPRESENTATION_LAYER 1
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dl_iterate_phdr */
+#endif
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/loader.h>
+#elif defined(__linux__)
+#include <elf.h>
+#include <link.h>
+#endif
+
 #include "core/cache.h"
 #include "compiler/bytecode_verify.h"
 #include "compiler/bytecode_link.h"
@@ -233,6 +244,76 @@ static void fnv1aUpdate(uint64_t* hash, const void* data, size_t len) {
 static void fnv1aUpdateUInt32(uint64_t* hash, uint32_t value) {
     fnv1aUpdate(hash, &value, sizeof(value));
 }
+
+/* Which build of PSCAL this is, by the ID the linker gave it. What a compiler emits and what the VM
+ * and its builtins expect change together, and nothing in an entry shows it: a shell loop saved by
+ * one build ran for ever in the next. Dates do not tell either: a release unpacked from an archive
+ * is older than the entries the last one wrote in the meantime. */
+#if defined(__APPLE__)
+static uint64_t thisBuild(void) {
+    uint64_t hash = FNV1A64_OFFSET;
+    Dl_info info;
+    if (dladdr((const void*)(uintptr_t)&thisBuild, &info) && info.dli_fbase) {
+        const struct mach_header_64* header = (const struct mach_header_64*)info.dli_fbase;
+        const char* at = (const char*)(header + 1);
+        for (uint32_t i = 0; i < header->ncmds; ++i) {
+            const struct load_command* command = (const struct load_command*)at;
+            if (command->cmd == LC_UUID) {
+                const struct uuid_command* id = (const struct uuid_command*)command;
+                fnv1aUpdate(&hash, id->uuid, sizeof(id->uuid));
+                break;
+            }
+            at += command->cmdsize;
+        }
+    }
+    return hash;
+}
+#elif defined(__linux__)
+static uint64_t thisBuild(void);
+
+static int hashBuildId(struct dl_phdr_info* info, size_t info_size, void* hash) {
+    (void)info_size;
+    uintptr_t here = (uintptr_t)&thisBuild;
+    bool ours = false;
+    for (int i = 0; i < info->dlpi_phnum && !ours; ++i) {
+        const ElfW(Phdr)* part = &info->dlpi_phdr[i];
+        ours = part->p_type == PT_LOAD && here - (info->dlpi_addr + part->p_vaddr) < part->p_memsz;
+    }
+    for (int i = 0; i < info->dlpi_phnum && ours; ++i) {
+        const ElfW(Phdr)* part = &info->dlpi_phdr[i];
+        if (part->p_type != PT_NOTE) continue;
+        const char* notes = (const char*)(info->dlpi_addr + part->p_vaddr);
+        size_t align = part->p_align == 8 ? 8 : 4;
+        size_t at = 0;
+        while (at + sizeof(ElfW(Nhdr)) <= part->p_memsz) {
+            const ElfW(Nhdr)* note = (const ElfW(Nhdr)*)(notes + at);
+            size_t id = (at + sizeof(*note) + note->n_namesz + align - 1) & ~(align - 1);
+            if (id + note->n_descsz > part->p_memsz) break;
+            if (note->n_type == NT_GNU_BUILD_ID && note->n_namesz == 4 && memcmp(note + 1, "GNU", 4) == 0) {
+                fnv1aUpdate((uint64_t*)hash, notes + id, note->n_descsz);
+                return 1;
+            }
+            at = (id + note->n_descsz + align - 1) & ~(align - 1);
+        }
+    }
+    return 0;
+}
+
+static uint64_t thisBuild(void) {
+    uint64_t hash = FNV1A64_OFFSET;
+    struct stat st;
+    if (!dl_iterate_phdr(hashBuildId, &hash) && stat("/proc/self/exe", &st) == 0) {
+        /* A linker that gives none. */
+        long long file[] = { (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long long)st.st_mtim.tv_nsec };
+        fnv1aUpdate(&hash, file, sizeof(file));
+    }
+    return hash;
+}
+#else
+static uint64_t thisBuild(void) {
+    return FNV1A64_OFFSET;
+}
+#endif
 
 static void fnv1aUpdateInt(uint64_t* hash, int value) {
     fnv1aUpdate(hash, &value, sizeof(value));
@@ -1003,6 +1084,7 @@ static void writeMetaSection(ByteBuf* out, const char* source_path,
     bufU64LE(out, source_hash);
     bufU64LE(out, combined_hash);
     bufLenPrefixedBytes(out, src, strlen(src));
+    bufU64LE(out, thisBuild());
     if (abs) free(abs);
 }
 
@@ -1010,6 +1092,7 @@ typedef struct {
     uint64_t source_hash;
     uint64_t combined_hash;
     char* source_path; /* malloc'd; caller frees */
+    uint64_t build;    /* 0 in an entry from before this was written */
 } MetaSection;
 
 static bool readMetaSection(Cursor* in, MetaSection* out) {
@@ -1017,7 +1100,9 @@ static bool readMetaSection(Cursor* in, MetaSection* out) {
     out->source_hash = curU64LE(in);
     out->combined_hash = curU64LE(in);
     out->source_path = curLenPrefixedString(in, NULL);
-    return !in->error && out->source_path != NULL;
+    if (in->error || !out->source_path) return false;
+    out->build = in->size - in->pos >= 8 ? curU64LE(in) : 0;
+    return true;
 }
 
 static bool verifySourcePathString(const char* stored_path, const char* source_path, bool strict) {
@@ -3225,19 +3310,10 @@ static bool psb3Load(const char* path, Psb3File* pf) {
     memset(pf, 0, sizeof(*pf));
     FILE* f = fopen(path, "rb");
     if (!f) return loadFail("cannot open: %s", strerror(errno));
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return loadFail("cannot seek: %s", strerror(errno)); }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return loadFail("cannot size: %s", strerror(errno)); }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return loadFail("cannot seek: %s", strerror(errno)); }
-    pf->file_data = (uint8_t*)malloc((size_t)sz > 0 ? (size_t)sz : 1);
-    if (!pf->file_data) { fclose(f); return loadFail("out of memory"); }
-    pf->file_size = (size_t)sz;
-    if (sz > 0 && fread(pf->file_data, 1, (size_t)sz, f) != (size_t)sz) {
-        fclose(f);
-        psb3FileFree(pf);
-        return loadFail("short read");
-    }
+    pf->file_data = (uint8_t*)pscalReadTextStream(f, &pf->file_size);
+    int read_error = errno;
     fclose(f);
+    if (!pf->file_data) return loadFail("cannot read: %s", strerror(read_error));
     if (!psb3ParseHeader(pf)) {
         psb3FileFree(pf);
         return false;
@@ -3604,6 +3680,14 @@ bool loadBytecodeFromCache(const char* source_path,
             break;
         }
 
+        if (meta.build != thisBuild()) {
+            loadFail("%s: written by another build", cache_path);
+            free(meta.source_path);
+            psb3FileFree(&pf);
+            unlink(cache_path);
+            break;
+        }
+
         if (meta.source_hash != source_hash) {
             loadFail("%s: written for different source contents", cache_path);
             free(meta.source_path);
@@ -3881,7 +3965,7 @@ bool saveBytecodeToFile(const char* file_path, const char* source_path, const By
     FILE* f = fopen(file_path, "wb");
     if (!f) return false;
     bool ok = serializeBytecodeChunk(f, source_path, chunk, source_hash, combined_hash, false);
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
     if (!ok) unlink(file_path);  // as saveBytecodeToCache: no truncated file left behind
     return ok;
 }

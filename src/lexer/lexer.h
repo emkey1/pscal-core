@@ -2,6 +2,7 @@
 #define LEXER_H
 
 #include "core/types.h"
+#include <setjmp.h>
 #include <stdbool.h>
 
 typedef struct {
@@ -78,5 +79,12 @@ Token *stringLiteral(Lexer *lexer);
 Token *getNextToken(Lexer *lexer);
 void lexerError(Lexer *lexer, const char *msg);
 bool lexerConsumeOverrideBuiltinDirective(Lexer *lexer, const char *procedure_name);
+
+/* A Pascal program's first error ends its parse: the lexer and the parser report it and call
+ * pascalParseStop(), which goes back to the place that pascalParseStopAt() named and exits where
+ * there is none. In the app exit() may not be called here, and a parser that went on after an
+ * error printed thousands more. */
+void pascalParseStopAt(jmp_buf *where);
+void pascalParseStop(void);
 
 #endif // LEXER_H

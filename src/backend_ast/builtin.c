@@ -44,7 +44,7 @@
 #include <wordexp.h>
 #include <stdio.h>   // For printf, fprintf
 #if defined(__linux__)
-#include <stdio_ext.h>   // musl: __freadahead
+#include <stdio_ext.h>   // __fpurge; musl: __freadahead
 #endif
 #include <pthread.h>
 #include <sched.h>
@@ -75,8 +75,8 @@ static bool vmInputHasBuffered(FILE *stream) {
 #endif
 }
 
-#if defined(PSCAL_TARGET_IOS)
 #include "runtime/vproc/vproc.h"
+#if defined(PSCAL_TARGET_IOS)
 /* A program's file builtins follow the vproc's directory and take the app's absolute paths. */
 #include "common/path_virtualization.h"
 #if defined(__APPLE__)
@@ -85,21 +85,26 @@ extern VProcSessionStdio *PSCALRuntimeGetCurrentRuntimeStdio(void) __attribute__
 extern VProcSessionStdio *PSCALRuntimeGetCurrentRuntimeStdio(void) __attribute__((weak));
 #endif
 typedef struct {
-    FILE *fp;
+    _Atomic(FILE *) fp;
     int host_fd;
     int std_fd;
     dev_t host_dev;
     ino_t host_ino;
     bool host_identity_valid;
     bool write_out_at_thread_end;
+    /* The news (gVprocStdioNews) and the task as they were when the stream was last looked up. */
+    atomic_uint seen_news;
+    _Atomic(const void *) seen_task;
 } VmVprocStream;
 
 typedef struct {
+    FILE *stream;
     int std_fd;
     bool can_read;
     bool can_write;
     bool redirected_stdin;
     bool terminal_stdin;
+    bool given_up;
 } VmVprocShimCookie;
 
 typedef struct VmShimCookieNode {
@@ -107,10 +112,11 @@ typedef struct VmShimCookieNode {
     struct VmShimCookieNode *next;
 } VmShimCookieNode;
 
-/* A thread's streams, closed when it ends, or each frontend run with stdout on a host
- * descriptor left that descriptor open for the life of the app. On the heap because a key's
- * destructor is the one thing that sees every end, exit() and cancel too, and by then Darwin
- * has already cleared the thread's __thread variables. */
+/* A thread's streams, which the threads it makes share, as a process does its stdout: with one for each, what
+ * they printed came out in another order. Closed when the last of them ends, or each frontend run with
+ * stdout on a host descriptor left that descriptor open for the life of the app. On the heap because a
+ * key's destructor is the one thing that sees every end, exit() and cancel too, and by then Darwin has
+ * already cleared the thread's __thread variables. */
 typedef struct {
     VmVprocStream out;
     VmVprocStream err;
@@ -118,13 +124,17 @@ typedef struct {
     /* The thread's stdin while fd 0 is a file or pipe, apart from the terminal's FILE so
      * that neither sees the other's buffer. */
     VmVprocStream redirected_in;
+    pthread_mutex_t opening;
+    atomic_int threads;
 } VmVprocThreadStreams;
 
 #define VM_VPROC_THREAD_STREAMS_INIT { \
     .out = { NULL, -1, STDOUT_FILENO }, \
     .err = { NULL, -1, STDERR_FILENO }, \
     .in = { NULL, -1, STDIN_FILENO }, \
-    .redirected_in = { NULL, -1, STDIN_FILENO } }
+    .redirected_in = { NULL, -1, STDIN_FILENO }, \
+    .opening = PTHREAD_MUTEX_INITIALIZER, \
+    .threads = 1 }
 
 static __thread VmVprocThreadStreams *gVmVprocThreadStreams = NULL;
 /* Out of memory: the streams work, and stay open. */
@@ -138,13 +148,21 @@ static void vmVprocThreadStreamEnd(VmVprocStream *stream) {
     }
 }
 
-static void vmVprocThreadStreamsEnd(void *arg) {
-    VmVprocThreadStreams *streams = (VmVprocThreadStreams *)arg;
+void pscalRuntimeVmDropStreams(void *shared) {
+    VmVprocThreadStreams *streams = (VmVprocThreadStreams *)shared;
+    if (!streams || atomic_fetch_sub(&streams->threads, 1) > 1) {
+        return;
+    }
     vmVprocThreadStreamEnd(&streams->out);
     vmVprocThreadStreamEnd(&streams->err);
     vmVprocThreadStreamEnd(&streams->in);
     vmVprocThreadStreamEnd(&streams->redirected_in);
+    pthread_mutex_destroy(&streams->opening);
     free(streams);
+}
+
+static void vmVprocThreadStreamsEnd(void *streams) {
+    pscalRuntimeVmDropStreams(streams);
     /* A destructor after this one that prints gets a new set, and the key runs again. */
     gVmVprocThreadStreams = NULL;
 }
@@ -169,6 +187,30 @@ static VmVprocThreadStreams *vmVprocThreadStreams(void) {
     }
     gVmVprocThreadStreams = streams;
     return streams;
+}
+
+void *pscalRuntimeVmShareStreams(void) {
+    VmVprocThreadStreams *streams = vmVprocThreadStreams();
+    if (frontendIsShell() || streams == &gVmVprocThreadStreamsNoHeap) {
+        return NULL; /* where a shell's standard output goes changes from one command to the next */
+    }
+    atomic_fetch_add(&streams->threads, 1);
+    return streams;
+}
+
+void pscalRuntimeVmGiveBackInput(void) {
+    FILE *in = gVmVprocThreadStreams ? gVmVprocThreadStreams->redirected_in.fp : NULL;
+    if (in) {
+        vprocStreamGiveBack(in, STDIN_FILENO);
+    }
+}
+
+void pscalRuntimeVmTakeStreams(void *shared) {
+    if (shared && (gVmVprocThreadStreams || pthread_setspecific(gVmVprocThreadStreamsKey, shared) != 0)) {
+        pscalRuntimeVmDropStreams(shared);
+    } else if (shared) {
+        gVmVprocThreadStreams = (VmVprocThreadStreams *)shared;
+    }
 }
 
 #define gVmVprocStdout (vmVprocThreadStreams()->out)
@@ -262,7 +304,7 @@ static int vmVprocShimRead(void *cookie, char *buf, int len) {
         pthread_setcancelstate(cancel_state, NULL);
         errno = read_errno;
     } else {
-        res = vprocReadShim(ctx->std_fd, buf, (size_t)len);
+        res = vprocStreamRead(ctx->stream, ctx->std_fd, buf, len);
     }
     if (res < 0) {
         return -1;
@@ -273,20 +315,40 @@ static int vmVprocShimRead(void *cookie, char *buf, int len) {
     return (int)res;
 }
 
+/* While a buffer is on its way out. The FILE has let go of it, so a kill that acted in there lost it, although
+ * there was room. A wait for room sees by itself that the task is being killed. */
+static int vmVprocHoldKills(void) {
+    int before = PTHREAD_CANCEL_ENABLE;
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &before);
+    return before;
+}
+
+/* A write waits a little for a slow reader even when the program is being ended. The program's threads wait one
+ * after the other, though, so when one has waited in vain the others don't try. */
+static int vmVprocWrote(ssize_t res, bool *given_up) {
+    if (res < 0) {
+        const int why = errno;
+        *given_up = why == EINTR && (vmWaitState() == VPROC_WAIT_IS_OVER || vprocCurrentDyingSignal() != 0);
+        errno = why;
+        return -1;
+    }
+    return res > INT_MAX ? INT_MAX : (int)res;
+}
+
 static int vmVprocShimWrite(void *cookie, const char *buf, int len) {
     VmVprocShimCookie *ctx = (VmVprocShimCookie *)cookie;
     if (!ctx || !ctx->can_write || !buf || len <= 0) {
         errno = EBADF;
         return -1;
     }
-    ssize_t res = vprocWriteShim(ctx->std_fd, buf, (size_t)len);
-    if (res < 0) {
+    if (ctx->given_up) {
+        errno = EINTR;
         return -1;
     }
-    if (res > INT_MAX) {
-        res = INT_MAX;
-    }
-    return (int)res;
+    const int kills = vmVprocHoldKills();
+    const int wrote = vmVprocWrote(vprocWriteShim(ctx->std_fd, buf, (size_t)len), &ctx->given_up);
+    (void)pthread_setcancelstate(kills, NULL);
+    return wrote;
 }
 
 static int vmVprocShimClose(void *cookie) {
@@ -297,10 +359,12 @@ static int vmVprocShimClose(void *cookie) {
     return 0;
 }
 
+/* This and the next: the stream that is there, or a new one, and in *REPLACED one that has to be closed. */
 static FILE *vmVprocStreamOpenShim(int std_fd,
                                    VmVprocStream *cache,
                                    const char *mode,
-                                   int buf_mode) {
+                                   int buf_mode,
+                                   FILE **replaced) {
     if (!cache || !mode) {
         return vmVprocStreamFallback(std_fd);
     }
@@ -309,11 +373,8 @@ static FILE *vmVprocStreamOpenShim(int std_fd,
         return cache->fp;
     }
 
-    if (cache->fp) {
-        fflush(cache->fp);
-        fclose(cache->fp);
-        cache->fp = NULL;
-    }
+    *replaced = cache->fp;
+    cache->fp = NULL;
     cache->host_fd = -1;
     cache->host_identity_valid = false;
     cache->write_out_at_thread_end = false;
@@ -339,6 +400,7 @@ static FILE *vmVprocStreamOpenShim(int std_fd,
         free(cookie);
         return vmVprocStreamFallback(std_fd);
     }
+    cookie->stream = fp;
     if (buf_mode >= 0) {
         setvbuf(fp, NULL, buf_mode, 0);
     }
@@ -356,15 +418,19 @@ static FILE *vmVprocStreamOpenShim(int std_fd,
 typedef struct {
     int fd;
     int pid;
+    bool given_up;
 } VmVprocPipeCookie;
 
 static int vmVprocPipeWrite(void *cookie, const char *buf, int len) {
     VmVprocPipeCookie *ctx = (VmVprocPipeCookie *)cookie;
-    ssize_t res = vprocHostWriteForTask(ctx->pid, ctx->fd, buf, (size_t)len);
-    if (res < 0) {
+    if (ctx->given_up) {
+        errno = EINTR;
         return -1;
     }
-    return res > INT_MAX ? INT_MAX : (int)res;
+    const int kills = vmVprocHoldKills();
+    const int wrote = vmVprocWrote(vprocHostWriteForTask(ctx->pid, ctx->fd, buf, (size_t)len), &ctx->given_up);
+    (void)pthread_setcancelstate(kills, NULL);
+    return wrote;
 }
 
 static int vmVprocPipeClose(void *cookie) {
@@ -375,7 +441,7 @@ static int vmVprocPipeClose(void *cookie) {
 }
 
 static FILE *vmVprocPipeOpen(int dup_fd, int pid) {
-    VmVprocPipeCookie *ctx = (VmVprocPipeCookie *)malloc(sizeof(VmVprocPipeCookie));
+    VmVprocPipeCookie *ctx = (VmVprocPipeCookie *)calloc(1, sizeof(VmVprocPipeCookie));
     if (!ctx) {
         return NULL;
     }
@@ -392,7 +458,8 @@ static FILE *vmVprocPipeOpen(int dup_fd, int pid) {
 static FILE *vmVprocStreamOpen(int std_fd,
                                VmVprocStream *cache,
                                const char *mode,
-                               int buf_mode) {
+                               int buf_mode,
+                               FILE **replaced) {
     if (!cache || !mode) {
         return vmVprocStreamFallback(std_fd);
     }
@@ -415,7 +482,7 @@ static FILE *vmVprocStreamOpen(int std_fd,
     }
 
     if (!use_host_stream) {
-        return vmVprocStreamOpenShim(std_fd, cache, mode, buf_mode);
+        return vmVprocStreamOpenShim(std_fd, cache, mode, buf_mode, replaced);
     }
 
     if (host_fd < 0) {
@@ -435,11 +502,8 @@ static FILE *vmVprocStreamOpen(int std_fd,
         }
     }
 
-    if (cache->fp) {
-        fflush(cache->fp);
-        fclose(cache->fp);
-        cache->fp = NULL;
-    }
+    *replaced = cache->fp;
+    cache->fp = NULL;
     cache->host_fd = -1;
     cache->host_identity_valid = false;
     cache->write_out_at_thread_end = false;
@@ -469,7 +533,7 @@ static FILE *vmVprocStreamOpen(int std_fd,
     } else
 #endif
     {
-        fp = fdopen(dup_fd, mode);
+        fp = (fdopen)(dup_fd, mode); /* the thread's, not the task's */
     }
     if (!fp) {
         vprocHostClose(dup_fd);
@@ -490,29 +554,80 @@ static FILE *vmVprocStreamOpen(int std_fd,
     return fp;
 }
 
+static unsigned vmVprocStdioNews(void) {
+    return __atomic_load_n(&gVprocStdioNews, __ATOMIC_ACQUIRE);
+}
+
+/* What is replaced is written out and closed without LOCK: a thread that has that stream's own lock, in the
+ * middle of a write, may be waiting for this one. NEWS as they were before the caller looked at anything. */
+static FILE *vmVprocStreamUnderLock(pthread_mutex_t *lock, unsigned news, bool shim, VmVprocStream *cache,
+                                    const char *mode, int buf_mode) {
+    FILE *replaced = NULL;
+    const int kills = vmVprocHoldKills();
+    pthread_mutex_lock(lock);
+    FILE *fp = shim ? vmVprocStreamOpenShim(cache->std_fd, cache, mode, buf_mode, &replaced)
+                    : vmVprocStreamOpen(cache->std_fd, cache, mode, buf_mode, &replaced);
+    if (fp == cache->fp) {
+        atomic_store(&cache->seen_task, vprocCurrentAddress());
+        atomic_store(&cache->seen_news, news);
+    }
+    pthread_mutex_unlock(lock);
+    (void)pthread_setcancelstate(kills, NULL);
+    if (replaced) {
+        fflush(replaced);
+        fclose(replaced);
+    }
+    return fp;
+}
+
+/* The stream, when nothing has happened since it was last looked up. The builtins name these streams several
+ * times in each call, and to look one up takes a lock and some system calls. */
+static FILE *vmVprocStreamAsBefore(VmVprocStream *cache) {
+    const void *task = vprocCurrentAddress();
+    if (!task || atomic_load(&cache->seen_news) != vmVprocStdioNews() ||
+        atomic_load(&cache->seen_task) != task) {
+        return NULL;
+    }
+    return cache->fp;
+}
+
 static FILE *vmVprocStdout(void) {
+    VmVprocThreadStreams *streams = vmVprocThreadStreams();
+    FILE *fp = vmVprocStreamAsBefore(&streams->out);
+    if (fp) {
+        return fp;
+    }
+    const unsigned news = vmVprocStdioNews();
     int buf_mode = pscalRuntimeStdoutIsInteractive() ? _IOLBF : _IOFBF;
-    return vmVprocStreamOpen(STDOUT_FILENO, &gVmVprocStdout, "w", buf_mode);
+    return vmVprocStreamUnderLock(&streams->opening, news, false, &streams->out, "w", buf_mode);
 }
 
 static FILE *vmVprocStderr(void) {
-    return vmVprocStreamOpen(STDERR_FILENO, &gVmVprocStderr, "w", _IONBF);
+    VmVprocThreadStreams *streams = vmVprocThreadStreams();
+    FILE *fp = vmVprocStreamAsBefore(&streams->err);
+    return fp ? fp : vmVprocStreamUnderLock(&streams->opening, vmVprocStdioNews(), false, &streams->err, "w", _IONBF);
 }
 
 static FILE *vmVprocStdin(void) {
+    VmVprocThreadStreams *streams = vmVprocThreadStreams();
+    FILE *fp = vmVprocStreamAsBefore(&streams->redirected_in);
+    if (fp || (fp = vmVprocStreamAsBefore(&streams->in))) {
+        return fp;
+    }
+    const unsigned news = vmVprocStdioNews();
     /* Through the shim whatever fd 0 is: a FILE over a dup of it would stay open after
      * the thread ends, and would block where Ctrl-C cannot reach it. */
-    if (vprocStdinIsRedirected()) {
-        return vmVprocStreamOpenShim(STDIN_FILENO, &gVmVprocRedirectedStdin, "r", _IOFBF);
-    }
-    return vmVprocStreamOpen(STDIN_FILENO, &gVmVprocStdin, "r", _IOFBF);
+    const bool redirected = vprocStdinIsRedirected();
+    return vmVprocStreamUnderLock(&streams->opening, news, redirected,
+                                  redirected ? &streams->redirected_in : &streams->in, "r", _IOFBF);
 }
 
-/* What this thread's VM wrote and has not flushed. Nothing else reaches it: see
+/* What this thread's program wrote and has not flushed. Nothing else reaches it: see
  * vprocStreamSkipFlushAll. */
 void pscalRuntimeVmFlushOutput(void) {
-    if (gVmVprocStdout.fp) {
-        fflush(gVmVprocStdout.fp);
+    FILE *out = gVmVprocStdout.fp;
+    if (out) {
+        fflush(out);
     }
 }
 
@@ -524,6 +639,18 @@ static FILE *vmInputStream(FILE *stream) {
     if (stream && (stream == gVmStdinSharedShim.fp || stream == gVmVprocStdin.fp ||
                    stream == gVmVprocRedirectedStdin.fp)) {
         return vmVprocStdin();
+    }
+    return stream;
+}
+
+/* The same for writing. What a program prints without naming a file waits in its thread's stream, so
+ * `writeln(output, ...)` and `fprintf(stdout, ...)` came out before it, and `flush(output)` did nothing. */
+static FILE *vmOutputStream(FILE *stream) {
+    if (stream && stream == gVmStdoutSharedShim.fp) {
+        return vmVprocStdout();
+    }
+    if (stream && stream == gVmStderrSharedShim.fp) {
+        return vmVprocStderr();
     }
     return stream;
 }
@@ -575,27 +702,22 @@ static bool vmStreamTargetsSharedStdin(FILE *stream) {
     return false;
 }
 
-static FILE *vmVprocSharedShimStream(int std_fd,
-                                     VmVprocStream *cache,
+static FILE *vmVprocSharedShimStream(VmVprocStream *cache,
                                      const char *mode,
                                      int buf_mode) {
-    FILE *fp = NULL;
-    pthread_mutex_lock(&gVmSharedShimLock);
-    fp = vmVprocStreamOpenShim(std_fd, cache, mode, buf_mode);
-    pthread_mutex_unlock(&gVmSharedShimLock);
-    return fp;
+    return vmVprocStreamUnderLock(&gVmSharedShimLock, vmVprocStdioNews(), true, cache, mode, buf_mode);
 }
 
 FILE* pscalRuntimeVmStdin(void) {
-    return vmVprocSharedShimStream(STDIN_FILENO, &gVmStdinSharedShim, "r", _IOFBF);
+    return vmVprocSharedShimStream(&gVmStdinSharedShim, "r", _IOFBF);
 }
 
 FILE* pscalRuntimeVmStdout(void) {
-    return vmVprocSharedShimStream(STDOUT_FILENO, &gVmStdoutSharedShim, "w", _IONBF);
+    return vmVprocSharedShimStream(&gVmStdoutSharedShim, "w", _IONBF);
 }
 
 FILE* pscalRuntimeVmStderr(void) {
-    return vmVprocSharedShimStream(STDERR_FILENO, &gVmStderrSharedShim, "w", _IONBF);
+    return vmVprocSharedShimStream(&gVmStderrSharedShim, "w", _IONBF);
 }
 
 bool pscalRuntimeVmIsSharedFileStream(FILE* stream) {
@@ -669,7 +791,23 @@ static bool vmStreamTargetsSharedStdin(FILE *stream) {
 void pscalRuntimeVmFlushOutput(void) {
 }
 
+void *pscalRuntimeVmShareStreams(void) {
+    return NULL;
+}
+
+void pscalRuntimeVmTakeStreams(void *shared) {
+    (void)shared;
+}
+
+void pscalRuntimeVmDropStreams(void *shared) {
+    (void)shared;
+}
+
 static FILE *vmInputStream(FILE *stream) {
+    return stream;
+}
+
+static FILE *vmOutputStream(FILE *stream) {
     return stream;
 }
 
@@ -696,17 +834,154 @@ bool pscalRuntimeVmIsSharedFileStream(FILE* stream) {
 }
 #endif
 
-static void vmMaybeCloseFileValue(Value *file_value) {
+#if !defined(PSCAL_TARGET_IOS)
+/* The FIFOs that vmOpenFile gave out, a bit for each descriptor. A number that something else has now is
+ * looked at again when it counts. */
+static atomic_ullong gVmOpenedFiles[16];
+/* Which of standard output and error have been told not to wait, one bit each. */
+static atomic_int gVmOutputLetGo;
+
+void vmLetGoOfPipes(bool output_too) {
+    const int before = errno;
+    for (int fd = output_too ? STDOUT_FILENO : STDERR_FILENO + 1;
+         fd < 64 * (int)(sizeof(gVmOpenedFiles) / sizeof(gVmOpenedFiles[0])); ++fd) {
+        const bool output = fd <= STDERR_FILENO;
+        struct stat st;
+        if ((!output && !(atomic_load(&gVmOpenedFiles[fd / 64]) >> (fd % 64) & 1)) || fstat(fd, &st) != 0 ||
+            !(S_ISFIFO(st.st_mode) || (output && S_ISSOCK(st.st_mode)))) {
+            continue;
+        }
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags != -1 && !(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 && output) {
+            atomic_fetch_or(&gVmOutputLetGo, 1 << fd);
+        }
+    }
+    errno = before;
+}
+
+/* For a signal handler, too. */
+static void vmTakeOutputBack(void) {
+    const int let_go = atomic_exchange(&gVmOutputLetGo, 0);
+    for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; ++fd) {
+        const int flags = let_go >> fd & 1 ? fcntl(fd, F_GETFL) : -1;
+        if (flags != -1) {
+            (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
+    }
+}
+
+void vmLeaveOutputPipes(void) {
+    if ((atomic_load(&gVmOutputLetGo) >> STDOUT_FILENO & 1) && ftrylockfile(stdout) == 0) {
+        if (fflush(stdout) != 0) {
+#if defined(__APPLE__)
+            (void)fpurge(stdout);
+#else
+            __fpurge(stdout);
+#endif
+        }
+        funlockfile(stdout);
+    }
+    vmTakeOutputBack();
+}
+#endif
+
+FILE *vmOpenFile(VM *vm, const char *path, const char *mode) {
+    if (!vmWaitBegin(vm)) {
+        return NULL;
+    }
+    FILE *file = fopen(path, mode);
+    vmWaitEnd(vm);
+#if !defined(PSCAL_TARGET_IOS)
+    const int fd = file ? fileno(file) : -1;
+    struct stat st;
+    if (fd >= 0 && fd < 64 * (int)(sizeof(gVmOpenedFiles) / sizeof(gVmOpenedFiles[0])) && fstat(fd, &st) == 0 &&
+        S_ISFIFO(st.st_mode)) {
+        atomic_fetch_or(&gVmOpenedFiles[fd / 64], 1ull << (fd % 64));
+    }
+#endif
+    return file;
+}
+
+/* A read that was broken off leaves its stream marked as failed, and standard input is every thread's. */
+static void vmReadBrokenOff(VM *vm, FILE *stream) {
+    if (errno == EINTR && ferror(stream) && vmIsEnding(vm)) {
+        clearerr(stream);
+    }
+}
+
+size_t vmReadFile(VM *vm, void *into, size_t size, size_t count, FILE *stream) {
+    const size_t wanted = size * count;
+    size_t got = 0;
+    while (got < wanted && vmWaitBegin(vm)) {
+        errno = 0;
+        got += fread((char *)into + got, 1, wanted - got, stream);
+        vmWaitEnd(vm);
+        if (got == wanted || !ferror(stream)) {
+            break;
+        }
+#if defined(PSCAL_TARGET_IOS)
+        /* Standard input's read doesn't wait there: see vmInputGetc. */
+        const bool empty = errno == EAGAIN;
+#else
+        const bool empty = false;
+#endif
+        if (!empty && errno != EINTR) {
+            break;
+        }
+        clearerr(stream);
+        if (vmWaitMustUnwind(vm)) {
+            errno = EINTR;
+            break;
+        }
+        if (empty) {
+            usleep(10 * 1000);
+        }
+    }
+    return size ? got / size : 0;
+}
+
+/* fgetc in the same way. */
+static int vmReadChar(VM *vm, FILE *stream) {
+    if (vmInputHasBuffered(stream)) {
+        return fgetc(stream);
+    }
+    if (!vmWaitBegin(vm)) {
+        return EOF;
+    }
+    int ch = fgetc(stream);
+    vmWaitEnd(vm);
+    if (ch == EOF) {
+        vmReadBrokenOff(vm, stream);
+    }
+    return ch;
+}
+
+/* The last text of a file can wait for a pipe's reader, and a thread that reads the file has its stream
+ * until input comes. Nobody waits for the run's lock meanwhile, and Ctrl-C ends the wait: the stream is
+ * then left to the end of the program. */
+static void vmMaybeCloseFileValue(VM *vm, Value *file_value) {
     if (!file_value || VALUE_TYPE(*file_value) != TYPE_FILE || !AS_FILE(*file_value)) {
         return;
     }
     FILE *fp = AS_FILE(*file_value);
-    if (pscalRuntimeVmIsSharedFileStream(fp)) {
-        fflush(fp);
-    } else {
-        fclose(fp);
-    }
     AS_FILE(*file_value) = NULL;
+    const int locks = vmRunLockRelease(vm);
+    bool ours = ftrylockfile(fp) == 0;
+    for (useconds_t pause_us = 50; !ours && !vmCallInterrupted(vm); ours = ftrylockfile(fp) == 0) {
+        usleep(pause_us);
+        if (pause_us < 5000) {
+            pause_us *= 2;
+        }
+    }
+    if (ours) {
+        funlockfile(fp);
+        if (pscalRuntimeVmIsSharedFileStream(fp)) {
+            fflush(fp);
+        } else {
+            fclose(fp);
+        }
+    }
+    vmRunLockRetake(vm, locks);
 }
 
 #if defined(__APPLE__)
@@ -963,7 +1238,7 @@ static bool writeBinaryElement(FILE* stream, const Value* rawValue, VarType elem
  * Turbo/Free Pascal. */
 static bool builtinSetEnumOrdinal(Value* dst, long long ordinal);
 
-static bool readBinaryElement(FILE* stream, Value* dst, VarType elementType,
+static bool readBinaryElement(VM* vm, FILE* stream, Value* dst, VarType elementType,
                               size_t elementSize, int* outErrno) {
     if (outErrno) *outErrno = 0;
     if (!stream || !dst || elementSize == 0 || elementSize > sizeof(long double)) {
@@ -972,7 +1247,7 @@ static bool readBinaryElement(FILE* stream, Value* dst, VarType elementType,
     }
     unsigned char buffer[sizeof(long double)] = {0};
     errno = 0;
-    size_t got = fread(buffer, 1, elementSize, stream);
+    size_t got = vmReadFile(vm, buffer, 1, elementSize, stream);
     if (got != elementSize) {
         if (outErrno) *outErrno = ferror(stream) ? (errno ? errno : 1) : 100;
         return false;
@@ -1136,12 +1411,12 @@ static bool typedWriteRecord(FILE* stream, const Value* rec, int* outErrno) {
     return true;
 }
 
-static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
+static bool typedReadRecord(VM* vm, FILE* stream, Value* rec, int* outErrno) {
     long long fpcBytes = 0;
     if (typedRecordFpcBytes(rec, &fpcBytes)) {
         uint8_t* buf = (uint8_t*)calloc((size_t)fpcBytes, 1);
         if (!buf) { if (outErrno) *outErrno = 1; return false; }
-        bool ok = fread(buf, 1, (size_t)fpcBytes, stream) == (size_t)fpcBytes;
+        bool ok = vmReadFile(vm, buf, 1, (size_t)fpcBytes, stream) == (size_t)fpcBytes;
         if (ok) {
             pscalOverlayDecode(rec, NULL, buf, fpcBytes);
         } else if (outErrno) {
@@ -1154,11 +1429,11 @@ static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
         Value* v = fieldValueStorage(f);
         VarType t = typedFieldType(f, v);
         if (t == TYPE_RECORD) {
-            if (!typedReadRecord(stream, v, outErrno)) return false;
+            if (!typedReadRecord(vm, stream, v, outErrno)) return false;
         } else if (t == TYPE_STRING) {
             int cap = typedStringCapacity(v);
             unsigned char buf[256];
-            if (fread(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+            if (vmReadFile(vm, buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
                 if (outErrno) *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
                 return false;
             }
@@ -1168,7 +1443,7 @@ static bool typedReadRecord(FILE* stream, Value* rec, int* outErrno) {
         } else {
             long long n = 4;
             if (t != TYPE_ENUM && !builtinSizeForVarType(t, &n)) return false;
-            if (!readBinaryElement(stream, v, t, (size_t)n, outErrno)) return false;
+            if (!readBinaryElement(vm, stream, v, t, (size_t)n, outErrno)) return false;
         }
     }
     return true;
@@ -1199,7 +1474,7 @@ static bool typedWriteFixed(FILE* stream, const Value* v, Value* file, int* outE
     return ok;
 }
 
-static bool typedReadFixed(FILE* stream, Value* dst, int* outErrno) {
+static bool typedReadFixed(VM* vm, FILE* stream, Value* dst, int* outErrno) {
     long long n = 0;
     if (!dst || VALUE_TYPE(*dst) != TYPE_ARRAY || !typedRecordFpcBytes(dst, &n)) {
         if (outErrno) *outErrno = 1;
@@ -1208,7 +1483,7 @@ static bool typedReadFixed(FILE* stream, Value* dst, int* outErrno) {
     uint8_t* buf = (uint8_t*)calloc((size_t)n, 1);
     if (!buf) { if (outErrno) *outErrno = 1; return false; }
     errno = 0;
-    bool ok = fread(buf, 1, (size_t)n, stream) == (size_t)n;
+    bool ok = vmReadFile(vm, buf, 1, (size_t)n, stream) == (size_t)n;
     if (ok) {
         pscalOverlayDecode(dst, NULL, buf, n);
     } else if (outErrno) {
@@ -1261,10 +1536,10 @@ static bool typedWriteString(FILE* stream, const Value* v, int cap, int* outErrn
     return true;
 }
 
-static bool typedReadString(FILE* stream, Value* dst, int cap, int* outErrno) {
+static bool typedReadString(VM* vm, FILE* stream, Value* dst, int cap, int* outErrno) {
     unsigned char buf[256];
     errno = 0;
-    if (fread(buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
+    if (vmReadFile(vm, buf, 1, (size_t)cap + 1, stream) != (size_t)cap + 1) {
         if (outErrno) *outErrno = ferror(stream) ? (errno ? errno : 1) : 100; /* Disk read error */
         return false;
     }
@@ -1309,11 +1584,16 @@ static long long typedFileElementBytes(Value* file) {
     return 0;
 }
 
-static bool readToken(FILE* stream, char* buffer, size_t bufferSize) {
-    if (!stream || !buffer || bufferSize == 0) {
+static bool readToken(VM* vm, FILE* stream, char* buffer, size_t bufferSize) {
+    if (!stream || !buffer || bufferSize == 0 || !vmWaitBegin(vm)) {
         return false;
     }
-    return fscanf(stream, "%1023s", buffer) == 1;
+    const bool got = fscanf(stream, "%1023s", buffer) == 1;
+    vmWaitEnd(vm);
+    if (!got) {
+        vmReadBrokenOff(vm, stream);
+    }
+    return got;
 }
 
 /* Store freshly read text in a string variable by rebinding it to a new
@@ -1395,7 +1675,7 @@ static bool builtinSetEnumOrdinal(Value* dst, long long ordinal) {
  * pointer field failed anyway. Only the outermost value (a VAR argument)
  * is dereferenced. */
 static bool writeStructuredValueInner(FILE* stream, const Value* value);
-static bool readStructuredValueInner(FILE* stream, Value* value);
+static bool readStructuredValueInner(VM* vm, FILE* stream, Value* value);
 
 static bool writeQuotedString(FILE* stream, const char* text) {
     if (fputc('\'', stream) == EOF) return false;
@@ -1406,10 +1686,10 @@ static bool writeQuotedString(FILE* stream, const char* text) {
     return fputs("' ", stream) != EOF;
 }
 
-static bool readStructuredString(FILE* stream, Value* value) {
+static bool readStructuredString(VM* vm, FILE* stream, Value* value) {
     int ch;
     do {
-        ch = fgetc(stream);
+        ch = vmReadChar(vm, stream);
     } while (ch != EOF && isspace(ch));
     if (ch == EOF) {
         return false;
@@ -1422,13 +1702,13 @@ static bool readStructuredString(FILE* stream, Value* value) {
     bool quoted = (ch == '\'');
     if (quoted) {
         for (;;) {
-            ch = fgetc(stream);
+            ch = vmReadChar(vm, stream);
             if (ch == EOF) {
                 free(buf);
                 return false; // unterminated
             }
             if (ch == '\'') {
-                int next = fgetc(stream);
+                int next = vmReadChar(vm, stream);
                 if (next != '\'') {
                     if (next != EOF) ungetc(next, stream);
                     break;
@@ -1452,7 +1732,7 @@ static bool readStructuredString(FILE* stream, Value* value) {
                 cap *= 2;
             }
             buf[len++] = (char)ch;
-            ch = fgetc(stream);
+            ch = vmReadChar(vm, stream);
         }
         if (ch != EOF) ungetc(ch, stream);
     }
@@ -1544,7 +1824,7 @@ static bool writeStructuredValueInner(FILE* stream, const Value* value) {
     }
 }
 
-static bool readStructuredValue(FILE* stream, Value* rawValue) {
+static bool readStructuredValue(VM* vm, FILE* stream, Value* rawValue) {
     if (!stream || !rawValue) {
         return false;
     }
@@ -1553,10 +1833,10 @@ static bool readStructuredValue(FILE* stream, Value* rawValue) {
     if (VALUE_TYPE(*value) == TYPE_POINTER && AS_POINTER(*value)) {
         value = (Value*)AS_POINTER(*value);
     }
-    return readStructuredValueInner(stream, value);
+    return readStructuredValueInner(vm, stream, value);
 }
 
-static bool readStructuredValueInner(FILE* stream, Value* value) {
+static bool readStructuredValueInner(VM* vm, FILE* stream, Value* value) {
     char token[1024];
     // Strings, records and static arrays are filled in place (recursively,
     // field by field), so unshare each level before writing into it: copies
@@ -1576,7 +1856,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
         case TYPE_BYTE:
         case TYPE_BOOLEAN:
         case TYPE_ENUM: {
-            if (!readToken(stream, token, sizeof(token))) return false;
+            if (!readToken(vm, stream, token, sizeof(token))) return false;
             errno = 0;
             char* endp = NULL;
             long long parsed = strtoll(token, &endp, 10);
@@ -1591,7 +1871,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
         case TYPE_FLOAT:
         case TYPE_DOUBLE:
         case TYPE_LONG_DOUBLE: {
-            if (!readToken(stream, token, sizeof(token))) return false;
+            if (!readToken(vm, stream, token, sizeof(token))) return false;
             errno = 0;
             char* endp = NULL;
             long double parsed = strtold(token, &endp);
@@ -1600,7 +1880,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
             return true;
         }
         case TYPE_CHAR: {
-            if (!readToken(stream, token, sizeof(token))) return false;
+            if (!readToken(vm, stream, token, sizeof(token))) return false;
             errno = 0;
             char* endp = NULL;
             long long parsed = strtoll(token, &endp, 10);
@@ -1614,7 +1894,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
             return true;
         }
         case TYPE_STRING:
-            return readStructuredString(stream, value);
+            return readStructuredString(vm, stream, value);
         case TYPE_ARRAY: {
             int total = calculateArrayTotalSize(value);
             // See writeStructuredValue's matching comment: arrayUsesPackedBytes
@@ -1624,7 +1904,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
                 return false;
             }
             for (int i = 0; i < total; ++i) {
-                if (!readStructuredValueInner(stream, &AS_ARRAY(*value)[i])) {
+                if (!readStructuredValueInner(vm, stream, &AS_ARRAY(*value)[i])) {
                     return false;
                 }
             }
@@ -1648,7 +1928,7 @@ static bool readStructuredValueInner(FILE* stream, Value* value) {
                 if (seen_count < (int)(sizeof(seen_storage) / sizeof(seen_storage[0]))) {
                     seen_storage[seen_count++] = fieldValue;
                 }
-                if (!readStructuredValueInner(stream, fieldValue)) {
+                if (!readStructuredValueInner(vm, stream, fieldValue)) {
                     return false;
                 }
             }
@@ -3319,18 +3599,24 @@ static int vmStdinFcntl(int cmd, int arg) {
 // Fetch a console byte, skipping any stray DSR responses (ESC [ row ; col R)
 // that may have been sent by the terminal for cursor queries. Ensures those
 // sequences do not satisfy ReadKey.
-static int readKeyFetchConsoleByte(void) {
+// NO_MORE: no key will ever come, the input is at its end or gone.
+static int readKeyFetchConsoleByte(VM *vm, bool *no_more) {
     for (;;) {
         if (readKeyBufHasData()) {
             return readKeyBufPop();
         }
         unsigned char ch = 0;
+        if (!vmWaitBegin(vm)) {
+            return 0;
+        }
 #if defined(PSCAL_TARGET_IOS)
         ssize_t n = vprocReadShim(STDIN_FILENO, &ch, 1);
 #else
         ssize_t n = read(STDIN_FILENO, &ch, 1);
 #endif
+        vmWaitEnd(vm);
         if (n != 1) {
+            *no_more = n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK);
             return 0;
         }
         if (ch != 0x1B) {
@@ -5215,6 +5501,23 @@ Value vmBuiltinChr(VM* vm, int arg_count, Value* args) {
     return makeWideChar((int)code);
 }
 
+/* The next (step 1) or the previous (-1) member of an enumeration, or a void value when there is none.
+ * The number of members comes from the value's metadata, or else its enumeration type. */
+Value pscalEnumNeighbour(Value member, int step) {
+    int ordinal = AS_ENUM(member).ordinal + step;
+    int members = ENUM_META(member) ? ENUM_META(member)->member_count : -1;
+    AST* type = members < 0 ? ENUM_TYPE_DEF(member) : NULL;
+    for (int hops = 0; type && type->type != AST_ENUM_TYPE && hops < 8; hops++) {
+        type = type->type != AST_TYPE_DECL && type->type != AST_TYPE_REFERENCE ? NULL : type->left ? type->left : type->right;
+    }
+    if (type && type->type == AST_ENUM_TYPE) members = type->child_count;
+    if (ordinal < 0 || (members >= 0 && ordinal >= members)) return makeVoid();
+    Value result = makeEnum(AS_ENUM(member).enum_name, ordinal);
+    ENUM_META(result) = ENUM_META(member);
+    ENUM_TYPE_DEF(result) = ENUM_TYPE_DEF(member);
+    return result;
+}
+
 Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
         runtimeError(vm, "Succ expects 1 argument.");
@@ -5256,27 +5559,11 @@ Value vmBuiltinSucc(VM* vm, int arg_count, Value* args) {
             }
             return makeBoolean(1);
         case TYPE_ENUM: {
-            int ordinal = AS_ENUM(arg).ordinal;
-            /* The member count comes from the value's metadata, or else its
-             * enumeration type (a value with no metadata stepped past the
-             * last member without an error). */
-            int members = ENUM_META(arg) ? ENUM_META(arg)->member_count : -1;
-            if (members < 0 && ENUM_TYPE_DEF(arg)) {
-                AST* et = ENUM_TYPE_DEF(arg);
-                for (int hops = 0; et && et->type != AST_ENUM_TYPE && hops < 8; hops++) {
-                    et = (et->type == AST_TYPE_DECL || et->type == AST_TYPE_REFERENCE) && (et->left || et->right)
-                             ? (et->left ? et->left : et->right) : NULL;
-                }
-                if (et && et->type == AST_ENUM_TYPE) members = et->child_count;
+            Value next = pscalEnumNeighbour(arg, 1);
+            if (VALUE_TYPE(next) == TYPE_VOID && !vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) {
+                runtimeError(vm, "Succ enum overflow.");
             }
-            if (members >= 0 && ordinal + 1 >= members) {
-                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Succ enum overflow.");
-                return makeVoid();
-            }
-            Value result = makeEnum(AS_ENUM(arg).enum_name, ordinal + 1);
-            ENUM_META(result) = ENUM_META(arg);
-            ENUM_TYPE_DEF(result) = ENUM_TYPE_DEF(arg);
-            return result;
+            return next;
         }
         default:
             runtimeError(vm, "Succ requires an ordinal type argument. Got %s.",
@@ -5500,7 +5787,7 @@ Value vmBuiltinFprintf(VM* vm, int arg_count, Value* args) {
     const Value* farg = &args[0];
     if (VALUE_TYPE(*farg) == TYPE_POINTER && AS_POINTER(*farg)) farg = (const Value*)AS_POINTER(*farg);
     if (VALUE_TYPE(*farg) == TYPE_FILE && AS_FILE(*farg)) {
-        output_stream = AS_FILE(*farg);
+        output_stream = vmOutputStream(AS_FILE(*farg));
     } else {
         runtimeError(vm, "fprintf first argument must be an open file.");
         return makeInt(0);
@@ -5541,7 +5828,7 @@ Value vmBuiltinFflush(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "fflush requires a valid file argument.");
         return makeInt(0);
     }
-    fflush(AS_FILE(*farg));
+    fflush(vmOutputStream(AS_FILE(*farg)));
     return makeInt(0);
 }
 
@@ -5566,7 +5853,7 @@ Value vmBuiltinFopen(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "fopen expects (path:string, mode:string).");
         return makeVoid();
     }
-    FILE* f = fopen(path, mode);
+    FILE* f = vmOpenFile(vm, path, mode);
     if (!f) {
         runtimeError(vm, "fopen failed for '%s'", path);
         return makeVoid();
@@ -5591,7 +5878,7 @@ Value vmBuiltinFclose(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "fclose requires a valid file argument.");
         return makeVoid();
     }
-    vmMaybeCloseFileValue(farg);
+    vmMaybeCloseFileValue(vm, farg);
     return makeVoid();
 }
 
@@ -6904,7 +7191,8 @@ static Value pascalInterlocked(VM* vm, int arg_count, Value* args, int expected,
         runtimeError(vm, "%s expects an integer variable%s.", name, expected > 1 ? " and integer values" : "");
         return makeInt(0);
     }
-    Value before = *cell;
+    Value before = makeInt(0);
+    SET_VALUE_TYPE(&before, VALUE_TYPE(*cell));
     before.bits = __atomic_load_n(&cell->bits, __ATOMIC_SEQ_CST);
     for (;;) {
         Value after = before;
@@ -6969,8 +7257,12 @@ static void pascalEndProgram(VM* vm, int code) {
 
 /* An exception no try takes, in a program using SysUtils (or one it
  * raised): reported as Free Pascal reports it, on standard error, and the
- * program ends with 217. Does not return. */
+ * program ends with 217. Where it returns (vmHaltRun), nothing more of the
+ * program runs. */
 void vmPascalUnhandledException(VM* vm, const char* className, const char* message) {
+    if (vmFailedAtItsEnd(vm)) {
+        return;
+    }
     fflush(stdout);
     fprintf(stderr, "An unhandled exception occurred (line %d):\n%s: %s\n", pascalCurrentLine(vm),
             className && *className ? className : "Exception", message ? message : "");
@@ -7757,10 +8049,11 @@ Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
     if (vm->threadOwner && vm->threadOwner != vm) {
         /* In a thread a runtime error ends only that thread, and the flag
          * left set would be taken by some other thread's try. The exception
-         * is the program's: say so once, stop this thread, and stop the
-         * root VM at its next instruction the way a runtime error of its
-         * own would. Calling exit here let the thread waiting in
-         * WaitForThread run on while the process was going down. */
+         * is the program's: say so once and end the program, as a runtime
+         * error of its main program would. */
+        if (vmFailedAtItsEnd(vm)) {
+            return makeVoid();
+        }
         if (*message) {
             fprintf(stderr, "Unhandled exception: %s\n", message);
         } else {
@@ -7768,15 +8061,10 @@ Value vmBuiltinPascalRaiseCheck(VM* vm, int arg_count, Value* args) {
         }
         fflush(stderr);
         VM *root = vm->threadOwner;
-        /* Its own flag, set before the one that makes the loop look: the
-         * root can take abort_requested and runtime_error_raised one at a
-         * time between two stores here and then carry on. */
         if (!root->pas_exit_status) root->pas_exit_status = 217;
-        atomic_store(&root->pas_unhandled_in_thread, true);
-        root->runtime_error_raised = true;
-        root->abort_requested = true;
-        vm->abort_requested = true;
-        vm->runtime_error_raised = true;
+        if (!vmRaiseEndsRun(vm)) {
+            vmHaltProcess(vmRunExitStatus(root, INTERPRET_RUNTIME_ERROR));
+        }
         return makeVoid();
     }
     /* Free Pascal ends a program with an unhandled exception with 217. */
@@ -7839,15 +8127,11 @@ Value vmBuiltinPascalPred(VM* vm, int arg_count, Value* args) {
             }
             return makeBoolean(0);
         case TYPE_ENUM: {
-            int ordinal = AS_ENUM(arg).ordinal;
-            if (ordinal <= 0) {
-                if (!vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) runtimeError(vm, "Pred enum underflow.");
-                return makeVoid();
+            Value previous = pscalEnumNeighbour(arg, -1);
+            if (VALUE_TYPE(previous) == TYPE_VOID && !vmPascalRaiseRuntime(vm, "ERangeError", "Range check error", true)) {
+                runtimeError(vm, "Pred enum underflow.");
             }
-            Value result = makeEnum(AS_ENUM(arg).enum_name, ordinal - 1);
-            ENUM_META(result) = ENUM_META(arg);
-            ENUM_TYPE_DEF(result) = ENUM_TYPE_DEF(arg);
-            return result;
+            return previous;
         }
         default:
             runtimeError(vm, "Pred requires an ordinal type argument. Got %s.",
@@ -9568,14 +9852,14 @@ static _Thread_local int vm_color_stack_depth = 0;
 // Not static: the VM's instruction loop reads these three inline through
 // runtime_signal_flags.h.
 atomic_int g_vm_sigint_seen = 0;
-static int g_vm_sigint_pipe[2] = {-1, -1};
+static atomic_int g_vm_sigint_pipe[2] = {-1, -1};
 static pthread_once_t g_vm_sigint_pipe_once = PTHREAD_ONCE_INIT;
 atomic_bool g_vm_interrupt_broadcast = false;
 atomic_bool g_vm_suspend_requested = false;
 /* Set when a cursor-position probe (getCursorPosition) gave up before its
  * ESC[row;colR reply arrived, so the reply may still turn up in the input;
  * the next canonical read flushes pending input only in that case. */
-static atomic_bool g_vm_dsr_reply_pending = false;
+static PSCAL_THREAD_LOCAL atomic_bool g_vm_dsr_reply_pending = false;
 static void vmDrainSigintFd(int fd, bool is_host);
 
 static void vmEnableRawMode(void); // Forward declaration
@@ -9853,18 +10137,17 @@ static void vmRestoreTerminal(void) {
 /* Wait up to the OSC-response timeout for stdin to become readable. Returns
  * false on timeout or error, meaning the terminal is not going to answer. */
 static bool vmQueryColorWaitReadable(int fd) {
-    const int timeout_ms = 500; /* matches the VTIME=5 intent above */
-    for (;;) {
+    /* 500 ms, which matches the VTIME=5 intent above. In steps: a call that a signal breaks off may
+     * come back at once each time. */
+    for (int step = 0; step < 50; ++step) {
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int rc = poll(&pfd, 1, timeout_ms);
+        int rc = poll(&pfd, 1, 10);
         if (rc > 0)
             return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-        if (rc == 0)
-            return false; /* terminal did not answer */
-        if (errno == EINTR)
-            continue;
-        return false;
+        if (rc < 0 && errno != EINTR)
+            return false;
     }
+    return false; /* terminal did not answer */
 }
 
 static int vmQueryColor(const char *query, char *dest, size_t dest_size) {
@@ -9979,6 +10262,9 @@ static void vmRestoreColorState(void) {
 // atexit handler: restore terminal settings and ensure cursor visibility
 static void vmAtExitCleanup(void) {
     pscalRuntimeVmFlushOutput();
+#if !defined(PSCAL_TARGET_IOS)
+    vmLeaveOutputPipes();
+#endif
     pscalFxEndSession();
     vmRestoreTerminal();
     if (pscalRuntimeStdoutIsInteractive()) {
@@ -9992,6 +10278,7 @@ static void vmAtExitCleanup(void) {
     }
 }
 
+#if !defined(PSCAL_TARGET_IOS)
 /* Put the terminal back the way the program found it, from signal context:
  * the saved termios and a visible cursor, nothing that is not
  * async-signal-safe. */
@@ -10008,22 +10295,24 @@ static void vmSignalRestoreTerminal(void) {
 // Signal handler to ensure terminal state is restored on interrupts.
 static void vmSignalHandler(int signum) {
     if (signum == SIGINT) {
+        const int before = errno;
         atomic_store(&g_vm_sigint_seen, 1);
-        if (g_vm_sigint_pipe[1] >= 0) {
+        const int told = atomic_load(&g_vm_sigint_pipe[1]);
+        if (told >= 0) {
             char c = 'i';
-#if defined(PSCAL_TARGET_IOS)
-            (void)vprocHostWrite(g_vm_sigint_pipe[1], &c, 1);
-#else
-            (void)write(g_vm_sigint_pipe[1], &c, 1);
-#endif
+            (void)!write(told, &c, 1);
         }
+        if (!frontendIsShell()) {
+            vmLetGoOfPipes(true);
+        }
+        errno = before;
         return;
     }
+    vmTakeOutputBack();
     vmSignalRestoreTerminal();
     _exit(128 + signum);
 }
 
-#if !defined(PSCAL_TARGET_IOS)
 /* A crash (SIGSEGV, SIGBUS, SIGABRT) is not turned into a plain exit any
  * more: that hid it (exit status 139 with no core dump, and no report from
  * a sanitizer whose handler this one had replaced). The terminal is restored
@@ -10059,18 +10348,28 @@ static void vmFatalSignalHandler(int signum, siginfo_t *info, void *context) {
         (void)raise(signum);
     }
 }
+
+/* A shell keeps its own for the signals it sees to: its traps and the end of a line hang on them. */
+static void vmCatchSignal(int signum, const struct sigaction *action) {
+    struct sigaction now;
+    if (frontendIsShell() && sigaction(signum, NULL, &now) == 0 && now.sa_handler != SIG_DFL) {
+        return;
+    }
+    (void)sigaction(signum, action, NULL);
+}
 #endif
 
 static void vmRegisterRestoreHandlers(void) {
     atexit(vmAtExitCleanup);
+    /* In the app each program finds a signal on its own task, and the terminal is its tab's. */
+#if !defined(PSCAL_TARGET_IOS)
     struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
     sa.sa_handler = vmSignalHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
-#if !defined(PSCAL_TARGET_IOS)
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGQUIT, &sa, NULL);
+    vmCatchSignal(SIGINT, &sa);
+    vmCatchSignal(SIGTERM, &sa);
+    vmCatchSignal(SIGQUIT, &sa);
 
     struct sigaction fatal;
     memset(&fatal, 0, sizeof(fatal));
@@ -10107,29 +10406,25 @@ static void vmEnsureSigintPipe(void) {
 }
 
 static void init_pipe_once(void) {
+    int ends[2] = {-1, -1};
 #if defined(PSCAL_TARGET_IOS)
-    int host_pipe[2] = {-1, -1};
-    if (vprocHostPipeUnowned(host_pipe) != 0) {
-        g_vm_sigint_pipe[0] = -1;
-        g_vm_sigint_pipe[1] = -1;
-        return;
-    }
-    g_vm_sigint_pipe[0] = host_pipe[0];
-    g_vm_sigint_pipe[1] = host_pipe[1];
+    const bool made = vprocHostPipeUnowned(ends) == 0;
 #else
-    if (pipe(g_vm_sigint_pipe) != 0) {
-        g_vm_sigint_pipe[0] = -1;
-        g_vm_sigint_pipe[1] = -1;
-        return;
+    const bool made = pipe(ends) == 0;
+    /* Out of the way of the numbers that a shell's scripts use: after `exec 3<> fifo` the shell would have
+     * read that instead, for ever. */
+    for (int i = 0; made && i < 2; ++i) {
+        const int high = fcntl(ends[i], F_DUPFD, 64);
+        if (high >= 0) {
+            close(ends[i]);
+            ends[i] = high;
+        }
     }
 #endif
-    for (int i = 0; i < 2; ++i) {
-        int target_fd = g_vm_sigint_pipe[i];
-        fcntl(target_fd, F_SETFD, FD_CLOEXEC);
-        int flags = fcntl(target_fd, F_GETFL, 0);
-        if (flags >= 0) {
-            fcntl(target_fd, F_SETFL, flags | O_NONBLOCK);
-        }
+    for (int i = 0; made && i < 2; ++i) {
+        (void)fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(ends[i], F_SETFL, O_NONBLOCK);
+        atomic_store(&g_vm_sigint_pipe[i], ends[i]); /* a signal handler may look at any moment */
     }
 }
 
@@ -10174,7 +10469,8 @@ static void vmDrainSigintFd(int fd, bool is_host) {
     }
 }
 
-// Exposed for platform bridges to request an interrupt (e.g., hardware Ctrl-C on iOS)
+// The process has caught a SIGINT itself. In the app that is a debugger's or a test's, whose shell runs
+// on the host's terminal: it goes to that terminal's foreground group, as the key would.
 void pscalRuntimeRequestSigint(void) {
 #if defined(PSCAL_TARGET_IOS)
     bool dbg = (getenv("PSCALI_TOOL_DEBUG") != NULL) || (getenv("PSCALI_VPROC_DEBUG") != NULL);
@@ -10185,10 +10481,7 @@ void pscalRuntimeRequestSigint(void) {
     int fg_pgid = -1;
     (void)vprocGetShellJobControlState(&shell_pid, &shell_pgid, &sid, &fg_pgid);
     bool delivered_to_foreground = false;
-    if (!from_vproc && shell_pid > 0 && fg_pgid > 0 && shell_pgid > 0 && fg_pgid != shell_pgid) {
-        /* Foreground belongs to a non-shell job (e.g. ssh). Route Ctrl-C as a
-         * virtual process-group signal instead of broadcasting a shell/VM-wide
-         * interrupt request. */
+    if (!from_vproc && shell_pid > 0 && fg_pgid > 0) {
         errno = 0;
         int rc = vprocKillLive(-fg_pgid, SIGINT);
         int kill_errno = errno;
@@ -10205,16 +10498,12 @@ void pscalRuntimeRequestSigint(void) {
                 "[sigint] shell=%d shell_pgid=%d sid=%d fg=%d delivered_fg=%d from_vproc=%d\n",
                 shell_pid, shell_pgid, sid, fg_pgid, delivered_to_foreground ? 1 : 0, from_vproc ? 1 : 0);
     }
+    /* The program or the shell finds it on its task (vprocTakeInterrupt). The flags below are one for
+     * the whole app: raised as well, they ended a program of another tab, or that tab's shell took them. */
     if (delivered_to_foreground) {
         return;
     }
 #endif
-    pscalRuntimeNoteSigint();
-}
-
-/* Only the flags a VM polls; the signal itself has gone already. A VM acts on them only while
- * its group is the foreground (vmRuntimeSignalAppliesToCurrentVproc). */
-void pscalRuntimeNoteSigint(void) {
     vmEnsureSigintPipe();
     atomic_store(&g_vm_sigint_seen, 1);
     atomic_store(&g_vm_interrupt_broadcast, true);
@@ -10226,65 +10515,6 @@ void pscalRuntimeNoteSigint(void) {
         (void)write(g_vm_sigint_pipe[1], &c, 1);
 #endif
     }
-}
-
-void pscalRuntimeRequestSigtstp(void) {
-#if defined(PSCAL_TARGET_IOS)
-    bool dbg = (getenv("PSCALI_TOOL_DEBUG") != NULL) || (getenv("PSCALI_VPROC_DEBUG") != NULL);
-    int shell_pid = -1;
-    int shell_pgid = -1;
-    int sid = -1;
-    int fg_pgid = -1;
-    (void)vprocGetShellJobControlState(&shell_pid, &shell_pgid, &sid, &fg_pgid);
-    bool delivered = false;
-    if (shell_pid <= 0) {
-        if (dbg) {
-            fprintf(stderr, "[sigtstp] no shell pid\n");
-        }
-    } else if (fg_pgid <= 0) {
-        if (dbg) {
-            fprintf(stderr, "[sigtstp] no fg pgid shell=%d sid=%d\n", shell_pid, sid);
-        }
-    } else if (shell_pgid > 0 && fg_pgid != shell_pgid) {
-        if (dbg) {
-            fprintf(stderr, "[sigtstp] shell=%d shell_pgid=%d sid=%d fg=%d\n",
-                    shell_pid, shell_pgid, sid, fg_pgid);
-        }
-        errno = 0;
-        int rc = vprocKillLive(-fg_pgid, SIGTSTP);
-        int kill_errno = errno;
-        if (rc == 0) {
-            delivered = true;
-        }
-        if (dbg) {
-            fprintf(stderr, "[sigtstp] kill rc=%d errno=%d\n", rc, kill_errno);
-        }
-    } else if (dbg) {
-        fprintf(stderr, "[sigtstp] local suspend shell_pgid=%d fg=%d sid=%d\n",
-                shell_pgid, fg_pgid, sid);
-    }
-
-    /* When the shell owns the foreground, still try virtual SIGTSTP delivery
-     * first so foreground vprocs can enter a stopped state instead of forcing
-     * a VM-wide suspend request. */
-    if (!delivered && shell_pgid > 0) {
-        errno = 0;
-        int rc = vprocKillLive(-shell_pgid, SIGTSTP);
-        int kill_errno = errno;
-        if (rc == 0) {
-            delivered = true;
-        }
-        if (dbg) {
-            fprintf(stderr, "[sigtstp] shell-pgid rc=%d errno=%d\n", rc, kill_errno);
-        }
-    }
-
-    if (!delivered) {
-        atomic_store(&g_vm_suspend_requested, true);
-    }
-#else
-    raise(SIGTSTP);
-#endif
 }
 
 int pscalRuntimeCurrentForegroundPgid(void) {
@@ -10324,11 +10554,6 @@ bool pscalRuntimeConsumeSigint(void) {
     bool seen = atomic_exchange(&g_vm_sigint_seen, 0) != 0;
     int fd = g_vm_sigint_pipe[0];
     if (fd >= 0) {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0 && !(flags & O_NONBLOCK)) {
-            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-
         char drain[64];
         while (true) {
             ssize_t n;
@@ -10379,7 +10604,7 @@ static bool vmTerminalIsOurs(void) {
  * terminal, as Free Pascal's Output and C's line-buffered stdout show it there; no to a pipe
  * or a file, which keeps its buffer. -1 until the run's first write asks, so a write to a
  * pipe asks the system once per run, not once per call. */
-static PSCAL_THREAD_LOCAL int gVmStdoutFlushEachWrite = -1;
+static PSCAL_PER_THREAD int gVmStdoutFlushEachWrite = -1;
 
 bool vmStdoutFlushEachWrite(void) {
     if (gVmStdoutFlushEachWrite < 0) {
@@ -10388,11 +10613,67 @@ bool vmStdoutFlushEachWrite(void) {
     return gVmStdoutFlushEachWrite == 1;
 }
 
+FILE* pscalRuntimeVmOutput(void) {
+    return stdout;
+}
+
 void vmResetStdoutFlushMode(void) {
     gVmStdoutFlushEachWrite = -1;
 }
 
-void vmInitTerminalState(void) {
+/* The builtins that ask for single keys or for a place on the screen, in order. A program that calls one has
+ * the terminal out of line mode while it runs, as with Free Pascal's Crt: what is typed isn't shown, and a key
+ * needs no Enter. Any other program finds the terminal as every program does: what is typed while it works is
+ * shown and can be corrected, and Ctrl-D ends its input. Each read used to leave line mode for all of them,
+ * and a Ctrl-D typed before the next one was a character: the program waited for ever. */
+static const char *const kScreenBuiltins[] = {
+    "biwherex", "biwherey", "cursoroff", "cursoron", "deline", "gotoxy", "hidecursor", "insline", "keypressed",
+    "pollkeyany", "popscreen", "pushscreen", "readkey", "restorecursor", "savecursor", "showcursor", "wherex",
+    "wherey", "window",
+};
+
+static int vmCompareBuiltinName(const void *name, const void *entry) {
+    return strcasecmp((const char *)name, *(const char *const *)entry);
+}
+
+static bool vmProgramUsesScreen(BytecodeChunk *chunk) {
+    for (int offset = 0, length; offset < chunk->count; offset += length > 0 ? length : 1) {
+        length = getInstructionLength(chunk, offset);
+        const int at = chunk->code[offset] == CALL_BUILTIN ? 1 : chunk->code[offset] == CALL_BUILTIN_PROC ? 3 : 0;
+        if (!at || offset + at + 1 >= chunk->count) {
+            continue;
+        }
+        const int index = chunk->code[offset + at] << 8 | chunk->code[offset + at + 1];
+        if (index >= chunk->constants_count || VALUE_TYPE(chunk->constants[index]) != TYPE_STRING ||
+            !AS_STRING(chunk->constants[index])) {
+            continue;
+        }
+        if (bsearch(AS_STRING(chunk->constants[index]), kScreenBuiltins,
+                    sizeof(kScreenBuiltins) / sizeof(kScreenBuiltins[0]), sizeof(kScreenBuiltins[0]),
+                    vmCompareBuiltinName)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A read has ended: a program for the screen is out of line mode again. */
+static void vmLineIsRead(VM *vm) {
+    VM *root = vm && vm->threadOwner ? vm->threadOwner : vm;
+    if (root && root->chunk) {
+        int uses = atomic_load(&root->uses_screen);
+        if (!uses) {
+            uses = vmProgramUsesScreen(root->chunk) ? 1 : -1;
+            atomic_store(&root->uses_screen, uses);
+        }
+        if (uses < 0) {
+            return;
+        }
+    }
+    vmEnableRawMode();
+}
+
+void vmInitTerminalState(BytecodeChunk *program) {
     vmSetupTermHandlers();
     // The terminal's colours are no longer queried here: the OSC 10/11 query
     // waited up to half a second per colour on a terminal that does not
@@ -10401,7 +10682,7 @@ void vmInitTerminalState(void) {
     // screen stack needs them; PushScreen saves them on first use.
     // A program started in the background leaves the terminal alone: there the change
     // would stop it, on Linux too, before it ran a line. ReadKey takes it when it reads.
-    if (vmTerminalIsOurs()) {
+    if (vmTerminalIsOurs() && (!program || vmProgramUsesScreen(program))) {
         vmEnableRawMode();
     }
     if (isatty(STDOUT_FILENO)) {
@@ -10442,6 +10723,12 @@ void vmPauseBeforeExit(void) {
 int vmExitWithCleanup(int status) {
     // vmPauseBeforeExit();
     vmAtExitCleanup();
+#ifdef SUPPRESS_EXIT
+    /* A fatal error that neither a compiler nor a VM came to ask about, in a parser for one. */
+    if (pscalRunFailed() && status == EXIT_SUCCESS) {
+        status = EXIT_FAILURE;
+    }
+#endif
     return status;
 }
 
@@ -10662,28 +10949,10 @@ static bool vmShouldUseCooperativeSuspend(void) {
     return vprocGetStopUnsupported(pid);
 }
 
-static int vmSuspendReleaseGlobalsMutex(void) {
-    int released = 0;
-    /*
-     * Frontend threads can be suspended while inside builtins that hold the
-     * recursive globals mutex. Release any ownership before parking so the
-     * shell thread can keep running while the frontend is stopped.
-     */
-    while (pthread_mutex_unlock(&globals_mutex) == 0) {
-        released++;
-    }
-    return released;
-}
-
-static void vmSuspendReacquireGlobalsMutex(int count) {
-    for (int i = 0; i < count; ++i) {
-        pthread_mutex_lock(&globals_mutex);
-    }
-}
-
 /* Whether the task was stopped, and so has been continued. */
 static bool vmWaitIfStoppedWithCheckpoint(void) {
-    int released_globals_locks = vmSuspendReleaseGlobalsMutex();
+    VM *vm = pscalRunVm();
+    const int locks = vmRunLockRelease(vm);
     if (gVmSuspendBeforeWaitHook) {
         gVmSuspendBeforeWaitHook();
     }
@@ -10691,9 +10960,7 @@ static bool vmWaitIfStoppedWithCheckpoint(void) {
     if (gVmSuspendAfterWaitHook) {
         gVmSuspendAfterWaitHook();
     }
-    if (released_globals_locks > 0) {
-        vmSuspendReacquireGlobalsMutex(released_globals_locks);
-    }
+    vmRunLockRetake(vm, locks);
     return waited;
 }
 
@@ -10789,8 +11056,20 @@ typedef enum {
     VM_READ_UNWIND   /* The VM's flags are set: give up the read. */
 } VmReadSignal;
 
+/* Ctrl-C reached what this thread runs: as a key it read, or on the task it runs under. */
+static void vmInterruptHere(VM *vm) {
+    if (frontendIsShell()) {
+        shellRuntimeNoteInterrupt();
+    } else {
+        vmInterruptRun(vm);
+    }
+}
+
 /* Act on a Ctrl-C or Ctrl-Z that reached a blocked read. */
 static VmReadSignal vmTakeReadSignal(VM *vm) {
+    if (frontendIsShell() && shellRuntimeInterruptPending()) {
+        return VM_READ_UNWIND;
+    }
 #if defined(PSCAL_TARGET_IOS)
     /* If a frontend thread was hard-stopped while blocked in select/poll,
      * convert that stop into a cooperative pending signal so ReadLn can
@@ -10800,10 +11079,7 @@ static VmReadSignal vmTakeReadSignal(VM *vm) {
     }
 #endif
     if (pscalRuntimeConsumeSigint()) {
-        if (vm) {
-            vm->abort_requested = true;
-            vm->exit_requested = true;
-        }
+        vmInterruptHere(vm);
         return VM_READ_UNWIND;
     }
     if (pscalRuntimeConsumeSigtstp()) {
@@ -10843,14 +11119,16 @@ static VmReadSignal vmTakeReadSignal(VM *vm) {
                     vmWaitIfStoppedWithCheckpoint();
                     return VM_READ_RESUMED;
                 }
+                if (signo == SIGINT) {
+                    vmInterruptHere(vm);
+                    return VM_READ_UNWIND;
+                }
                 if (vm) {
-                    vm->abort_requested = (signo == SIGINT);
+                    vm->abort_requested = false;
                     vm->exit_requested = true;
-                    vm->suspend_unwind_requested = (signo == SIGTSTP);
+                    vm->suspend_unwind_requested = true;
                 }
-                if (signo == SIGTSTP) {
-                    shellRuntimeSetLastStatus(128 + SIGTSTP);
-                }
+                shellRuntimeSetLastStatus(128 + SIGTSTP);
                 return VM_READ_UNWIND;
             }
         }
@@ -10876,7 +11154,7 @@ static int vmInputGetc(VM *vm, FILE *stream) {
     }
     for (;;) {
         errno = 0;
-        int ch = fgetc(stream);
+        int ch = vmReadChar(vm, stream);
         int read_errno = errno;
         if (ch != EOF || !ferror(stream) || (read_errno != EINTR && read_errno != EAGAIN)) {
             return ch;
@@ -10920,8 +11198,7 @@ static bool vmReadRedirectedLine(VM *vm, FILE *stream, VmLineBuf *line) {
 }
 #else
 static int vmInputGetc(VM *vm, FILE *stream) {
-    (void)vm;
-    return fgetc(stream);
+    return vmReadChar(vm, stream);
 }
 #endif
 
@@ -10936,6 +11213,32 @@ static int vmInputGetc(VM *vm, FILE *stream) {
  * caller asking feof() alone took Ctrl-D for an I/O error (error 1, which
  * {$I+} makes fatal in Pascal). */
 static _Thread_local bool s_vmReadLineHitEof = false;
+
+/* Waits a tenth of a second for input on host descriptor `fd`, or for the pipe that says Ctrl-C came,
+ * which may be -1. Returns what select() does. Its set ends at FD_SETSIZE, and the app can have more
+ * files open than that; poll() knows no terminals on Apple's systems, so it is asked only then. */
+static int vmWaitForInput(int fd, int interrupt_fd, bool *interrupted) {
+    int highest = fd > interrupt_fd ? fd : interrupt_fd;
+    int ready;
+    if (highest < FD_SETSIZE) {
+        fd_set asked;
+        FD_ZERO(&asked);
+        FD_SET(fd, &asked);
+        if (interrupt_fd >= 0) FD_SET(interrupt_fd, &asked);
+        struct timeval slice = { .tv_sec = 0, .tv_usec = 100 * 1000 };
+        ready = select(highest + 1, &asked, NULL, NULL, &slice);
+        *interrupted = ready > 0 && interrupt_fd >= 0 && FD_ISSET(interrupt_fd, &asked);
+    } else {
+        struct pollfd asked[2] = { { .fd = fd, .events = POLLIN }, { .fd = interrupt_fd, .events = POLLIN } };
+#if defined(PSCAL_TARGET_IOS)
+        ready = vprocHostPoll(asked, 2, 100);
+#else
+        ready = poll(asked, 2, 100);
+#endif
+        *interrupted = ready > 0 && asked[1].revents != 0;
+    }
+    return ready;
+}
 
 static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
     s_vmReadLineHitEof = false;
@@ -11090,17 +11393,10 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
             }
 #if defined(PSCAL_TARGET_IOS)
             if (sigint_fd >= 0 && !read_is_host) {
-                int sig_flags = fcntl(sigint_fd, F_GETFL, 0);
-                if (sig_flags >= 0 && !(sig_flags & O_NONBLOCK)) {
-                    (void)fcntl(sigint_fd, F_SETFL, sig_flags | O_NONBLOCK);
-                }
                 char drain[8];
                 ssize_t drained = vprocHostRead(sigint_fd, drain, sizeof(drain));
                 if (drained > 0) {
-                    if (vm) {
-                        vm->abort_requested = true;
-                        vm->exit_requested = true;
-                    }
+                    vmInterruptHere(vm);
                     buffer[0] = '\0';
                     return false;
                 }
@@ -11172,10 +11468,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                 if (pending_caret_control) {
                     pending_caret_control = false;
                     if (ch == 'C' || ch == 'c') {
-                        if (vm) {
-                            vm->abort_requested = true;
-                            vm->exit_requested = true;
-                        }
+                        vmInterruptHere(vm);
                         buffer[0] = '\0';
                         return false;
                     }
@@ -11239,38 +11532,17 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                 continue;
             }
 #endif
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            struct timeval tv;
-            tv.tv_sec = 0;
-            tv.tv_usec = 100 * 1000; // 100ms
-            int ready = -1;
+            bool interrupted = false;
+            int ready;
 #if defined(PSCAL_TARGET_IOS)
-            if (read_is_host) {
-                FD_SET(read_fd, &rfds);
-                if (sigint_fd >= 0) {
-                    FD_SET(sigint_fd, &rfds);
-                }
-                int maxfd = read_fd;
-                if (sigint_fd >= 0 && sigint_fd > maxfd) {
-                    maxfd = sigint_fd;
-                }
-                ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-            } else {
-                FD_SET(read_fd, &rfds);
-                ready = vprocSelectShim(read_fd + 1, &rfds, NULL, NULL, &tv);
-            }
-#else
-            FD_SET(read_fd, &rfds);
-            if (sigint_fd >= 0) {
-                FD_SET(sigint_fd, &rfds);
-            }
-            int maxfd = read_fd;
-            if (sigint_fd >= 0 && sigint_fd > maxfd) {
-                maxfd = sigint_fd;
-            }
-            ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+            if (!read_is_host) {
+                struct pollfd asked = { .fd = read_fd, .events = POLLIN };
+                ready = vprocPollShim(&asked, 1, 100);
+            } else
 #endif
+            {
+                ready = vmWaitForInput(read_fd, sigint_fd, &interrupted);
+            }
             if (ready < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -11298,11 +11570,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
             if (ready == 0) {
                 continue;
             }
-#if defined(PSCAL_TARGET_IOS)
-            if (read_is_host && sigint_fd >= 0 && FD_ISSET(sigint_fd, &rfds)) {
-#else
-            if (sigint_fd >= 0 && FD_ISSET(sigint_fd, &rfds)) {
-#endif
+            if (interrupted) {
                 vmDrainSigintFd(sigint_fd,
 #if defined(PSCAL_TARGET_IOS)
                                 true
@@ -11310,10 +11578,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
                                 false
 #endif
                 );
-                if (vm) {
-                    vm->abort_requested = true;
-                    vm->exit_requested = true;
-                }
+                vmInterruptHere(vm);
                 buffer[0] = '\0';
                 return false;
             }
@@ -11359,10 +11624,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
             if (pending_caret_control) {
                 pending_caret_control = false;
                 if (ch == 'C' || ch == 'c') {
-                    if (vm) {
-                        vm->abort_requested = true;
-                        vm->exit_requested = true;
-                    }
+                    vmInterruptHere(vm);
                     buffer[0] = '\0';
                     return false;
                 }
@@ -11381,10 +11643,7 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
             }
 #endif
             if (ch == 0x03) { // Ctrl-C
-                if (vm) {
-                    vm->abort_requested = true;
-                    vm->exit_requested = true;
-                }
+                vmInterruptHere(vm);
                 buffer[0] = '\0';
                 return false;
             }
@@ -11499,8 +11758,13 @@ static bool vmReadLineInterruptible(VM *vm, FILE *stream, VmLineBuf *line) {
         return false;
     }
 
-    ssize_t got = getline(&line->data, &line->cap, stream);
+    ssize_t got = -1;
+    if (vmWaitBegin(vm)) {
+        got = getline(&line->data, &line->cap, stream);
+        vmWaitEnd(vm);
+    }
     if (got < 0) {
+        vmReadBrokenOff(vm, stream);
         if (line->data) line->data[0] = '\0';
         return false;
     }
@@ -11677,12 +11941,10 @@ static int getCursorPosition(int *row, int *col) {
         if (bytes_read == 0) {
             break;
         }
-        if (bytes_read < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK)) {
+        /* EINTR comes at once, and each time, while Ctrl-C waits for the VM to see it. */
+        if (bytes_read < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK || read_errno == EINTR)) {
             usleep((useconds_t)poll_step_ms * 1000);
             elapsed_ms += poll_step_ms;
-            continue;
-        }
-        if (bytes_read < 0 && read_errno == EINTR) {
             continue;
         }
         break;
@@ -11730,10 +11992,8 @@ static int getCursorPosition(int *row, int *col) {
             if (bytes_read == 0) {
                 break;
             }
-            if (bytes_read < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK)) {
+            if (bytes_read < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK || read_errno == EINTR)) {
                 usleep(10 * 1000);
-            } else if (bytes_read < 0 && read_errno == EINTR) {
-                continue;
             } else {
                 break;
             }
@@ -11901,10 +12161,11 @@ Value vmBuiltinReadkey(VM* vm, int arg_count, Value* args) {
     fflush(stdout);
     int c = 0;
     for (;;) {
+        bool no_more = false;
         /* Ctrl-C is left for the VM's own interrupt check, which ends the program as it does
-         * anywhere else. Taken here as an Exit, it left only the procedure ReadKey was
-         * called from, and a game in a loop carried on. */
-        if (pscalRuntimeSigintPending()) {
+         * anywhere else, or for the shell's. */
+        if (pscalRuntimeSigintPending() ||
+            (frontendIsShell() ? shellRuntimeInterruptPending() : vprocInterruptPending() || vmIsEnding(vm))) {
             c = 0;
             break;
         }
@@ -11928,9 +12189,12 @@ Value vmBuiltinReadkey(VM* vm, int arg_count, Value* args) {
 #endif
         {
             vmEnableRawMode();
-            c = readKeyFetchConsoleByte();
+            c = readKeyFetchConsoleByte(vm, &no_more);
         }
 
+        if (no_more) {
+            break;  // #0, as Free Pascal's Crt gives; this waited for ever, at full speed
+        }
         if (c == 0) {
             struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
             (void)poll(&pfd, 1, 10);
@@ -11944,7 +12208,7 @@ Value vmBuiltinReadkey(VM* vm, int arg_count, Value* args) {
         if (gReadKeyPendingCaretControl) {
             gReadKeyPendingCaretControl = false;
             if (c == 'C' || c == 'c') {
-                atomic_store(&g_vm_sigint_seen, 1);
+                vmInterruptHere(vm);
                 c = 0;
                 break;
             }
@@ -11965,7 +12229,7 @@ Value vmBuiltinReadkey(VM* vm, int arg_count, Value* args) {
 #endif
         if (c == 0x03) { // Ctrl-C
             /* The key as a byte (isig off) is the same interrupt. */
-            atomic_store(&g_vm_sigint_seen, 1);
+            vmInterruptHere(vm);
             c = 0;
             break;
         }
@@ -12445,6 +12709,25 @@ static bool vmOpenStandardTextFile(Value *fileVarLValue, bool for_reading) {
     return true;
 }
 
+/* Opens the file that a file variable names, or, where it may not be written, in MODE_IF_READ_ONLY if that
+ * isn't NULL. A FIFO's other end may be for another thread to open, so nobody waits for the run's lock. */
+static void vmOpenFileValue(VM *vm, Value *file_value, const char *mode, const char *mode_if_read_only) {
+    char *path = strdup(FILE_FILENAME(*file_value));
+    const int locks = vmRunLockRelease(vm);
+    FILE *file = path ? vmOpenFile(vm, path, mode) : NULL;
+    if (path && !file && mode_if_read_only && (errno == EACCES || errno == EROFS || errno == EPERM)) {
+        file = vmOpenFile(vm, path, mode_if_read_only);
+    }
+    const int error = errno;
+    free(path);
+    vmRunLockRetake(vm, locks);
+    while (AS_FILE(*file_value)) {
+        vmMaybeCloseFileValue(vm, file_value);  // another thread has opened it meanwhile
+    }
+    AS_FILE(*file_value) = file;
+    last_io_error = file ? 0 : pascalIoFromErrno(error);
+}
+
 Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
     if (PASCAL_IO_PENDING()) return makeVoid();
     if (arg_count < 1 || arg_count > 2) {
@@ -12462,7 +12745,7 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
     if (arg_count == 1 && pascalReopenStdText(vm, fileVarLValue, false)) return makeVoid();
     if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Rewrite."); return makeVoid(); }
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
 
     bool has_record_size_arg = (arg_count == 2);
@@ -12491,15 +12774,7 @@ Value vmBuiltinRewrite(VM* vm, int arg_count, Value* args) {
                            FILE_ELEMENT_TYPE(*fileVarLValue) != TYPE_VOID;
     /* A typed or untyped file is open for reading and writing, as Free
      * Pascal's default FileMode (2) opens it. */
-    const char* mode = use_binary_mode ? "w+b" : "w";
-
-    FILE* f = fopen(FILE_FILENAME(*fileVarLValue), mode);
-    if (f == NULL) {
-        last_io_error = pascalIoFromErrno(errno);
-    } else {
-        last_io_error = 0;
-    }
-    AS_FILE(*fileVarLValue) = f;
+    vmOpenFileValue(vm, fileVarLValue, use_binary_mode ? "w+b" : "w", NULL);
     return makeVoid();
 }
 
@@ -13736,7 +14011,7 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
     /* Free Pascal's 102, "File not assigned". */
     if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Reset."); return makeVoid(); }
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, true)) return makeVoid();
 
     bool has_record_size_arg = (arg_count == 2);
@@ -13766,18 +14041,7 @@ Value vmBuiltinReset(VM* vm, int arg_count, Value* args) {
     /* A typed or untyped file is open for reading and writing, as Free
      * Pascal's default FileMode (2) opens it; read-only when the file may
      * not be written. */
-    const char* mode = use_binary_mode ? "r+b" : "r";
-
-    FILE* f = fopen(FILE_FILENAME(*fileVarLValue), mode);
-    if (f == NULL && use_binary_mode && (errno == EACCES || errno == EROFS || errno == EPERM)) {
-        f = fopen(FILE_FILENAME(*fileVarLValue), "rb");
-    }
-    if (f == NULL) {
-        last_io_error = pascalIoFromErrno(errno);
-    } else {
-        last_io_error = 0;
-    }
-    AS_FILE(*fileVarLValue) = f;
+    vmOpenFileValue(vm, fileVarLValue, use_binary_mode ? "r+b" : "r", use_binary_mode ? "rb" : NULL);
     return makeVoid();
 }
 
@@ -13796,16 +14060,10 @@ Value vmBuiltinAppend(VM* vm, int arg_count, Value* args) {
     /* Free Pascal's 102, "File not assigned". */
     if (FILE_FILENAME(*fileVarLValue) == NULL && frontendIsPascal()) { last_io_error = 102; return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Append."); return makeVoid(); }
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
     if (arg_count == 1 && vmOpenStandardTextFile(fileVarLValue, false)) return makeVoid();
 
-    FILE* f = fopen(FILE_FILENAME(*fileVarLValue), "a");
-    if (f == NULL) {
-        last_io_error = pascalIoFromErrno(errno);
-    } else {
-        last_io_error = 0;
-    }
-    AS_FILE(*fileVarLValue) = f;
+    vmOpenFileValue(vm, fileVarLValue, "a", NULL);
     return makeVoid();
 }
 
@@ -13831,7 +14089,7 @@ Value vmBuiltinClose(VM* vm, int arg_count, Value* args) {
      * Pascal. The process's own stream stays open. */
     if (pascalIsStdTextVar(vm, fileVarLValue, "output")) vm->pas_output_closed = true;
     else if (pascalIsStdTextVar(vm, fileVarLValue, "input")) vm->pas_input_closed = true;
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
     // Standard Pascal does not de-assign the filename on Close.
     return makeVoid();
 }
@@ -13849,7 +14107,7 @@ Value vmBuiltinRename(VM* vm, int arg_count, Value* args) {
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "First argument to Rename must be a file variable."); return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Rename."); return makeVoid(); }
     if (!isPascalStringType(VALUE_TYPE(args[1]))) { runtimeError(vm, "Second argument to Rename must be a string."); return makeVoid(); }
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
 
     int res = rename(FILE_FILENAME(*fileVarLValue), AS_STRING(args[1]));
     if (res != 0) {
@@ -13877,7 +14135,7 @@ Value vmBuiltinErase(VM* vm, int arg_count, Value* args) {
 
     if (VALUE_TYPE(*fileVarLValue) != TYPE_FILE) { runtimeError(vm, "Argument to Erase must be a file variable."); return makeVoid(); }
     if (FILE_FILENAME(*fileVarLValue) == NULL) { runtimeError(vm, "File variable not assigned a name before Erase."); return makeVoid(); }
-    vmMaybeCloseFileValue(fileVarLValue);
+    vmMaybeCloseFileValue(vm, fileVarLValue);
 
     int res = remove(FILE_FILENAME(*fileVarLValue));
     if (res != 0) {
@@ -14094,18 +14352,15 @@ Value vmBuiltinEof(VM* vm, int arg_count, Value* args) {
          * terminal can be out of it, after a Readln among others. */
         vmPrepareCanonicalInput();
     }
-    /* Eof runs under globals_mutex, which every VM in the app takes to start, and this
-     * read can wait as long as its input likes. */
-    int released_globals_locks = vmSuspendReleaseGlobalsMutex();
 #else
     if (stream == stdin && !vmInputHasBuffered(stream) && pscalRuntimeStdinIsInteractive()) {
         vmPrepareCanonicalInput();   // the end-of-file key, as above
     }
 #endif
+    /* Eof holds the run's lock, and this read can wait as long as its input likes. */
+    const int locks = vmRunLockRelease(vm);
     int c = vmInputGetc(vm, stream);
-#if defined(PSCAL_TARGET_IOS)
-    vmSuspendReacquireGlobalsMutex(released_globals_locks);
-#endif
+    vmRunLockRetake(vm, locks);
     if (c == EOF) {
         return makeBoolean(true);
     }
@@ -14302,7 +14557,7 @@ static long long blockIoTypedTransfer(VM* vm, const char* who, FILE* stream, Val
         moved = fwrite(buf, 1, total, stream);
         if (moved < total) *ioError = errno ? errno : 1;
     } else {
-        moved = fread(buf, 1, total, stream);
+        moved = vmReadFile(vm, buf, 1, total, stream);
         if (moved < total && ferror(stream)) *ioError = errno ? errno : 1;
         size_t whole = moved / (size_t)cellBytes;
         bool plain = blockIoPlainIntSize(cellBytes);
@@ -14422,11 +14677,15 @@ Value vmBuiltinPascalFileRead(VM* vm, int arg_count, Value* args) {
         /* Standard input goes through its stdio stream, which Read and
          * Readln share. */
         FILE* in = vmInputStream(stdin);
-        got = (long long)fread(tmp, 1, (size_t)count, in);
+        got = (long long)vmReadFile(vm, tmp, 1, (size_t)count, in);
         if (got == 0 && ferror(in)) got = -1;
     } else {
-        ssize_t r;
-        do { r = read((int)handle, tmp, (size_t)count); } while (r < 0 && errno == EINTR);
+        ssize_t r = -1;
+        while (vmWaitBegin(vm)) {
+            r = read((int)handle, tmp, (size_t)count);
+            vmWaitEnd(vm);
+            if (r >= 0 || errno != EINTR || vmCallInterrupted(vm)) break;
+        }
         got = r;
     }
     if (got > 0) {
@@ -14546,11 +14805,11 @@ Value vmBuiltinPascalMd5Into(VM* vm, int arg_count, Value* args) {
     PscalMd5 m;
     md5Init(&m);
     if (fromFile) {
-        FILE* fp = fopen(text, "rb");
+        FILE* fp = vmOpenFile(vm, text, "rb");
         if (!fp) return makeBoolean(false);
         unsigned char buf[65536];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) md5Update(&m, buf, n);
+        while ((n = vmReadFile(vm, buf, 1, sizeof(buf), fp)) > 0) md5Update(&m, buf, n);
         bool bad = ferror(fp) != 0;
         fclose(fp);
         if (bad) return makeBoolean(false);
@@ -14721,7 +14980,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
         requestedBytes = blockIoRawPointerLimit(rawPointerValue, rawPointer, requestedBytes, recordSize);
         errno = 0;
         performedIO = true;
-        bytesProcessed = (requestedBytes > 0) ? fread(rawPointer, 1, requestedBytes, stream) : 0;
+        bytesProcessed = (requestedBytes > 0) ? vmReadFile(vm, rawPointer, 1, requestedBytes, stream) : 0;
         if (bytesProcessed < requestedBytes && ferror(stream)) {
             last_io_error = pascalIoFromErrno(errno);
         }
@@ -14780,7 +15039,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
                 }
                 errno = 0;
                 performedIO = true;
-                bytesProcessed = fread(AS_ARRAY_RAW(*bufferValue), 1, bytesToRead, stream);
+                bytesProcessed = vmReadFile(vm, AS_ARRAY_RAW(*bufferValue), 1, bytesToRead, stream);
                 if (bytesProcessed < bytesToRead && ferror(stream)) {
                     last_io_error = pascalIoFromErrno(errno);
                 }
@@ -14794,7 +15053,7 @@ Value vmBuiltinBlockread(VM* vm, int arg_count, Value* args) {
                 }
                 errno = 0;
                 performedIO = true;
-                bytesProcessed = fread(tempBuffer, 1, bytesToRead, stream);
+                bytesProcessed = vmReadFile(vm, tempBuffer, 1, bytesToRead, stream);
                 if (bytesProcessed < bytesToRead && ferror(stream)) {
                     last_io_error = pascalIoFromErrno(errno);
                 }
@@ -15359,12 +15618,12 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
         if (binary_file) {
             int read_error = 0;
             bool got = binary_element_type == TYPE_STRING
-                ? typedReadString(input_stream, dst, (int)binary_element_size, &read_error)
+                ? typedReadString(vm, input_stream, dst, (int)binary_element_size, &read_error)
                 : binary_element_type == TYPE_ARRAY
-                ? typedReadFixed(input_stream, dst, &read_error)
+                ? typedReadFixed(vm, input_stream, dst, &read_error)
                 : binary_element_type == TYPE_RECORD
-                ? (VALUE_TYPE(*dst) == TYPE_RECORD && typedReadRecord(input_stream, dst, &read_error))
-                : readBinaryElement(input_stream, dst, binary_element_type, binary_element_size, &read_error);
+                ? (VALUE_TYPE(*dst) == TYPE_RECORD && typedReadRecord(vm, input_stream, dst, &read_error))
+                : readBinaryElement(vm, input_stream, dst, binary_element_type, binary_element_size, &read_error);
             if (!got) {
                 io_error = read_error ? read_error : 1;
                 break;
@@ -15387,7 +15646,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
             if (first != EOF) {
                 ungetc(first, input_stream);
             }
-            if (!readStructuredValue(input_stream, dst)) {
+            if (!readStructuredValue(vm, input_stream, dst)) {
                 io_error = 1;
                 break;
             }
@@ -15510,7 +15769,7 @@ Value vmBuiltinRead(VM* vm, int arg_count, Value* args) {
     if (!io_error && ferror(input_stream)) io_error = 1;
 
     if (input_stream == stdin) {
-        vmEnableRawMode();
+        vmLineIsRead(vm);
     }
 
     vmCommitLastIoError(io_error);
@@ -15582,7 +15841,7 @@ static Value readLineInto(VM* vm, int arg_count, Value* args, bool skip_blanks) 
             }
             byteVarArgsEnd(eofArgs, args, var_start_index, arg_count);
         }
-        if (input_stream == stdin) vmEnableRawMode();
+        if (input_stream == stdin) vmLineIsRead(vm);
         vmCommitLastIoError(io_error);
         return makeVoid();
     }
@@ -15742,7 +16001,7 @@ static Value readLineInto(VM* vm, int arg_count, Value* args, bool skip_blanks) 
     if (!io_error && ferror(input_stream)) io_error = 1;
 
     if (input_stream == stdin) {
-        vmEnableRawMode();
+        vmLineIsRead(vm);
     }
 
     vmCommitLastIoError(io_error);
@@ -15758,15 +16017,15 @@ Value vmBuiltinScanf(VM* vm, int arg_count, Value* args) {
 }
 
 static bool vmTraceStdoutEnabled(void) {
-    static int trace_mode = -1;
-    if (trace_mode < 0) {
+    static atomic_int trace_mode = -1;
+    if (atomic_load_explicit(&trace_mode, memory_order_relaxed) < 0) {
         const char *env = getenv("REA_TRACE_STDOUT");
         if (!env || !*env) {
             env = getenv("PSCAL_TRACE_STDOUT");
         }
-        trace_mode = (env && *env && env[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&trace_mode, env && *env && env[0] != '0', memory_order_relaxed);
     }
-    return trace_mode == 1;
+    return atomic_load_explicit(&trace_mode, memory_order_relaxed) == 1;
 }
 
 static void vmTraceDescribeValue(const Value *val) {
@@ -15894,7 +16153,7 @@ static Value vmBuiltinReadLine(VM *vm, int arg_count, Value *args) {
     VmLineBuf line = {0};
     vmPrepareCanonicalInput();
     bool ok = vmReadStdinLine(vm, &line);
-    vmEnableRawMode();
+    vmLineIsRead(vm);
     Value v = ok ? makeUnicodeString(line.data) : makeUnicodeString("");
     free(line.data);
     return v;
@@ -15923,7 +16182,7 @@ static Value vmBuiltinReadAllStdin(VM *vm, int arg_count, Value *args) {
             if (!nb) {
                 free(line.data);
                 free(acc);
-                vmEnableRawMode();
+                vmLineIsRead(vm);
                 runtimeError(vm, "read_all_stdin: out of memory.");
                 return makeUnicodeString("");
             }
@@ -15936,7 +16195,7 @@ static Value vmBuiltinReadAllStdin(VM *vm, int arg_count, Value *args) {
         acc[len] = '\0';
         if (vm && (vm->abort_requested || vm->exit_requested)) break;
     }
-    vmEnableRawMode();
+    vmLineIsRead(vm);
     free(line.data);
     Value v = makeUnicodeStringLen(acc ? acc : "", len);
     free(acc);
@@ -16007,7 +16266,7 @@ Value vmBuiltinWrite(VM* vm, int arg_count, Value* args) {
                 runtimeError(vm, "File not open for writing.");
                 return makeVoid();
             }
-            output_stream = AS_FILE(*first);
+            output_stream = vmOutputStream(AS_FILE(*first));
             start_index = 2;
             file_value = first;
             if (FILE_ELEMENT_TYPE(*file_value) != TYPE_VOID && FILE_ELEMENT_TYPE(*file_value) != TYPE_UNKNOWN) {
@@ -16269,6 +16528,7 @@ Value vmBuiltinPascalIoCheck(VM* vm, int arg_count, Value* args) {
     int code = last_io_error;
     if (code == 0) return makeVoid();
     last_io_error = 0;
+    if (vmFailedAtItsEnd(vm)) return makeVoid();
     char unknown[48];
     const char* text = pascalIoErrorText(code);
     if (!text) {
@@ -16740,7 +17000,15 @@ Value vmBuiltinDosExec(VM* vm, int arg_count, Value* args) {
             } else if (pid > 0) {
                 // Parent process
                 int status;
-                if (waitpid(pid, &status, 0) != -1) {
+                pid_t ended = -1;
+                while (vmWaitBegin(vm)) {
+                    ended = waitpid(pid, &status, 0);
+                    vmWaitEnd(vm);
+                    if (ended != -1 || errno != EINTR || vmCallInterrupted(vm)) {
+                        break;
+                    }
+                }
+                if (ended != -1) {
                     if (WIFEXITED(status)) {
                         result = WEXITSTATUS(status);
                     }
@@ -17097,7 +17365,7 @@ Value vmBuiltinMstreamloadfromfile(VM* vm, int arg_count, Value* args) {
     }
     const char* filename = AS_STRING(args[1]);
 
-    FILE* f = fopen(filename, "rb");
+    FILE* f = vmOpenFile(vm, filename, "rb");
     if (!f) {
         runtimeError(vm, "MStreamLoadFromFile: Cannot open file '%s' for reading.", filename);
         return makeBoolean(0);
@@ -17140,14 +17408,14 @@ Value vmBuiltinMstreamloadfromfile(VM* vm, int arg_count, Value* args) {
             buffer = grown;
             capacity = new_capacity;
         }
-        size_t n = fread(buffer + size, 1, capacity - size - 1, f);
+        size_t n = vmReadFile(vm, buffer + size, 1, capacity - size - 1, f);
         size += n;
         if (n == 0 || feof(f)) {
             break;
         }
         if (size + 1 >= capacity) {
             // Filled exactly: check for end of file before growing.
-            int c = fgetc(f);
+            int c = vmReadChar(vm, f);
             if (c == EOF) {
                 break;
             }
@@ -17160,8 +17428,11 @@ Value vmBuiltinMstreamloadfromfile(VM* vm, int arg_count, Value* args) {
         return makeBoolean(0);
     }
     if (too_large || ferror(f)) {
-        fprintf(stderr, too_large ? "MStreamLoadFromFile: file is too large (2 GiB or more).\n"
-                                  : "MStreamLoadFromFile: short read or read error.\n");
+        if (too_large) {
+            fprintf(stderr, "MStreamLoadFromFile: file is too large (2 GiB or more).\n");
+        } else if (!vmFailedAtItsEnd(vm)) {
+            fprintf(stderr, "MStreamLoadFromFile: short read or read error.\n");
+        }
         free(buffer);
         fclose(f);
         return makeBoolean(0);
@@ -17214,7 +17485,7 @@ Value vmBuiltinMstreamsavetofile(VM* vm, int arg_count, Value* args) {
     }
     const char* filename = AS_STRING(args[1]);
 
-    FILE* f = fopen(filename, "wb");
+    FILE* f = vmOpenFile(vm, filename, "wb");
     if (!f) {
         runtimeError(vm, "MStreamSaveToFile: Cannot open file '%s' for writing.", filename);
         return makeVoid();
@@ -17616,6 +17887,7 @@ Value vmBuiltinAbs(VM* vm, int arg_count, Value* args) {
         long long v = AS_INTEGER(args[0]);
         if (v >= 0 || VALUE_TYPE(args[0]) == TYPE_UINT64) return pscalIntResultLike1(args[0], v);
         if (v == LLONG_MIN) { // -v does not fit; llabs() is undefined here and wrapped
+            if (frontendHasMachineArithmetic() && !(vm && vm->pascal_overflow_checks)) return pscalIntResultLike1(args[0], v);
             runtimeError(vm, "Runtime Error: Integer overflow.");
             return makeInt(0);
         }
@@ -17656,15 +17928,21 @@ Value vmBuiltinOdd(VM* vm, int arg_count, Value* args) {
     return makeBoolean((AS_INTEGER(args[0]) & 1LL) != 0);
 }
 
-/* What a front end prints when halt() ends its run: halt() leaves through
- * exit(), and in the iOS app exit() unwinds the run's thread, so no atexit
- * handler runs and a front end's held output (rea's warnings under
- * --diagnostics-json, its captured stderr) was lost. Per thread, since a run
- * is a thread there; taken once. */
+/* What a front end prints when halt() ends its run through exit(): its held
+ * output (rea's warnings under --diagnostics-json, its captured stderr) was
+ * lost. Per thread, since a run is a thread in the app, where a program
+ * unwinds after a halt and only the shell comes here; taken once. */
 static PSCAL_THREAD_LOCAL void (*gVmHaltHook)(void) = NULL;
 
 void vmSetHaltHook(void (*hook)(void)) {
     gVmHaltHook = hook;
+}
+
+void vmHaltProcess(int status) {
+    void (*hook)(void) = gVmHaltHook;
+    gVmHaltHook = NULL;
+    if (hook) hook();
+    exit(vmExitWithCleanup(status));
 }
 
 Value vmBuiltinHalt(VM* vm, int arg_count, Value* args) {
@@ -17679,11 +17957,10 @@ Value vmBuiltinHalt(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "Halt expects 0 or 1 integer argument.");
         return makeVoid();
     }
-    void (*hook)(void) = gVmHaltHook;
-    gVmHaltHook = NULL;
-    if (hook) hook();
-    exit(vmExitWithCleanup((int)code));
-    return makeVoid(); // Unreachable
+    if (!vmHaltRun(vm, (int)code)) {
+        vmHaltProcess((int)code);
+    }
+    return makeVoid();
 }
 
 Value vmBuiltinDelay(VM* vm, int arg_count, Value* args) {

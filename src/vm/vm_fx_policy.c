@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,11 @@ static const char kFxJournalMagic[4] = {'P', 'S', 'F', 'X'};
 #define FX_JOURNAL_VERSION 1
 
 static PSCAL_THREAD_LOCAL EffectMask g_fx_cli_denied_mask = FX_PURE;
+#if defined(PSCAL_TARGET_IOS)
+// A tab's environment is its own and may change between two runs: each run reads it once.
+static PSCAL_THREAD_LOCAL bool g_fx_env_read = false;
+static PSCAL_THREAD_LOCAL EffectMask g_fx_env_denied_mask = FX_PURE;
+#else
 // pthread_once (not a lazily-checked plain bool): PSCAL_VM_DENY is read
 // concurrently by every TaskSpawn'd worker VM's first builtin call via
 // pscalFxPolicyActive()/vmApplyFxPolicy(), so the "checked once, then
@@ -22,14 +28,92 @@ static PSCAL_THREAD_LOCAL EffectMask g_fx_cli_denied_mask = FX_PURE;
 // that arrive after it already ran) observes its writes.
 static pthread_once_t g_fx_env_once = PTHREAD_ONCE_INIT;
 static EffectMask g_fx_env_denied_mask = FX_PURE;
+#endif
 
-static FILE *g_fx_record_file = NULL;
-static FILE *g_fx_replay_file = NULL;
-// One journal record is several separate framed writes (or reads) on the one
-// FILE*, and task workers call impure builtins concurrently: without this
-// lock their records interleaved, corrupting the journal and making replay
-// report mismatches. Held for a whole record, and around opening/closing.
-static pthread_mutex_t g_fx_journal_mutex = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    char *name;
+    long long budget;
+    long long calls;
+    long long over;
+    long long longest;
+} CostRow;
+
+struct PscalRun {
+    // One journal record is several separate framed writes (or reads) on the
+    // one FILE*, and task workers call impure builtins concurrently: without
+    // this lock their records interleaved, corrupting the journal and making
+    // replay report mismatches. Held for a whole record, around
+    // opening/closing, and for the cost rows.
+    pthread_mutex_t lock;
+    atomic_int holders;
+    _Atomic(FILE *) record;
+    _Atomic(FILE *) replay;
+    bool check_cost;
+    bool cost_at_exit;
+    CostRow *cost_rows;
+    size_t cost_count;
+    size_t cost_capacity;
+};
+
+// Made by the first flag that needs one. A process is one run on a host; in the app it holds the
+// runs of every tab, so there the pointer is the thread's.
+static PSCAL_THREAD_LOCAL _Atomic(PscalRun *) g_run = NULL;
+
+static inline PscalRun *pscalRunNow(void) {
+    return atomic_load_explicit(&g_run, memory_order_acquire);
+}
+
+static PscalRun *pscalRunNeeded(void) {
+    PscalRun *run = pscalRunNow();
+    if (run) return run;
+    PscalRun *made = (PscalRun *)calloc(1, sizeof(PscalRun));
+    if (!made) return NULL;
+    pthread_mutex_init(&made->lock, NULL);
+    atomic_init(&made->holders, 1);
+    if (atomic_compare_exchange_strong(&g_run, &run, made)) return made;
+    pthread_mutex_destroy(&made->lock);
+    free(made);
+    return run;
+}
+
+PscalRun *pscalRunHold(void) {
+    PscalRun *run = pscalRunNow();
+    if (run) atomic_fetch_add(&run->holders, 1);
+    return run;
+}
+
+static void pscalRunClose(PscalRun *run) {
+    pthread_mutex_lock(&run->lock);
+    if (run->record) { fclose(run->record); run->record = NULL; }
+    if (run->replay) { fclose(run->replay); run->replay = NULL; }
+    for (size_t i = 0; i < run->cost_count; i++) {
+        const CostRow *r = &run->cost_rows[i];
+        if (r->over > 0) {
+            fprintf(stderr,
+                    "warning: [COST-001] `%s` ran over its @cost budget of %lld ms in %lld of %lld "
+                    "call%s; the longest took %lld ms.\n",
+                    r->name, r->budget, r->over, r->calls, r->calls == 1 ? "" : "s", r->longest);
+        }
+        free(r->name);
+    }
+    if (run->cost_count) fflush(stderr);
+    free(run->cost_rows);
+    run->cost_rows = NULL;
+    run->cost_count = run->cost_capacity = 0;
+    pthread_mutex_unlock(&run->lock);
+}
+
+void pscalRunDrop(PscalRun *run) {
+    if (!run || atomic_fetch_sub(&run->holders, 1) != 1) return;
+    pscalRunClose(run);
+    pthread_mutex_destroy(&run->lock);
+    free(run);
+}
+
+void pscalRunJoin(PscalRun *run) {
+    if (run) atomic_fetch_add(&run->holders, 1);
+    pscalRunDrop(atomic_exchange(&g_run, run));
+}
 
 bool pscalFxParseDenyList(const char *csv, EffectMask *out_mask) {
     if (!out_mask) return false;
@@ -63,14 +147,54 @@ bool pscalFxParseDenyList(const char *csv, EffectMask *out_mask) {
     return true;
 }
 
-static bool g_check_cost = false;
-
 void pscalSetCheckCost(bool on) {
-    g_check_cost = on;
+    PscalRun *run = on ? pscalRunNeeded() : pscalRunNow();
+    if (run) run->check_cost = on;
 }
 
 bool pscalCheckCostRequested(void) {
-    return g_check_cost;
+    PscalRun *run = pscalRunNow();
+    return run && run->check_cost;
+}
+
+void pscalCostNote(const char *name, long long budget_ms, long long elapsed_ms) {
+    PscalRun *run = pscalRunNeeded(); // bytecode compiled with the flag brings its notes along
+    if (!run || !name) return;
+    if (elapsed_ms < 0) elapsed_ms = 0;
+    pthread_mutex_lock(&run->lock);
+    CostRow *row = NULL;
+    for (size_t i = 0; i < run->cost_count && !row; i++) {
+        if (run->cost_rows[i].budget == budget_ms && strcmp(run->cost_rows[i].name, name) == 0) {
+            row = &run->cost_rows[i];
+        }
+    }
+    if (!row && run->cost_count == run->cost_capacity) {
+        size_t cap = run->cost_capacity ? run->cost_capacity * 2 : 16;
+        CostRow *grown = (CostRow *)realloc(run->cost_rows, cap * sizeof(*grown));
+        if (grown) {
+            run->cost_rows = grown;
+            run->cost_capacity = cap;
+        }
+    }
+    if (!row && run->cost_count < run->cost_capacity) {
+        char *copy = strdup(name);
+        if (copy) {
+            row = &run->cost_rows[run->cost_count++];
+            *row = (CostRow){ .name = copy, .budget = budget_ms };
+        }
+    }
+    if (row) {
+        row->calls++;
+        if (elapsed_ms > budget_ms) row->over++;
+        if (elapsed_ms > row->longest) row->longest = elapsed_ms;
+    }
+#if !defined(PSCAL_TARGET_IOS)
+    if (!run->cost_at_exit) {
+        run->cost_at_exit = true;
+        atexit(pscalFxEndSession);
+    }
+#endif
+    pthread_mutex_unlock(&run->lock);
 }
 
 void pscalFxSetDeniedMask(EffectMask mask) {
@@ -82,7 +206,7 @@ EffectMask pscalFxGetDeniedMask(void) {
 }
 
 bool pscalFxPolicyActive(void) {
-    return pscalFxEffectiveDeniedMask() != FX_PURE || g_fx_record_file != NULL || g_fx_replay_file != NULL;
+    return pscalFxEffectiveDeniedMask() != FX_PURE || pscalFxRecordActive() || pscalFxReplayActive();
 }
 
 static void pscalFxInitEnvDeniedMaskOnce(void) {
@@ -98,13 +222,21 @@ static void pscalFxInitEnvDeniedMaskOnce(void) {
 }
 
 EffectMask pscalFxEffectiveDeniedMask(void) {
+#if defined(PSCAL_TARGET_IOS)
+    if (!g_fx_env_read) {
+        g_fx_env_read = true;
+        g_fx_env_denied_mask = FX_PURE;
+        pscalFxInitEnvDeniedMaskOnce();
+    }
+#else
     pthread_once(&g_fx_env_once, pscalFxInitEnvDeniedMaskOnce);
+#endif
     return g_fx_cli_denied_mask | g_fx_env_denied_mask;
 }
 
-static bool pscalFxBeginRecordLocked(const char *path) {
+static bool pscalFxBeginRecordLocked(PscalRun *run, const char *path) {
     if (!path || !*path) return false;
-    if (g_fx_record_file || g_fx_replay_file) return false;
+    if (run->record || run->replay) return false;
     FILE *f = fopen(path, "wb");
     if (!f) {
         fprintf(stderr, "Error: could not open '%s' for fx record journal: %s\n", path, strerror(errno));
@@ -115,20 +247,22 @@ static bool pscalFxBeginRecordLocked(const char *path) {
         fclose(f);
         return false;
     }
-    g_fx_record_file = f;
+    run->record = f;
     return true;
 }
 
 bool pscalFxBeginRecord(const char *path) {
-    pthread_mutex_lock(&g_fx_journal_mutex);
-    bool ok = pscalFxBeginRecordLocked(path);
-    pthread_mutex_unlock(&g_fx_journal_mutex);
+    PscalRun *run = pscalRunNeeded();
+    if (!run) return false;
+    pthread_mutex_lock(&run->lock);
+    bool ok = pscalFxBeginRecordLocked(run, path);
+    pthread_mutex_unlock(&run->lock);
     return ok;
 }
 
-static bool pscalFxBeginReplayLocked(const char *path) {
+static bool pscalFxBeginReplayLocked(PscalRun *run, const char *path) {
     if (!path || !*path) return false;
-    if (g_fx_record_file || g_fx_replay_file) return false;
+    if (run->record || run->replay) return false;
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "Error: could not open '%s' for fx replay journal: %s\n", path, strerror(errno));
@@ -143,19 +277,28 @@ static bool pscalFxBeginReplayLocked(const char *path) {
         fclose(f);
         return false;
     }
-    g_fx_replay_file = f;
+    run->replay = f;
     return true;
 }
 
 bool pscalFxBeginReplay(const char *path) {
-    pthread_mutex_lock(&g_fx_journal_mutex);
-    bool ok = pscalFxBeginReplayLocked(path);
-    pthread_mutex_unlock(&g_fx_journal_mutex);
+    PscalRun *run = pscalRunNeeded();
+    if (!run) return false;
+    pthread_mutex_lock(&run->lock);
+    bool ok = pscalFxBeginReplayLocked(run, path);
+    pthread_mutex_unlock(&run->lock);
     return ok;
 }
 
-bool pscalFxRecordActive(void) { return g_fx_record_file != NULL; }
-bool pscalFxReplayActive(void) { return g_fx_replay_file != NULL; }
+bool pscalFxRecordActive(void) {
+    PscalRun *run = pscalRunNow();
+    return run && atomic_load_explicit(&run->record, memory_order_relaxed) != NULL;
+}
+
+bool pscalFxReplayActive(void) {
+    PscalRun *run = pscalRunNow();
+    return run && atomic_load_explicit(&run->replay, memory_order_relaxed) != NULL;
+}
 
 /* Exact names, not a "socket" prefix: a plugin may register any name through
  * registerVmBuiltin(), and one that happened to start with "socket" must not
@@ -193,12 +336,14 @@ bool pscalFxBuiltinIsDenyExempt(const char *canonical_name) {
 }
 
 void pscalFxEndSession(void) {
-    pthread_mutex_lock(&g_fx_journal_mutex);
-    if (g_fx_record_file) { fclose(g_fx_record_file); g_fx_record_file = NULL; }
-    if (g_fx_replay_file) { fclose(g_fx_replay_file); g_fx_replay_file = NULL; }
-    pthread_mutex_unlock(&g_fx_journal_mutex);
-    // The --deny mask is per run too: tools run in-process (iOS) would
-    // otherwise inherit one run's --deny in every later run.
+    PscalRun *run = pscalRunNow();
+    if (run) pscalRunClose(run);
+    // Later runs of the same thread, in the app, start afresh. On a host a
+    // worker may still be looking at the run, so it stays, closed.
+#if defined(PSCAL_TARGET_IOS)
+    pscalRunJoin(NULL);
+    g_fx_env_read = false;
+#endif
     g_fx_cli_denied_mask = FX_PURE;
 }
 
@@ -250,14 +395,12 @@ static bool valueIsGenericSerializable(const Value *v) {
         // (declaration defaults), but encodable is not substitutable: VOID is
         // every procedure's result -- substituting assign/reset/rewrite skips
         // the live file opens later calls rely on -- and the rest are live
-        // handles or not yet vetted for replay. They keep running live.
+        // handles. They keep running live.
         case TYPE_VOID:
         case TYPE_THREAD:
         case TYPE_TASK:
         case TYPE_CHANNEL:
         case TYPE_MEMORYSTREAM:
-        case TYPE_UNICODE_STRING:
-        case TYPE_WIDECHAR:
             return false;
         default:
             break;
@@ -304,9 +447,8 @@ static MStream *fxResolveMStreamArg(Value *args, int idx) {
  * Deliberately does NOT record input argument values -- Docs/pscal_vm2_plan.md
  * §6.3 only asks for "return Value + VAR-parameter writebacks", and the
  * program's own deterministic state already supplies the inputs on replay. */
-static void pscalFxRecordCallLocked(const char *name, int arg_count, const Value *args, const Value *result) {
-    if (!g_fx_record_file || !name) return;
-    FILE *f = g_fx_record_file;
+static void pscalFxRecordCallLocked(FILE *f, const char *name, int arg_count, const Value *args, const Value *result) {
+    if (!f || !name) return;
 
     bool has_result = result != NULL;
     bool substitutable = !has_result || valueIsGenericSerializable(result);
@@ -384,21 +526,21 @@ static void pscalFxRecordCallLocked(const char *name, int arg_count, const Value
 }
 
 void pscalFxRecordCall(const char *name, int arg_count, const Value *args, const Value *result) {
-    pthread_mutex_lock(&g_fx_journal_mutex);
-    pscalFxRecordCallLocked(name, arg_count, args, result);
-    pthread_mutex_unlock(&g_fx_journal_mutex);
+    PscalRun *run = pscalRunNow();
+    if (!run) return;
+    pthread_mutex_lock(&run->lock);
+    pscalFxRecordCallLocked(run->record, name, arg_count, args, result);
+    pthread_mutex_unlock(&run->lock);
 }
 
-static PscalFxReplayOutcome pscalFxReplayCallLocked(struct VM_s *vm, const char *name, int arg_count, Value *args,
+static PscalFxReplayOutcome pscalFxReplayCallLocked(FILE *f, const char *name, int arg_count, Value *args,
                                                     Value *out_result, char *mismatch_msg, size_t mismatch_msg_size) {
-    (void)vm;
-    if (!g_fx_replay_file || !name || !out_result) {
+    if (!f || !name || !out_result) {
         if (mismatch_msg && mismatch_msg_size) {
             snprintf(mismatch_msg, mismatch_msg_size, "replay journal not open");
         }
         return PSCAL_FX_REPLAY_MISMATCH;
     }
-    FILE *f = g_fx_replay_file;
 
     Value journaled_name = { 0 };
     Value journaled_count = { 0 };
@@ -548,10 +690,12 @@ static PscalFxReplayOutcome pscalFxReplayCallLocked(struct VM_s *vm, const char 
 
 PscalFxReplayOutcome pscalFxReplayCall(struct VM_s *vm, const char *name, int arg_count, Value *args,
                                        Value *out_result, char *mismatch_msg, size_t mismatch_msg_size) {
-    pthread_mutex_lock(&g_fx_journal_mutex);
-    PscalFxReplayOutcome outcome =
-        pscalFxReplayCallLocked(vm, name, arg_count, args, out_result, mismatch_msg, mismatch_msg_size);
-    pthread_mutex_unlock(&g_fx_journal_mutex);
+    (void)vm;
+    PscalRun *run = pscalRunNow();
+    if (run) pthread_mutex_lock(&run->lock);
+    PscalFxReplayOutcome outcome = pscalFxReplayCallLocked(run ? run->replay : NULL, name, arg_count, args,
+                                                           out_result, mismatch_msg, mismatch_msg_size);
+    if (run) pthread_mutex_unlock(&run->lock);
     return outcome;
 }
 

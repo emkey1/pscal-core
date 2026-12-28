@@ -115,83 +115,6 @@ static Value* fetchZeroBasedArray(VM* vm, Value* arg, const char* name,
     return arr;
 }
 
-typedef struct Balls3DWorkBuffers {
-    int capacity;
-    double* posX;
-    double* posY;
-    double* posZ;
-    double* velX;
-    double* velY;
-    double* velZ;
-    double* radius;
-} Balls3DWorkBuffers;
-
-static Balls3DWorkBuffers balls3dWorkBuffers = {0};
-
-static void freeBalls3DWorkBuffers(Balls3DWorkBuffers* buffers) {
-    if (!buffers) return;
-    free(buffers->posX);
-    free(buffers->posY);
-    free(buffers->posZ);
-    free(buffers->velX);
-    free(buffers->velY);
-    free(buffers->velZ);
-    free(buffers->radius);
-    buffers->capacity = 0;
-    buffers->posX = NULL;
-    buffers->posY = NULL;
-    buffers->posZ = NULL;
-    buffers->velX = NULL;
-    buffers->velY = NULL;
-    buffers->velZ = NULL;
-    buffers->radius = NULL;
-}
-
-static bool ensureBalls3DWorkCapacity(int count) {
-    if (count <= 0) return true;
-    if (balls3dWorkBuffers.capacity >= count) return true;
-
-    int newCapacity = balls3dWorkBuffers.capacity > 0 ? balls3dWorkBuffers.capacity : 16;
-    while (newCapacity < count) {
-        if (newCapacity > INT_MAX / 2) {
-            newCapacity = count;
-            break;
-        }
-        newCapacity *= 2;
-    }
-
-    double* posX = (double*)malloc(sizeof(double) * newCapacity);
-    double* posY = (double*)malloc(sizeof(double) * newCapacity);
-    double* posZ = (double*)malloc(sizeof(double) * newCapacity);
-    double* velX = (double*)malloc(sizeof(double) * newCapacity);
-    double* velY = (double*)malloc(sizeof(double) * newCapacity);
-    double* velZ = (double*)malloc(sizeof(double) * newCapacity);
-    double* radius = (double*)malloc(sizeof(double) * newCapacity);
-
-    if (!posX || !posY || !posZ || !velX || !velY || !velZ || !radius) {
-        free(posX);
-        free(posY);
-        free(posZ);
-        free(velX);
-        free(velY);
-        free(velZ);
-        free(radius);
-        return false;
-    }
-
-    freeBalls3DWorkBuffers(&balls3dWorkBuffers);
-
-    balls3dWorkBuffers.capacity = newCapacity;
-    balls3dWorkBuffers.posX = posX;
-    balls3dWorkBuffers.posY = posY;
-    balls3dWorkBuffers.posZ = posZ;
-    balls3dWorkBuffers.velX = velX;
-    balls3dWorkBuffers.velY = velY;
-    balls3dWorkBuffers.velZ = velZ;
-    balls3dWorkBuffers.radius = radius;
-    return true;
-}
-
 typedef struct NumericVarRef {
     Value* slot;
     bool isInteger;
@@ -748,19 +671,21 @@ static Value runBalls3DStepOptimized(VM* vm, const char* name,
     int ballCount = params->ballCount;
     if (ballCount <= 0) return makeVoid();
 
-    if (!ensureBalls3DWorkCapacity(ballCount)) {
+    // This call's own, as several threads may be stepping balls of theirs.
+    double* work = (double*)malloc(sizeof(double) * 7 * (size_t)ballCount);
+    if (!work) {
         runtimeError(vm, "%s failed to allocate work buffers for %d balls.", name,
                      ballCount);
         return makeVoid();
     }
 
-    double* posX = balls3dWorkBuffers.posX;
-    double* posY = balls3dWorkBuffers.posY;
-    double* posZ = balls3dWorkBuffers.posZ;
-    double* velX = balls3dWorkBuffers.velX;
-    double* velY = balls3dWorkBuffers.velY;
-    double* velZ = balls3dWorkBuffers.velZ;
-    double* radius = balls3dWorkBuffers.radius;
+    double* posX = work;
+    double* posY = posX + ballCount;
+    double* posZ = posY + ballCount;
+    double* velX = posZ + ballCount;
+    double* velY = velX + ballCount;
+    double* velZ = velY + ballCount;
+    double* radius = velZ + ballCount;
 
     for (int i = 0; i < ballCount; ++i) {
         posX[i] = (double)asLd(params->posX[i]);
@@ -1039,6 +964,7 @@ static Value runBalls3DStepOptimized(VM* vm, const char* name,
         }
     }
 
+    free(work);
     return makeVoid();
 }
 
@@ -1633,7 +1559,6 @@ void cleanupBalls3DRenderingResources(void) {
     }
     gSphereDisplayListSupported = true;
 #endif
-    freeBalls3DWorkBuffers(&balls3dWorkBuffers);
 }
 
 void registerBalls3DBuiltins(void) {

@@ -131,9 +131,9 @@ compiled round-trips through `pscalasm`:
 The `<json_ast>` pscald writes is compact JSON that carries every field the
 bytecode cache stores for an AST node (`var_type_id`, `i_val`, `by_ref`,
 `is_inline`, `is_virtual`, `is_global_scope`, token with its `display`
-spelling, children), and pscalasm
-reads it exactly as written. The indented `--dump-ast-json` form also loads,
-but it omits some of those fields.
+spelling, children). pscalasm reads it exactly as written, and refuses a tree
+that lacks a part its kind of node needs, naming the type and the place in its
+text. The indented form of `--dump-ast-json` loads too.
 
 ## Stdin Mode
 

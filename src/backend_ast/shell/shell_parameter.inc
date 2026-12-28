@@ -3,9 +3,9 @@
 
 /* An expansion error ends a script, as under bash: ${x:?msg}, set -u, a bad substitution. A
  * prompt just drops the command. */
-static void shellExpansionFail(void) {
+static void shellExpansionFailWith(int status) {
     gShellExpansionFailed = true;
-    shellUpdateStatus(1);
+    shellUpdateStatus(status);
     if (gShellExpandingJobWords) {
         return;
     }
@@ -16,6 +16,10 @@ static void shellExpansionFail(void) {
             gShellCurrentVm->current_builtin_name = "expansion";
         }
     }
+}
+
+static void shellExpansionFail(void) {
+    shellExpansionFailWith(1);
 }
 
 /* Bash takes arithmetic in a word more lightly: all that is running goes, the rest of its line
@@ -38,6 +42,63 @@ static void shellArithmeticExpansionFail(void) {
         gShellCurrentVm->exit_requested = true;
         gShellCurrentVm->current_builtin_name = "return";
     }
+}
+
+/* A word, a pattern or an expression that goes deeper than the stack has room for. */
+static void shellTextTooDeep(void) {
+    if (!gShellExpansionFailed) {
+        shellReportRecoverableError(gShellCurrentVm, true, "the command is nested too deeply");
+    }
+    shellArithmeticExpansionFail();
+}
+
+/* There are as many processes as there may be, and some may be about to end. As bash does, this waits
+ * for that 1, 2, 4 and then 8 seconds. False when there is nothing to wait for, or no longer. */
+static bool shellWaitToFork(int error, unsigned *seconds, bool quiet) {
+    if (error != EAGAIN || *seconds > 8) {
+        errno = error;
+        return false;
+    }
+    if (!quiet) {
+        shellReportRecoverableError(gShellCurrentVm, true, "fork: retry: %s", strerror(error));
+    }
+#if !defined(PSCAL_TARGET_IOS)
+    /* One that has ended counts until it has been waited for. */
+    shellCollectJobs();
+#endif
+    /* A cancel in here would leave the pipes of a stage open. */
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    bool stop = false;
+    for (unsigned slices = *seconds * 20; slices > 0 && !stop; --slices) {
+        usleep(50000);
+        stop = shellRuntimeInterruptPending();
+#if defined(PSCAL_TARGET_IOS)
+        VProc *vp = vprocCurrent();
+        stop = stop || (vp && vprocTaskExitSignal(vprocPid(vp)) > 0);
+#endif
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    *seconds *= 2;
+    errno = error;
+    return !stop;
+}
+
+static void shellRefuseCall(VM *vm, const char *name, const char *kind, size_t level) {
+    shellReportRecoverableError(vm, true, "%s: maximum %s nesting level exceeded (%zu)", name, kind, level);
+    shellArithmeticExpansionFail();
+    if (vm) {
+        vm->exit_requested = true;
+        vm->current_builtin_name = "return";
+    }
+}
+
+static bool shellCallTooDeep(VM *vm, const char *name, const char *kind, size_t level) {
+    if (!pscalStackLacks(SHELL_CALL_ROOM)) {
+        return false;
+    }
+    shellRefuseCall(vm, name, kind, level);
+    return true;
 }
 
 static void shellFlattenArraySeparators(char *text) {
@@ -276,15 +337,20 @@ static char *shellParamExpandPattern(const char *raw, size_t len) {
     size_t length = 0;
     size_t capacity = 0;
     size_t text_len = strlen(text);
+    bool in_parens = false;
     for (size_t i = 0; i < text_len; ++i) {
-        if (map && i < map_len && map[i] && strchr("*?[]\\", text[i])) {
+        if (shellQuotedCharIsPattern(text, i, map, map_len, &in_parens)) {
             shellBufferAppendChar(&out, &length, &capacity, '\\');
         }
         shellBufferAppendChar(&out, &length, &capacity, text[i]);
     }
     free(map);
     free(text);
-    return out ? out : strdup("");
+    if (!out) {
+        return strdup("");
+    }
+    /* `${x#*(}` cuts up to a parenthesis unless extglob is on. */
+    return shellExtglobFind(out) && !shellShoptOptionEnabled("extglob") ? shellPatternWithoutExtglob(out) : out;
 }
 
 static void shellParamBadSubstitution(const char *inner, size_t inner_len) {
@@ -480,7 +546,7 @@ static size_t shellParamNextChar(const char *value, size_t len, size_t i) {
 }
 
 static bool shellParamPatternHasGlob(const char *pattern) {
-    return strpbrk(pattern, "*?[\\") != NULL;
+    return strpbrk(pattern, "*?[\\") != NULL || shellExtglobFind(pattern) != NULL;
 }
 
 /* End of the longest match starting at `start`, or (size_t)-1. work is a private copy of value. */
@@ -492,6 +558,11 @@ static size_t shellParamMatchAt(char *work, size_t len, size_t start, const char
         }
         size_t end = start + plain_len;
         return (to_end && end != len) ? (size_t)-1 : end;
+    }
+    if (shellExtglobFind(pattern)) {
+        size_t end = shellExtglobMatch(pattern, work + start, len - start, SHELL_PATTERN_NONE,
+                                       to_end ? SHELL_MATCH_ALL : SHELL_MATCH_LONGEST);
+        return end == SIZE_MAX ? (size_t)-1 : start + end;
     }
     size_t end = len;
     while (true) {
@@ -523,6 +594,9 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
     }
     bool plain = !shellParamPatternHasGlob(pattern);
     size_t plain_len = strlen(pattern);
+    /* A match may be empty, but bash looks for one at the end of the text only for ${x/%*(a)/-} and
+     * ${x/%?(a)/-}, and with no text at all for what starts with a star: ${x//(star)/-} is one `-`. */
+    bool at_end = !*pattern || (*pattern == '*' && (len == 0 || anchor == '%')) || (*pattern == '?' && anchor == '%');
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
@@ -531,7 +605,7 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
         size_t start = pos;
         size_t end = (size_t)-1;
         while (start <= len) {
-            if (anchor != '#' || start == 0) {
+            if ((anchor != '#' || start == 0) && (start < len || at_end)) {
                 end = shellParamMatchAt(work, len, start, pattern, plain, plain_len, anchor == '%');
             }
             if (end != (size_t)-1 || anchor == '#') {
@@ -1096,14 +1170,35 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         if (!shellParamLoadSubject(rest, name_len, subscript, subscript_len, &reference)) {
             return strdup("");
         }
-        char *target = reference.value ? strdup(reference.value) : NULL;
+        bool reference_set = reference.is_set;
+        if (!reference_set && !reference.failed &&
+            (isdigit((unsigned char)rest[0]) || shellArrayRegistryLookup(rest, name_len))) {
+            /* An array without that element, and $5 of fewer: no value, and no error either. */
+            shellParamSubjectFree(&reference);
+            return shellExpandBraceParameter(rest, rest_len, in_double, out_array, out_count, out_map, out_map_len);
+        }
+        char *target = strdup(reference.value ? reference.value : "");
         shellParamSubjectFree(&reference);
-        if (!target || !*target) {
-            free(target);
-            return strdup("");
+        if (!target) {
+            return NULL;
         }
         size_t target_len = strlen(target);
         size_t op_len = rest_len - consumed;
+        /* It is the name of a variable and nothing else, or its value would be read as an
+         * expansion: x='a:-$(rm f)' would run that, and x='!x' had no end. */
+        size_t target_name_len = 0;
+        size_t target_consumed = 0;
+        if (!shellParamParseName(target, target_len, &target_name_len, &subscript, &subscript_len, &target_consumed) ||
+            target_consumed != target_len) {
+            if (reference_set) {
+                shellReportRecoverableError(gShellCurrentVm, true, "%s: invalid variable name", target);
+            } else {
+                shellReportRecoverableError(gShellCurrentVm, true, "%.*s: invalid indirect expansion", (int)consumed, rest);
+            }
+            shellExpansionFail();
+            free(target);
+            return strdup("");
+        }
         char *combined = (char *)malloc(target_len + op_len + 1);
         if (!combined) {
             free(target);
@@ -1180,14 +1275,19 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
                 } else {
                     char *name = strndup(inner, name_len);
                     if (name) {
+                        bool stored = true;
                         if (subscript) {
                             char *key = shellParamSubscriptKey(inner, name_len, subscript, subscript_len);
                             if (key) {
-                                shellArrayRegistrySetElement(name, key, result);
+                                stored = shellArrayRegistrySetElement(name, key, result);
                                 free(key);
                             }
                         } else {
-                            shellSetTrackedVariable(name, result, false);
+                            stored = shellAssignVariable(name, result, false);
+                        }
+                        if (!stored && shellReadonlyGetErrorName()) {
+                            shellReportReadonly(name);
+                            shellArithmeticExpansionFail();
                         }
                         free(name);
                     }
@@ -1504,7 +1604,14 @@ static bool shellBraceSequence(const char *s, size_t len, ShellStringArray *out)
     return true;
 }
 
-static bool shellBraceExpandInto(const char *text, size_t len, ShellStringArray *out) {
+/* The most levels of {a,{b,c}}. Each is searched for its end again when the one around it is taken apart. */
+#define SHELL_BRACE_MOST_LEVELS 500
+
+static bool shellBraceExpandInto(const char *text, size_t len, int level, ShellStringArray *out) {
+    if (level > SHELL_BRACE_MOST_LEVELS || pscalStackLow()) {
+        shellTextTooDeep();
+        return false;
+    }
     bool in_single = false;
     bool in_double = false;
     size_t i = 0;
@@ -1560,7 +1667,7 @@ static bool shellBraceExpandInto(const char *text, size_t len, ShellStringArray 
             size_t start = open + 1;
             for (size_t k = 0; k <= comma_count; ++k) {
                 size_t stop = k < comma_count ? commas[k] : close;
-                if (!shellBraceExpandInto(text + start, stop - start, &alternatives)) {
+                if (!shellBraceExpandInto(text + start, stop - start, level + 1, &alternatives)) {
                     free(commas);
                     shellStringArrayFree(&alternatives);
                     return false;
@@ -1577,7 +1684,7 @@ static bool shellBraceExpandInto(const char *text, size_t len, ShellStringArray 
             continue;
         }
         ShellStringArray tails = (ShellStringArray){0};
-        if (!shellBraceExpandInto(text + close + 1, len - close - 1, &tails)) {
+        if (!shellBraceExpandInto(text + close + 1, len - close - 1, level, &tails)) {
             shellStringArrayFree(&alternatives);
             shellStringArrayFree(&tails);
             return false;
@@ -1626,7 +1733,7 @@ static bool shellBraceExpandWord(const char *text, ShellStringArray *out) {
     if (gShellRuntime.braceexpand_disabled || !strchr(text, '{') || !strchr(text, '}')) {
         return false;
     }
-    if (!shellBraceExpandInto(text, strlen(text), out)) {
+    if (!shellBraceExpandInto(text, strlen(text), 1, out)) {
         return false;
     }
     if (out->count == 1 && strcmp(out->items[0], text) == 0) {

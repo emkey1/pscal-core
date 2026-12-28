@@ -7,6 +7,7 @@
 #if defined(PSCAL_TARGET_IOS) && !defined(VPROC_SHIM_DISABLED)
 #include <libgen.h>
 #include <locale.h>
+#include <netdb.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -37,6 +38,7 @@
 #undef mkdir
 #undef creat
 #undef fopen
+#undef fclose
 #undef mknod
 #undef chmod
 #undef chown
@@ -61,6 +63,7 @@
 #undef tcgetpgrp
 #undef tcsetpgrp
 #undef pthread_create
+#undef getnameinfo
 #undef sigaction
 #undef sigprocmask
 #undef sigpending
@@ -107,7 +110,9 @@
  * keep libc's names: a path is the host's, as it was. */
 #define mkdir(path, mode) vprocHostMkdirMasked((path), (mode))
 #define creat(path, mode) vprocOpenShim((path), O_CREAT | O_WRONLY | O_TRUNC, (mode))
-#define fopen(path, mode) vprocHostFopenMasked((path), (mode))
+#define fopen(path, mode) vprocStreamOpened(vprocHostFopenMasked((path), (mode)))
+#define fdopen(fd, mode) vprocStreamOpened(fdopen((fd), (mode)))
+#define fclose(stream) vprocHostFclose((stream))
 #define mknod(path, mode, dev) vprocMknodShim((path), (mode), (dev))
 #define chmod(path, mode) vprocChmodShim((path), (mode))
 #define chown(path, uid, gid) vprocChownShim((path), (uid), (gid))
@@ -143,7 +148,12 @@
 #define setsid vprocSetsidShim
 #define tcgetpgrp vprocTcgetpgrpShim
 #define tcsetpgrp vprocTcsetpgrpShim
+#ifdef PSCAL_VPROC_LIBRARY
+#define pthread_create vprocPthreadCreateLibrary
+#else
 #define pthread_create vprocPthreadCreateShim
+#endif
+#define getnameinfo vprocGetnameinfoShim
 #define sigaction(sig, act, oldact) vprocSigactionShim((sig), (act), (oldact))
 #define sigprocmask(how, set, oldset) vprocSigprocmaskShim((how), (set), (oldset))
 #define sigpending(set) vprocSigpendingShim((set))

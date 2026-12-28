@@ -1222,7 +1222,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
           PSCAL_VALUE_PTR(*sym->value, EnumObj))) {
         // Detach the old payload under value_cell_mutex and release it
         // afterwards, as replaceValueCell does: GET_GSLOT copies this cell
-        // under that lock (not globals_mutex, which SET_GSLOT holds here),
+        // under that lock (not the run's, which SET_GSLOT holds here),
         // so freeing in place let a concurrent reader retain the object
         // just released.
         Value old_value = *sym->value;

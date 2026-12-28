@@ -1,5 +1,6 @@
 #ifndef AST_H
 #define AST_H
+#include "common/stack_guard.h"
 #include "core/types.h"
 #include "symbol/symbol.h"
 
@@ -27,8 +28,10 @@ typedef struct AST {
     bool is_forward_decl;    // Flag for forward or interface-only routine declarations
     bool is_virtual;         // Flag for class methods participating in V-table
     bool is_exported;        // Flag for exported module declarations
+    bool unknown_field;      // Rea: names a field its record lacks, or reads from what does; reported once
     struct AST *type_def;    // For TYPE_REFERENCE etc.
     bool freed;              // Internal flag to guard against double free
+    int depth;               // Levels of tree from here down; kept by the setters
     // AST_RECORD_TYPE only: the field layout createEmptyRecord last computed
     // for this type (core/utils.c, RecordTypeLayout), reused while the symbol
     // and type tables are unchanged. Owned by this node; not copied.
@@ -66,8 +69,33 @@ AST *newASTNode(ASTNodeType type, Token *token);
 void addChild(AST *parent, AST *child);
 void freeAST(AST *node);
 void setLeft(AST *parent, AST *child);
+/* A method call holds its receiver in `left` and again as its first child. A walk over all parts of
+ * a node takes this for its left one, so that it goes into a receiver once: going in twice would
+ * double its work with each call of a chain such as a.b().c().d(). */
+static inline AST *astOwnLeft(const AST *node) {
+    return node->child_count > 0 && node->children[0] == node->left ? NULL : node->left;
+}
 void setRight(AST *parent, AST *child);
 void setExtra(AST *parent, AST *child);
+/* The setters keep every tree within pscalTreeDepthLimit() levels (common/stack_guard.h): a child
+ * that would make it deeper is left out, and not freed, since the caller may still hold it.
+ * A program may have half of that when it has been parsed, which leaves the passes after the
+ * parser room for the nodes they put in between. astTooDeepLine(root) is the line that is one
+ * level too deep, and the compile has to end with an error there; 0 when all is well.
+ * astForgetTooDeep() starts a new compile. */
+int astTooDeepLine(AST *root);
+void astForgetTooDeep(void);
+/* Notes such a line; the first one counts. */
+void astNoteTooDeep(int line);
+/* Asked first by every function that walks a tree by calling itself: true when this thread's stack
+ * has no room left to go into `node`, and its line is kept for astTooDeepLine(). What the function
+ * returns then does not matter, since the compile ends with that error. */
+bool astHadNoRoomFor(const AST *node);
+static inline bool astNoRoomFor(const AST *node) {
+    return pscalStackLow() && astHadNoRoomFor(node);
+}
+/* For children moved from one node to another by hand: `to` is at least as deep as `from`. */
+void astTakeDepth(AST *to, const AST *from);
 void dumpAST(AST *node, int indent);
 void dumpASTFromRoot(AST *node);
 void debugAST(AST *node, int indent);

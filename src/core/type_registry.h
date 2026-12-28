@@ -6,6 +6,9 @@
 TypeEntry *findTypeEntry(const char *name);
 void reserveTypePlaceholder(const char *name, VarType kind);
 void insertType(const char *name, AST *typeAST);
+/* How many records and arrays a value of this type holds inside each other. A named type has been
+ * counted when it was declared; what a pointer points to is not part of the value. */
+int typeLevels(const AST *type);
 AST *lookupType(const char *name);
 // lookupType with a small per-thread cache, for the VM's hot paths: the same
 // answer, without walking the type table each time a store resolves a type by

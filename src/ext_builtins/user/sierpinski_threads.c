@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 typedef struct {
     int x1;
@@ -19,18 +20,31 @@ typedef struct {
     char drawChar;
 } SierpinskiWorkerTask;
 
-static pthread_mutex_t gSierpinskiMutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gSierpinskiStartMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gSierpinskiStartMutex = PSCAL_WAIT_LOCK;
 static pthread_cond_t gSierpinskiStartCond = PTHREAD_COND_INITIALIZER;
 static int gSierpinskiPendingWorkers = 0;
 static bool gSierpinskiWorkersReleased = false;
 
-static void sierpinskiWorkerAwaitRelease(void) {
-    pthread_mutex_lock(&gSierpinskiStartMutex);
-    while (!gSierpinskiWorkersReleased) {
-        pthread_cond_wait(&gSierpinskiStartCond, &gSierpinskiStartMutex);
+/* False when the program ends first. */
+static bool sierpinskiWorkerAwaitRelease(VM *vm) {
+    for (;;) {
+        struct timespec soon;
+        clock_gettime(CLOCK_REALTIME, &soon);
+        soon.tv_nsec += 100000000L;
+        if (soon.tv_nsec >= 1000000000L) {
+            soon.tv_sec++;
+            soon.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&gSierpinskiStartMutex);
+        if (!gSierpinskiWorkersReleased) {
+            (void)pscalCondWait(&gSierpinskiStartCond, &gSierpinskiStartMutex, &soon);
+        }
+        const bool released = gSierpinskiWorkersReleased;
+        pthread_mutex_unlock(&gSierpinskiStartMutex);
+        if (released || vmCallInterrupted(vm)) {
+            return released;
+        }
     }
-    pthread_mutex_unlock(&gSierpinskiStartMutex);
 }
 
 static void sierpinskiWorkerFinished(void) {
@@ -44,13 +58,7 @@ static void sierpinskiWorkerFinished(void) {
     pthread_mutex_unlock(&gSierpinskiStartMutex);
 }
 
-static void sierpinskiDrawPoint(VM *vm, int x, int y, char drawChar) {
-    if (!vm) {
-        return;
-    }
-
-    pthread_mutex_lock(&gSierpinskiMutex);
-
+static void sierpinskiDrawPoint(int x, int y, char drawChar) {
     int absX = gWindowLeft + x - 1;
     int absY = gWindowTop + y - 1;
 
@@ -61,10 +69,10 @@ static void sierpinskiDrawPoint(VM *vm, int x, int y, char drawChar) {
         absY = 1;
     }
 
-    fprintf(stdout, "\x1B[%d;%dH%c", absY, absX, drawChar);
+    char point[40]; /* in one print, so that the threads' points don't mix */
+    snprintf(point, sizeof(point), "\x1B[%d;%dH%c", absY, absX, drawChar);
+    fputs(point, stdout);
     fflush(stdout);
-
-    pthread_mutex_unlock(&gSierpinskiMutex);
 }
 
 static void sierpinskiDrawRecursive(VM *vm,
@@ -76,10 +84,13 @@ static void sierpinskiDrawRecursive(VM *vm,
                                     int y3,
                                     int level,
                                     char drawChar) {
+    if (vmCallInterrupted(vm)) {
+        return;
+    }
     if (level <= 0) {
-        sierpinskiDrawPoint(vm, x1, y1, drawChar);
-        sierpinskiDrawPoint(vm, x2, y2, drawChar);
-        sierpinskiDrawPoint(vm, x3, y3, drawChar);
+        sierpinskiDrawPoint(x1, y1, drawChar);
+        sierpinskiDrawPoint(x2, y2, drawChar);
+        sierpinskiDrawPoint(x3, y3, drawChar);
         return;
     }
 
@@ -96,30 +107,27 @@ static void sierpinskiDrawRecursive(VM *vm,
     sierpinskiDrawRecursive(vm, mx3, my3, mx2, my2, x3, y3, nextLevel, drawChar);
 }
 
-static void sierpinskiThreadEntry(VM *threadVm, void *user_data) {
-    SierpinskiWorkerTask *task = (SierpinskiWorkerTask *)user_data;
-    if (!task || !threadVm) {
-        return;
-    }
-
-    sierpinskiWorkerAwaitRelease();
-
-    int level = task->level >= 0 ? task->level : 0;
-    sierpinskiDrawRecursive(threadVm,
-                            task->x1,
-                            task->y1,
-                            task->x2,
-                            task->y2,
-                            task->x3,
-                            task->y3,
-                            level,
-                            task->drawChar);
-
+static void sierpinskiThreadCleanup(void *user_data) {
+    free(user_data);
     sierpinskiWorkerFinished();
 }
 
-static void sierpinskiThreadCleanup(void *user_data) {
-    free(user_data);
+static void sierpinskiThreadEntry(VM *threadVm, void *user_data) {
+    SierpinskiWorkerTask *task = (SierpinskiWorkerTask *)user_data;
+    pthread_cleanup_push(sierpinskiThreadCleanup, task); /* a kill ends the thread without the job's own cleanup */
+    if (sierpinskiWorkerAwaitRelease(threadVm)) {
+        int level = task->level >= 0 ? task->level : 0;
+        sierpinskiDrawRecursive(threadVm,
+                                task->x1,
+                                task->y1,
+                                task->x2,
+                                task->y2,
+                                task->x3,
+                                task->y3,
+                                level,
+                                task->drawChar);
+    }
+    pthread_cleanup_pop(0);
 }
 
 static char coerceDrawChar(const Value *value) {
@@ -172,20 +180,17 @@ Value vmBuiltinSierpinskiSpawnWorker(VM *vm, int arg_count, Value *args) {
     }
 
     pthread_mutex_lock(&gSierpinskiStartMutex);
-    if (gSierpinskiPendingWorkers == 0) {
+    if (gSierpinskiPendingWorkers++ == 0) {
         gSierpinskiWorkersReleased = false;
     }
     pthread_mutex_unlock(&gSierpinskiStartMutex);
 
     int id = vmSpawnCallbackThread(targetVm, sierpinskiThreadEntry, task, sierpinskiThreadCleanup);
     if (id < 0) {
+        sierpinskiThreadCleanup(task);
         runtimeError(vm, "SierpinskiSpawnWorker failed to spawn thread.");
         return makeInt(-1);
     }
-
-    pthread_mutex_lock(&gSierpinskiStartMutex);
-    gSierpinskiPendingWorkers++;
-    pthread_mutex_unlock(&gSierpinskiStartMutex);
 
     return makeInt(id);
 }

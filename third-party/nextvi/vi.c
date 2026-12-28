@@ -17,6 +17,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include "common/path_truncate.h"
+#include "common/stack_guard.h"
 #if defined(PSCAL_TARGET_IOS)
 #include "ios/vproc.h"
 /* Every descriptor nextvi calls fcntl on is a slot in the vproc's table: its pipes

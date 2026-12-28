@@ -327,8 +327,9 @@ static struct timespec ttyTimeAfterTenths(unsigned tenths) {
  * when it queues one (pscalTtyWakeForSignal), so this is only for a wake that was missed. */
 #define TTY_SIGNAL_LOOK_TENTHS 5
 
-/* A wait that a signal can end (L10): 0 when woken, ETIMEDOUT once `until` has passed, or
- * _EINTR when a signal has asked the call to give up. The lock is let go to ask, so whatever
+/* A wait that a signal can end (L10): 0 when woken, ETIMEDOUT once `until` has passed,
+ * _EINTR when a signal has asked the call to give up, or PSCAL_TTY_START_OVER after a stop,
+ * which can have been a long one. The lock is let go to ask, so whatever
  * was looked at before has to be looked at again. */
 static int ttyWaitSignalledLocked(struct tty *tty, pthread_cond_t *cond, const struct timespec *until) {
     const struct timespec look = ttyTimeAfterTenths(TTY_SIGNAL_LOOK_TENTHS);
@@ -1107,7 +1108,7 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t len, bool blocking)
         }
         const int waited = ttyWaitSignalledLocked(tty, &tty->writable, NULL);
         run.announced = false;
-        if (waited < 0) {
+        if (waited == _EINTR) {
             interrupted = true;
             break;
         }
@@ -1177,6 +1178,7 @@ static int ttyJobControlCheck(struct tty *tty, int sig) {
     if (pscalTtyCallerIsKernel()) {
         return 0;
     }
+    (void)pscalTtyStopHere(); /* its poll may have said there is something to read */
     while (pscalTtyIsControlling(tty)) {
         lock(&tty->lock);
         const pid_t_ foreground = tty->fg_group;
@@ -1362,23 +1364,27 @@ static ssize_t ttyRead(struct pscal_fd *fd, void *buf, size_t bufsize, int mode)
     if (down) {
         return 0;
     }
-    if (!master) {
-        /* Asking for nothing is still asking. */
-        const int err = ttyJobControlCheck(tty, SIGTTIN_);
-        if (err < 0) {
-            return err;
+    ssize_t result;
+    bool had_been_full;
+    do {
+        if (!master) {
+            /* Asking for nothing is still asking. */
+            const int err = ttyJobControlCheck(tty, SIGTTIN_);
+            if (err < 0) {
+                return err;
+            }
         }
-    }
-    if (bufsize == 0) {
-        return 0;
-    }
-    const bool nonblocking = mode < 0 ? ttyFileIsNonBlocking(fd) : mode == 1;
-    lock(&tty->lock);
-    const ssize_t result = master ? ttyReadMasterLocked(tty, (unsigned char *)buf, bufsize, nonblocking)
-                                  : ttyReadSlaveLocked(tty, (unsigned char *)buf, bufsize, nonblocking);
-    /* A writer polling the other end waits for room, which this may have made. */
-    const bool had_been_full = result > 0 && tty->queue.used + (size_t)result >= TTY_BUF_SIZE;
-    unlock(&tty->lock);
+        if (bufsize == 0) {
+            return 0;
+        }
+        const bool nonblocking = mode < 0 ? ttyFileIsNonBlocking(fd) : mode == 1;
+        lock(&tty->lock);
+        result = master ? ttyReadMasterLocked(tty, (unsigned char *)buf, bufsize, nonblocking)
+                        : ttyReadSlaveLocked(tty, (unsigned char *)buf, bufsize, nonblocking);
+        /* A writer polling the other end waits for room, which this may have made. */
+        had_been_full = result > 0 && tty->queue.used + (size_t)result >= TTY_BUF_SIZE;
+        unlock(&tty->lock);
+    } while (result == PSCAL_TTY_START_OVER);
     if (had_been_full) {
         pscal_fd_poll_wakeup(NULL, 0);
     }
@@ -1420,7 +1426,7 @@ static ssize_t ttyWriteThrough(struct tty *tty,
                 return ttyWriteResult(start, _EAGAIN);
             }
             const int waited = ttyWaitSignalledLocked(tty, &tty->writable, NULL);
-            if (waited < 0) {
+            if (waited == _EINTR) {
                 unlock(&tty->lock);
                 return ttyWriteResult(start, waited);
             }

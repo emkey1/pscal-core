@@ -54,7 +54,7 @@ VM. For instructions on adding your own routines, see
 | restorecursor | () | void | Restore cursor position. |
 | window | (left: Integer, top: Integer, right: Integer, bottom: Integer) | void | Set output window. |
 | keypressed | () | Boolean | True if key waiting. |
-| readkey | ([var c: Char]) | Char | Read key. Optionally stores into VAR char. |
+| readkey | ([var c: Char]) | Char | Read key. Optionally stores into VAR char. Gives `#0` when the input has ended. |
 | write | ([file: File,] ...) | void | Write values to file or console (all integer sizes, boolean, and float types incl. 80-bit). |
 | writeln | ([file: File,] ...) | void | Write values and newline (all integer sizes, boolean, and float types incl. 80-bit). |
 | read | ([file: File,] var ...) | void | Read values from file or console. |
@@ -72,6 +72,12 @@ VM. For instructions on adding your own routines, see
 | beep | () | void | Emit a bell. |
 | popscreen | () | void | Leave alternate screen. |
 | pushscreen | () | void | Enter alternate screen. |
+
+A program that names a call for single keys or for a place on the screen (`readkey`, `keypressed`, `pollkeyany`,
+`gotoxy`, `wherex`, `wherey`, `window`, `insline`, `deline`, `pushscreen`, `popscreen`, those for the cursor) has the
+terminal out of line mode while it runs: what is typed isn't shown, and a key needs no Enter. Its `read` and `readln`
+take a line as usual. In any other program the terminal stays in line mode all the time: what is typed while the
+program works is shown and can be corrected, and Ctrl-D ends the input.
 
 ## File I/O
 
@@ -127,8 +133,11 @@ VM. For instructions on adding your own routines, see
 
 > **Worker reuse tip:** `WaitForThread` clears the stored status flag as part of the join so threads without cached results re-enter the pool immediately. Builtins that publish result values still reserve the worker until you consume them—call `ThreadGetResult(handle, true)` to clear both the value and status in one go, or pair `ThreadGetResult` with `ThreadGetStatus(handle, true)` when you prefer to fetch the value before discarding it.
 
-For pool sizing guidance, naming rules, and the schema returned by
-`ThreadStats`, see the dedicated [threading guide](threading.md).
+A run-time error in a thread ends that thread; the program goes on and then ends with
+a nonzero exit status. The
+[threading guide](https://github.com/emkey1/pscal/blob/main/Docs/threading.md) has the
+rule for each front end, and pool sizes, naming rules and the schema `ThreadStats`
+returns.
 
 Allow-listed targets are capped at re-entrant helpers that avoid shared global
 state: `delay`, `httprequest`, `httprequesttofile`, `httprequestasync`,

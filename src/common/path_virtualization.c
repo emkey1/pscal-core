@@ -109,49 +109,45 @@ static bool pathVirtualizedIsVprocDevicePath(const char *path) {
 #endif
 
 #if defined(PSCAL_TARGET_IOS)
-static int vprocStreamRead(void *cookie, char *buf, int len) {
-    if (!buf || len <= 0) {
-        return 0;
-    }
-    int fd = (int)(intptr_t)cookie;
-    ssize_t res = vprocReadShim(fd, buf, (size_t)len);
-    if (res < 0) {
-        return -1;
-    }
-    if (res > INT_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return (int)res;
+/* A stream on one of the task's slots. */
+typedef struct {
+    FILE *stream;
+    int fd;
+} SlotStream;
+
+static int slotStreamRead(void *cookie, char *buf, int len) {
+    SlotStream *slot = (SlotStream *)cookie;
+    return vprocStreamRead(slot->stream, slot->fd, buf, len);
 }
 
-static int vprocStreamWrite(void *cookie, const char *buf, int len) {
-    if (!buf || len <= 0) {
-        return 0;
-    }
-    int fd = (int)(intptr_t)cookie;
-    ssize_t res = vprocWriteShim(fd, buf, (size_t)len);
-    if (res < 0) {
-        return -1;
-    }
-    if (res > INT_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return (int)res;
+static int slotStreamWrite(void *cookie, const char *buf, int len) {
+    SlotStream *slot = (SlotStream *)cookie;
+    return vprocStreamWrite(slot->stream, slot->fd, buf, len);
 }
 
-static int vprocStreamClose(void *cookie) {
-    int fd = (int)(intptr_t)cookie;
+static int slotStreamClose(void *cookie) {
+    int fd = ((SlotStream *)cookie)->fd;
+    free(cookie);
     return vprocCloseShim(fd);
 }
 
-static fpos_t vprocStreamSeek(void *cookie, fpos_t offset, int whence) {
-    return (fpos_t)vprocLseekShim((int)(intptr_t)cookie, (off_t)offset, whence);
+static int slotStreamLeave(void *cookie) {
+    free(cookie);
+    return 0;
+}
+
+static fpos_t slotStreamSeek(void *cookie, fpos_t offset, int whence) {
+    return (fpos_t)vprocLseekShim(((SlotStream *)cookie)->fd, (off_t)offset, whence);
 }
 
 int pscalPathVirtualized_streamSlot(FILE *stream) {
-    return (stream && stream->_close == vprocStreamClose) ? (int)(intptr_t)stream->_cookie : -1;
+    return (stream && stream->_close == slotStreamClose) ? ((SlotStream *)stream->_cookie)->fd : -1;
+}
+
+void pscalPathVirtualized_streamLeaveSlot(FILE *stream) {
+    if (stream && stream->_close == slotStreamClose) {
+        stream->_close = slotStreamLeave;
+    }
 }
 
 static FILE *vprocFdopenCompat(int fd, const char *mode) {
@@ -164,15 +160,14 @@ static FILE *vprocFdopenCompat(int fd, const char *mode) {
         }
         return fp;
     }
-    FILE *fp = funopen((void *)(intptr_t)fd,
-                       vprocStreamRead,
-                       vprocStreamWrite,
-                       vprocStreamSeek,
-                       vprocStreamClose);
+    SlotStream *slot = (SlotStream *)malloc(sizeof(*slot));
+    FILE *fp = slot ? funopen(slot, slotStreamRead, slotStreamWrite, slotStreamSeek, slotStreamClose) : NULL;
     if (!fp) {
+        free(slot);
         vprocCloseShim(fd);
         return NULL;
     }
+    *slot = (SlotStream){ fp, fd };
     vprocStreamSkipFlushAll(fp);
     return fp;
 }
@@ -483,7 +478,7 @@ int pscalPathVirtualized_rmdir(const char *path) {
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(path, expanded);
-    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     return rmdir(target ? target : path);
@@ -498,7 +493,7 @@ int pscalPathVirtualized_unlink(const char *path) {
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(path, expanded);
-    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     return unlink(target ? target : path);
@@ -513,7 +508,7 @@ int pscalPathVirtualized_remove(const char *path) {
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(path, expanded);
-    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(target ? target : path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     return remove(target ? target : path);
@@ -540,16 +535,31 @@ int pscalPathVirtualized_rename(const char *oldpath, const char *newpath) {
 }
 
 DIR *pscalPathVirtualized_opendir(const char *name) {
-    if (pathVirtualizedIsVprocDevicePath(name)) {
-        return opendir(name);
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
+        return NULL;
     }
-    if (!pathVirtualizationActive()) {
-        return opendir(name);
+    if (pathVirtualizedIsVprocDevicePath(name) || !pathVirtualizationActive()) {
+        return vprocDirOpened(opendir(name));
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(name, expanded);
     LOG_EXPANSION("opendir", name, target);
-    return opendir(target ? target : name);
+    return vprocDirOpened(opendir(target ? target : name));
+}
+
+struct dirent *pscalPathVirtualized_readdir(DIR *dir) {
+    pthread_testcancel();
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
+        return NULL;
+    }
+    return readdir(dir);
+}
+
+int pscalPathVirtualized_closedir(DIR *dir) {
+    vprocDirForget(dir);
+    return closedir(dir);
 }
 
 /* A pattern that ends in a slash takes only directories, and they keep the slash, as with glob(3).
@@ -721,6 +731,74 @@ ssize_t pscalPathVirtualized_readlink(const char *path, char *buf, size_t size) 
     return result;
 }
 
+ssize_t pscalPathVirtualized_getxattr(const char *path, const char *name, void *value, size_t size,
+                                      uint32_t position, int options) {
+    char expanded[PATH_MAX];
+    const char *target = pscalPathVirtualized_hostPath(path, expanded);
+    if (name && strcmp(name, VPROC_OWNER_XATTR) == 0) {
+        errno = ENOATTR;
+        return -1;
+    }
+    if (vprocHostPathPermit(target, VPROC_PERM_READ) != 0) {
+        return -1;
+    }
+    return getxattr(target, name, value, size, position, options);
+}
+
+ssize_t pscalPathVirtualized_listxattr(const char *path, char *names, size_t size, int options) {
+    char expanded[PATH_MAX];
+    const char *target = pscalPathVirtualized_hostPath(path, expanded);
+    ssize_t all = listxattr(target, NULL, 0, options);
+    if (all <= 0) {
+        return all;
+    }
+    char *list = (char *)malloc((size_t)all);
+    if (!list) {
+        errno = ENOMEM;
+        return -1;
+    }
+    all = listxattr(target, list, (size_t)all, options);
+    if (all < 0) {
+        int err = errno;
+        free(list);
+        errno = err;
+        return -1;
+    }
+    size_t kept = 0;
+    for (size_t at = 0; at < (size_t)all;) {
+        size_t length = strnlen(list + at, (size_t)all - at) + 1;
+        if (strcmp(list + at, VPROC_OWNER_XATTR) != 0) {
+            memmove(list + kept, list + at, length);
+            kept += length;
+        }
+        at += length;
+    }
+    if (names && size > 0) {
+        if (kept > size) {
+            free(list);
+            errno = ERANGE;
+            return -1;
+        }
+        memcpy(names, list, kept);
+    }
+    free(list);
+    return (ssize_t)kept;
+}
+
+int pscalPathVirtualized_setxattr(const char *path, const char *name, const void *value, size_t size,
+                                  uint32_t position, int options) {
+    char expanded[PATH_MAX];
+    const char *target = pscalPathVirtualized_hostPath(path, expanded);
+    if (name && strcmp(name, VPROC_OWNER_XATTR) == 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (vprocHostPathPermit(target, VPROC_PERM_WRITE) != 0) {
+        return -1;
+    }
+    return setxattr(target, name, value, size, position, options);
+}
+
 char *pscalPathVirtualized_realpath(const char *path, char *resolved_path) {
     if (vprocPathNamedFd(path) >= 0) {
         return vprocRealpathShim(path, resolved_path);
@@ -820,7 +898,7 @@ int pscalPathVirtualized_open(const char *path, int oflag, ...) {
     return pathVirtualizedOpenHost(retry_target, oflag, 0, false);
 }
 
-FILE *pscalPathVirtualized_fopen(const char *path, const char *mode) {
+static FILE *pathVirtualizedFopen(const char *path, const char *mode) {
     int flags = O_RDONLY;
     if (mode && (mode[0] == 'w' || mode[0] == 'a')) {
         flags = O_WRONLY | O_CREAT;
@@ -843,7 +921,7 @@ FILE *pscalPathVirtualized_fopen(const char *path, const char *mode) {
             return NULL;
         }
         FILE *stream = vprocFdopenCompat(fd, mode);
-        /* fflush(NULL) passes this stream by and halt never closes it, so a write can't wait. */
+        /* No flush but the program's own reaches this stream, so a write can't wait for one. */
         if (stream && named_fd >= 0 && (flags & O_ACCMODE) == O_WRONLY) {
             setvbuf(stream, NULL, _IONBF, 0);
         }
@@ -881,22 +959,27 @@ FILE *pscalPathVirtualized_fopen(const char *path, const char *mode) {
     return fopen(target, mode);
 }
 
+FILE *pscalPathVirtualized_fopen(const char *path, const char *mode) {
+    return vprocStreamOpened(pathVirtualizedFopen(path, mode));
+}
+
 FILE *pscalPathVirtualized_freopen(const char *path, const char *mode, FILE *stream) {
     if (pathVirtualizedIsVprocDevicePath(path) || vprocPathNamedFd(path) >= 0) {
         if (stream) {
-            fclose(stream);
+            vprocHostFclose(stream);
         }
         return pscalPathVirtualized_fopen(path, mode);
     }
+    vprocStreamForget(stream);
     if (!pathVirtualizationActive()) {
-        return freopen(path, mode, stream);
+        return vprocStreamOpened(freopen(path, mode, stream));
     }
     char expanded[PATH_MAX];
     const char *target = pathVirtualizedPrepare(path, expanded);
     if (vprocHostPathPermitOpen(target, vprocFopenModeFlags(mode)) != 0) {
         return NULL;
     }
-    return freopen(target, mode, stream);
+    return vprocStreamOpened(freopen(target, mode, stream));
 }
 
 #endif /* PSCAL_TARGET_IOS */

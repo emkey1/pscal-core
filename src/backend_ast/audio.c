@@ -257,8 +257,11 @@ void audioInitSystem(void) {
          DEBUG_PRINT("[DEBUG AUDIO] SDL_INIT_AUDIO not yet initialized. Calling SDL_Init(SDL_INIT_AUDIO).\n");
         if (PSCAL_SDL_INIT_SUBSYSTEM(SDL_INIT_AUDIO) < 0) {
             fprintf(stderr, "Runtime error: SDL_Init(SDL_INIT_AUDIO) failed: %s\n", SDL_GetError());
-            // Decide whether this is a fatal error or if we can continue without sound
-            EXIT_FAILURE_HANDLER(); // For now, treat as fatal
+#if defined(PSCAL_TARGET_IOS)
+            return; // The program goes on without its sounds.
+#else
+            EXIT_FAILURE_HANDLER();
+#endif
         }
         DEBUG_PRINT("[DEBUG AUDIO] SDL_Init(SDL_INIT_AUDIO) successful.\n");
     } else {
@@ -288,8 +291,11 @@ void audioInitSystem(void) {
     if (Mix_OpenAudio(MIX_DEFAULT_FREQUENCY, MIX_DEFAULT_FORMAT, 2, 2048) < 0) {
         fprintf(stderr, "Runtime error: Mix_OpenAudio failed: %s\n", SDL_GetError());
         Mix_Quit(); // Clean up any Mix_Init attempts before failing
-        // Decide whether to exit or continue without audio. Let's exit for now.
-        EXIT_FAILURE_HANDLER(); // Treat as fatal
+#if defined(PSCAL_TARGET_IOS)
+        return;
+#else
+        EXIT_FAILURE_HANDLER();
+#endif
     }
      DEBUG_PRINT("[DEBUG AUDIO] Mix_OpenAudio successful (Freq: %d, Format: %d, Channels: %d, Chunksize: %d).\n",
                  MIX_DEFAULT_FREQUENCY, MIX_DEFAULT_FORMAT, 2, 2048);

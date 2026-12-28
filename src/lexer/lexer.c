@@ -136,7 +136,7 @@ static void recordBuiltinOverrideDirective(Lexer *lexer, const char *name, size_
     char *copy = malloc(length + 1);
     if (!copy) {
         fprintf(stderr, "Memory allocation failed while recording builtin override directive.\n");
-        EXIT_FAILURE_HANDLER();
+        pascalParseStop();
     }
 
     for (size_t i = 0; i < length; i++) {
@@ -154,7 +154,7 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
     char *buffer = malloc(length + 1);
     if (!buffer) {
         fprintf(stderr, "Memory allocation failed while processing comment directive.\n");
-        EXIT_FAILURE_HANDLER();
+        pascalParseStop();
     }
     memcpy(buffer, comment_text, length);
     buffer[length] = '\0';
@@ -179,7 +179,7 @@ static void handleCommentDirective(Lexer *lexer, const char *comment_text, size_
     if (!normalized) {
         free(buffer);
         fprintf(stderr, "Memory allocation failed while normalizing comment directive.\n");
-        EXIT_FAILURE_HANDLER();
+        pascalParseStop();
     }
 
     for (size_t i = 0; i < trimmed_len; i++) {
@@ -533,7 +533,7 @@ make_number:
     num_str = malloc(len + 1);
     if (!num_str) {
         fprintf(stderr, "Memory allocation error in number().\n");
-        EXIT_FAILURE_HANDLER();
+        pascalParseStop();
     }
     memcpy(num_str, lexer->text + start, len);
     num_str[len] = '\0';
@@ -645,7 +645,7 @@ Token *stringLiteral(Lexer *lexer) {
                     buffer = realloc(buffer, buffer_capacity);
                     if (!buffer) {
                         fprintf(stderr, "Memory error in string literal\n");
-                        EXIT_FAILURE_HANDLER();
+                        pascalParseStop();
                     }
                 }
                 buffer[buffer_pos++] = '\'';
@@ -658,14 +658,14 @@ Token *stringLiteral(Lexer *lexer) {
          * two characters. Control characters are #10, ^J and the like. */
         } else if (lexer->current_char == '\0') {
             fprintf(stderr, "Unterminated string literal\n");
-            EXIT_FAILURE_HANDLER();
+            pascalParseStop();
         } else {
             if (buffer_pos + 1 >= buffer_capacity) {
                 buffer_capacity *= 2;
                 buffer = realloc(buffer, buffer_capacity);
                 if (!buffer) {
                     fprintf(stderr, "Memory error in string literal\n");
-                    EXIT_FAILURE_HANDLER();
+                    pascalParseStop();
                 }
             }
             buffer[buffer_pos++] = lexer->current_char;
@@ -802,7 +802,7 @@ Token *getNextToken(Lexer *lexer) {
                 return newToken(TOKEN_UNKNOWN, "#", start_line, start_column);
             }
             char *num_str = malloc(len + 1);
-            if (!num_str) { fprintf(stderr, "malloc failed in getNextToken for char code\n"); EXIT_FAILURE_HANDLER(); }
+            if (!num_str) { fprintf(stderr, "malloc failed in getNextToken for char code\n"); pascalParseStop(); }
             memcpy(num_str, lexer->text + start, len);
             num_str[len] = '\0';
             char *endptr = NULL;
@@ -848,7 +848,7 @@ Token *getNextToken(Lexer *lexer) {
                 return newToken(TOKEN_UNKNOWN, "$", start_line, start_column);
             }
             char *hex_str = malloc(len + 1);
-            if (!hex_str) { fprintf(stderr, "malloc failed in getNextToken for hex const\n"); EXIT_FAILURE_HANDLER(); }
+            if (!hex_str) { fprintf(stderr, "malloc failed in getNextToken for hex const\n"); pascalParseStop(); }
             memcpy(hex_str, lexer->text + start, len);
             hex_str[len] = '\0';
             Token* token = newToken(TOKEN_HEX_CONST, hex_str, start_line, start_column);
@@ -1060,6 +1060,19 @@ Token *getNextToken(Lexer *lexer) {
     return newToken(TOKEN_EOF, "EOF", start_line, start_column);
 }
 
+static PSCAL_THREAD_LOCAL jmp_buf *gParseStop = NULL;
+
+void pascalParseStopAt(jmp_buf *where) { gParseStop = where; }
+
+void pascalParseStop(void) {
+    jmp_buf *where = gParseStop;
+    if (where) {
+        gParseStop = NULL;
+        longjmp(*where, 1);
+    }
+    EXIT_FAILURE_HANDLER();
+}
+
 void lexerError(Lexer *lexer, const char *msg) {
     if (!lexer || !msg) {
         fprintf(stderr, "Lexer error: (null lexer or message passed to handler)\n");
@@ -1067,7 +1080,7 @@ void lexerError(Lexer *lexer, const char *msg) {
         fprintf(stderr, "Lexer error at line %d, column %d: %s (current char: '%c')\n",
                 lexer->line, lexer->column, msg, lexer->current_char);
     }
-    EXIT_FAILURE_HANDLER();
+    pascalParseStop();
 }
 
 bool lexerConsumeOverrideBuiltinDirective(Lexer *lexer, const char *procedure_name) {
@@ -1084,7 +1097,7 @@ bool lexerConsumeOverrideBuiltinDirective(Lexer *lexer, const char *procedure_na
         char *lower = malloc(name_len + 1);
         if (!lower) {
             fprintf(stderr, "Memory allocation failed while matching builtin override directive.\n");
-            EXIT_FAILURE_HANDLER();
+            pascalParseStop();
         }
         for (size_t i = 0; i < name_len; i++) {
             lower[i] = (char)tolower((unsigned char)procedure_name[i]);

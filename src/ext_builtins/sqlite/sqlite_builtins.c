@@ -2,6 +2,7 @@
 #include "backend_ast/builtin.h"
 #include "ext_builtins/registry.h"
 #include "common/path_virtualization.h"
+#include "runtime/vproc/vproc.h"
 #include "vm/vm.h"
 
 #include <sqlite3.h>
@@ -19,9 +20,18 @@ typedef enum {
     SQLITE_HANDLE_STATEMENT
 } SqliteHandleKind;
 
+/* An open database. Its handles, and those of its statements, are only there for the run that
+ * opened it (vmRunKey), and go with it: in the app every tab's programs share the table. */
+typedef struct {
+    sqlite3 *db;
+    const void *run;
+    int users;   /* builtins at work on it */
+    bool closed; /* no handle leads to it any more, and the last user frees it */
+} SqliteConnection;
+
 typedef struct {
     SqliteHandleKind kind;
-    sqlite3 *db;
+    SqliteConnection *conn;
     sqlite3_stmt *stmt;
     int db_handle;
 } SqliteHandleEntry;
@@ -29,13 +39,16 @@ typedef struct {
 static SqliteHandleEntry *sqliteHandleTable = NULL;
 static size_t sqliteHandleCapacity = 0;
 static pthread_mutex_t sqliteHandleMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sqliteUserLeft = PTHREAD_COND_INITIALIZER;
+/* The VM whose builtin this thread runs, for sqliteStop. */
+static PSCAL_PER_THREAD struct VM_s *sqliteCaller = NULL;
 
 static void sqliteResetEntry(SqliteHandleEntry *entry) {
     if (!entry) {
         return;
     }
     entry->kind = SQLITE_HANDLE_UNUSED;
-    entry->db = NULL;
+    entry->conn = NULL;
     entry->stmt = NULL;
     entry->db_handle = -1;
 }
@@ -61,31 +74,31 @@ static size_t sqliteFindFreeSlotLocked(void) {
     return slot;
 }
 
-static int sqliteAllocDbHandleLocked(sqlite3 *db) {
+static int sqliteAllocDbHandleLocked(SqliteConnection *conn) {
     size_t slot = sqliteFindFreeSlotLocked();
     if (slot == (size_t)-1) {
         return -1;
     }
     sqliteHandleTable[slot].kind = SQLITE_HANDLE_DB;
-    sqliteHandleTable[slot].db = db;
+    sqliteHandleTable[slot].conn = conn;
     sqliteHandleTable[slot].stmt = NULL;
     sqliteHandleTable[slot].db_handle = -1;
     return (int)slot;
 }
 
-static int sqliteAllocStmtHandleLocked(sqlite3_stmt *stmt, int db_handle) {
+static int sqliteAllocStmtHandleLocked(SqliteConnection *conn, sqlite3_stmt *stmt, int db_handle) {
     size_t slot = sqliteFindFreeSlotLocked();
     if (slot == (size_t)-1) {
         return -1;
     }
     sqliteHandleTable[slot].kind = SQLITE_HANDLE_STATEMENT;
     sqliteHandleTable[slot].stmt = stmt;
-    sqliteHandleTable[slot].db = NULL;
+    sqliteHandleTable[slot].conn = conn;
     sqliteHandleTable[slot].db_handle = db_handle;
     return (int)slot;
 }
 
-static SqliteHandleEntry *sqliteLookupHandleLocked(int handle) {
+static SqliteHandleEntry *sqliteLookupHandleLocked(struct VM_s *vm, int handle) {
     if (handle < 0) {
         return NULL;
     }
@@ -93,7 +106,100 @@ static SqliteHandleEntry *sqliteLookupHandleLocked(int handle) {
     if (idx >= sqliteHandleCapacity) {
         return NULL;
     }
-    return &sqliteHandleTable[idx];
+    SqliteHandleEntry *entry = &sqliteHandleTable[idx];
+    return entry->conn && entry->conn->run == vmRunKey(vm) ? entry : NULL;
+}
+
+/* SQLite asks this every so often while a statement runs. */
+static int sqliteStop(void *unused) {
+    (void)unused;
+    return vmCallInterrupted(sqliteCaller) ? 1 : 0;
+}
+
+/* No handle leads to conn from here on. */
+static void sqliteForgetLocked(SqliteConnection *conn) {
+    for (size_t i = 0; i < sqliteHandleCapacity; ++i) {
+        if (sqliteHandleTable[i].conn == conn) {
+            sqliteResetEntry(&sqliteHandleTable[i]);
+        }
+    }
+    conn->closed = true;
+}
+
+/* Closes a forgotten connection, once the caller is its only user. What a statement's last step
+ * failed with is no failure to finalize it. */
+static int sqliteShut(SqliteConnection *conn) {
+    pthread_mutex_lock(&sqliteHandleMutex);
+    while (conn->users > 1) {
+        pthread_cond_wait(&sqliteUserLeft, &sqliteHandleMutex);
+    }
+    pthread_mutex_unlock(&sqliteHandleMutex);
+    sqlite3_stmt *stmt;
+    while ((stmt = sqlite3_next_stmt(conn->db, NULL)) != NULL) {
+        sqlite3_finalize(stmt);
+    }
+    return sqlite3_close(conn->db);
+}
+
+static void sqliteLeave(SqliteConnection *conn) {
+    if (!conn) {
+        return;
+    }
+    pthread_mutex_lock(&sqliteHandleMutex);
+    bool last = --conn->users == 0 && conn->closed;
+    pthread_cond_broadcast(&sqliteUserLeft);
+    pthread_mutex_unlock(&sqliteHandleMutex);
+    if (last) {
+        free(conn);
+    }
+}
+
+/* Every one of the builtins runs in here. The connection its handle leads to can't be closed under it
+ * by another thread, and a kill waits until it is through (sqliteStop makes that soon): SQLite holds
+ * locks while it works, and in the app they are for every tab. */
+static Value sqliteCall(VmBuiltinFn work, struct VM_s *vm, int arg_count, Value *args) {
+    int kills = vprocKillsWait();
+    struct VM_s *caller = sqliteCaller;
+    sqliteCaller = vm;
+    SqliteConnection *conn = NULL;
+    if (arg_count > 0 && IS_INTLIKE(args[0])) {
+        pthread_mutex_lock(&sqliteHandleMutex);
+        SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, (int)asI64(args[0]));
+        if (entry) {
+            conn = entry->conn;
+            conn->users++;
+        }
+        pthread_mutex_unlock(&sqliteHandleMutex);
+    }
+    Value result = work(vm, arg_count, args);
+    sqliteLeave(conn);
+    sqliteCaller = caller;
+    vprocKillsAct(kills);
+    return result;
+}
+
+/* A run is over. A database that it left open would keep its locks: on a host the process's end
+ * lets go of them, in the app the process goes on. */
+static void sqliteRunEnded(const void *run) {
+    for (;;) {
+        SqliteConnection *conn = NULL;
+        pthread_mutex_lock(&sqliteHandleMutex);
+        for (size_t i = 0; i < sqliteHandleCapacity && !conn; ++i) {
+            if (sqliteHandleTable[i].conn && sqliteHandleTable[i].conn->run == run) {
+                conn = sqliteHandleTable[i].conn;
+            }
+        }
+        if (conn) {
+            conn->users++;
+            sqliteForgetLocked(conn);
+        }
+        pthread_mutex_unlock(&sqliteHandleMutex);
+        if (!conn) {
+            return;
+        }
+        (void)sqliteShut(conn);
+        sqliteLeave(conn);
+    }
 }
 
 static const char *sqliteTypeToString(int type) {
@@ -134,13 +240,20 @@ static Value vmSqliteOpen(struct VM_s *vm, int arg_count, Value *args) {
         return makeInt(-1);
     }
 
-    pthread_mutex_lock(&sqliteHandleMutex);
-    int handle = sqliteAllocDbHandleLocked(db);
-    pthread_mutex_unlock(&sqliteHandleMutex);
-
+    int handle = -1;
+    SqliteConnection *conn = (SqliteConnection *)calloc(1, sizeof(*conn));
+    if (conn) {
+        conn->db = db;
+        conn->run = vmRunKey(vm);
+        sqlite3_progress_handler(db, 2000, sqliteStop, NULL);
+        pthread_mutex_lock(&sqliteHandleMutex);
+        handle = sqliteAllocDbHandleLocked(conn);
+        pthread_mutex_unlock(&sqliteHandleMutex);
+    }
     if (handle < 0) {
         runtimeError(vm, "SqliteOpen: unable to allocate handle.");
         sqlite3_close(db);
+        free(conn);
         return makeInt(-1);
     }
     return makeInt(handle);
@@ -156,43 +269,21 @@ static Value vmSqliteClose(struct VM_s *vm, int arg_count, Value *args) {
         return makeInt(-1);
     }
     int handle = (int)asI64(args[0]);
-    sqlite3 *db = NULL;
 
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
-    if (!entry || entry->kind != SQLITE_HANDLE_DB || !entry->db) {
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
+    if (!entry || entry->kind != SQLITE_HANDLE_DB) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         runtimeError(vm, "SqliteClose received invalid database handle %d.", handle);
         return makeInt(-1);
     }
-    db = entry->db;
-    sqliteResetEntry(entry);
-
-    for (size_t i = 0; i < sqliteHandleCapacity; ++i) {
-        SqliteHandleEntry *stmt_entry = &sqliteHandleTable[i];
-        if (stmt_entry->kind == SQLITE_HANDLE_STATEMENT && stmt_entry->db_handle == handle) {
-            sqlite3_stmt *stmt = stmt_entry->stmt;
-            sqliteResetEntry(stmt_entry);
-            if (stmt) {
-                pthread_mutex_unlock(&sqliteHandleMutex);
-                int finalize_rc = sqlite3_finalize(stmt);
-                if (finalize_rc != SQLITE_OK) {
-                    runtimeError(vm, "SqliteClose: sqlite3_finalize returned %d.", finalize_rc);
-                }
-                pthread_mutex_lock(&sqliteHandleMutex);
-            }
-        }
-    }
+    SqliteConnection *conn = entry->conn;
+    sqliteForgetLocked(conn);
     pthread_mutex_unlock(&sqliteHandleMutex);
 
-    if (!db) {
-        runtimeError(vm, "SqliteClose: database pointer already cleared.");
-        return makeInt(-1);
-    }
-
-    int rc = sqlite3_close(db);
+    int rc = sqliteShut(conn);
     if (rc != SQLITE_OK) {
-        runtimeError(vm, "SqliteClose failed (%d): %s", rc, sqlite3_errmsg(db));
+        runtimeError(vm, "SqliteClose failed (%d): %s", rc, sqlite3_errmsg(conn->db));
     }
     return makeInt(rc);
 }
@@ -202,6 +293,9 @@ static Value vmSqliteClose(struct VM_s *vm, int arg_count, Value *args) {
  * exception the handler catches (E.Message is the text below); elsewhere it
  * stops the program, as before. */
 static void sqliteReportSqlError(struct VM_s *vm, const char *what, int rc, const char *msg) {
+    if (rc == SQLITE_INTERRUPT && vmCallInterrupted(vm)) {
+        return; /* no error: the program is to end */
+    }
     char text[1024];
     snprintf(text, sizeof(text), "%s failed (%d): %s", what, rc, msg ? msg : "unknown");
     if (!vmPascalRaiseRuntime(vm, "Exception", text, true)) {
@@ -235,14 +329,14 @@ static Value sqliteExecCommon(struct VM_s *vm, int arg_count, Value *args, bool 
     }
 
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
-    if (!entry || entry->kind != SQLITE_HANDLE_DB || !entry->db) {
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
+    if (!entry || entry->kind != SQLITE_HANDLE_DB) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         if (checked) return makeInt(SQLITE_MISUSE);
         runtimeError(vm, "SqliteExec received invalid database handle %d.", handle);
         return makeInt(-1);
     }
-    sqlite3 *db = entry->db;
+    sqlite3 *db = entry->conn->db;
     pthread_mutex_unlock(&sqliteHandleMutex);
 
     char *err_msg = NULL;
@@ -284,29 +378,30 @@ static Value sqlitePrepareCommon(struct VM_s *vm, int arg_count, Value *args, bo
     }
 
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
-    if (!entry || entry->kind != SQLITE_HANDLE_DB || !entry->db) {
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
+    if (!entry || entry->kind != SQLITE_HANDLE_DB) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         if (checked) return makeInt(-1);
         runtimeError(vm, "SqlitePrepare received invalid database handle %d.", handle);
         return makeInt(-1);
     }
-    sqlite3 *db = entry->db;
+    SqliteConnection *conn = entry->conn;
+    pthread_mutex_unlock(&sqliteHandleMutex);
     int result_handle = -1;
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    int rc = sqlite3_prepare_v2(conn->db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK && stmt) {
-        result_handle = sqliteAllocStmtHandleLocked(stmt, handle);
+        pthread_mutex_lock(&sqliteHandleMutex);
+        result_handle = conn->closed ? -1 : sqliteAllocStmtHandleLocked(conn, stmt, handle);
+        pthread_mutex_unlock(&sqliteHandleMutex);
         if (result_handle < 0) {
             sqlite3_finalize(stmt);
             if (!checked) runtimeError(vm, "SqlitePrepare: unable to allocate statement handle.");
         }
     } else if (!checked) {
         /* Also text with no statement in it (rc 0, no stmt). */
-        sqliteReportSqlError(vm, "SqlitePrepare", rc, sqlite3_errmsg(db));
+        sqliteReportSqlError(vm, "SqlitePrepare", rc, sqlite3_errmsg(conn->db));
     }
-    pthread_mutex_unlock(&sqliteHandleMutex);
-
     if (result_handle < 0) {
         return makeInt(-1);
     }
@@ -336,7 +431,7 @@ static Value vmSqliteFinalize(struct VM_s *vm, int arg_count, Value *args) {
 
     sqlite3_stmt *stmt = NULL;
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
     if (!entry || entry->kind != SQLITE_HANDLE_STATEMENT || !entry->stmt) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         runtimeError(vm, "SqliteFinalize received invalid statement handle %d.", handle);
@@ -365,7 +460,7 @@ static bool sqliteFetchStatement(struct VM_s *vm, Value *args, int count, int *o
     }
     int handle = (int)asI64(args[0]);
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
     if (!entry || entry->kind != SQLITE_HANDLE_STATEMENT || !entry->stmt) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         runtimeError(vm, "SQLite operation received invalid statement handle %d.", handle);
@@ -393,13 +488,13 @@ static bool sqliteFetchDatabase(struct VM_s *vm, Value *args, int count, int *ou
     }
     int handle = (int)asI64(args[0]);
     pthread_mutex_lock(&sqliteHandleMutex);
-    SqliteHandleEntry *entry = sqliteLookupHandleLocked(handle);
-    if (!entry || entry->kind != SQLITE_HANDLE_DB || !entry->db) {
+    SqliteHandleEntry *entry = sqliteLookupHandleLocked(vm, handle);
+    if (!entry || entry->kind != SQLITE_HANDLE_DB) {
         pthread_mutex_unlock(&sqliteHandleMutex);
         runtimeError(vm, "SQLite operation received invalid database handle %d.", handle);
         return false;
     }
-    sqlite3 *db = entry->db;
+    sqlite3 *db = entry->conn->db;
     pthread_mutex_unlock(&sqliteHandleMutex);
     if (out_handle) {
         *out_handle = handle;
@@ -709,6 +804,32 @@ static Value vmSqliteChanges(struct VM_s *vm, int arg_count, Value *args) {
     return makeInt(changes);
 }
 
+#define SQLITE_BUILTIN(name) \
+    static Value name##Call(struct VM_s *vm, int arg_count, Value *args) { return sqliteCall(name, vm, arg_count, args); }
+SQLITE_BUILTIN(vmSqliteOpen)
+SQLITE_BUILTIN(vmSqliteClose)
+SQLITE_BUILTIN(vmSqliteExec)
+SQLITE_BUILTIN(vmSqlitePrepare)
+SQLITE_BUILTIN(vmSqliteFinalize)
+SQLITE_BUILTIN(vmSqliteStep)
+SQLITE_BUILTIN(vmSqliteReset)
+SQLITE_BUILTIN(vmSqliteColumnCount)
+SQLITE_BUILTIN(vmSqliteColumnType)
+SQLITE_BUILTIN(vmSqliteColumnName)
+SQLITE_BUILTIN(vmSqliteColumnInt)
+SQLITE_BUILTIN(vmSqliteColumnDouble)
+SQLITE_BUILTIN(vmSqliteColumnText)
+SQLITE_BUILTIN(vmSqliteBindText)
+SQLITE_BUILTIN(vmSqliteBindInt)
+SQLITE_BUILTIN(vmSqliteBindDouble)
+SQLITE_BUILTIN(vmSqliteBindNull)
+SQLITE_BUILTIN(vmSqliteClearBindings)
+SQLITE_BUILTIN(vmSqliteErrMsg)
+SQLITE_BUILTIN(vmSqliteLastInsertRowId)
+SQLITE_BUILTIN(vmSqliteChanges)
+SQLITE_BUILTIN(vmSqliteTryExec)
+SQLITE_BUILTIN(vmSqliteTryPrepare)
+
 static void registerSqliteFunction(const char *group,
                                    const char *display_name,
                                    const char *vm_name,
@@ -719,6 +840,7 @@ static void registerSqliteFunction(const char *group,
 
 void registerSqliteBuiltins(void) {
     const char *category = "sqlite";
+    vmAtRunEnd(sqliteRunEnded);
     extBuiltinRegisterCategory(category);
     extBuiltinRegisterGroup(category, "connection");
     extBuiltinRegisterGroup(category, "statement");
@@ -726,29 +848,29 @@ void registerSqliteBuiltins(void) {
     extBuiltinRegisterGroup(category, "results");
     extBuiltinRegisterGroup(category, "binding");
 
-    registerSqliteFunction("connection", "SqliteOpen", "sqliteopen", vmSqliteOpen);
-    registerSqliteFunction("connection", "SqliteClose", "sqliteclose", vmSqliteClose);
-    registerSqliteFunction("connection", "SqliteExec", "sqliteexec", vmSqliteExec);
-    registerSqliteFunction("statement", "SqlitePrepare", "sqliteprepare", vmSqlitePrepare);
-    registerSqliteFunction("statement", "SqliteFinalize", "sqlitefinalize", vmSqliteFinalize);
-    registerSqliteFunction("statement", "SqliteStep", "sqlitestep", vmSqliteStep);
-    registerSqliteFunction("statement", "SqliteReset", "sqlitereset", vmSqliteReset);
-    registerSqliteFunction("metadata", "SqliteColumnCount", "sqlitecolumncount", vmSqliteColumnCount);
-    registerSqliteFunction("metadata", "SqliteColumnType", "sqlitecolumntype", vmSqliteColumnType);
-    registerSqliteFunction("metadata", "SqliteColumnName", "sqlitecolumnname", vmSqliteColumnName);
-    registerSqliteFunction("results", "SqliteColumnInt", "sqlitecolumnint", vmSqliteColumnInt);
-    registerSqliteFunction("results", "SqliteColumnDouble", "sqlitecolumndouble", vmSqliteColumnDouble);
-    registerSqliteFunction("results", "SqliteColumnText", "sqlitecolumntext", vmSqliteColumnText);
-    registerSqliteFunction("binding", "SqliteBindText", "sqlitebindtext", vmSqliteBindText);
-    registerSqliteFunction("binding", "SqliteBindInt", "sqlitebindint", vmSqliteBindInt);
-    registerSqliteFunction("binding", "SqliteBindDouble", "sqlitebinddouble", vmSqliteBindDouble);
-    registerSqliteFunction("binding", "SqliteBindNull", "sqlitebindnull", vmSqliteBindNull);
-    registerSqliteFunction("statement", "SqliteClearBindings", "sqliteclearbindings", vmSqliteClearBindings);
-    registerSqliteFunction("connection", "SqliteErrMsg", "sqliteerrmsg", vmSqliteErrMsg);
-    registerSqliteFunction("connection", "SqliteLastInsertRowId", "sqlitelastinsertrowid", vmSqliteLastInsertRowId);
-    registerSqliteFunction("connection", "SqliteChanges", "sqlitechanges", vmSqliteChanges);
+    registerSqliteFunction("connection", "SqliteOpen", "sqliteopen", vmSqliteOpenCall);
+    registerSqliteFunction("connection", "SqliteClose", "sqliteclose", vmSqliteCloseCall);
+    registerSqliteFunction("connection", "SqliteExec", "sqliteexec", vmSqliteExecCall);
+    registerSqliteFunction("statement", "SqlitePrepare", "sqliteprepare", vmSqlitePrepareCall);
+    registerSqliteFunction("statement", "SqliteFinalize", "sqlitefinalize", vmSqliteFinalizeCall);
+    registerSqliteFunction("statement", "SqliteStep", "sqlitestep", vmSqliteStepCall);
+    registerSqliteFunction("statement", "SqliteReset", "sqlitereset", vmSqliteResetCall);
+    registerSqliteFunction("metadata", "SqliteColumnCount", "sqlitecolumncount", vmSqliteColumnCountCall);
+    registerSqliteFunction("metadata", "SqliteColumnType", "sqlitecolumntype", vmSqliteColumnTypeCall);
+    registerSqliteFunction("metadata", "SqliteColumnName", "sqlitecolumnname", vmSqliteColumnNameCall);
+    registerSqliteFunction("results", "SqliteColumnInt", "sqlitecolumnint", vmSqliteColumnIntCall);
+    registerSqliteFunction("results", "SqliteColumnDouble", "sqlitecolumndouble", vmSqliteColumnDoubleCall);
+    registerSqliteFunction("results", "SqliteColumnText", "sqlitecolumntext", vmSqliteColumnTextCall);
+    registerSqliteFunction("binding", "SqliteBindText", "sqlitebindtext", vmSqliteBindTextCall);
+    registerSqliteFunction("binding", "SqliteBindInt", "sqlitebindint", vmSqliteBindIntCall);
+    registerSqliteFunction("binding", "SqliteBindDouble", "sqlitebinddouble", vmSqliteBindDoubleCall);
+    registerSqliteFunction("binding", "SqliteBindNull", "sqlitebindnull", vmSqliteBindNullCall);
+    registerSqliteFunction("statement", "SqliteClearBindings", "sqliteclearbindings", vmSqliteClearBindingsCall);
+    registerSqliteFunction("connection", "SqliteErrMsg", "sqliteerrmsg", vmSqliteErrMsgCall);
+    registerSqliteFunction("connection", "SqliteLastInsertRowId", "sqlitelastinsertrowid", vmSqliteLastInsertRowIdCall);
+    registerSqliteFunction("connection", "SqliteChanges", "sqlitechanges", vmSqliteChangesCall);
     /* Aether-private engine names, outside the sqlite category (no other
      * front end sees them): the bodies of try_sqlite_exec / try_sqlite_prepare. */
-    registerVmBuiltin("aether_try_sqlite_exec", vmSqliteTryExec, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
-    registerVmBuiltin("aether_try_sqlite_prepare", vmSqliteTryPrepare, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_try_sqlite_exec", vmSqliteTryExecCall, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
+    registerVmBuiltin("aether_try_sqlite_prepare", vmSqliteTryPrepareCall, BUILTIN_TYPE_FUNCTION, NULL, FX_IO);
 }

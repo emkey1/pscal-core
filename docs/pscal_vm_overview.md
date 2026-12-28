@@ -516,7 +516,7 @@ end.
     * **Action:** Starts a new thread at the given instruction and pushes its thread identifier. The new thread runs in its own VM instance. If the worker pool has idle threads, one is reused.
 * **`THREAD_JOIN`**:
     * **Operands:** None.
-    * **Action:** Pops a thread identifier and waits for that thread to finish, yielding control if it is still running.
+    * **Action:** Pops a thread identifier and waits for that thread to finish. What the thread returned is dropped. In an Aether program a thread that stopped with a run-time error stops the program here.
 
 #### **Synchronization Opcodes**
 

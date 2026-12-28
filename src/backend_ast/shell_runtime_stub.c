@@ -31,6 +31,13 @@ PSCAL_WEAK void shellRuntimeSetLastStatusSticky(int status) {
     shellRuntimeSetLastStatus(status);
 }
 
+PSCAL_WEAK bool shellRuntimeInterruptPending(void) {
+    return false;
+}
+
+PSCAL_WEAK void shellRuntimeNoteInterrupt(void) {
+}
+
 PSCAL_WEAK Value vmHostShellLastStatus(VM* vm) {
     (void)vm;
     return makeNil();

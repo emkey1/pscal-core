@@ -304,7 +304,7 @@ void pscalExploreTreeEnd(void) {
 }
 
 static void writeTree(const AST *node, const char *role) {
-    if (!node || s_explore.depth >= EXPLORE_MAX_DEPTH) return;
+    if (!node || astNoRoomFor(node) || s_explore.depth >= EXPLORE_MAX_DEPTH) return;
     const Token *token = node->token;
     const char *type = node->var_type == TYPE_UNKNOWN || node->var_type == TYPE_VOID ? NULL : varTypeToString(node->var_type);
     // As it's written in the source, not as the lexer folded it.
@@ -314,7 +314,8 @@ static void writeTree(const AST *node, const char *role) {
     writeTree(node->left, "left");
     writeTree(node->right, "right");
     writeTree(node->extra, "extra");
-    for (int i = 0; node->children && i < node->child_count; i++) writeTree(node->children[i], NULL);
+    // A method call's receiver is its left part and its first child.
+    for (int i = astOwnLeft(node) == node->left ? 0 : 1; i < node->child_count; i++) writeTree(node->children[i], NULL);
     pscalExploreNodeEnd();
 }
 

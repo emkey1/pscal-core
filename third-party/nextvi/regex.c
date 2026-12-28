@@ -67,6 +67,8 @@ static int compilecode(char *re_loc, rcode *prog, int sizecode, int flg)
 	int alt_label = 0, c, l, cnt;
 	int alt_stack[4096], altc = 0;
 	int cap_stack[4096 * 5], capc = 0;
+	if (pscalStackLow())
+		return -1; /* Too many look-arounds inside each other */
 
 	while (*re) {
 		switch (*re) {

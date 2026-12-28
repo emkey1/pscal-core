@@ -1,10 +1,11 @@
 #include "core/utils.h"
 #include "backend_ast/builtin.h"
 #include "third_party/yyjson/yyjson.h"
-#include "common/path_virtualization.h"
 #include "common/frontend_kind.h"
+#include "vm/vm.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,7 +27,7 @@ typedef struct {
 
 static JsonHandleEntry *jsonHandleTable = NULL;
 static size_t jsonHandleCapacity = 0;
-static pthread_mutex_t jsonHandleMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t jsonHandleMutex = PSCAL_WAIT_LOCK;
 static pthread_cond_t jsonHandleCond = PTHREAD_COND_INITIALIZER;
 
 static void jsonResetEntry(JsonHandleEntry *entry) {
@@ -241,7 +242,7 @@ static bool jsonReleaseValueHandle(int handle) {
         JsonHandleEntry *entry = &jsonHandleTable[idx];
         if (entry->kind == JSON_HANDLE_VAL) {
             while (entry->refcount > 0) {
-                pthread_cond_wait(&jsonHandleCond, &jsonHandleMutex);
+                pscalCondWait(&jsonHandleCond, &jsonHandleMutex, NULL);
             }
             jsonResetEntry(entry);
             pthread_cond_broadcast(&jsonHandleCond);
@@ -263,14 +264,14 @@ static yyjson_doc *jsonDetachDocHandle(int handle) {
             doc = entry->doc;
             entry->doc = NULL;
             while (entry->refcount > 0) {
-                pthread_cond_wait(&jsonHandleCond, &jsonHandleMutex);
+                pscalCondWait(&jsonHandleCond, &jsonHandleMutex, NULL);
             }
             for (size_t i = 0; i < jsonHandleCapacity; ++i) {
                 JsonHandleEntry *val_entry = &jsonHandleTable[i];
                 if (val_entry->kind == JSON_HANDLE_VAL && val_entry->doc == doc) {
                     val_entry->doc = NULL;
                     while (val_entry->refcount > 0) {
-                        pthread_cond_wait(&jsonHandleCond, &jsonHandleMutex);
+                        pscalCondWait(&jsonHandleCond, &jsonHandleMutex, NULL);
                     }
                     jsonResetEntry(val_entry);
                 }
@@ -363,6 +364,23 @@ static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
     return makeInt(handle);
 }
 
+/* yyjson_read_file, for a program: a pipe's input can take its time (vmOpenFile). */
+static yyjson_doc *jsonReadFile(struct VM_s *vm, const char *path, yyjson_read_err *err) {
+    yyjson_doc *doc = NULL;
+    memset(err, 0, sizeof(*err));
+    err->msg = "file opening failed";
+    FILE *file = vmOpenFile(vm, path, "rb");
+    if (!file) {
+        return NULL;
+    }
+    if (vmWaitBegin(vm)) {
+        doc = yyjson_read_fp(file, 0, NULL, err);
+        vmWaitEnd(vm);
+    }
+    fclose(file);
+    return doc;
+}
+
 static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count > 0) pscalCharArgToString(&args[0]);
     if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
@@ -370,9 +388,8 @@ static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
     const char *path = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
-    char host_path[PATH_MAX];
     yyjson_read_err err;
-    yyjson_doc *doc = yyjson_read_file(pscalPathVirtualized_hostPath(path, host_path), 0, NULL, &err);
+    yyjson_doc *doc = jsonReadFile(vm, path, &err);
     if (!doc && !frontendIsAether()) {
         /* As YyjsonRead: -1 for a file that cannot be read or is not JSON. */
         return makeInt(YYJSON_UNUSED_HANDLE);
@@ -402,9 +419,8 @@ static Value vmBuiltinAetherTryToonReadFile(struct VM_s *vm, int arg_count, Valu
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
     const char *path = AS_STRING(args[0]) ? AS_STRING(args[0]) : "";
-    char host_path[PATH_MAX];
     yyjson_read_err err;
-    yyjson_doc *doc = yyjson_read_file(pscalPathVirtualized_hostPath(path, host_path), 0, NULL, &err);
+    yyjson_doc *doc = jsonReadFile(vm, path, &err);
     bool ok = doc != NULL;
     if (!doc) doc = yyjson_read("null", 4, 0);
     if (!doc) {

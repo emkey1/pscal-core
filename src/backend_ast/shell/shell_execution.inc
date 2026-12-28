@@ -12,18 +12,6 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <stdlib.h>
-#define PIPE_SESSION(ctx) (&(ctx)->session)
-#define PIPE_SPOOL_FD(ctx) ((ctx)->session.spool_fd)
-#define PIPE_SPOOL_SIZE(ctx) ((ctx)->session.spool_size)
-#define PIPE_SPOOL_OWNED(ctx) ((ctx)->session.spool_owned)
-#define PIPE_STDOUT_FD(ctx) ((ctx)->session.stdout_fd)
-#define PIPE_STDERR_FD(ctx) ((ctx)->session.stderr_fd)
-#define PIPE_STDIN_FD(ctx) ((ctx)->session.stdin_fd)
-#define PIPE_STDOUT_OWNED(ctx) ((ctx)->session.stdout_owned)
-#define PIPE_STDERR_OWNED(ctx) ((ctx)->session.stderr_owned)
-#define PIPE_STDIN_OWNED(ctx) ((ctx)->session.stdin_owned)
-
-static int gShellPagerVirtualTTYFd = -1;
 
 static bool shellPathHasShebang(const char *path) {
     if (!path || !*path) {
@@ -49,8 +37,10 @@ static bool shellPathProbeExecutable(const char *path, char *display, size_t dis
     probes[probe_count++] = path;
 
 #if defined(PSCAL_TARGET_IOS)
+    /* probes[] keeps pointers to these: they live as long as it does. */
     char expanded[PATH_MAX];
     char stripped[PATH_MAX];
+    char stripped_expanded[PATH_MAX];
     if (path[0] == '/' && pathTruncateExpand(path, expanded, sizeof(expanded)) &&
         strcmp(expanded, path) != 0) {
         probes[probe_count++] = expanded;
@@ -58,7 +48,6 @@ static bool shellPathProbeExecutable(const char *path, char *display, size_t dis
     if (path[0] == '/' && pathTruncateStrip(path, stripped, sizeof(stripped)) &&
         strcmp(stripped, path) != 0) {
         probes[probe_count++] = stripped;
-        char stripped_expanded[PATH_MAX];
         if (pathTruncateExpand(stripped, stripped_expanded, sizeof(stripped_expanded)) &&
             strcmp(stripped_expanded, stripped) != 0) {
             probes[probe_count++] = stripped_expanded;
@@ -182,23 +171,6 @@ static bool shellResolveExecutionPath(const char *name, char *resolved, size_t r
     return copied >= 0 && (size_t)copied < resolved_size;
 }
 
-static void __attribute__((unused)) shellPagerPushVirtualTTYOverride(int fd) {
-    if (gShellPagerVirtualTTYFd >= 0) {
-        close(gShellPagerVirtualTTYFd);
-    }
-    gShellPagerVirtualTTYFd = fd;
-}
-
-static void __attribute__((unused)) shellPagerPopVirtualTTYOverride(void) {
-    if (gShellPagerVirtualTTYFd >= 0) {
-        close(gShellPagerVirtualTTYFd);
-        gShellPagerVirtualTTYFd = -1;
-    }
-}
-
-static int __attribute__((unused)) shellPagerGetVirtualTTYOverride(void) {
-    return gShellPagerVirtualTTYFd;
-}
 
 static void shellVprocFormatLabel(const ShellCommand *cmd, char *out, size_t out_sz) {
     if (!out || out_sz == 0) {
@@ -283,7 +255,10 @@ static ShellThreadLink shellThreadLinkCapture(void) {
     link.return_scope = gShellReturnScopeDepth + gShellThreadReturnScope;
     link.interactive = gShellInteractiveMode;
     link.line = gShellCurrentCommandLine;
-    if (!gShellRuntime.in_subshell) {
+    link.subshell = gShellRuntime.in_subshell;
+    if (!link.subshell) {
+        /* A stage or a job is no part of the shell, and starts afresh, with its functions. */
+        link.ctx = shellRuntimeCreateContextFrom(&gShellRuntimeDefault, shellGetContext());
         return link;
     }
     link.ctx = shellRuntimeCreateContext();
@@ -301,7 +276,7 @@ static void shellThreadLinkEnter(const ShellThreadLink *link) {
         gShellInteractiveMode = link->interactive;
         gShellCurrentCommandLine = link->line;
     }
-    if (link && link->ctx) {
+    if (link && link->subshell) {
         vprocEnvActivate(link->env);
         vprocSetSubshellPid(link->subshell_pid);
     }
@@ -315,6 +290,16 @@ static void shellThreadLinkRelease(ShellThreadLink *link) {
     if (link->env) {
         vprocEnvActivate(NULL);
         vprocSetSubshellPid(0);
+    }
+    vprocEnvRelease(link->env);
+    link->env = NULL;
+}
+
+/* For a thread that never started: this one keeps the environment it runs with. */
+static void shellThreadLinkDrop(ShellThreadLink *link) {
+    if (link->ctx) {
+        shellRuntimeDestroyContext(link->ctx);
+        link->ctx = NULL;
     }
     vprocEnvRelease(link->env);
     link->env = NULL;
@@ -454,6 +439,7 @@ static VProc *shellMakeStageVProc(int stdin_host,
     {
         int pid = vprocPid(vp);
         if (pid > 0) {
+            /* A trap is the shell's. With no job control a group signal reaches this too. */
             vprocResetCaughtSignals(pid);
             int job_mask = 0;
 #ifdef SIGTSTP
@@ -490,10 +476,6 @@ static VProc *shellCreateVProcForStage(int stdin_host,
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     VProc *parent = vprocPinCurrent();
     VProc *vp = shellMakeStageVProc(stdin_host, stdout_host, stderr_host, cols, rows, pid_hint, inherit_pscal_stdio);
-    if (vp) {
-        /* A trap is the shell's. With no job control a group signal reaches this too. */
-        vprocDefaultCaughtActions(vprocPid(vp));
-    }
     vprocUnpin(parent);
     /* The shell ignores it for itself. What it starts takes it as a child does on a host. */
     if (vp && !sigpipe_ignored) {
@@ -504,20 +486,27 @@ static VProc *shellCreateVProcForStage(int stdin_host,
 }
 #endif
 
-/* A NUL on the first line, as bash looks: a program for some other system, not a script. */
-static bool shellFileLooksBinary(const char *path) {
-    char head[80];
-    int fd = open(path, O_RDONLY);
-    ssize_t length = fd >= 0 ? read(fd, head, sizeof(head)) : -1;
-    if (fd >= 0) {
-        close(fd);
-    }
-    for (ssize_t i = 0; i < length && head[i] != '\n'; ++i) {
-        if (head[i] == '\0') {
-            return true;
-        }
+/* A program for some other system and not a script, by bash's rule: it begins like one, or its first
+ * `most` bytes have a NUL on the first line, or on the first two when the first is a #! line. */
+bool shellTextLooksBinary(const char *text, size_t length, size_t most) {
+    if (length > most) length = most;
+    if (length >= 4 && memcmp(text, "\177ELF", 4) == 0) return true;
+    int lines = length >= 2 && text[0] == '#' && text[1] == '!' ? 2 : 1;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] == '\0') return true;
+        if (text[i] == '\n' && --lines == 0) return false;
     }
     return false;
+}
+
+/* A NUL further on is nothing to the shell, as in bash. The text would end there. Returns their number. */
+size_t shellDropNulls(char *text, size_t length) {
+    size_t kept = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i]) text[kept++] = text[i];
+    }
+    text[kept] = '\0';
+    return length - kept;
 }
 
 /* `--deny proc` is the shell's "builtins only": its own commands, functions and control flow
@@ -604,15 +593,23 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
         return -1;
     }
 
-    if (shellFileLooksBinary(script_path)) {
-        runtimeError(vm, "%s: cannot execute binary file: Exec format error", cmd->argv[0]);
+    /* It is a program of its own, so only this command fails. */
+    if (pscalStackLacks(SHELL_CALL_ROOM)) {
+        runtimeError(vm, "%s: maximum script nesting level exceeded (%d)", cmd->argv[0], gShellScriptDepth);
         return 126;
     }
 
-    char *source = shellLoadFile(script_path);
+    size_t length = 0;
+    char *source = pscalReadTextFile(script_path, &length);
     if (!source) {
         return -1;
     }
+    if (shellTextLooksBinary(source, length, 128)) {
+        runtimeError(vm, "%s: cannot execute binary file: Exec format error", cmd->argv[0]);
+        free(source);
+        return 126;
+    }
+    shellDropNulls(source, length);
 
     char **saved_params = gParamValues;
     int saved_count = gParamCount;
@@ -659,10 +656,10 @@ static int shellTryRunScriptFallback(VM *vm, const ShellCommand *cmd) {
     /* A script run as a command has a directory of its own. */
     ShellCwdScope cwd_scope;
     shellCwdScopeEnter(&cwd_scope);
-    void *caller_calls = shellRuntimeCallStackPutAside();
+    void *caller = shellRuntimeCallerPutAside();
     shellRuntimeSetScriptName(cmd->argv[0]);
     int status = shellRunSource(source, cmd->argv[0], &opts, &exit_requested);
-    shellRuntimeCallStackBack(caller_calls);
+    shellRuntimeCallerBack(caller);
     shellCwdScopeLeave(&cwd_scope);
     free(source);
     bool had_program_ctx = program_scope.ctx != NULL;
@@ -1620,7 +1617,7 @@ static bool shellFdVarAssign(const char *name, int fd) {
             free(key);
         }
     } else {
-        ok = shellSetTrackedVariable(base, text, false);
+        ok = shellAssignVariable(base, text, false);
     }
     if (!ok) {
         shellReportRecoverableError(NULL, true, "%s: cannot assign fd to variable", base);
@@ -1704,6 +1701,8 @@ static void shellChildDefaultSignal(int signo) {
     }
 }
 
+/* 0, the error that keeps the command from starting, or that error's negative when there was no process
+ * to be had for it. */
 static int shellSpawnProcess(VM *vm,
                              const ShellCommand *cmd,
                              int stdin_fd,
@@ -1847,9 +1846,15 @@ static int shellSpawnProcess(VM *vm,
     shellFlushStandardStreams();
     /* A job's own command has nothing to come back to: it takes the job's process, which is what
      * `$!`, `kill` and `wait` know, and keeps what that process was started with. */
-    pid_t child = cmd->job_tail ? 0 : fork();
+    pid_t child = 0;
+    unsigned fork_wait = 1;
+    sigset_t mask;
+    while (!cmd->job_tail && (child = shellForkHoldingSignals(&mask)) < 0 &&
+           shellWaitToFork(errno, &fork_wait, false)) {
+    }
         if (child < 0) {
-            prep_error = errno;
+            /* No fault of the command's: what is running goes too. */
+            prep_error = -errno;
             goto spawn_cleanup;
         }
 
@@ -1927,6 +1932,9 @@ static int shellSpawnProcess(VM *vm,
                 shellSubshellResetStateListingJobs(dollar_pid);
             } else {
                 shellSubshellResetState(dollar_pid);
+            }
+            if (!cmd->job_tail) {
+                sigprocmask(SIG_SETMASK, &mask, NULL);
             }
 
             for (size_t i = 0; i < op_count; ++i) {
@@ -2234,38 +2242,60 @@ static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out
     return 0;
 }
 
+#if !defined(PSCAL_TARGET_IOS)
+static void shellChildEnded(int signo) {
+    (void)signo;
+}
+#endif
+
 /* For the wait builtin, which unlike a foreground command ends early: *signo_out says for which
  * signal, with no result and the job still running. A signal does not wake a blocking wait for
- * this: the trap's handler restarts it, and on iOS nothing reaches it. Polling is slower, so only a
- * shell with a trap does it: on iOS, with none, a signal that ends the shell takes effect when the
- * wait is over. */
+ * this: its handler restarts it, and on iOS nothing reaches it. */
 static int shellWaitPidForBuiltin(pid_t pid, ShellWaitResult *res, int *signo_out) {
     *signo_out = 0;
-    if (!shellRuntimeAnySignalTrapped()) {
-        return shellWaitPidDetailed(pid, false, res);
-    }
     memset(res, 0, sizeof(*res));
     res->pid = pid;
+#if !defined(PSCAL_TARGET_IOS)
+    /* Any handler, so that a child's end breaks into the sleep. */
+    struct sigaction had;
+    bool listens = sigaction(SIGCHLD, NULL, &had) == 0 && had.sa_handler == SIG_DFL;
+    if (listens) {
+        struct sigaction wake;
+        memset(&wake, 0, sizeof(wake));
+        sigemptyset(&wake.sa_mask);
+        wake.sa_handler = shellChildEnded;
+        wake.sa_flags = SA_RESTART;
+        (void)sigaction(SIGCHLD, &wake, NULL);
+    }
+#endif
+    int err = 0;
     useconds_t delay = 200;
     while (true) {
         int status = 0;
         pid_t waited = vprocWaitPidShim(pid, &status, WNOHANG);
         if (waited > 0) {
             shellWaitResultFill(res, status);
-            return 0;
+            break;
         }
         if (waited < 0 && errno != EINTR) {
-            return errno;
+            err = errno;
+            break;
         }
         *signo_out = shellRuntimeSignalEndingWait();
         if (*signo_out > 0) {
-            return 0;
+            break;
         }
         usleep(delay);
         if (delay < 20000) {
             delay *= 2;
         }
     }
+#if !defined(PSCAL_TARGET_IOS)
+    if (listens) {
+        (void)sigaction(SIGCHLD, &had, NULL);
+    }
+#endif
+    return err;
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -2534,11 +2564,6 @@ typedef struct {
 #endif
 
 #if defined(PSCAL_TARGET_IOS)
-static void shellVprocSigintHandler(int signo) {
-    (void)signo;
-    pscalRuntimeRequestSigint();
-}
-
 static bool shellStatusRepresentsStopSignal(int status, int *out_signal) {
     if (out_signal) {
         *out_signal = 0;
@@ -2652,6 +2677,17 @@ typedef struct {
     const ShellStageEnds *ends;
 } ShellStageCancelArg;
 
+/* A signal ended a stage, which has this status. `(exit 130)` has it too, and that is no news. */
+static void shellPipelineNoteSignal(ShellPipelineContext *ctx, int status) {
+    if (status > 128 && status < 128 + 32) {
+        atomic_fetch_or(&ctx->died_of, 1u << (status - 128));
+    }
+}
+
+static bool shellPipelineDiedOf(ShellPipelineContext *ctx, int status) {
+    return status > 128 && status < 128 + 32 && (atomic_load(&ctx->died_of) & (1u << (status - 128))) != 0;
+}
+
 /* The thread running this stage was cancelled with the stage's job. Nothing else would end the
  * stage or close what it holds, such as the write end of a pipe, or give PIPESTATUS its status. */
 static void shellInlineStageCancelled(void *arg) {
@@ -2660,6 +2696,7 @@ static void shellInlineStageCancelled(void *arg) {
     int status = 128 + (sig > 0 ? sig : SIGKILL);
     if (stage->ctx && stage->ctx->stage_status && stage->stage_pos < stage->ctx->stage_count) {
         stage->ctx->stage_status[stage->stage_pos] = status;
+        shellPipelineNoteSignal(stage->ctx, status);
     }
     /* The pipeline holds its ends too: kept, the stage after it would read for good. */
     if (stage->ctx && stage->ends) {
@@ -2735,17 +2772,6 @@ static void shellInProcessWorkerCleanup(void *arg) {
     free(ctx);
 }
 
-static void __attribute__((unused)) shellInstallVprocSigintHandler(VProc *vp) {
-    if (!vp) {
-        return;
-    }
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sigemptyset(&sa.sa_mask);
-    sa.sa_handler = shellVprocSigintHandler;
-    (void)vprocSigaction(vprocPid(vp), SIGINT, &sa, NULL);
-}
-
 #endif
 #if defined(PSCAL_TARGET_IOS)
 static void shellInProcessBackgroundCancelCleanup(void *arg) {
@@ -2783,10 +2809,9 @@ static void shellInProcessBackgroundCancelCleanup(void *arg) {
         free(ctx->bg_vm);
         ctx->bg_vm = NULL;
     }
-    if (ctx->bg_shell_ctx) {
-        free(ctx->bg_shell_ctx);
-        ctx->bg_shell_ctx = NULL;
-    }
+    shellRuntimeDestroyContext(ctx->bg_shell_ctx);
+    ctx->bg_shell_ctx = NULL;
+    shellThreadLinkRelease(&ctx->link);
 
     if (ctx->cmd) {
         shellFreeCommand(ctx->cmd);
@@ -2949,7 +2974,9 @@ static void *__attribute__((unused)) shellInProcessBackgroundMain(void *arg) {
     gShellCurrentBuiltinBackground = true;
     gShellBackgroundWorkerActive = true;
     const bool prev_in_background_job = gShellInBackgroundJob;
+    const bool prev_leaves_terminal = gShellLeavesTerminal;
     gShellInBackgroundJob = true;
+    gShellLeavesTerminal = true;
     if (PSCALRuntimeSetCurrentRuntimeContext && ctx->runtime_ctx) {
         ctx->prev_runtime_ctx = PSCALRuntimeGetCurrentRuntimeContext
             ? PSCALRuntimeGetCurrentRuntimeContext()
@@ -2993,7 +3020,8 @@ static void *__attribute__((unused)) shellInProcessBackgroundMain(void *arg) {
             shellRuntimeActivateContext(prev_ctx);
             prev_ctx = NULL;
             ctx->prev_shell_ctx = NULL;
-            free(bg_ctx);
+            shellRuntimeDestroyContext(bg_ctx);
+            ctx->link.ctx = NULL;
             ctx->bg_shell_ctx = NULL;
             bg_ctx = NULL;
         }
@@ -3114,12 +3142,8 @@ static void *__attribute__((unused)) shellInProcessBackgroundMain(void *arg) {
         ctx->bg_vm = NULL;
     }
     if (bg_ctx) {
-        if (ctx->link.ctx == bg_ctx) {
-            shellRuntimeDestroyContext(bg_ctx);
-            ctx->link.ctx = NULL;
-        } else {
-            free(bg_ctx);
-        }
+        shellRuntimeDestroyContext(bg_ctx);
+        ctx->link.ctx = NULL;
         ctx->bg_shell_ctx = NULL;
     }
     shellThreadLinkRelease(&ctx->link);
@@ -3134,6 +3158,7 @@ static void *__attribute__((unused)) shellInProcessBackgroundMain(void *arg) {
 #endif
     gShellCurrentBuiltinBackground = ctx->prev_bg_flag;
     gShellInBackgroundJob = prev_in_background_job;
+    gShellLeavesTerminal = prev_leaves_terminal;
     free(ctx);
     return NULL;
 }
@@ -3221,76 +3246,14 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd);
 
 #if defined(PSCAL_TARGET_IOS)
 static bool shellDupOntoTarget(VProc *vp, int src_fd, int target_fd, bool dbg, const char *label);
-static void shellPipelineSessionCloseSpool(ShellPipelineContext *ctx) {
-    if (!ctx) {
-        return;
-    }
-    if (PIPE_SPOOL_FD(ctx) >= 0 && PIPE_SPOOL_OWNED(ctx)) {
-        vprocHostClose(PIPE_SPOOL_FD(ctx));
-    }
-    PIPE_SPOOL_FD(ctx) = -1;
-    PIPE_SPOOL_SIZE(ctx) = 0;
-    PIPE_SPOOL_OWNED(ctx) = false;
-}
-
-static void shellPipelineSessionCloseStdStreams(ShellPipelineContext *ctx) {
-    if (!ctx) {
-        return;
-    }
-    if (PIPE_STDIN_FD(ctx) >= 0 && PIPE_STDIN_OWNED(ctx)) {
-        vprocHostClose(PIPE_STDIN_FD(ctx));
-    }
-    if (PIPE_STDOUT_FD(ctx) >= 0 && PIPE_STDOUT_OWNED(ctx)) {
-        vprocHostClose(PIPE_STDOUT_FD(ctx));
-    }
-    if (PIPE_STDERR_FD(ctx) >= 0 && PIPE_STDERR_OWNED(ctx)) {
-        vprocHostClose(PIPE_STDERR_FD(ctx));
-    }
-    PIPE_STDIN_FD(ctx) = -1;
-    PIPE_STDOUT_FD(ctx) = -1;
-    PIPE_STDERR_FD(ctx) = -1;
-    PIPE_STDIN_OWNED(ctx) = false;
-    PIPE_STDOUT_OWNED(ctx) = false;
-    PIPE_STDERR_OWNED(ctx) = false;
-}
-
-static void shellPipelineSessionRestoreStdStreams(ShellPipelineContext *ctx) {
-    if (!ctx) {
-        return;
-    }
-    if (PIPE_STDIN_FD(ctx) >= 0) {
-        vprocHostDup2(PIPE_STDIN_FD(ctx), STDIN_FILENO);
-        shellResetStandardStream(STDIN_FILENO);
-    }
-    if (PIPE_STDOUT_FD(ctx) >= 0) {
-        vprocHostDup2(PIPE_STDOUT_FD(ctx), STDOUT_FILENO);
-        shellResetStandardStream(STDOUT_FILENO);
-    }
-    if (PIPE_STDERR_FD(ctx) >= 0) {
-        vprocHostDup2(PIPE_STDERR_FD(ctx), STDERR_FILENO);
-        shellResetStandardStream(STDERR_FILENO);
-    }
-    shellPipelineSessionCloseStdStreams(ctx);
-}
-
-static void shellPipelineSessionSnapshotStdStreams(ShellPipelineContext *ctx) {
-    if (!ctx) {
-        return;
-    }
-    shellPipelineSessionCloseStdStreams(ctx);
-    /* A worker's redirections reach only its own slots, so it has nothing to put back. It
-     * would be putting back the shell's descriptors as they were when it looked: a pipe of
-     * a substitution that has ended, a copy of which keeps that substitution's reader
-     * waiting until now. */
+/* The next command reads and writes through streams of its own, on what its descriptors are then. */
+static void shellPipelineResetStreams(void) {
     if (gShellBackgroundWorkerActive) {
         return;
     }
-    PIPE_STDIN_FD(ctx) = vprocHostDup(STDIN_FILENO);
-    PIPE_STDOUT_FD(ctx) = vprocHostDup(STDOUT_FILENO);
-    PIPE_STDERR_FD(ctx) = vprocHostDup(STDERR_FILENO);
-    PIPE_STDIN_OWNED(ctx) = PIPE_STDIN_FD(ctx) >= 0;
-    PIPE_STDOUT_OWNED(ctx) = PIPE_STDOUT_FD(ctx) >= 0;
-    PIPE_STDERR_OWNED(ctx) = PIPE_STDERR_FD(ctx) >= 0;
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
+        shellResetStandardStream(fd);
+    }
 }
 #endif
 
@@ -3300,9 +3263,10 @@ static void shellResetPipeline(void) {
         return;
     }
 #if defined(PSCAL_TARGET_IOS)
-    shellPipelineSessionRestoreStdStreams(ctx);
-    shellPipelineSessionCloseSpool(ctx);
+    shellPipelineResetStreams();
     ctx->key_interrupted = false;
+    ctx->in_shell = false;
+    atomic_store(&ctx->died_of, 0);
     ctx->in_process = false;
     ctx->in_process_worker = false;
     ctx->session_stdio = NULL;
@@ -3341,6 +3305,7 @@ static void shellResetPipeline(void) {
         free(ctx->stage_status);
         ctx->stage_status = NULL;
     }
+    ctx->in_order = false;
 #endif
     if (ctx->pipes) {
         size_t pipe_count = (ctx->stage_count > 0) ? (ctx->stage_count - 1) : 0;
@@ -3382,6 +3347,53 @@ static void shellMaybeResetPipeline(void) {
     shellResetPipeline();
 }
 
+#if defined(PSCAL_TARGET_IOS)
+/* A stage that does not run lets go of its ends of the pipes. Kept, its neighbours would wait for it
+ * for good. */
+static void shellStageGiveUpEnds(ShellPipelineContext *ctx, size_t stage_pos) {
+    if (stage_pos + 1 < ctx->stage_count) {
+        if (ctx->pscal_pipe_write && ctx->pscal_pipe_write[stage_pos]) {
+            pscal_fd_close(ctx->pscal_pipe_write[stage_pos]);
+            ctx->pscal_pipe_write[stage_pos] = NULL;
+        }
+        if (ctx->pscal_pipe_write_hold && ctx->pscal_pipe_write_hold[stage_pos]) {
+            pscal_fd_close(ctx->pscal_pipe_write_hold[stage_pos]);
+            ctx->pscal_pipe_write_hold[stage_pos] = NULL;
+        }
+        if (ctx->pipes && ctx->pipes[stage_pos][1] >= 0) {
+            vprocHostClose(ctx->pipes[stage_pos][1]);
+            ctx->pipes[stage_pos][1] = -1;
+        }
+    }
+    if (stage_pos > 0) {
+        if (ctx->pscal_pipe_read && ctx->pscal_pipe_read[stage_pos - 1]) {
+            pscal_fd_close(ctx->pscal_pipe_read[stage_pos - 1]);
+            ctx->pscal_pipe_read[stage_pos - 1] = NULL;
+        }
+        if (ctx->pipes && ctx->pipes[stage_pos - 1][0] >= 0) {
+            vprocHostClose(ctx->pipes[stage_pos - 1][0]);
+            ctx->pipes[stage_pos - 1][0] = -1;
+        }
+    }
+}
+
+static void shellStageSettled(ShellPipelineContext *ctx, size_t stage_pos) {
+    if (ctx->in_order && atomic_load(&ctx->settled) <= stage_pos) {
+        atomic_store(&ctx->settled, stage_pos + 1);
+    }
+}
+
+/* All stages start at once, so near the limit a late one could take the last place and wait for ever for
+ * what an early one would have written. In order, the early ones run and end, and make room for the rest.
+ * False when this one got no process: the others wouldn't either. */
+static bool shellStageStarted(ShellPipelineContext *ctx, size_t stage_pos) {
+    while (ctx->in_order && atomic_load(&ctx->settled) <= stage_pos) {
+        usleep(1000);
+    }
+    return !ctx->in_order || !atomic_load(&ctx->fork_failure_told);
+}
+#endif
+
 static void shellAbortPipeline(void) {
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     if (!ctx->active) {
@@ -3389,10 +3401,28 @@ static void shellAbortPipeline(void) {
     }
 
 #if defined(PSCAL_TARGET_IOS)
-    shellPipelineSessionRestoreStdStreams(ctx);
-    shellPipelineSessionCloseSpool(ctx);
-#endif
-#if defined(PSCAL_TARGET_IOS)
+    shellPipelineResetStreams();
+    /* A stage that runs is using its ends and lets go of them itself. */
+    for (size_t i = 0; i < ctx->stage_count; ++i) {
+        if (!ctx->thread_started || !ctx->thread_started[i]) {
+            shellStageGiveUpEnds(ctx, i);
+        }
+    }
+    if (ctx->thread_started && ctx->threads) {
+        /* One that neither reads nor writes wouldn't notice that the others are gone. */
+        for (size_t i = 0; ctx->in_order && ctx->pids && i < atomic_load(&ctx->settled) && i < ctx->stage_count; ++i) {
+            if (ctx->thread_started[i] && ctx->pids[i] > 0) {
+                vprocKillShim(ctx->pids[i], SIGTERM);
+                vprocKillShim(ctx->pids[i], SIGCONT);
+            }
+        }
+        for (size_t i = 0; i < ctx->stage_count; ++i) {
+            if (ctx->thread_started[i]) {
+                pthread_join(ctx->threads[i], NULL);
+                ctx->thread_started[i] = false;
+            }
+        }
+    }
     if (ctx->pscal_pipe_read || ctx->pscal_pipe_write || ctx->pscal_pipe_write_hold) {
         size_t pipe_count = (ctx->stage_count > 0) ? (ctx->stage_count - 1) : 0;
         for (size_t i = 0; i < pipe_count; ++i) {
@@ -3415,14 +3445,6 @@ static void shellAbortPipeline(void) {
         ctx->pscal_pipe_read = NULL;
         ctx->pscal_pipe_write = NULL;
         ctx->pscal_pipe_write_hold = NULL;
-    }
-    if (ctx->thread_started && ctx->threads) {
-        for (size_t i = 0; i < ctx->stage_count; ++i) {
-            if (ctx->thread_started[i]) {
-                pthread_join(ctx->threads[i], NULL);
-                ctx->thread_started[i] = false;
-            }
-        }
     }
 #endif
     if (ctx->pipes) {
@@ -3460,6 +3482,22 @@ static void shellAbortPipeline(void) {
     shellResetPipeline();
 }
 
+/* bash's status for a command that got no process. */
+#define SHELL_STATUS_NO_FORK 254
+#define SHELL_STATUS_NO_PIPE 129
+
+/* No process or no pipe was to be had for a command, alone or in a pipeline. All that is running goes
+ * with it, as under bash: a script or a subshell ends, and a prompt drops the line. */
+static void shellGiveUpCommand(int status) {
+    shellAbortPipeline();
+    if (shellRuntimeIsInteractive() && !gShellRuntime.in_subshell) {
+        shellArithmeticExpansionFail();
+        shellUpdateStatus(status);
+    } else {
+        shellExpansionFailWith(status);
+    }
+}
+
 static bool shellEnsurePipeline(size_t stages, bool negated) {
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     shellResetPipeline();
@@ -3481,9 +3519,10 @@ static bool shellEnsurePipeline(size_t stages, bool negated) {
         ctx->window_cols = pscalRuntimeDetectWindowCols();
         ctx->window_rows = pscalRuntimeDetectWindowRows();
         ctx->sigpipe_ignored = shellRuntimeGetSignalTrapAction(SIGPIPE) == SHELL_TRAP_ACTION_IGNORE;
-        shellPipelineSessionCloseSpool(ctx);
-        shellPipelineSessionSnapshotStdStreams(ctx);
-//    fprintf(stderr, "[pipe] ensure stages=%zu in_process=1\n", stages);
+        ctx->in_order = stages > 1 && !vprocRoomForTasks(stages);
+        atomic_store(&ctx->settled, 0);
+        atomic_store(&ctx->fork_retry_told, false);
+        atomic_store(&ctx->fork_failure_told, false);
 #endif
     ctx->pids = calloc(stages, sizeof(pid_t));
     if (!ctx->pids) {
@@ -3559,13 +3598,11 @@ static bool shellEnsurePipeline(size_t stages, bool negated) {
             shellResetPipeline();
             return false;
         }
+        /* Each is made when its writer starts, as bash does: all of a long pipeline's at once are more
+         * files than a process may have open. */
         for (size_t i = 0; i < stages - 1; ++i) {
             ctx->pipes[i][0] = -1;
             ctx->pipes[i][1] = -1;
-            if (vprocHostPipe(ctx->pipes[i]) != 0) {
-                shellResetPipeline();
-                return false;
-            }
         }
 #endif
     }
@@ -3609,6 +3646,32 @@ static int shellPipelineNegate(const ShellPipelineContext *ctx, const ShellComma
     return turned;
 }
 
+/* As bash: a job stopped in a loop ends the loops of the function it is in, or the key would only start
+ * their next round. */
+static void shellEndLoopsOfStoppedJob(void) {
+    if (gShellLoopStackSize > gShellCallersLoops) {
+        shellLoopRequestBreakLevels((int)(gShellLoopStackSize - gShellCallersLoops));
+    }
+}
+
+/* Does a status of 128 and more stand for a signal? A subshell's does when it died of one, and `(exit 130)`
+ * did not. A program that caught Ctrl-C may end with 130 for it, as the compilers here do. */
+static bool shellStatusIsSignals(const ShellCommand *cmd, bool died_of_signal) {
+    return died_of_signal || !cmd || !cmd->body;
+}
+
+/* A stage of a job in the foreground died of Ctrl-C. As in bash that ends the line, though the last
+ * stage was done before (`sleep 9 | true`) or saw no more than the end of its input. With a trap the
+ * list goes on after the job, and its status is the last stage's. */
+static int shellJobInterrupted(int final_status) {
+    shellHandleStatusSignal(SIGINT);
+    ShellTrapAction action = shellRuntimeGetSignalTrapAction(SIGINT);
+    bool goes_on = action == SHELL_TRAP_ACTION_IGNORE ||
+                   (action == SHELL_TRAP_ACTION_COMMAND && shellRuntimeIsInteractive() &&
+                    !shellRuntimeInSubstitution() && gShellLoopStackSize == gShellCallersLoops);
+    return goes_on ? final_status : 128 + SIGINT;
+}
+
 static int shellFinishPipeline(const ShellCommand *tail_cmd) {
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     if (!ctx->active) {
@@ -3642,6 +3705,9 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                 }
                 saw_state = true;
                 final_status = wait_res.status_mapped;
+                if (WIFSIGNALED(wait_res.status_raw)) {
+                    shellPipelineNoteSignal(ctx, final_status);
+                }
                 if (wait_res.stopped) {
                     stopped_job = true;
                 } else if (ctx->pids && i < ctx->stage_count) {
@@ -3665,6 +3731,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
 #if defined(PSCAL_TARGET_IOS)
                 shellPrintJobSuspended(job, tail_cmd);
 #endif
+                shellEndLoopsOfStoppedJob();
                 ctx->last_status = final_status;
                 shellCloseVprocStreams();
                 shellResetPipeline();
@@ -3675,7 +3742,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             if (ctx->key_interrupted && final_status < 128) {
                 final_status = 128 + SIGINT;   // `cat | tr`: tr saw only the end of cat's output
             }
-            if (!ctx->background && final_status >= 128 && final_status < 128 + NSIG) {
+            if (shellPipelineDiedOf(ctx, final_status)) {
                 shellHandleStatusSignal(final_status - 128);
             }
             if (!saw_state) {
@@ -3761,7 +3828,8 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             final_status = 128 + SIGINT;   // `cat | tr`: tr saw only the end of cat's output
         }
         bool job_control = false;
-        if (!ctx->background) {
+        /* A builtin's status is only that, and a signal for it is the shell's to act on. */
+        if (!ctx->background && !ctx->in_shell) {
             shellEnsureJobControl();
             job_control = shellMonitorOn() && job_pgid > 0;
             if (job_control) {
@@ -3773,12 +3841,14 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                 died_of_interrupt = died_of_interrupt || ctx->stage_status[i] == 128 + SIGINT;
             }
             shellRuntimeSettleInterrupt(ctx->interrupt_pending_at_start, died_of_interrupt);
-            if (final_status >= 128 && final_status < 128 + NSIG) {
+            if (job_control && shellPipelineDiedOf(ctx, 128 + SIGINT)) {
+                final_status = shellJobInterrupted(final_status);
+            } else if (shellPipelineDiedOf(ctx, final_status)) {
                 shellHandleStatusSignal(final_status - 128);
             }
         }
 
-        if (!ctx->background && job_control &&
+        if (job_control && shellPipelineDiedOf(ctx, final_status) &&
             shellStatusRepresentsStopSignal(final_status, NULL)) {
             ShellJob *job = NULL;
             if (tail_cmd) {
@@ -3790,6 +3860,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
 #if defined(PSCAL_TARGET_IOS)
             shellPrintJobSuspended(job, tail_cmd);
 #endif
+            shellEndLoopsOfStoppedJob();
             ctx->last_status = final_status;
             shellCloseVprocStreams();
             shellResetPipeline();
@@ -3811,7 +3882,15 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
         bool job_control = shellMonitorOn() && job_pgid > 0;
         bool stopped_job = false;
         /* As bash 5: a stage that dealt with Ctrl-C speaks for the whole pipeline. */
-        bool died_of_interrupt = ctx->launched > 0;
+        bool died_of_interrupt = false;
+        bool dealt_with_interrupt = false;
+        bool died_of_signal = false;
+        uint64_t ended_otherwise = 0;
+#if !defined(PSCAL_TARGET_IOS)
+        gShellForegroundStages.ended = 0;
+        gShellForegroundStages.count = ctx->launched;
+        gShellForegroundStages.pids = ctx->pids;
+#endif
 
         if (job_control) {
             shellJobControlSetForeground(job_pgid);
@@ -3841,8 +3920,14 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                 stopped_job = true;
                 final_status = wait_res.status_mapped;
             } else {
-                died_of_interrupt = died_of_interrupt && WIFSIGNALED(wait_res.status_raw) &&
-                                    WTERMSIG(wait_res.status_raw) == SIGINT;
+                if (WIFSIGNALED(wait_res.status_raw) && WTERMSIG(wait_res.status_raw) == SIGINT) {
+                    died_of_interrupt = true;
+                } else if (i < 64) {
+                    ended_otherwise |= (uint64_t)1 << i;
+                } else {
+                    dealt_with_interrupt = true;
+                }
+                died_of_signal = died_of_signal || WIFSIGNALED(wait_res.status_raw);
                 final_status = shellPipelineNextStatus(final_status, wait_res.status_mapped);
                 ctx->pids[i] = -1;
                 if (i < SHELL_PIPESTATUS_MAX) {
@@ -3852,13 +3937,21 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             }
         }
         gShellPipeStatusFresh = ctx->launched > 0;
-        shellRuntimeSettleInterrupt(ctx->interrupt_pending_at_start, died_of_interrupt);
+#if !defined(PSCAL_TARGET_IOS)
+        gShellForegroundStages.pids = NULL;
+        ended_otherwise &= ~gShellForegroundStages.ended;
+#endif
+        dealt_with_interrupt = dealt_with_interrupt || ended_otherwise != 0;
+        shellRuntimeSettleInterrupt(ctx->interrupt_pending_at_start, died_of_interrupt && !dealt_with_interrupt);
 
         if (job_control) {
             shellJobControlRestoreForeground();
         }
 
-        if (!ctx->background && final_status >= 128 && final_status < 128 + NSIG) {
+        if (job_control && died_of_interrupt && !stopped_job) {
+            final_status = shellJobInterrupted(final_status);
+        } else if (final_status >= 128 && final_status < 128 + NSIG &&
+                   shellStatusIsSignals(tail_cmd, died_of_signal)) {
             shellHandleStatusSignal(final_status - 128);
         }
 
@@ -3873,6 +3966,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
 #if defined(PSCAL_TARGET_IOS)
             shellPrintJobSuspended(job, tail_cmd);
 #endif
+            shellEndLoopsOfStoppedJob();
             ctx->last_status = final_status;
             shellResetPipeline();
             shellUpdateStatus(final_status);
@@ -3930,35 +4024,19 @@ static bool shellEnsureExecRedirBackup(int target_fd,
     backup.saved_fd = -1;
     backup.saved_valid = false;
     backup.was_closed = false;
-    backup.use_vproc = false;
     backup.vproc_saved_fd = -1;
     backup.slot_only = false;
-    backup.slot_empty = false;
 #if defined(PSCAL_TARGET_IOS)
-    /* shellDupOntoTarget() rewrites the fd table of whatever vproc is current,
-     * so snapshot that entry against the same vproc -- not `active_vp` below,
-     * which is deliberately blanked for in-process pipeline stages. */
-    VProc *vp_mutated = vprocCurrent();
-    if (vp_mutated) {
+    VProc *vp = vprocCurrent();
+    if (vp) {
         /* Clear of the source too: `>&$fd` with that closed must not find this copy there. */
-        backup.vproc_saved_fd = vprocDupAbove(vp_mutated, target_fd, avoid_fd >= 10 ? avoid_fd + 1 : 10);
-        backup.slot_only = target_fd > STDERR_FILENO;
-        backup.slot_empty = backup.vproc_saved_fd < 0 && vprocTranslateFd(vp_mutated, target_fd) < 0;
-    }
-    if (backup.slot_only) {
+        backup.vproc_saved_fd = vprocDupAbove(vp, target_fd, avoid_fd >= 10 ? avoid_fd + 1 : 10);
+        if (backup.vproc_saved_fd < 0 && errno != EBADF) {
+            return false;
+        }
+        backup.slot_only = true;
         goto store_backup;
     }
-    VProc *active_vp = vp_mutated;
-    bool want_vproc_restore = gShellSkipHostStdio;
-    if (gShellRuntime.pipeline.in_process && !gShellBackgroundWorkerActive && !want_vproc_restore) {
-        /* In-process pipelines run with a synthetic vproc whose stdio does not
-         * match the shell's host fds. Backup/restore must target the real host
-         * descriptors so interactive input is restored after the stage ends. */
-        active_vp = NULL;
-    }
-#else
-    VProc *active_vp = NULL;
-    (void)active_vp;
 #endif
     /* A saved copy stays clear of the numbers a script can name, as bash's does at 10:
      * `2>/dev/null >&3` must not find a saved stderr in descriptor 3. */
@@ -3967,72 +4045,27 @@ static bool shellEnsureExecRedirBackup(int target_fd,
         min_fd = avoid_fd + 1;
     }
     int dup_fd = -1;
-#if defined(PSCAL_TARGET_IOS)
-    int source_fd = target_fd;
-    if (want_vproc_restore) {
-        VProcSessionStdio *session_stdio = vprocSessionStdioCurrent();
-        int session_fd = -1;
-        if (session_stdio && !vprocSessionStdioIsDefault(session_stdio)) {
-            if (target_fd == STDIN_FILENO) {
-                session_fd = session_stdio->stdin_host_fd;
-            } else if (target_fd == STDOUT_FILENO) {
-                session_fd = session_stdio->stdout_host_fd;
-            } else if (target_fd == STDERR_FILENO) {
-                session_fd = session_stdio->stderr_host_fd;
-            }
-        }
-        if (session_fd >= 0) {
-            source_fd = session_fd;
-        } else if (vp_mutated) {
-            /* Not the host's own number: that is the whole app's, and a substitution moves
-             * only the slot. A pty session, the app's, has no host descriptors of its own,
-             * so it comes here too. */
-            int host_src = vprocTranslateFd(vp_mutated, target_fd);
-            if (host_src >= 0) {
-                source_fd = host_src;
-            }
-        }
-        backup.use_vproc = true;
-    } else if (active_vp) {
-        int host_src = vprocTranslateFd(active_vp, target_fd);
-        if (host_src >= 0) {
-            source_fd = host_src;
-            backup.use_vproc = true;
-        }
-    }
-#else
-    int source_fd = target_fd;
-#endif
-    if (source_fd < 0) {
-        /* Session stdio can transiently report unknown host fds during tab
-         * bootstrap; fall back to the actual target descriptor snapshot. */
-        source_fd = target_fd;
-    }
-    if (source_fd < 0) {
-        errno = EBADF;
-        return false;
-    }
 #ifdef F_DUPFD_CLOEXEC
-    dup_fd = fcntl(source_fd, F_DUPFD_CLOEXEC, min_fd);
+    dup_fd = fcntl(target_fd, F_DUPFD_CLOEXEC, min_fd);
     if (dup_fd < 0 && errno == EINVAL) {
         dup_fd = -1;
     }
 #endif
     if (dup_fd < 0) {
-        dup_fd = fcntl(source_fd, F_DUPFD, min_fd);
+        dup_fd = fcntl(target_fd, F_DUPFD, min_fd);
         if (dup_fd >= 0) {
             fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
         }
     }
     if (dup_fd < 0) {
-        dup_fd = vprocHostDup(source_fd);
+        dup_fd = vprocHostDup(target_fd);
         if (dup_fd >= 0) {
             fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
         }
     }
     if (dup_fd >= 0 && avoid_fd >= 0 && dup_fd == avoid_fd) {
 #ifdef F_DUPFD_CLOEXEC
-        int alt_fd = fcntl(source_fd, F_DUPFD_CLOEXEC, avoid_fd + 1);
+        int alt_fd = fcntl(target_fd, F_DUPFD_CLOEXEC, avoid_fd + 1);
         if (alt_fd >= 0) {
             vprocHostClose(dup_fd);
             dup_fd = alt_fd;
@@ -4044,7 +4077,7 @@ static bool shellEnsureExecRedirBackup(int target_fd,
 #endif
         if (dup_fd >= 0 && dup_fd == avoid_fd) {
             if (alt_fd < 0) {
-                alt_fd = fcntl(source_fd, F_DUPFD, avoid_fd + 1);
+                alt_fd = fcntl(target_fd, F_DUPFD, avoid_fd + 1);
                 if (alt_fd >= 0) {
                     fcntl(alt_fd, F_SETFD, FD_CLOEXEC);
                 }
@@ -4077,6 +4110,12 @@ store_backup:
             if (backup.saved_valid && backup.saved_fd >= 0) {
                 vprocHostClose(backup.saved_fd);
             }
+#if defined(PSCAL_TARGET_IOS)
+            if (backup.vproc_saved_fd >= 0) {
+                (void)vprocClose(vp, backup.vproc_saved_fd);
+            }
+#endif
+            errno = ENOMEM;
             return false;
         }
         *backups = resized;
@@ -4100,120 +4139,26 @@ static void shellResetStandardStream(int fd) {
     }
 }
 
-/* Duplicate src onto target, updating both the host fd and (when present) the
- * current vproc's fd table. */
+/* On iOS both numbers are slots of the shell's vproc. The process's own 0, 1 and 2 belong to every
+ * tab: moving those let one tab's command hold another tab's pipe open, and a background job wrote
+ * into the file of the command in the foreground. */
 static bool shellDupOntoTarget(VProc *vp, int src_fd, int target_fd, bool dbg, const char *label) {
     if (target_fd < 0) {
         errno = EBADF;
         return false;
     }
-    int host_src = src_fd;
 #if defined(PSCAL_TARGET_IOS)
-    bool src_has_host_side = true;
-    bool skip_host_dup = gShellBackgroundWorkerActive || gShellSkipHostStdio;
-    /* In-process pipelines must still duplicate host stdio so downstream stages
-     * see the correct descriptors; ignore skip_host_dup in that case. */
-    if (gShellRuntime.pipeline.active &&
-        gShellRuntime.pipeline.in_process &&
-        !gShellBackgroundWorkerActive) {
-        skip_host_dup = false;
-    }
-    /* Only stdio has a host side to keep in step. Above it the number means the slot, and
-     * the host's descriptor of that number is someone else's, such as the Go runtime's
-     * kqueue: dup2 onto it ends the whole app. */
-    if (vp && target_fd > STDERR_FILENO) {
-        skip_host_dup = true;
-    }
-    if (vp) {
-        int translated = vprocTranslateFd(vp, src_fd);
-        src_has_host_side = translated >= 0;
-        if (translated >= 0) {
-            host_src = translated;
-        } else if (src_fd > STDERR_FILENO) {
-            /* The number names a slot, and that slot has no host side. The host's
-             * descriptor of that number is not this one: `>&7` must not write into it. */
-            host_src = -1;
-        }
-    }
+    int rc = vp ? vprocDup2(vp, src_fd, target_fd) : vprocHostDup2(src_fd, target_fd);
+#else
+    (void)vp;
+    int rc = dup2(src_fd, target_fd);
 #endif
-    int hrc = 0;
-#if defined(PSCAL_TARGET_IOS)
-    if (vp) {
-        int vrc = vprocDup2(vp, src_fd, target_fd);
+    if (dbg) {
         int dup_errno = errno;
-        if (dbg) {
-            fprintf(stderr, "[redir] vprocDup2 %d->%d rc=%d host_src=%d (%s)\n",
-                    src_fd, target_fd, vrc, host_src, label ? label : "");
-        }
-        /* That slot is closed. Its number means nothing on the host: `>&2` after `2>&-` must
-         * not reach the process's stderr. */
-        if (vrc < 0 && dup_errno == EBADF) {
-            errno = EBADF;
-            return false;
-        }
-        /* A slot that is one of the VM's own pipes or terminals has no host side, and the
-         * slot is all there is to copy. The host's descriptor of the same number is the app's
-         * own, which another thread may be changing at this moment: `cmd 2>&1 | head` lost
-         * its output to "1: Bad file descriptor" about once in a thousand runs. */
-        if (vrc >= 0 && !src_has_host_side) {
-            shellResetStandardStream(target_fd);
-            return true;
-        }
-        if (vrc < 0 && skip_host_dup) {
-            int restore_rc = -1;
-            if (host_src >= 0) {
-                restore_rc = vprocRestoreHostFd(vp, target_fd, host_src);
-            }
-            if (restore_rc >= 0) {
-                if (dbg) {
-                    fprintf(stderr, "[redir] vprocRestoreHostFd fallback %d->%d rc=%d (%s)\n",
-                            host_src, target_fd, restore_rc, label ? label : "");
-                }
-                shellResetStandardStream(target_fd);
-                return true;
-            }
-            if (dbg) {
-                fprintf(stderr, "[redir] vprocDup2 %d->%d failed with skip_host_dup (%s): %s\n",
-                        src_fd, target_fd, label ? label : "", strerror(errno));
-            }
-            return false;
-        }
-        /* Never touch the process-wide stdio when running in a background worker;
-         * the interactive shell shares host fds across threads. */
-        if (!skip_host_dup && host_src >= 0) {
-            hrc = vprocHostDup2(host_src, target_fd);
-            if (dbg) {
-                fprintf(stderr, "[redir] vprocHostDup2 %d->%d rc=%d (%s)\n",
-                        host_src, target_fd, hrc, label ? label : "");
-            }
-        }
-        if (!skip_host_dup && host_src < 0 && src_fd >= 0) {
-            hrc = dup2(src_fd, target_fd);
-        }
-        if (!skip_host_dup && hrc >= 0 && vrc < 0) {
-            /* If host dup succeeded but vproc dup failed, re-sync vproc's fd
-             * table from the live target host descriptor so shim writes follow
-             * the same destination as process stdio. */
-            int restore_rc = vprocRestoreHostFd(vp, target_fd, target_fd);
-            if (dbg) {
-                fprintf(stderr, "[redir] vprocRestoreHostFd %d rc=%d (%s)\n",
-                        target_fd, restore_rc, label ? label : "");
-            }
-            if (restore_rc < 0) {
-                return false;
-            }
-        }
-    } else
-#endif
-    {
-        hrc = dup2((host_src >= 0) ? host_src : src_fd, target_fd);
+        fprintf(stderr, "[redir] dup2 %d->%d rc=%d (%s)\n", src_fd, target_fd, rc, label ? label : "");
+        errno = dup_errno;
     }
-    if (hrc < 0) {
-        if (dbg) {
-            fprintf(stderr, "[redir] dup %d->%d failed: %s (%s)\n",
-                    (host_src >= 0) ? host_src : src_fd,
-                    target_fd, strerror(errno), label ? label : "");
-        }
+    if (rc < 0) {
         return false;
     }
     shellResetStandardStream(target_fd);
@@ -4224,59 +4169,33 @@ static void shellRestoreExecRedirections(ShellExecRedirBackup *backups, size_t c
     if (!backups) {
         return;
     }
-#if defined(PSCAL_TARGET_IOS)
-    VProc *active_vp = vprocCurrent();
-    bool skip_host_restore = gShellBackgroundWorkerActive || gShellSkipHostStdio;
-    if (gShellRuntime.pipeline.active &&
-        gShellRuntime.pipeline.in_process &&
-        !gShellBackgroundWorkerActive) {
-        skip_host_restore = false;
-    }
-#else
-    VProc *active_vp = NULL;
-    bool skip_host_restore = false;
-#endif
     for (size_t i = 0; i < count; ++i) {
         ShellExecRedirBackup *backup = &backups[i];
-        bool touched = false;
-        if (backup->saved_valid && backup->saved_fd >= 0) {
-            if (!skip_host_restore) {
-                (void)vprocHostDup2(backup->saved_fd, backup->target_fd);
-                touched = true;
-            }
-            if (backup->use_vproc && active_vp && !backup->slot_empty) {
-                (void)vprocRestoreHostFd(active_vp, backup->target_fd, backup->saved_fd);
-                touched = true;
-            }
-        } else if (backup->was_closed) {
-            if (!skip_host_restore) {
-                vprocHostClose(backup->target_fd);
-                touched = true;
-            }
-        }
 #if defined(PSCAL_TARGET_IOS)
-        /* Put the vproc's own fd entry back. This is the exact inverse of the
-         * vprocDup2() in shellDupOntoTarget(), and it is the only restore that
-         * works when the entry is a PTY-backed pscal_fd -- an app session's
-         * stdio -- because there the host descriptor carries no equivalent and
-         * the entry would otherwise keep pointing at the redirection target,
-         * silently swallowing every later write. */
-        if (backup->vproc_saved_fd >= 0) {
-            if (active_vp) {
-                if (vprocDup2(active_vp, backup->vproc_saved_fd, backup->target_fd) >= 0) {
-                    touched = true;
-                }
-                (void)vprocClose(active_vp, backup->vproc_saved_fd);
+        if (backup->slot_only) {
+            VProc *vp = vprocCurrent();
+            if (!vp) {
+                continue;
             }
-            backup->vproc_saved_fd = -1;
-        } else if ((backup->slot_only || backup->slot_empty) && active_vp) {
-            (void)vprocClose(active_vp, backup->target_fd);
-            touched = true;
+            if (backup->vproc_saved_fd >= 0) {
+                (void)vprocDup2(vp, backup->vproc_saved_fd, backup->target_fd);
+                (void)vprocClose(vp, backup->vproc_saved_fd);
+                backup->vproc_saved_fd = -1;
+            } else {
+                (void)vprocClose(vp, backup->target_fd);
+            }
+            shellResetStandardStream(backup->target_fd);
+            continue;
         }
 #endif
-        if (touched) {
-            shellResetStandardStream(backup->target_fd);
+        if (backup->saved_valid && backup->saved_fd >= 0) {
+            (void)vprocHostDup2(backup->saved_fd, backup->target_fd);
+        } else if (backup->was_closed) {
+            vprocHostClose(backup->target_fd);
+        } else {
+            continue;
         }
+        shellResetStandardStream(backup->target_fd);
     }
 }
 
@@ -4551,6 +4470,61 @@ static void shellFdVarsEndWithCommand(ShellCommand *cmd) {
     }
 }
 
+/* A call the shell itself waits in is restarted after a signal, and on iOS none breaks into it. Between these
+ * Ctrl-C, the signals with a trap and those that end the shell do. */
+static void shellSignalsBreakCalls(bool on) {
+#if defined(PSCAL_TARGET_IOS)
+    vprocSetShellWaits(on ? (uint32_t)shellSignalsToActOn(true) : 0, false);
+#else
+    for (int signo = 1; signo < NSIG; ++signo) {
+        if (signo == SIGINT || gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_COMMAND) {
+            (void)siginterrupt(signo, on);
+        }
+    }
+#endif
+}
+
+/* A signal broke into a call the shell waited in. A trap runs, and the wait goes on. Anything else ends the
+ * command. */
+static bool shellWaitEndsHere(void) {
+    shellSignalsBreakCalls(false);
+    shellRuntimeProcessPendingSignals();
+    bool ends = gShellExitRequested || (gShellCurrentVm && gShellCurrentVm->exit_requested);
+#if defined(PSCAL_TARGET_IOS)
+    /* A program's redirection, or a builtin in a longer pipeline. */
+    ends = ends || vprocCurrentDyingSignal() > 0;
+#endif
+    if (!ends) {
+        shellSignalsBreakCalls(true);
+    }
+    errno = EINTR;
+    return ends;
+}
+
+/* A FIFO's open waits for its other end. What ends the wait leaves EINTR. */
+static int shellOpenWaiting(const char *path, int flags, mode_t mode) {
+#if defined(PSCAL_TARGET_IOS)
+    #define SHELL_OPEN(p, f, m) vprocHostOpen(p, f, m)
+#else
+    #define SHELL_OPEN(p, f, m) open(p, f, m)
+    struct stat st;
+    if ((flags & O_NONBLOCK) || stat(path, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+        return open(path, flags, mode);
+    }
+#endif
+    shellSignalsBreakCalls(true);
+    int fd = SHELL_OPEN(path, flags, mode);
+    int err = errno;
+    while (fd < 0 && err == EINTR && !shellWaitEndsHere()) {
+        fd = SHELL_OPEN(path, flags, mode);
+        err = errno;
+    }
+    #undef SHELL_OPEN
+    shellSignalsBreakCalls(false);
+    errno = err;
+    return fd;
+}
+
 static bool shellApplyExecRedirections(const ShellCommand *cmd,
                                        ShellExecRedirBackup **out_backups,
                                        size_t *out_count) {
@@ -4646,17 +4620,19 @@ static bool shellApplyExecRedirections(const ShellCommand *cmd,
                     }
                     vfd = vprocOpenShim(redir->path, named_flags, redir->mode);
                 } else {
-                    fd = vprocHostOpen(open_path, redir->flags, redir->mode);
+                    fd = shellOpenWaiting(open_path, redir->flags, redir->mode);
                 }
 #else
-                fd = open(open_path, redir->flags, redir->mode);
+                fd = shellOpenWaiting(open_path, redir->flags, redir->mode);
 #endif
                 if (fd < 0 && vfd < 0) {
                     int err = errno;
                     if (dbg) {
                         fprintf(stderr, "[redir] open failed: %s\n", strerror(err));
                     }
-                    shellRedirectionFailed(redir->path, err);
+                    if (err != EINTR) {
+                        shellRedirectionFailed(redir->path, err);
+                    }
                     goto redir_error;
                 }
 #if defined(PSCAL_TARGET_IOS)
@@ -5030,11 +5006,6 @@ static int shellRunBuiltinInProcess(VM *vm,
                                gShellRuntime.pipeline.in_process &&
                                !gShellBackgroundWorkerActive;
     VProc *active_vp = vprocCurrent();
-    bool prev_skip_host = gShellSkipHostStdio;
-    /* Background workers share the interactive stdio; avoid touching host fds. */
-    if (gShellBackgroundWorkerActive) {
-        gShellSkipHostStdio = true;
-    }
     if (pipe_dbg) {
         fprintf(stderr, "[run-builtin] active_vp=%p stdin_fd=%d stdout_fd=%d stderr_fd=%d\n",
                 (void *)active_vp, stdin_fd, stdout_fd, stderr_fd);
@@ -5473,10 +5444,10 @@ cleanup:
 #if defined(PSCAL_TARGET_IOS)
     if (pipe_dbg && backups && backup_count > 0) {
         for (size_t bi = 0; bi < backup_count; ++bi) {
-            fprintf(stderr, "[redir-restore] target=%d saved_fd=%d use_vproc=%d was_closed=%d\n",
+            fprintf(stderr, "[redir-restore] target=%d saved_fd=%d slot_only=%d was_closed=%d\n",
                     backups[bi].target_fd,
                     backups[bi].saved_fd,
-                    (int)backups[bi].use_vproc,
+                    (int)backups[bi].slot_only,
                     (int)backups[bi].was_closed);
         }
     }
@@ -5486,7 +5457,6 @@ cleanup:
     /* Per-thread stream caches can hold buffered pipeline output; always close
      * them at stage end so data is flushed before the thread exits. */
     shellCloseVprocStreams();
-    gShellSkipHostStdio = prev_skip_host;
 #endif
     return status;
 }
@@ -5501,6 +5471,7 @@ static int shellStageParentPid(int shell_pid) {
     return waiter_pid > 0 ? waiter_pid : shell_pid;
 }
 
+/* The stage's status, or -1 when there was no process to be had for it. */
 static int shellPipelineRunStage(VM *vm,
                                  ShellPipelineContext *ctx,
                                  ShellCommand *cmd,
@@ -5609,18 +5580,39 @@ static int shellPipelineRunStage(VM *vm,
         pid_hint = (int)ctx->pids[stage_pos];
     }
     bool inherit_pscal_stdio = true;
-    VProc *vp = shellCreateVProcForStage(stdin_fd,
-                                         stdout_fd,
-                                         stderr_fd,
-                                         ctx->window_cols > 0 ? ctx->window_cols : pscalRuntimeDetectWindowCols(),
-                                         ctx->window_rows > 0 ? ctx->window_rows : pscalRuntimeDetectWindowRows(),
-                                         pid_hint,
-                                         inherit_pscal_stdio,
-                                         ctx->sigpipe_ignored);
+    VProc *vp;
+    unsigned fork_wait = 1;
+    int speaks = -1; /* not known yet */
+    while (!(vp = shellCreateVProcForStage(stdin_fd,
+                                           stdout_fd,
+                                           stderr_fd,
+                                           ctx->window_cols > 0 ? ctx->window_cols : pscalRuntimeDetectWindowCols(),
+                                           ctx->window_rows > 0 ? ctx->window_rows : pscalRuntimeDetectWindowRows(),
+                                           pid_hint,
+                                           inherit_pscal_stdio,
+                                           ctx->sigpipe_ignored))) {
+        int error = errno;
+        if (speaks < 0) {
+            speaks = !atomic_exchange(&ctx->fork_retry_told, true);
+        }
+        if (!shellWaitToFork(error, &fork_wait, !speaks)) {
+            break;
+        }
+    }
     if (!vp) {
-        runtimeError(vm, "pipeline: failed to allocate vproc");
-        shellUpdateStatus(1);
-        return 1;
+        int error = errno;
+        vprocDiscard(pid_hint);
+        if (!pipeline_head && stdin_fd >= 0) {
+            vprocHostClose(stdin_fd);
+        }
+        if (!pipeline_tail && stdout_fd >= 0) {
+            vprocHostClose(stdout_fd);
+        }
+        shellStageGiveUpEnds(ctx, stage_pos);
+        if (!atomic_exchange(&ctx->fork_failure_told, true)) {
+            shellReportRecoverableError(vm, true, "fork: %s", strerror(error));
+        }
+        return -1;
     }
     int shell_pid = vprocGetShellSelfPid();
     if (shell_pid > 0) {
@@ -5630,7 +5622,16 @@ static int shellPipelineRunStage(VM *vm,
             vprocSetSid(vprocPid(vp), shell_sid);
         }
     }
-    pid_t group = (ctx->pgid > 0) ? ctx->pgid
+    /* A lone builtin, function or `eval` is the shell itself: `$$` and the group are the shell's, the
+     * terminal stays with it, and so do the signals. */
+    const bool in_shell = ctx->stage_count == 1 && cmd && !cmd->body && !ctx->background && !cmd->background &&
+                          (shellStageLeavesJobsToShell(cmd) || (cmd->argc > 0 && shellNameRunsInShell(cmd->argv[0])));
+    ctx->in_shell = in_shell;
+    if (in_shell) {
+        vprocSetNotAProcess(vprocPid(vp));
+    }
+    pid_t group = in_shell ? shellOwnGroup()
+                : (ctx->pgid > 0) ? ctx->pgid
                 : ((ctx->launched > 0 && ctx->pids) ? ctx->pids[0] : -1);
     if (group <= 0) {
         group = vprocPid(vp);
@@ -5650,7 +5651,7 @@ static int shellPipelineRunStage(VM *vm,
     }
 #if defined(PSCAL_TARGET_IOS)
     /* Keep foreground stage groups aligned with job control state. */
-    if (!ctx->background && !cmd->background && shellMonitorOn() && ctx->pgid > 0) {
+    if (!in_shell && !ctx->background && !cmd->background && shellMonitorOn() && ctx->pgid > 0) {
         shellJobControlSetForeground(ctx->pgid);
     }
 #endif
@@ -5658,15 +5659,15 @@ static int shellPipelineRunStage(VM *vm,
      * builtins, and its own commands would run the trap again. A subshell and a job are children. */
     if (ctx->stage_count == 1 && cmd && !cmd->body) {
         vprocSetSilentToParent(vprocPid(vp), true);
-        /* In a pipeline these run apart, as a subshell does; here `$$` is the shell, as bash has it. */
-        const char *stage_name = cmd->argc > 0 ? cmd->argv[0] : NULL;
-        if (stage_name && (strcmp(stage_name, ".") == 0 || strcmp(stage_name, "source") == 0 ||
-                           strcmp(stage_name, "eval") == 0)) {
-            vprocSetNotAProcess(vprocPid(vp));
-        }
     }
     vprocRegisterThread(vp, pthread_self());
     vprocActivate(vp);
+    if (ctx->in_order) {
+        if (ctx->pids && stage_pos < ctx->stage_count) {
+            ctx->pids[stage_pos] = vprocPid(vp);
+        }
+        shellStageSettled(ctx, stage_pos);
+    }
 
     if (stdin_pscal) {
         int arc = vprocAdoptPscalFd(vp, STDIN_FILENO, stdin_pscal);
@@ -5765,11 +5766,15 @@ static int shellPipelineRunStage(VM *vm,
     if (vprocTakeTerminalInterrupted() && status < 128) {
         status = 128 + SIGINT;
         ctx->key_interrupted = true;
+        shellPipelineNoteSignal(ctx, status);
     }
     /* Killed where its thread couldn't be cancelled, it ran on as far as its next look. */
     int killed_by = vprocTaskExitSignal(vprocPid(vp));
     if (killed_by > 0) {
         status = 128 + killed_by;
+    }
+    if (status > 128 && status < 128 + 32 && vprocTaskHadSignal(vprocPid(vp), status - 128)) {
+        shellPipelineNoteSignal(ctx, status);
     }
 #endif
 
@@ -5880,12 +5885,8 @@ static void *shellPipelineStageThreadMain(void *arg) {
         } else {
             shellRuntimeActivateContext(prev_shell_ctx);
             prev_shell_ctx = NULL;
-            if (tctx->link.ctx == bg_shell_ctx) {
-                shellRuntimeDestroyContext(bg_shell_ctx);
-                tctx->link.ctx = NULL;
-            } else {
-                free(bg_shell_ctx);
-            }
+            shellRuntimeDestroyContext(bg_shell_ctx);
+            tctx->link.ctx = NULL;
             bg_shell_ctx = NULL;
             worker_ctx_ready = false;
         }
@@ -5923,6 +5924,9 @@ static void *shellPipelineStageThreadMain(void *arg) {
                     tctx->stage_pos,
                     (tctx->cmd && tctx->cmd->argv && tctx->cmd->argv[0]) ? tctx->cmd->argv[0] : "<nil>");
         }
+        if (!tctx->owns_ctx_snapshot && tctx->ctx) {
+            shellStageGiveUpEnds(tctx->ctx, tctx->stage_pos);
+        }
     } else
 #endif
     {
@@ -5940,6 +5944,11 @@ static void *shellPipelineStageThreadMain(void *arg) {
         tctx->stage_pos < tctx->ctx->stage_count) {
         tctx->ctx->stage_status[tctx->stage_pos] = status;
     }
+#if defined(PSCAL_TARGET_IOS)
+    if (!tctx->owns_ctx_snapshot && tctx->ctx) {
+        shellStageSettled(tctx->ctx, tctx->stage_pos);
+    }
+#endif
     if (SHELL_PIPE_DEBUG()) {
         fprintf(stderr,
                 "[pipe-thread] stage=%zu cmd=%s status=%d tail=%d bg=%d worker=%d\n",
@@ -5963,12 +5972,8 @@ static void *shellPipelineStageThreadMain(void *arg) {
             free(bg_vm);
         }
         if (bg_shell_ctx) {
-            if (tctx->link.ctx == bg_shell_ctx) {
-                shellRuntimeDestroyContext(bg_shell_ctx);
-                tctx->link.ctx = NULL;
-            } else {
-                free(bg_shell_ctx);
-            }
+            shellRuntimeDestroyContext(bg_shell_ctx);
+            tctx->link.ctx = NULL;
         }
     }
     shellThreadLinkRelease(&tctx->link);
@@ -6175,20 +6180,24 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             pid_hint = vprocReservePid();
         }
 
-        VProc *vp = shellCreateVProcForStage(-1,
-                                             -1,
-                                             -1,
-                                             pscalRuntimeDetectWindowCols(),
-                                             pscalRuntimeDetectWindowRows(),
-                                             pid_hint,
-                                             true,
-                                             shellRuntimeGetSignalTrapAction(SIGPIPE) == SHELL_TRAP_ACTION_IGNORE);
+        VProc *vp;
+        unsigned fork_wait = 1;
+        while (!(vp = shellCreateVProcForStage(-1,
+                                               -1,
+                                               -1,
+                                               pscalRuntimeDetectWindowCols(),
+                                               pscalRuntimeDetectWindowRows(),
+                                               pid_hint,
+                                               true,
+                                               shellRuntimeGetSignalTrapAction(SIGPIPE) == SHELL_TRAP_ACTION_IGNORE)) &&
+               shellWaitToFork(errno, &fork_wait, false)) {
+        }
         if (!vp) {
+            shellReportRecoverableError(vm, true, "fork: %s", strerror(errno));
+            vprocDiscard(pid_hint);
             shellFreeCommand(cloned);
             free(cloned);
-            runtimeError(vm, "pipeline: failed to allocate foreground stage vproc");
-            shellUpdateStatus(1);
-            shellAbortPipeline();
+            shellGiveUpCommand(SHELL_STATUS_NO_FORK);
             return false;
         }
 
@@ -6269,17 +6278,13 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
         int rc = pthread_create(&stage_thread, &attr, shellInProcessWorkerMain, worker);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
-            if (worker->link.ctx) {
-                shellRuntimeDestroyContext(worker->link.ctx);
-            }
-            shellThreadLinkRelease(&worker->link);
+            shellThreadLinkDrop(&worker->link);
             shellFinalizeStageVproc(vp, 1);
             shellFreeCommand(cloned);
             free(cloned);
             free(worker);
-            runtimeError(vm, "pipeline: failed to create foreground worker thread");
-            shellUpdateStatus(1);
-            shellAbortPipeline();
+            shellReportRecoverableError(vm, true, "fork: %s", strerror(rc));
+            shellGiveUpCommand(SHELL_STATUS_NO_FORK);
             return false;
         }
         if (SHELL_PIPE_DEBUG()) {
@@ -6377,24 +6382,26 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             bg_ctx->link = shellThreadLinkCapture();
             bool procsub = gShellProcSubStarting;
             bg_ctx->procsub = procsub;
-            bg_ctx->vp = shellBackgroundStageCreateVProc(bg_ctx, cloned);
+            unsigned fork_wait = 1;
+            while (!(bg_ctx->vp = shellBackgroundStageCreateVProc(bg_ctx, cloned)) &&
+                   shellWaitToFork(errno, &fork_wait, false)) {
+            }
 
             pthread_t stage_thread = 0;
             int rc = bg_ctx->vp
                 ? vprocSpawnThread(bg_ctx->vp, shellInProcessBackgroundMain, bg_ctx, &stage_thread)
-                : ENOMEM;
+                : (errno ? errno : ENOMEM);
             if (rc != 0) {
+                if (!bg_ctx->vp) {
+                    vprocDiscard((int)async_stage_pid);
+                }
                 shellFinalizeStageVproc(bg_ctx->vp, 1);
                 shellFreeCommand(cloned);
                 free(cloned);
-                if (bg_ctx->link.ctx) {
-                    shellRuntimeDestroyContext(bg_ctx->link.ctx);
-                }
-                shellThreadLinkRelease(&bg_ctx->link);
+                shellThreadLinkDrop(&bg_ctx->link);
                 free(bg_ctx);
-                runtimeError(vm, "pipeline: failed to create background stage thread");
-                shellUpdateStatus(1);
-                shellAbortPipeline();
+                shellReportRecoverableError(vm, true, "fork: %s", strerror(rc));
+                shellGiveUpCommand(SHELL_STATUS_NO_FORK);
                 return false;
             }
             pthread_detach(stage_thread);
@@ -6453,6 +6460,9 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             if (!ctx_clone) {
                 shellFreeCommand(cloned);
                 free(cloned);
+#if defined(PSCAL_TARGET_IOS)
+                shellThreadLinkDrop(&tctx->link);
+#endif
                 free(tctx);
                 runtimeError(vm, "pipeline: unable to snapshot background stage");
                 shellUpdateStatus(1);
@@ -6471,7 +6481,11 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         }
         pthread_t *thread_slot = async_tail ? &stage_thread : &ctx->threads[stage_pos];
-        int rc = pthread_create(thread_slot, &attr, shellPipelineStageThreadMain, tctx);
+        int rc;
+        unsigned fork_wait = 1;
+        while ((rc = pthread_create(thread_slot, &attr, shellPipelineStageThreadMain, tctx)) != 0 &&
+               shellWaitToFork(rc, &fork_wait, false)) {
+        }
         pthread_attr_destroy(&attr);
         if (rc != 0) {
             if (tctx->cmd) {
@@ -6484,19 +6498,19 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
                 tctx->ctx = NULL;
             }
 #if defined(PSCAL_TARGET_IOS)
-            if (tctx->link.ctx) {
-                shellRuntimeDestroyContext(tctx->link.ctx);
-            }
-            shellThreadLinkRelease(&tctx->link);
+            shellThreadLinkDrop(&tctx->link);
 #endif
             free(tctx);
-            runtimeError(vm, "pipeline: failed to create stage thread");
-            shellUpdateStatus(1);
-            shellAbortPipeline();
+            shellReportRecoverableError(vm, true, "fork: %s", strerror(rc));
+            shellGiveUpCommand(SHELL_STATUS_NO_FORK);
             return false;
         }
         if (!async_tail) {
             ctx->thread_started[stage_pos] = true;
+            if (!shellStageStarted(ctx, stage_pos)) {
+                shellGiveUpCommand(SHELL_STATUS_NO_FORK);
+                return false;
+            }
         }
         if (async_tail) {
             if (ctx->pids && stage_pos < ctx->stage_count && ctx->pids[stage_pos] > 0) {
@@ -6539,6 +6553,13 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
                 fprintf(stderr, "[pipe-join] joined stage=%zu\n", i);
             }
         }
+        if (ctx->stage_status && ctx->stage_status[i] < 0) {
+            status = -1;
+        }
+    }
+    if (status < 0) {
+        shellGiveUpCommand(SHELL_STATUS_NO_FORK);
+        return false;
     }
 
     /* Proactively close any remaining pipe endpoints now that the pipeline is
@@ -6719,12 +6740,11 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         if (clear_env) {
             program.program_env = vprocEnvCaptureFiltered(shellEnvEntryNone, NULL);
         }
-        /* As any stage, or a subshell's `cat < f` stops itself for reading in the background.
-         * The task is this program now, with no shell code left to look for a signal. */
+        /* As any stage, or a subshell's `cat < f` stops itself for reading in the background. */
         vprocSetPipelineStage(true);
         VProc *exec_vp = vprocCurrent();
         int exec_pid = exec_vp ? vprocPid(exec_vp) : 0;
-        bool ran_shell_code = vprocSetShellTask(exec_pid, false);
+        bool ran_shell_code = vprocShellExecs(exec_pid);
         shellRunBuiltinInProcess(vm, &program, -1, -1, -1, false);
         vprocSetShellTask(exec_pid, ran_shell_code);
         vprocSetPipelineStage(false);
@@ -6739,7 +6759,7 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         }
         return true;
     }
-    int err = ENOENT;
+    int err = strchr(argv[0], '/') && access(argv[0], F_OK) == 0 ? EACCES : ENOENT;
 #else
     /* Not in a child here: a failed exec has to find everything as it was. */
     PscalEnvSnapshot exec_env = {0};
@@ -6794,6 +6814,10 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         (void)pscalEnvSnapshotRestore(&exec_env);
     }
 #endif
+    struct stat st;
+    if (strchr(argv[0], '/') && stat(argv[0], &st) == 0 && S_ISDIR(st.st_mode)) {
+        err = EISDIR;
+    }
     if (err == ENOENT && !strchr(argv[0], '/')) {
         runtimeError(vm, "exec: %s: not found", argv[0]);
     } else {
@@ -6844,15 +6868,25 @@ static void shellFinishAssignments(const ShellCommand *cmd, ShellAssignmentBacku
     shellRestoreAssignments(backups, count);
 }
 
-/* `exec cmd` must not replace the process when this shell is only part of one: a
- * substitution runs in the shell's process. */
+#if defined(PSCAL_TARGET_IOS)
+/* A tab's own shell, whose thread has to go on after what it runs. */
+static bool shellIsTabsOwn(void) {
+    return vprocIsShellSelfThread() && shellRuntimeOwnPid() == vprocGetShellSelfPid();
+}
+#else
+#define shellIsTabsOwn() false
+#endif
+
+/* `exec cmd` must not replace the process when this shell is only part of one: a substitution runs in the
+ * shell's process. Nor can a tab's own shell be replaced: no key and no kill would find the program. */
 static bool shellExecRunsAsCommand(const ShellCommand *cmd) {
-    return gShellCommandSubFrame && shellCommandIsExecBuiltin(cmd) && cmd->argc > 1 && !cmd->background;
+    return (gShellCommandSubFrame || shellIsTabsOwn()) && shellCommandIsExecBuiltin(cmd) && cmd->argc > 1 &&
+           !cmd->background;
 }
 
 static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd);
 
-/* The command runs as any other does, and then the substitution ends, as it would have. */
+/* The command runs as any other does, and then the substitution or the tab's shell ends, as it would have. */
 static Value shellRunExecAsCommand(VM *vm, ShellCommand *cmd) {
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     /* A stage has a shell of its own to end. */
@@ -6866,6 +6900,12 @@ static Value shellRunExecAsCommand(VM *vm, ShellCommand *cmd) {
         if (!shellExecParseOptions(NULL, &argv, &arg0, &clear_env, &login) || !argv[0] || !argv[0][0]) {
             return shellRunExpandedCommand(vm, cmd);
         }
+#if defined(PSCAL_TARGET_IOS)
+        /* A shell at a prompt outlives an exec that fails. */
+        if (!gShellCommandSubFrame && !shellProgramExists(argv[0])) {
+            return shellRunExpandedCommand(vm, cmd);
+        }
+#endif
 #if defined(PSCAL_TARGET_IOS)
         if (clear_env) {
             vprocEnvRelease(cmd->program_env);
@@ -6887,7 +6927,15 @@ static Value shellRunExecAsCommand(VM *vm, ShellCommand *cmd) {
     }
     cmd->ignore_functions = true;
     Value result = shellRunExpandedCommand(vm, cmd);
+#if defined(PSCAL_TARGET_IOS)
+    /* Ctrl-Z: `fg` goes on with it. */
+    ends_shell = ends_shell && (gShellCommandSubFrame || gShellRuntime.last_status != 128 + SIGTSTP);
+#endif
     if (ends_shell) {
+        /* The program had taken this shell's place, and its trap for EXIT with it. */
+        if (gShellRuntime.last_status != 126 && gShellRuntime.last_status != 127) {
+            (void)shellRuntimeSetExitTrap(SHELL_TRAP_ACTION_DEFAULT, NULL);
+        }
         shellRuntimeRequestExit();
         if (vm) {
             vm->exit_requested = true;
@@ -6954,18 +7002,18 @@ static Value shellExecuteCommand(VM *vm, ShellCommand *cmd) {
 
 static bool shellWriteAllFd(int fd, const char *buf, size_t len);
 
-/* As under bash, a file that cannot be read, a directory for one, is empty. */
-static void shellCopyInputToOutput(void) {
+/* As under bash, a file that cannot be read, a directory for one, is empty. Never inlined: every
+ * command goes through the caller, and calls inside calls would each keep this buffer on the stack. */
+static __attribute__((noinline)) void shellCopyInputToOutput(void) {
     char buffer[16384];
-    for (;;) {
-        ssize_t got = read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (got < 0 && errno == EINTR && !shellRuntimeInterruptPending()) {
-            continue;
-        }
-        if (got <= 0 || !shellWriteAllFd(STDOUT_FILENO, buffer, (size_t)got)) {
-            return;
-        }
-    }
+    ssize_t got;
+    do {
+        shellSignalsBreakCalls(true);
+        do {
+            got = read(STDIN_FILENO, buffer, sizeof(buffer));
+        } while (got < 0 && errno == EINTR && !shellWaitEndsHere());
+        shellSignalsBreakCalls(false);
+    } while (got > 0 && shellWriteAllFd(STDOUT_FILENO, buffer, (size_t)got));
 }
 
 static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
@@ -7102,15 +7150,15 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                                  failed_assignment ? failed_assignment : "<assignment>");
                     shellUpdateStatus(1);
                 } else if (shellReadonlyGetErrorName()) {
-                    runtimeError(vm, "%s: readonly variable", shellReadonlyGetErrorName());
-                    shellUpdateStatus(1);
+                    /* The rest of the line is dropped, as under bash, and the script goes on. */
+                    shellReportReadonly(shellReadonlyGetErrorName());
+                    shellArithmeticExpansionFail();
                 } else {
                     runtimeError(vm, "shell exec: failed to apply assignment '%s': %s",
                                  failed_assignment ? failed_assignment : "<assignment>",
                                  strerror(errno));
                     shellUpdateStatus(1);
                 }
-                /* Readonly and the like: with no command to fail, a script ends here, as under bash. */
                 if (!gShellExpansionFailed) {
                     shellExitUnlessInteractive(vm, "assignment");
                 }
@@ -7128,8 +7176,13 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             size_t redir_backup_count = 0;
             shellFdVarsEndWithCommand(cmd);
             shellFlushStandardStreams();
+            if (cmd->prints_input) {
+                /* All that the substitution does. */
+                gShellSubstitutionSignals.file = SHELL_FILE_OPENS;
+            }
             if (shellApplyExecRedirections(cmd, &redir_backups, &redir_backup_count)) {
                 if (cmd->prints_input) {
+                    gShellSubstitutionSignals.file = SHELL_FILE_READS;
                     shellCopyInputToOutput();
                 }
                 shellRestoreExecRedirections(redir_backups, redir_backup_count);
@@ -7279,6 +7332,18 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
         }
         bool pipeline_uses_pipes = ctx->pipes != NULL;
         if (pipeline_uses_pipes && ctx->stage_count > 1) {
+#if !defined(PSCAL_TARGET_IOS)
+            if (!pipeline_tail && vprocHostPipe(ctx->pipes[idx]) != 0) {
+                shellReportRecoverableError(vm, true, "pipe error: %s", strerror(errno));
+                if (assignments_applied) {
+                    shellFinishAssignments(cmd, assignment_backups, assignment_backup_count);
+                }
+                shellFreeCommand(cmd);
+                shellGiveUpCommand(SHELL_STATUS_NO_PIPE);
+                shellScalarCacheInvalidate();
+                return makeVoid();
+            }
+#endif
             if (!pipeline_head) {
                 stdin_fd = ctx->pipes[idx - 1][0];
             }
@@ -7429,12 +7494,22 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
         assignment_backup_count = 0;
     }
     if (spawn_err != 0) {
-        runtimeError(vm, "shell exec: failed to spawn '%s': %s", cmd->argv[0], strerror(spawn_err));
+        /* Alone, the stages after this one would read what the shell reads. */
+        bool give_up = spawn_err < 0 || (ctx->active && ctx->stage_count > 1);
+        if (spawn_err < 0) {
+            shellReportRecoverableError(vm, true, "fork: %s", strerror(-spawn_err));
+        } else {
+            runtimeError(vm, "shell exec: failed to spawn '%s': %s", cmd->argv[0], strerror(spawn_err));
+        }
         if (ctx->active) {
             shellAbortPipeline();
         }
         shellFreeCommand(cmd);
-        shellUpdateStatus(127);
+        if (give_up) {
+            shellGiveUpCommand(spawn_err < 0 ? SHELL_STATUS_NO_FORK : 127);
+        } else {
+            shellUpdateStatus(127);
+        }
         shellScalarCacheInvalidate();
         return makeVoid();
     }
@@ -7495,7 +7570,8 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
             if (job_control) {
                 shellJobControlRestoreForeground();
             }
-            if (!cmd->background && status >= 128 && status < 128 + NSIG) {
+            if (status >= 128 && status < 128 + NSIG &&
+                shellStatusIsSignals(cmd, WIFSIGNALED(wait_res_child.status_raw))) {
                 shellHandleStatusSignal(status - 128);
             }
             if (stopped && job_control) {
@@ -7508,6 +7584,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
 #if defined(PSCAL_TARGET_IOS)
                 shellPrintJobSuspended(job, cmd);
 #endif
+                shellEndLoopsOfStoppedJob();
                 shellUpdateStatus(status);
                 shellFreeCommand(cmd);
                 shellScalarCacheInvalidate();

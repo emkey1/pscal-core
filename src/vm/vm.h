@@ -256,6 +256,7 @@ typedef struct {
                                      // so gating on "was a pthread ever created here and
                                      // not yet reaped" instead of "is it still running
                                      // right now" closes the race.
+    atomic_bool gone;               // The slot's OS thread has come to its end, also by a kill
     bool idle;                      // True when waiting for a job
     bool shouldExit;                // Signals worker loop shutdown
     bool ownsVm;                    // Tracks whether vm pointer should be destroyed
@@ -405,11 +406,20 @@ typedef struct VM_s {
     size_t frameCapacity;
     int frameCount;
 
-    bool exit_requested;      // Indicates a builtin requested early exit from the current frame
-    bool abort_requested;     // Raised when a builtin requests an immediate interpreter abort
-    bool runtime_error_raised; // Set by runtimeError(); while abort_requested stays set, the dispatch loop stops with INTERPRET_RUNTIME_ERROR
-    bool suspend_unwind_requested; // Keep unwinding frames for cooperative Ctrl-Z requests
-    bool ended_by_interrupt;  // Ctrl-C (SIGINT) ended the run; outlives the unwind, which clears abort_requested
+    // Other threads set and read these too: a stop request, a thread's uncaught raise, Ctrl-C.
+    // vmStopFlags() is all four in one load, for the dispatch loop's test before an instruction.
+    union {
+        struct {
+            atomic_bool exit_requested;       // A builtin requested early exit from the current frame
+            atomic_bool abort_requested;      // A builtin requested an immediate abort
+            atomic_bool runtime_error_raised; // Set by runtimeError(); while abort_requested stays set, the dispatch loop stops with INTERPRET_RUNTIME_ERROR
+            atomic_bool suspend_unwind_requested; // Keep unwinding frames for cooperative Ctrl-Z requests
+        };
+        atomic_uint stop_flags;
+    };
+    // Ctrl-C (SIGINT) ended the run. Whoever sets it sets it before the flags above: who sees those
+    // without it leaves one frame, as for an Exit, and the program goes on.
+    atomic_bool ended_by_interrupt;
     bool ended_by_fx_denial;  // A --deny policy refused a builtin: a refusal, not a crash, so no crash dump
     const char* current_builtin_name; // Tracks the name of the builtin currently executing (for diagnostics)
     Value threadMyself;       // Per-VM receiver context for Pascal record methods
@@ -418,7 +428,9 @@ typedef struct VM_s {
     int pas_try_depth;        // Pascal try blocks open on this VM; see vmBuiltinPascalRaiseCheck
     struct PasTryRecord* pas_try_stack; // one resume point per open try (vmPascalTryEnter)
     int pas_try_capacity;
-    atomic_bool pas_unhandled_in_thread; // Root VM: a thread's uncaught Pascal raise ends the program
+    atomic_int uses_screen;   // Root VM: 1 when its program asks for single keys or for a place on the screen, -1 when not, 0 before anybody asked
+    atomic_int ended_by_call; // Root VM: a call ended the run: 1 + the status its halt gave, or -1 for a raise no thread caught; 0 while it runs
+    atomic_int thread_failure_status;    // Root VM: the exit status of the first run-time error that ended one of its threads, or 0
 
     // Threading support (VM 2.0 Phase 5a checkpoint 5a-ii: mmap-reserved,
     // growable storage -- see vmAllocThreadStorage's comment. `threads` is
@@ -430,8 +442,15 @@ typedef struct VM_s {
     size_t threadsReservedCount;
     size_t threadsCommittedCount;
     size_t threadsMappedBytes;
-    int threadCount;
+    atomic_int threadCount;
     struct VM_s* threadOwner;
+    pthread_t runner;     // The thread this VM runs on: the one that made it
+    atomic_int waiting;   // In a call that can be ended without losing anything (vmWaitBegin)
+    // Root VM: held to change what the run's threads share and has no lock of its own (global slots, the
+    // text screen, a file's record). No other program ever waits for it. See vmRunLock.
+    pthread_mutex_t runLock;
+    int run_lock_depth;   // How often this VM's thread holds its run's lock,
+    bool run_lock_held;   // and whether it took it: a run with one thread does without
 
     pthread_mutex_t threadRegistryLock; // Protects worker pool state
     struct ThreadJobQueue* jobQueue;    // Shared job queue for worker reuse
@@ -493,6 +512,7 @@ typedef struct VM_s {
      * try (vmPascalRaiseRuntime): the builtin call unwinds once its
      * arguments are gone. */
     bool pas_unwind_after_builtin;
+    bool pas_unwound; /* it has just unwound to its try: vmPascalTakeUnwound */
     /* Pascal: the exit status Free Pascal gives the runtime error that
      * ended the run (201 for a range check, 200 for a division by zero,
      * 217 for an unhandled exception), or 0. vmPascalExitStatus. */
@@ -538,6 +558,10 @@ typedef struct VM_s {
     char* native_stack_limit;
 } VM;
 
+// One of the flags above where it is read for every instruction or call.
+#define VM_FLAG(vm, name) atomic_load_explicit(&(vm)->name, memory_order_relaxed)
+#define vmStopFlags(vm) VM_FLAG(vm, stop_flags)
+
 // --- Public VM Interface ---
 void initVM(VM* vm);    // Initialize a new VM instance
 void freeVM(VM* vm);
@@ -545,12 +569,60 @@ bool vmRunWasDenied(const VM* vm);         // A --deny policy refused a builtin,
 /* After interpretBytecode: true when the run was stopped (Ctrl-C, a kill) rather than ended
  * by a runtime error. A frontend then reports nothing and ends with 128 + SIGINT. */
 bool vmStepInterrupted(VM* vm);              // While --step waits: whether the run is to stop
-bool vmRunWasInterrupted(const VM* vm);    // Free resources associated with a VM instance
+bool vmRunWasInterrupted(const VM* vm);    // Ctrl-C or a kill ended the run, rather than its end or an error
 void vmResetExecutionState(VM* vm); // Reset stack/frames so a VM can be reused
 
 // Main function to interpret a chunk of bytecode
 // Takes a BytecodeChunk that was successfully compiled.
 char* vmFormatWriteField(Value raw_val, int width, int precision);
+#ifdef SUPPRESS_EXIT
+/* The run ends before its next instruction, as after a run-time error whose message is out. */
+void vmStopAfterError(VM* vm);
+/* The program this thread ran is over without its VM having been freed, by halt, exit or a kill: its
+ * other threads end, and what a library keeps for it goes now. `before` is what ran here before it
+ * (pscalRunVm). False when a thread is left that still uses what they shared, which has to stay then. */
+bool vmRunAbandoned(VM* before);
+#endif
+/* What a library keeps for a program (an HTTP session, a database) belongs to its run and goes with
+ * it: in the app the process stays, and an open transaction kept its lock on the file for good. The
+ * key is the same for all threads of a run. The shell runs each line on a VM of its own, so
+ * what a line opens belongs to no run, and stays. */
+const void* vmRunKey(const VM* vm);
+void vmAtRunEnd(void (*fn)(const void* run));  // fn runs at the end of every run; the same fn counts once
+/* For a library's progress callback: the program, or the thread that made the call, is to end. Takes
+ * a Ctrl-C, as the VM does between two instructions. */
+bool vmCallInterrupted(VM* vm);
+/* Ctrl-C ends the program: nothing more of it runs, whatever call it is in, and its tasks are told to
+ * stop. From any of its threads. */
+void vmInterruptRun(VM* vm);
+/* The same from a front end's SIGINT handler: only what a handler may do. */
+void vmInterruptFromHandler(VM* vm);
+/* A thread ends the whole program, by a raise nobody caught (its message is out) or by a halt. The first
+ * one counts. True: the program unwinds, and the caller only has to return. False: its other threads have
+ * stopped, as far as they can be stopped, and the caller ends the process. */
+bool vmRaiseEndsRun(VM* vm);
+bool vmHaltRun(VM* vm, int status);
+/* Whether the program, or this thread of it, is being ended. */
+bool vmIsEnding(VM* vm);
+/* Something failed: only because of that? Then there is nothing to report. Takes a Ctrl-C that waits. */
+bool vmFailedAtItsEnd(VM* vm);
+/* Around a call that may wait for ever and can be broken off without loss: an open, a read, never a stdio
+ * write, whose text would be gone. False, with errno EINTR: the program or this thread is ending, so don't
+ * make the call. A thread that waits elsewhere is let finish when its program ends. */
+bool vmWaitBegin(VM* vm);
+void vmWaitEnd(VM* vm);
+/* Some builtins hold their run's lock. One that waits, for a file's other end for example, gives it up for
+ * that time: gives how deep it was held, for the call after it. */
+int vmRunLockRelease(VM* vm);
+void vmRunLockRetake(VM* vm, int depth);
+
+// After Ctrl-C what a front end still writes and closes for its program waits for nobody. This says that
+// the thread goes on with something else, a prompt.
+void vmForgetInterrupt(void);
+/* A program's VM, and its end. Not on the stack: a kill in the app takes that away while other threads of
+ * the program still look at the VM. NULL, with a message, when there is no memory. */
+VM* vmNew(void);
+void vmDelete(VM* vm);
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals, HashTable* procedures, uint32_t entry);
 // The fused instructions a run would make of an unrun chunk, written into `code`, a copy of its
 // code; `runs`, zeroed and chunk->count long, gets each one's length at its first byte.
@@ -692,6 +764,7 @@ bool vmPascalRaiseRuntime(struct VM_s* vm, const char* className, const char* me
 bool vmPascalUsesSysUtils(struct VM_s* vm);
 const char* vmPascalExceptionClassName(struct VM_s* vm);
 int vmPascalExitStatus(struct VM_s* vm);
+int vmRunExitStatus(struct VM_s* vm, InterpretResult result);  // The finished run's exit status; ask before freeVM
 /* Takes the flag vmPascalRaiseRuntime leaves on an opcode's unwind. */
 bool vmPascalTakeUnwound(struct VM_s* vm);
 

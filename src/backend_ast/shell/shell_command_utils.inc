@@ -63,10 +63,11 @@ void shellCwdScopeEnter(ShellCwdScope *scope) {
         return;
     }
     scope->saved_subshell_pid = vprocSubshellPid();
-    vprocSetSubshellPid(vprocPid(vp));
-    vprocUnwindAsThreadDoes(vprocPid(vp));
-    scope->shell_task = vprocPid(vp);
-    vprocSetShellTask(scope->shell_task, true);
+    /* For a substitution it is the shell that runs it, also inside a function. */
+    scope->shell_task = vprocSignalTaskPid(vprocPid(vp));
+    vprocSetSubshellPid(scope->shell_task);
+    vprocUnwindAsThreadDoes(scope->shell_task);
+    scope->was_shell_task = vprocSetShellTask(scope->shell_task, true);
 #endif
     char cwd[PATH_MAX];
     scope->cwd = SHELL_GETCWD(cwd, sizeof(cwd)) ? strdup(cwd) : NULL;
@@ -92,7 +93,7 @@ void shellCwdScopeLeave(ShellCwdScope *scope) {
     }
     SHELL_UMASK(scope->mask);
 #if defined(PSCAL_TARGET_IOS)
-    vprocSetShellTask(scope->shell_task, false);
+    vprocSetShellTask(scope->shell_task, scope->was_shell_task);
     vprocSetSubshellPid(scope->saved_subshell_pid);
 #endif
     if (scope->pwd) {
@@ -377,9 +378,6 @@ static bool shellParseCommandMetadata(const char *meta, size_t meta_len,
  * interrupt or, on iOS, that the last job has ended. The wait starts at 1 ms and
  * doubles: a long quiet command costs few wakeups. */
 #define SHELL_COMMAND_SUB_MAX_WAIT_MS 64
-/* Where the read end and the saved stdout live on a host, well above what a script
- * names for itself. */
-#define SHELL_COMMAND_SUB_READ_FD_MIN 64
 
 typedef struct {
     int fd;
@@ -745,12 +743,11 @@ static bool shellCommandSubJobsRunning(ShellCommandSubFrame *frame) {
     return kept > 0;
 }
 
-/* The reader sees an interrupt that comes through the runtime's flag. One can also be
- * queued for this shell's vproc or, at a host's terminal, for the process, where SIGINT
+/* An interrupt waits for this shell, or, at a host's terminal, for the process, where SIGINT
  * stays blocked. That one is taken here, or the next tool's catcher would find it. */
 static bool shellCommandSubInterruptPending(void) {
     sigset_t pending;
-    if (sigpending(&pending) == 0 && sigismember(&pending, SIGINT)) {
+    if (shellRuntimeInterruptPending()) {
         return true;
     }
     if ((sigpending)(&pending) == 0 && sigismember(&pending, SIGINT)) {
@@ -788,7 +785,7 @@ static void shellCommandSubForgetFrames(void) {
 /* Moves one end of the pipe up to where the saved stdout lives. False if there is no
  * room, with the end left where it was. */
 static bool shellCommandSubMoveFdHigh(int *fd) {
-    int high = fcntl(*fd, F_DUPFD_CLOEXEC, SHELL_COMMAND_SUB_READ_FD_MIN);
+    int high = fcntl(*fd, F_DUPFD_CLOEXEC, SHELL_OWN_FD_MIN);
     if (high < 0) {
         high = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
     }
@@ -853,7 +850,22 @@ static int shellOpenHereBody(const char *body, size_t length, bool append_newlin
     return fd;
 }
 
+static bool shellRuntimeSignalEndsCommand(void);
+
+/* As under bash it gives nothing then, and says why. */
+static void shellNoPipeForSubstitution(void) {
+    shellReportRecoverableError(gShellCurrentVm, true, "cannot make pipe for command substitution: %s", strerror(errno));
+}
+
 static char *shellRunCommandSubstitution(const char *command) {
+    if (pscalStackLacks(SHELL_CALL_ROOM)) {
+        size_t level = 0;
+        for (const ShellCommandSubFrame *around = gShellCommandSubFrame; around; around = around->outer) {
+            level++;
+        }
+        shellCallTooDeep(gShellCurrentVm, "command substitution", "substitution", level);
+        return strdup("");
+    }
     const char *source = command ? command : "";
     bool capture_pushed = shellCaptureStackPush(NULL, source, NULL, 0, false);
 
@@ -919,6 +931,7 @@ static char *shellRunCommandSubstitution(const char *command) {
     /* Unowned: the reader may still be on the read end when a vproc is destroyed,
      * and it must not find that number closed and handed to someone else. */
     if (vprocHostPipeUnowned(pipes) != 0) {
+        shellNoPipeForSubstitution();
         result = strdup("");
         result_length = 0;
         goto substitution_finish;
@@ -947,6 +960,7 @@ static char *shellRunCommandSubstitution(const char *command) {
         if (translated >= 0) {
             saved_slot_stdout = vprocHostDup(translated);
             if (saved_slot_stdout < 0) {
+                shellNoPipeForSubstitution();
                 vprocHostClose(pipes[0]);
                 vprocHostClose(pipes[1]);
                 pipes[0] = pipes[1] = -1;
@@ -968,7 +982,7 @@ static char *shellRunCommandSubstitution(const char *command) {
         if (shellCommandSubMoveFdHigh(&pipes[0]) && shellCommandSubMoveFdHigh(&pipes[1])) {
             /* Out of reach of `exec 4> f` in the command, and of anything it starts: a job
              * with its output elsewhere must not keep the outer stdout open. */
-            saved_stdout = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, SHELL_COMMAND_SUB_READ_FD_MIN);
+            saved_stdout = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, SHELL_OWN_FD_MIN);
             if (saved_stdout < 0) {
                 saved_stdout = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
             }
@@ -976,6 +990,7 @@ static char *shellRunCommandSubstitution(const char *command) {
         }
 #endif
         if (saved_stdout < 0 && !stdout_was_closed) {
+            shellNoPipeForSubstitution();
             vprocHostClose(pipes[0]);
             vprocHostClose(pipes[1]);
             pipes[0] = pipes[1] = -1;
@@ -1098,7 +1113,7 @@ static char *shellRunCommandSubstitution(const char *command) {
         }
         shellFinishedJobsForgetWaited();
         size_t saved_loops_around = gShellRuntime.loops_around;
-        gShellRuntime.loops_around += gShellLoopStackSize;
+        gShellRuntime.loops_around += gShellLoopStackSize - gShellCallersLoops;
         status = shellRunSource(source, "<command-substitution>", &opts, &exit_requested);
         gShellRuntime.loops_around = saved_loops_around;
         shellSubstitutionSignalsLeave(&saved_signals);
@@ -1254,6 +1269,11 @@ substitution_finish:
     (void)pscalEnvSnapshotRestore(&env_snapshot);
     shellExportFlagsRestore(export_snapshot);
 
+    if (shellRuntimeSignalEndsCommand()) {
+        gShellExpansionFailed = true;
+        shellRuntimeProcessPendingSignals();
+    }
+
     if (!result) {
         result = strdup("");
     }
@@ -1298,8 +1318,6 @@ static void shellDisposeCompiledFunction(ShellCompiledFunction *fn) {
     freeBytecodeChunk(&fn->chunk);
     free(fn);
 }
-
-static pthread_mutex_t gShellFunctionTableMutex = PTHREAD_MUTEX_INITIALIZER;
 
 static ShellFunctionEntry *shellFindFunctionEntryUnlocked(const char *name) {
     if (!name) {
@@ -1679,11 +1697,8 @@ static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
         const char *assigned = attributed ? attributed : value;
         if (is_element) {
             set_ok = shellArrayRegistrySetElement(effective_name, subscript_text, assigned);
-        } else if (!entry->is_array_literal && shellArrayRegistryIndexedExists(effective_name)) {
-            /* a=(x y); a=z sets the first element and keeps the rest. */
-            set_ok = shellArrayRegistrySetElement(effective_name, "0", assigned);
         } else {
-            set_ok = shellSetTrackedVariable(effective_name, assigned, entry->is_array_literal);
+            set_ok = shellAssignVariable(effective_name, assigned, entry->is_array_literal);
         }
         free(attributed);
         free(base_name);
@@ -1732,7 +1747,7 @@ static void shellRestoreAssignments(ShellAssignmentBackup *backups, size_t count
 
 /* A name that is readonly keeps its value and the rest go ahead, command included. Bash's
  * error report ends the shell under set -e, whatever the command is part of. */
-static void shellReportReadonlyPrefix(const char *name) {
+static void shellReportReadonly(const char *name) {
     runtimeError(gShellCurrentVm, "%s: readonly variable", name);
     if (gShellRuntime.errexit_enabled) {
         shellRuntimeSetLastStatus(gShellRuntime.last_status ? gShellRuntime.last_status : 1);
@@ -1866,7 +1881,7 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
         free(subscript_text);
         if (!set_ok && shellReadonlyGetErrorName()) {
             if (report_readonly) {
-                shellReportReadonlyPrefix(shellReadonlyGetErrorName());
+                shellReportReadonly(shellReadonlyGetErrorName());
             }
             free(backups[i].name);
             free(backups[i].previous_value);
@@ -1901,11 +1916,68 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
  * expanded text survives: `\\*`, `a'?'b`. A mark byte already in the text gets one too. */
 #define SHELL_GLOB_LITERAL_MARK ((char)0x1e)
 
-static bool shellGlobCharNeedsMark(char c, bool quoted) {
-    return c == SHELL_GLOB_LITERAL_MARK || (quoted && strchr("*?[]\\", c));
+/* Whether the character at i is quoted and would mean something in a pattern if it were not. What
+ * belongs to extended patterns does where one may be: `(` behind an operator, an operator before an
+ * unquoted `(`, and everything after one of those, which *in_parens tells the next character. */
+static bool shellQuotedCharIsPattern(const char *text, size_t i, const bool *map, size_t map_len, bool *in_parens) {
+    char c = text[i];
+    if (!map || i >= map_len || !map[i]) {
+        *in_parens = *in_parens || c == '(';
+        return false;
+    }
+    switch (c) {
+        case '*':
+        case '?':
+        case '[':
+        case ']':
+        case '\\':
+            return true;
+        case '(':
+            return *in_parens || (i > 0 && strchr("@?*+!", text[i - 1]));
+        case ')':
+        case '|':
+            return *in_parens;
+        case '@':
+        case '+':
+        case '!':
+            return text[i + 1] == '(' && !(i + 1 < map_len && map[i + 1]);
+        default:
+            return false;
+    }
 }
 
-static bool shellWordShouldGlob(uint8_t flags, const char *text) {
+/* Whether an extended pattern is written out in a word, outside quotes and expansions. */
+static bool shellWordWritesExtglob(const char *raw) {
+    size_t len = strlen(raw);
+    char quote = '\0';
+    for (size_t i = 0; i < len; ++i) {
+        char c = raw[i];
+        if (quote) {
+            quote = c == quote ? '\0' : quote;
+        } else if (c == SHELL_QUOTE_MARK_SINGLE || c == SHELL_QUOTE_MARK_DOUBLE) {
+            quote = c;
+        } else if (c == '\\') {
+            i++;
+        } else if (c == '$' || c == '`') {
+            size_t past = c == '$' ? shellScanDollar(raw, len, i, false) : shellScanBacktick(raw, len, i + 1);
+            if (past == SHELL_SCAN_UNTERMINATED) {
+                return false;
+            }
+            i = past > i ? past - 1 : i;
+        } else if (shellPatternOpensExtglob(raw + i, raw + len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether op( opens an extended pattern in what this word became: with extglob on, and in a word that has
+ * one written out, which bash does not read with it off. `x='+(a)'; echo $x` is only text then. */
+static bool shellWordHasExtglob(const char *raw, const char *expanded) {
+    return strchr(expanded, '(') && (shellShoptOptionEnabled("extglob") || shellWordWritesExtglob(raw));
+}
+
+static bool shellWordShouldGlob(uint8_t flags, const char *text, bool extglob) {
     if (!text || !*text) {
         return false;
     }
@@ -1918,7 +1990,7 @@ static bool shellWordShouldGlob(uint8_t flags, const char *text) {
             continue;
         }
         if (*cursor == '*' || *cursor == '?' || *cursor == '[' ||
-            ((*cursor == '@' || *cursor == '+' || *cursor == '!') && cursor[1] == '(')) {
+            (extglob && (*cursor == '@' || *cursor == '+' || *cursor == '!') && cursor[1] == '(')) {
             return true;
         }
     }
@@ -1929,7 +2001,7 @@ static bool shellWordShouldGlob(uint8_t flags, const char *text) {
  * the same part of a path. Any other field stays as it is, whatever files there are and
  * whatever the glob options say, so the test command `[` reads no directory. A backslash from
  * an expansion is left for glob to read. */
-static bool shellFieldIsGlobPattern(const char *field) {
+static bool shellFieldIsGlobPattern(const char *field, bool extglob) {
     bool bracket_open = false;
     for (const char *cursor = field; *cursor; ++cursor) {
         switch (*cursor) {
@@ -1952,7 +2024,7 @@ static bool shellFieldIsGlobPattern(const char *field) {
             case '@':
             case '+':
             case '!':
-                if (cursor[1] == '(') {
+                if (extglob && cursor[1] == '(') {
                     return true;
                 }
                 break;
@@ -1987,8 +2059,9 @@ static bool shellMarkQuotedGlobChars(char **expanded, bool **quoted_map, size_t 
     const bool *map = *quoted_map;
     size_t marks = 0;
     size_t length = strlen(text);
+    bool in_parens = false;
     for (size_t i = 0; i < length; ++i) {
-        if (shellGlobCharNeedsMark(text[i], i < *quoted_len && map[i])) {
+        if (shellQuotedCharIsPattern(text, i, map, *quoted_len, &in_parens) || text[i] == SHELL_GLOB_LITERAL_MARK) {
             marks++;
         }
     }
@@ -2005,9 +2078,10 @@ static bool shellMarkQuotedGlobChars(char **expanded, bool **quoted_map, size_t 
     }
     size_t out = 0;
     size_t map_out = 0;
+    in_parens = false;
     for (size_t i = 0; i < length; ++i) {
         bool quoted = i < *quoted_len && map[i];
-        if (shellGlobCharNeedsMark(text[i], quoted)) {
+        if (shellQuotedCharIsPattern(text, i, map, *quoted_len, &in_parens) || text[i] == SHELL_GLOB_LITERAL_MARK) {
             new_text[out++] = SHELL_GLOB_LITERAL_MARK;
             new_map[map_out++] = true;
         }
@@ -2032,12 +2106,12 @@ static void shellGlobMarksToBackslashes(char *field) {
     }
 }
 
-static char *shellGlobPatternFromField(const char *field) {
+static char *shellGlobPatternFromField(const char *field, bool extglob) {
     char *pattern = strdup(field);
     if (pattern) {
         shellGlobMarksToBackslashes(pattern);
     }
-    return pattern;
+    return extglob ? pattern : shellPatternWithoutExtglob(pattern);
 }
 
 /* A marked field as the text it stands for, in place. */
@@ -3180,6 +3254,18 @@ static char *shellLookupParameterValueInternal(const char *name,
             }
             computed = (long long)(time(NULL) - gShellSecondsBase);
             have_computed = true;
+        } else if (len == 12 && strncmp(name, "EPOCHSECONDS", 12) == 0) {
+            computed = (long long)time(NULL);
+            have_computed = true;
+        } else if (len == 13 && strncmp(name, "EPOCHREALTIME", 13) == 0) {
+            struct timeval now;
+            char buffer[48];
+            gettimeofday(&now, NULL);
+            snprintf(buffer, sizeof(buffer), "%lld.%06ld", (long long)now.tv_sec, (long)now.tv_usec);
+            if (out_is_set) {
+                *out_is_set = true;
+            }
+            return strdup(buffer);
         } else if (len == 4 && strncmp(name, "PPID", 4) == 0) {
             computed = (long long)getppid();
             have_computed = true;
@@ -3252,15 +3338,17 @@ static char *shellLookupParameterValueInternal(const char *name,
     }
     const ShellArrayVariable *array_var = shellArrayRegistryFindConst(key);
     if (array_var) {
-        if (out_is_set) {
-            *out_is_set = array_var->count > 0;
+        /* $x is ${x[0]}. */
+        size_t at = 0;
+        while (array_var->keys && at < array_var->count && strcmp(array_var->keys[at], "0") != 0) {
+            at++;
         }
-        const char *first = (array_var->count > 0 && array_var->values)
-                                ? (array_var->values[0] ? array_var->values[0] : "")
-                                : "";
-        char *result = strdup(first ? first : "");
+        const char *zero = at < array_var->count && array_var->values ? array_var->values[at] : NULL;
+        if (out_is_set) {
+            *out_is_set = at < array_var->count;
+        }
         free(key);
-        return result;
+        return strdup(zero ? zero : "");
     }
     char *local_value = NULL;
     bool local_is_array = false;
@@ -4177,7 +4265,17 @@ static bool shellArrayRegistrySetElement(const char *name,
         target_kind = var->kind;
     } else {
         target_kind = SHELL_ARRAY_KIND_INDEXED;
+        /* v=1; v[3]=x: what it held is element 0. */
+        bool is_set = false;
+        char *held = shellLookupParameterValueInternal(name, strlen(name), &is_set);
+        char **held_values = held && is_set ? (char **)malloc(sizeof(char *)) : NULL;
+        if (!held_values) {
+            free(held);
+            held = NULL;
+        }
         if (!shellArrayRegistryEnsureCapacity(gShellArrayVarCount + 1)) {
+            free(held_values);
+            free(held);
             free(sub_copy);
             return false;
         }
@@ -4185,12 +4283,17 @@ static bool shellArrayRegistrySetElement(const char *name,
         var->name = strdup(name);
         if (!var->name) {
             gShellArrayVarCount--;
+            free(held_values);
+            free(held);
             free(sub_copy);
             return false;
         }
-        var->values = NULL;
+        if (held_values) {
+            held_values[0] = held;
+        }
+        var->values = held_values;
         var->keys = NULL;
-        var->count = 0;
+        var->count = held_values ? 1 : 0;
         var->kind = target_kind;
         var->sparse = false;
     }
@@ -4304,7 +4407,10 @@ static bool shellArrayRegistrySetElement(const char *name,
     }
 
     char *literal = shellBuildArrayLiteral(var);
-    if (literal) {
+    if (shellLocalScopeFind(name)) {
+        shellLocalScopeAssignExisting(name, literal ? literal : "", true);
+        free(literal);
+    } else if (literal) {
         setenv(name, literal, 1);
         free(literal);
     } else {
@@ -4359,6 +4465,7 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
         return false;
     }
     shellDebugSwitchesNoteName(name);
+    shellFuncNestNoteName(name);
     if (is_new) {
         shellExportNoteNewVariable(name);
     }
@@ -4373,6 +4480,16 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
         shellArrayRegistryRemove(name);
     }
     return true;
+}
+
+/* What a script assigns by name: an array takes a plain value as its element 0 and keeps the others,
+ * a=(x y); read a. A value in front of a command, or put back after it, is the whole variable
+ * (shellSetTrackedVariable). */
+static bool shellAssignVariable(const char *name, const char *value, bool is_array_literal) {
+    if (!is_array_literal && shellArrayRegistryFindConst(name)) {
+        return shellArrayRegistrySetElement(name, "0", value);
+    }
+    return shellSetTrackedVariable(name, value, is_array_literal);
 }
 
 static void shellUnsetTrackedVariable(const char *name) {

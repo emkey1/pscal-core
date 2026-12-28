@@ -96,12 +96,29 @@ static uint64_t g_procRefreshLastDeviceMs = 0;
 static uint64_t g_procRefreshLastVmMs = 0;
 static uint64_t g_procRefreshLastPruneMs = 0;
 static uint64_t g_procRefreshLastDevicePruneMs = 0;
+/* The root that these times are about. */
+static char g_procRefreshRoot[PATH_MAX];
 static bool g_procBaseSeeded = false;
 static bool g_procPrunePending = false;
 static bool g_procDevicePrunePending = false;
 
-static inline void pathTruncateLock(void)   { pthread_mutex_lock(&g_pathTruncateMutex); }
-static inline void pathTruncateUnlock(void) { pthread_mutex_unlock(&g_pathTruncateMutex); }
+/* A kill waits until the lock is free again. The writes of /proc's files are places where it could act,
+ * and the lock then stayed taken: `find /`, killed, left an app in which no file could be opened. */
+static int g_pathTruncateCancelState; /* of the thread that has the lock */
+
+static inline void pathTruncateLock(void) {
+    int state = PTHREAD_CANCEL_ENABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+    pthread_mutex_lock(&g_pathTruncateMutex);
+    g_pathTruncateCancelState = state;
+}
+
+static inline void pathTruncateUnlock(void) {
+    int state = g_pathTruncateCancelState;
+    pthread_mutex_unlock(&g_pathTruncateMutex);
+    pthread_setcancelstate(state, NULL);
+}
+
 static void pathTruncateEnsureDir(const char *path);
 static void pathTruncateProvisionUsrBin(const char *prefix);
 static bool pathTruncateMayProvision(const char *prefix);
@@ -192,6 +209,26 @@ static bool pathTruncateAtomicWriteBytes(const char *path, const void *data, siz
     return true;
 }
 
+/* A file that others may be reading while it is written again: its text is put together first, and
+ * takes the name when it is whole. */
+typedef struct {
+    char *text;
+    size_t length;
+} PathTruncateText;
+
+static FILE *pathTruncateTextBegin(PathTruncateText *whole) {
+    whole->text = NULL;
+    whole->length = 0;
+    return open_memstream(&whole->text, &whole->length);
+}
+
+static void pathTruncateTextEnd(PathTruncateText *whole, FILE *f, const char *path) {
+    if (fclose(f) == 0) {
+        (void)pathTruncateAtomicWriteBytes(path, whole->text, whole->length);
+    }
+    free(whole->text);
+}
+
 static void write_text_file(const char *path, const char *contents) {
     if (!path || !contents) {
         return;
@@ -225,18 +262,20 @@ static bool pathTruncateIsProcRequestPath(const char *path) {
            pathTruncateProcPrefixMatch(path, "/private/proc");
 }
 
+/* Whether a request is for a task's directory or something in it: which task, and in `out_rest` the
+ * part behind it, "" for the directory. */
 static bool pathTruncateParseProcPidRequest(const char *request_path,
                                             int *out_pid,
                                             bool *out_is_self,
-                                            bool *out_exact_dir) {
+                                            const char **out_rest) {
     if (out_pid) {
         *out_pid = -1;
     }
     if (out_is_self) {
         *out_is_self = false;
     }
-    if (out_exact_dir) {
-        *out_exact_dir = false;
+    if (out_rest) {
+        *out_rest = "";
     }
     if (!request_path) {
         return false;
@@ -266,9 +305,8 @@ static bool pathTruncateParseProcPidRequest(const char *request_path,
     while (*suffix == '/') {
         suffix++;
     }
-    bool exact_dir = (*suffix == '\0');
-    if (out_exact_dir) {
-        *out_exact_dir = exact_dir;
+    if (out_rest) {
+        *out_rest = suffix;
     }
 
     if (segment_len == 4 && strncmp(segment_start, "self", 4) == 0) {
@@ -297,6 +335,15 @@ static bool pathTruncateParseProcPidRequest(const char *request_path,
         *out_pid = pid;
     }
     return true;
+}
+
+/* Whether a pattern, such as /proc/[0-9]*, stands for the numbers. glob(3) reads the directory itself,
+ * so what the pattern may match has to be there before. */
+static bool pathTruncateProcPatternOfTasks(const char *request_path) {
+    const char *name = strstr(request_path, "/proc");
+    name = name ? name + strlen("/proc") : request_path;
+    name += strspn(name, "/");
+    return strcspn(name, "*?[") < strcspn(name, "/");
 }
 
 static void pathTruncateProcStripContainerPrefix(const char *prefix,
@@ -706,7 +753,8 @@ static void pathTruncateWriteProcEnviron(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "wb");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -720,14 +768,26 @@ static void pathTruncateWriteProcEnviron(const char *path) {
         fputc('\0', f);
     }
     pscalEnvironWalkEnd(walk);
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
-static void pathTruncateWriteProcLimits(const char *path) {
+static bool pathTruncateTaskLimit(pid_t pid, int resource, struct rlimit *limit) {
+#if defined(PSCAL_TARGET_IOS) || defined(VPROC_ENABLE_STUBS_FOR_TESTS)
+    if (vprocTaskLimit((int)pid, resource, limit)) {
+        return true;
+    }
+#else
+    (void)pid;
+#endif
+    return getrlimit(resource, limit) == 0;
+}
+
+static void pathTruncateWriteProcLimits(const char *path, pid_t pid) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -743,12 +803,14 @@ static void pathTruncateWriteProcLimits(const char *path) {
         { RLIMIT_STACK, "Max stack size", "bytes" },
         { RLIMIT_CORE, "Max core file size", "bytes" },
         { RLIMIT_RSS, "Max resident set", "bytes" },
+        { RLIMIT_NPROC, "Max processes", "processes" },
         { RLIMIT_NOFILE, "Max open files", "files" },
+        { RLIMIT_MEMLOCK, "Max locked memory", "bytes" },
         { RLIMIT_AS, "Max address space", "bytes" },
     };
     for (size_t i = 0; i < sizeof(resources) / sizeof(resources[0]); ++i) {
         struct rlimit lim;
-        if (getrlimit(resources[i].resource, &lim) != 0) {
+        if (!pathTruncateTaskLimit(pid, resources[i].resource, &lim)) {
             continue;
         }
         char soft[32];
@@ -765,7 +827,7 @@ static void pathTruncateWriteProcLimits(const char *path) {
         }
         fprintf(f, "%-25s %-20s %-20s %s\n", resources[i].name, soft, hard, resources[i].units);
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 typedef struct {
@@ -787,13 +849,17 @@ static void pathTruncateCollectSocketStats(ProcSocketStats *stats) {
     memset(stats, 0, sizeof(*stats));
 
     long open_max = sysconf(_SC_OPEN_MAX);
-    if (open_max <= 0 || open_max > 1024) {
-        open_max = 256;
+    if (open_max <= 0 || open_max > 65536) {
+        open_max = 65536;
     }
-    for (long fd = 0; fd < open_max; ++fd) {
+    /* The lowest free number is what is given out, so a long run of free ones is the end. */
+    long unused = 0;
+    for (long fd = 0; fd < open_max && unused < 1024; ++fd) {
         if (fcntl((int)fd, F_GETFD) < 0) {
+            unused++;
             continue;
         }
+        unused = 0;
         struct sockaddr_storage local;
         socklen_t llen = sizeof(local);
         if (getsockname((int)fd, (struct sockaddr *)&local, &llen) != 0) {
@@ -838,12 +904,13 @@ static void pathTruncateWriteProcNetFromSnapshot(const char *path, const PscalNe
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
     write(snap, f);
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 
@@ -859,7 +926,8 @@ static void pathTruncateWriteProcNetInet(const char *path, int sock_type, bool i
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -968,14 +1036,15 @@ static void pathTruncateWriteProcNetInet(const char *path, int sock_type, bool i
                     inode);
         }
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetSockstat(const char *path, bool ipv6_only) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1000,7 +1069,7 @@ static void pathTruncateWriteProcNetSockstat(const char *path, bool ipv6_only) {
         fprintf(f, "RAW6: inuse %u\n", stats.raw6);
         fprintf(f, "FRAG6: inuse 0 memory 0\n");
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetSnmp(const char *path) {
@@ -1009,7 +1078,8 @@ static void pathTruncateWriteProcNetSnmp(const char *path) {
     }
     ProcSocketStats stats;
     pathTruncateCollectSocketStats(&stats);
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1023,7 +1093,7 @@ static void pathTruncateWriteProcNetSnmp(const char *path) {
     fprintf(f, "Udp: 0 0 0 0 0 0\n");
     fprintf(f, "UdpLite: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors\n");
     fprintf(f, "UdpLite: 0 0 0 0 0 0\n");
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetSnmp6(const char *path) {
@@ -1065,7 +1135,8 @@ static void pathTruncateWriteProcNetProtocols(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1079,14 +1150,15 @@ static void pathTruncateWriteProcNetProtocols(const char *path) {
             "RAW       1024      0       0   no     0      0 kernel      yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes\n");
     fprintf(f,
             "UNIX      1088      0       0   no     0      0 kernel      yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes yes\n");
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetWireless(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1111,14 +1183,15 @@ static void pathTruncateWriteProcNetWireless(const char *path) {
     if (!wrote_any) {
         fprintf(f, "%6s: 0000   0.    0.    0.        0      0      0      0      0        0\n", "lo");
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetSoftnetStat(const char *path, int ncpu) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1128,14 +1201,15 @@ static void pathTruncateWriteProcNetSoftnetStat(const char *path, int ncpu) {
     for (int i = 0; i < ncpu; ++i) {
         fprintf(f, "00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n");
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetDevMcast(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1165,14 +1239,15 @@ static void pathTruncateWriteProcNetDevMcast(const char *path) {
     if (!wrote_any) {
         fprintf(f, "%4u %-15s %5u %5u %s\n", 1u, "lo", 1u, 0u, "333300000001");
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetIgmp(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1200,14 +1275,15 @@ static void pathTruncateWriteProcNetIgmp(const char *path) {
         fprintf(f, "%u\t%-10s: %5u %-8s\n", 1u, "lo", 1u, "V3");
         fprintf(f, "\t\t\t\t010000E0 %5u 0:00000000\t\t0\n", 1u);
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcNetIgmp6(const char *path) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1243,7 +1319,7 @@ static void pathTruncateWriteProcNetIgmp6(const char *path) {
                 0x00000004u,
                 0u);
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 
@@ -1323,13 +1399,14 @@ static void pathTruncateWriteProcNetStatTable(const char *path, const char *head
     if (!path || !header || !row) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
     fprintf(f, "%s\n", header);
     fprintf(f, "%s\n", row);
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static void pathTruncateWriteProcBuddyinfo(const char *path, int ncpu) {
@@ -1426,7 +1503,8 @@ static void pathTruncateWriteProcNetUnix(const char *path, const char *prefix) {
     if (!path) {
         return;
     }
-    FILE *f = fopen(path, "w");
+    PathTruncateText whole;
+    FILE *f = pathTruncateTextBegin(&whole);
     if (!f) {
         return;
     }
@@ -1474,7 +1552,7 @@ static void pathTruncateWriteProcNetUnix(const char *path, const char *prefix) {
                 inode,
                 visible_path);
     }
-    fclose(f);
+    pathTruncateTextEnd(&whole, f, path);
 }
 
 static double pathTruncateTimespecToSeconds(struct timespec ts) {
@@ -1517,11 +1595,11 @@ static void pathTruncatePruneProcVmDirs(const char *vm_by_addr_dir,
 
 static size_t pathTruncateSnapshotProcVmState(VMProcSnapshot *out, size_t capacity) {
     typedef size_t (*SnapshotFn)(VMProcSnapshot *, size_t);
-    static SnapshotFn snapshot_fn = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    static _Atomic(SnapshotFn) found = NULL;
+    SnapshotFn snapshot_fn = atomic_load(&found);
+    if (!snapshot_fn) {
         snapshot_fn = (SnapshotFn)dlsym(RTLD_DEFAULT, "vmSnapshotProcState");
+        atomic_store(&found, snapshot_fn);
     }
     if (!snapshot_fn) {
         return 0;
@@ -1533,11 +1611,11 @@ static size_t pathTruncateSnapshotProcVmWorkers(uintptr_t vm_address,
                                                 VMProcWorkerSnapshot *out,
                                                 size_t capacity) {
     typedef size_t (*WorkersFn)(uintptr_t, VMProcWorkerSnapshot *, size_t);
-    static WorkersFn workers_fn = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    static _Atomic(WorkersFn) found = NULL;
+    WorkersFn workers_fn = atomic_load(&found);
+    if (!workers_fn) {
         workers_fn = (WorkersFn)dlsym(RTLD_DEFAULT, "vmSnapshotProcWorkers");
+        atomic_store(&found, workers_fn);
     }
     if (!workers_fn) {
         return 0;
@@ -1616,11 +1694,11 @@ static size_t pathTruncateSnapshotVProcState(PathTruncateVProcSnapshot *out, siz
     return copy_count;
 #else
     typedef size_t (*SnapshotFn)(PathTruncateVProcSnapshot *, size_t);
-    static SnapshotFn snapshot_fn = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    static _Atomic(SnapshotFn) found = NULL;
+    SnapshotFn snapshot_fn = atomic_load(&found);
+    if (!snapshot_fn) {
         snapshot_fn = (SnapshotFn)dlsym(RTLD_DEFAULT, "vprocSnapshot");
+        atomic_store(&found, snapshot_fn);
     }
     if (!snapshot_fn) {
         return 0;
@@ -1638,11 +1716,11 @@ static int pathTruncateCurrentVProcPid(void) {
     return (int)pid;
 #else
     typedef pid_t (*GetPidFn)(void);
-    static GetPidFn getpid_fn = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    static _Atomic(GetPidFn) found = NULL;
+    GetPidFn getpid_fn = atomic_load(&found);
+    if (!getpid_fn) {
         getpid_fn = (GetPidFn)dlsym(RTLD_DEFAULT, "vprocGetPidShim");
+        atomic_store(&found, getpid_fn);
     }
     if (!getpid_fn) {
         return -1;
@@ -1738,7 +1816,8 @@ static void pathTruncateWriteProcDevicePidEntry(const char *device_dir,
         }
     }
     if (snprintf(pathbuf, sizeof(pathbuf), "%s/status", pid_dir) > 0) {
-        FILE *f = fopen(pathbuf, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             uid_t uid = getuid();
             gid_t gid = getgid();
@@ -1752,11 +1831,12 @@ static void pathTruncateWriteProcDevicePidEntry(const char *device_dir,
             fprintf(f, "Threads:\t1\n");
             fprintf(f, "VmSize:\t%llu kB\n", (unsigned long long)(mem_total_kb / 8ull));
             fprintf(f, "VmRSS:\t%llu kB\n", (unsigned long long)(mem_total_kb / 16ull));
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, pathbuf);
         }
     }
     if (snprintf(pathbuf, sizeof(pathbuf), "%s/stat", pid_dir) > 0) {
-        FILE *f = fopen(pathbuf, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             long hz = sysconf(_SC_CLK_TCK);
             if (hz <= 0) {
@@ -1783,7 +1863,7 @@ static void pathTruncateWriteProcDevicePidEntry(const char *device_dir,
                     start_ticks,
                     vsize,
                     rss);
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, pathbuf);
         }
     }
     if (snprintf(pathbuf, sizeof(pathbuf), "%s/io", pid_dir) > 0) {
@@ -1851,7 +1931,8 @@ static void pathTruncateWriteProcVm(const char *procdir) {
 
     char summary_path[PATH_MAX];
     if (snprintf(summary_path, sizeof(summary_path), "%s/summary", vm_dir) > 0) {
-        FILE *f = fopen(summary_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f, "vm_count %zu\n", snapshot_count);
             fprintf(f, "root_vm_count %zu\n", root_count);
@@ -1861,13 +1942,14 @@ static void pathTruncateWriteProcVm(const char *procdir) {
             fprintf(f, "abort_requested %zu\n", aborting);
             fprintf(f, "exit_requested %zu\n", exiting);
             fprintf(f, "suspend_unwind_requested %zu\n", suspended);
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, summary_path);
         }
     }
 
     char list_path[PATH_MAX];
     if (snprintf(list_path, sizeof(list_path), "%s/list", vm_dir) > 0) {
-        FILE *f = fopen(list_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f,
                     "idx vm_addr owner_addr root thread_id thread_count worker_count avail_workers "
@@ -1892,7 +1974,7 @@ static void pathTruncateWriteProcVm(const char *procdir) {
                         snapshot->procedure_symbol_count,
                         snapshot->shell_indexing ? 1 : 0);
             }
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, list_path);
         }
     }
 
@@ -1917,7 +1999,8 @@ static void pathTruncateWriteProcVm(const char *procdir) {
 
         char info_path[PATH_MAX];
         if (snprintf(info_path, sizeof(info_path), "%s/info", vm_entry_dir) > 0) {
-            FILE *f = fopen(info_path, "w");
+            PathTruncateText whole;
+            FILE *f = pathTruncateTextBegin(&whole);
             if (f) {
                 fprintf(f, "vm_address 0x%016" PRIxPTR "\n", snapshot->vm_address);
                 fprintf(f, "thread_owner_address 0x%016" PRIxPTR "\n", snapshot->thread_owner_address);
@@ -1946,7 +2029,7 @@ static void pathTruncateWriteProcVm(const char *procdir) {
                 fprintf(f, "exit_requested %d\n", snapshot->exit_requested ? 1 : 0);
                 fprintf(f, "abort_requested %d\n", snapshot->abort_requested ? 1 : 0);
                 fprintf(f, "suspend_unwind_requested %d\n", snapshot->suspend_unwind_requested ? 1 : 0);
-                fclose(f);
+                pathTruncateTextEnd(&whole, f, info_path);
             }
         }
 
@@ -1954,7 +2037,8 @@ static void pathTruncateWriteProcVm(const char *procdir) {
         if (snprintf(workers_path, sizeof(workers_path), "%s/workers", vm_entry_dir) <= 0) {
             continue;
         }
-        FILE *workers_file = fopen(workers_path, "w");
+        PathTruncateText workers_file_whole;
+        FILE *workers_file = pathTruncateTextBegin(&workers_file_whole);
         if (!workers_file) {
             continue;
         }
@@ -1962,7 +2046,7 @@ static void pathTruncateWriteProcVm(const char *procdir) {
             fprintf(workers_file,
                     "worker vm; inspect owner 0x%016" PRIxPTR " for shared pool state\n",
                     snapshot->thread_owner_address);
-            fclose(workers_file);
+            pathTruncateTextEnd(&workers_file_whole, workers_file, workers_path);
             continue;
         }
 
@@ -1977,7 +2061,7 @@ static void pathTruncateWriteProcVm(const char *procdir) {
         VMProcWorkerSnapshot *workers = (VMProcWorkerSnapshot *)malloc(
             sizeof(VMProcWorkerSnapshot) * kWorkerSnapshotCap);
         if (!workers) {
-            fclose(workers_file);
+            pathTruncateTextEnd(&workers_file_whole, workers_file, workers_path);
             continue;
         }
         size_t worker_count = pathTruncateSnapshotProcVmWorkers(
@@ -2020,7 +2104,7 @@ static void pathTruncateWriteProcVm(const char *procdir) {
                     worker->name[0] ? worker->name : "-");
         }
         free(workers);
-        fclose(workers_file);
+        pathTruncateTextEnd(&workers_file_whole, workers_file, workers_path);
     }
 }
 
@@ -2087,10 +2171,12 @@ static void pathTruncateEnsureProcPidDir(const char *procdir, int pid) {
 /* What /proc/<pid>/fd lists. A vproc's numbers are slots in its table, which is all a
  * program there knows of. Only the app itself, which no vproc stands for, has the
  * host's, and *host_table says which it was. A pid with neither has nothing to show. */
-static size_t pathTruncateCollectProcFds(pid_t pid, VProcFdSnapshot *out, size_t capacity, bool *host_table) {
+/* The open descriptors of a task from `first` on and below `end`. */
+static size_t pathTruncateCollectProcFds(pid_t pid, size_t first, size_t end, VProcFdSnapshot *out, bool *host_table) {
     *host_table = false;
 #if defined(PSCAL_TARGET_IOS) || defined(VPROC_ENABLE_STUBS_FOR_TESTS)
-    ssize_t slots = vprocSnapshotFds((int)pid, out, capacity);
+    ssize_t slots = end == first + 1 ? vprocSnapshotFd((int)pid, (int)first, out)
+                                     : vprocSnapshotFds((int)pid, out, end);
     if (slots >= 0) {
         return (size_t)slots;
     }
@@ -2100,7 +2186,7 @@ static size_t pathTruncateCollectProcFds(pid_t pid, VProcFdSnapshot *out, size_t
 #endif
     *host_table = true;
     size_t count = 0;
-    for (size_t fd = 0; fd < capacity; ++fd) {
+    for (size_t fd = first; fd < end; ++fd) {
         if (fcntl((int)fd, F_GETFD) < 0) {
             continue;
         }
@@ -2123,59 +2209,37 @@ static bool pathTruncateVprocFdTarget(pid_t pid, int fd, char *out, size_t size)
 #endif
 }
 
-/* Whether a task by that pid is running: only then is there a table to show. */
-static bool pathTruncateTaskHasFdTable(pid_t pid) {
+/* How many descriptors the task's table has room for: every number it has is below this. */
+static long pathTruncateTaskFdRoom(pid_t pid) {
 #if defined(PSCAL_TARGET_IOS) || defined(VPROC_ENABLE_STUBS_FOR_TESTS)
-    VProcFdSnapshot probe;
-    return vprocSnapshotFds((int)pid, &probe, 1) >= 0;
+    ssize_t slots = vprocSnapshotFds((int)pid, NULL, 0);
+    if (slots > 0) {
+        return (long)slots;
+    }
 #else
     (void)pid;
-    return false;
 #endif
+    long open_max = sysconf(_SC_OPEN_MAX);
+    return open_max > 0 && open_max < 1024 ? open_max : 1024;
 }
 
-/* /proc/<pid>/fd and fdinfo, from the task's table as it is now. */
-static void pathTruncateWriteProcPidFds(const char *prefix, const char *pid_dir, pid_t pid) {
-    char fd_dir[PATH_MAX];
-    fd_dir[0] = '\0';
-    if (snprintf(fd_dir, sizeof(fd_dir), "%s/fd", pid_dir) > 0) {
-        pathTruncateEnsureDir(fd_dir);
-    }
-    char fdinfo_dir[PATH_MAX];
-    fdinfo_dir[0] = '\0';
-    if (snprintf(fdinfo_dir, sizeof(fdinfo_dir), "%s/fdinfo", pid_dir) > 0) {
-        pathTruncateEnsureDir(fdinfo_dir);
-    }
-
-    long open_max = sysconf(_SC_OPEN_MAX);
-    if (open_max <= 0 || open_max > 1024) {
-        open_max = 256;
-    }
-    bool *fd_keep = (bool *)calloc((size_t)open_max, sizeof(bool));
-    VProcFdSnapshot *fd_table = (VProcFdSnapshot *)calloc((size_t)open_max, sizeof(VProcFdSnapshot));
-    bool host_table = false;
-    size_t fd_count = fd_table ? pathTruncateCollectProcFds(pid, fd_table, (size_t)open_max, &host_table) : 0;
-    for (size_t row = 0; row < fd_count; ++row) {
-        long fd = fd_table[row].fd;
-        if (fd_keep) {
-            fd_keep[fd] = true;
-        }
-
-        char fd_entry[PATH_MAX];
-        if (snprintf(fd_entry, sizeof(fd_entry), "%s/%ld", fd_dir, fd) <= 0) {
-            continue;
-        }
-
+/* The entry of one descriptor in /proc/<pid>/fd and in fdinfo. */
+static void pathTruncateWriteProcPidFd(const char *prefix,
+                                       const char *fd_dir,
+                                       const char *fdinfo_dir,
+                                       pid_t pid,
+                                       const VProcFdSnapshot *row,
+                                       bool host_table) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%d", fd_dir, row->fd) > 0) {
         char host_ref[64];
         char host_target[PATH_MAX];
-        if (snprintf(host_ref, sizeof(host_ref), "/dev/fd/%ld", fd) <= 0) {
-            continue;
-        }
+        snprintf(host_ref, sizeof(host_ref), "/dev/fd/%d", row->fd);
         ssize_t n = host_table ? readlink(host_ref, host_target, sizeof(host_target) - 1) : -1;
         if (n >= 0) {
             host_target[n] = '\0';
-        } else if (host_table || !pathTruncateVprocFdTarget(pid, (int)fd, host_target, sizeof(host_target))) {
-            snprintf(host_target, sizeof(host_target), "/dev/fd/%ld", fd);
+        } else if (host_table || !pathTruncateVprocFdTarget(pid, row->fd, host_target, sizeof(host_target))) {
+            snprintf(host_target, sizeof(host_target), "%s", host_ref);
         }
         char virtual_target[PATH_MAX];
         if (host_target[0] == '/') {
@@ -2183,20 +2247,56 @@ static void pathTruncateWriteProcPidFds(const char *prefix, const char *pid_dir,
         } else {
             snprintf(virtual_target, sizeof(virtual_target), "%s", host_target);
         }
-        pathTruncateEnsureSymlink(fd_entry, virtual_target[0] ? virtual_target : "/dev/null");
+        pathTruncateEnsureSymlink(path, virtual_target[0] ? virtual_target : "/dev/null");
+    }
+    if (snprintf(path, sizeof(path), "%s/%d", fdinfo_dir, row->fd) > 0) {
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
+        if (f) {
+            fprintf(f, "pos:\t%lld\n", (long long)row->pos);
+            fprintf(f, "flags:\t0%o\n", row->open_flags);
+            fprintf(f, "mnt_id:\t0\n");
+            pathTruncateTextEnd(&whole, f, path);
+        }
+    }
+}
 
-        char fdinfo_path[PATH_MAX];
-        if (snprintf(fdinfo_path, sizeof(fdinfo_path), "%s/%ld", fdinfo_dir, fd) <= 0) {
-            continue;
+/* /proc/<pid>/fd and fdinfo, from the task's table as it is now. With `only` not negative the
+ * entries of that descriptor alone: ls looks at each of them, and wrote all for each. */
+static void pathTruncateWriteProcPidFds(const char *prefix, const char *pid_dir, pid_t pid, long only) {
+    char fd_dir[PATH_MAX];
+    char fdinfo_dir[PATH_MAX];
+    snprintf(fd_dir, sizeof(fd_dir), "%s/fd", pid_dir);
+    snprintf(fdinfo_dir, sizeof(fdinfo_dir), "%s/fdinfo", pid_dir);
+    pathTruncateEnsureDir(fd_dir);
+    pathTruncateEnsureDir(fdinfo_dir);
+
+    bool host_table = false;
+    if (only >= 0) {
+        VProcFdSnapshot row;
+        if (pathTruncateCollectProcFds(pid, (size_t)only, (size_t)only + 1, &row, &host_table) == 1) {
+            pathTruncateWriteProcPidFd(prefix, fd_dir, fdinfo_dir, pid, &row, host_table);
+            return;
         }
-        FILE *f = fopen(fdinfo_path, "w");
-        if (!f) {
-            continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%ld", fd_dir, only) > 0) {
+            unlink(path);
         }
-        fprintf(f, "pos:\t%lld\n", (long long)fd_table[row].pos);
-        fprintf(f, "flags:\t0%o\n", fd_table[row].open_flags);
-        fprintf(f, "mnt_id:\t0\n");
-        fclose(f);
+        if (snprintf(path, sizeof(path), "%s/%ld", fdinfo_dir, only) > 0) {
+            unlink(path);
+        }
+        return;
+    }
+
+    long open_max = pathTruncateTaskFdRoom(pid);
+    bool *fd_keep = (bool *)calloc((size_t)open_max, sizeof(bool));
+    VProcFdSnapshot *fd_table = (VProcFdSnapshot *)calloc((size_t)open_max, sizeof(VProcFdSnapshot));
+    size_t fd_count = fd_table ? pathTruncateCollectProcFds(pid, 0, (size_t)open_max, fd_table, &host_table) : 0;
+    for (size_t row = 0; row < fd_count; ++row) {
+        if (fd_keep) {
+            fd_keep[fd_table[row].fd] = true;
+        }
+        pathTruncateWriteProcPidFd(prefix, fd_dir, fdinfo_dir, pid, &fd_table[row], host_table);
     }
     free(fd_table);
     if (fd_keep) {
@@ -2273,6 +2373,26 @@ static PathTruncateProcStatFields pathTruncateProcStatFields(pid_t pid,
     return fields;
 }
 
+/* Takes the next name off `rest`, or gives NULL when there is none. */
+static const char *pathTruncateNextName(const char **rest, char *name, size_t size) {
+    while (**rest == '/') {
+        (*rest)++;
+    }
+    size_t length = strcspn(*rest, "/");
+    snprintf(name, size, "%.*s", (int)(length < size ? length : size), *rest);
+    *rest += length;
+    return length > 0 ? name : NULL;
+}
+
+/* The path of `name` in `dir` if it is to be written: `only` is the name asked for, NULL for all. */
+static bool pathTruncateEntryPath(char path[PATH_MAX], const char *dir, const char *name, const char *only) {
+    return (!only || strcmp(name, only) == 0) && snprintf(path, PATH_MAX, "%s/%s", dir, name) < PATH_MAX;
+}
+
+/* proc_name is its command line. Its `comm`, which stat and status repeat, is the program's name
+ * alone, as on Linux: scripts split /proc/<pid>/stat at blanks. `rest` is what is asked for, a path in
+ * the task's directory, and "" is everything: `ls -R /proc` looks at each name, and writing all of them
+ * for each took seconds. */
 static void pathTruncateWriteProcPidEntries(const char *procdir,
                                             const char *prefix,
                                             pid_t pid,
@@ -2280,10 +2400,20 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                                             const char *proc_name,
                                             const PathTruncateVProcSnapshot *task,
                                             uint64_t mem_total_kb,
-                                            double uptime_secs) {
+                                            double uptime_secs,
+                                            const char *rest) {
     if (!procdir || !proc_name) {
         return;
     }
+    char first[64];
+    char second[64];
+    char third[64];
+    const char *only = pathTruncateNextName(&rest, first, sizeof(first));
+    const char *inner = pathTruncateNextName(&rest, second, sizeof(second));
+    if (only && strcmp(only, "task") == 0) {
+        inner = pathTruncateNextName(&rest, third, sizeof(third));
+    }
+    const char *comm = task && task->comm[0] ? task->comm : proc_name;
 
     char pid_dir[PATH_MAX];
     if (snprintf(pid_dir, sizeof(pid_dir), "%s/%d", procdir, (int)pid) <= 0) {
@@ -2292,14 +2422,14 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
     pathTruncateEnsureDir(pid_dir);
 
     char comm_path[PATH_MAX];
-    if (snprintf(comm_path, sizeof(comm_path), "%s/comm", pid_dir) > 0) {
+    if (pathTruncateEntryPath(comm_path, pid_dir, "comm", only)) {
         char line[128];
-        snprintf(line, sizeof(line), "%s\n", proc_name);
+        snprintf(line, sizeof(line), "%s\n", comm);
         write_text_file(comm_path, line);
     }
 
     char cmdline_path[PATH_MAX];
-    if (snprintf(cmdline_path, sizeof(cmdline_path), "%s/cmdline", pid_dir) > 0) {
+    if (pathTruncateEntryPath(cmdline_path, pid_dir, "cmdline", only)) {
         char cmdline[128];
         size_t n = (size_t)snprintf(cmdline, sizeof(cmdline), "%s", proc_name);
         if (n + 1 < sizeof(cmdline)) {
@@ -2310,21 +2440,19 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
         }
     }
     char environ_path[PATH_MAX];
-    if (snprintf(environ_path, sizeof(environ_path), "%s/environ", pid_dir) > 0) {
+    if (pathTruncateEntryPath(environ_path, pid_dir, "environ", only)) {
         pathTruncateWriteProcEnviron(environ_path);
     }
 
     char status_path[PATH_MAX];
-    if (snprintf(status_path, sizeof(status_path), "%s/status", pid_dir) > 0) {
-        FILE *f = fopen(status_path, "w");
+    if (pathTruncateEntryPath(status_path, pid_dir, "status", only)) {
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             uid_t uid = getuid();
             gid_t gid = getgid();
-            long open_max = sysconf(_SC_OPEN_MAX);
-            if (open_max <= 0 || open_max > 4096) {
-                open_max = 256;
-            }
-            fprintf(f, "Name:\t%s\n", proc_name);
+            long open_max = pathTruncateTaskFdRoom(pid);
+            fprintf(f, "Name:\t%s\n", comm);
             fprintf(f, "State:\tR (running)\n");
             fprintf(f, "Tgid:\t%d\n", (int)pid);
             fprintf(f, "Pid:\t%d\n", (int)pid);
@@ -2335,11 +2463,11 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
             fprintf(f, "Threads:\t1\n");
             fprintf(f, "VmSize:\t%llu kB\n", (unsigned long long)(mem_total_kb / 8));
             fprintf(f, "VmRSS:\t%llu kB\n", (unsigned long long)(mem_total_kb / 16));
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, status_path);
         }
     }
     char statm_path[PATH_MAX];
-    if (snprintf(statm_path, sizeof(statm_path), "%s/statm", pid_dir) > 0) {
+    if (pathTruncateEntryPath(statm_path, pid_dir, "statm", only)) {
         long page_size = sysconf(_SC_PAGESIZE);
         if (page_size <= 0) {
             page_size = 4096;
@@ -2352,8 +2480,9 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
     }
 
     char stat_path[PATH_MAX];
-    if (snprintf(stat_path, sizeof(stat_path), "%s/stat", pid_dir) > 0) {
-        FILE *f = fopen(stat_path, "w");
+    if (pathTruncateEntryPath(stat_path, pid_dir, "stat", only)) {
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             long hz = sysconf(_SC_CLK_TCK);
             if (hz <= 0) {
@@ -2365,7 +2494,7 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
             fprintf(f,
                     "%d (%s) %c %d %d %d %lu %d 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu %llu %ld 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                     (int)pid,
-                    proc_name,
+                    comm,
                     fields.state,
                     (int)ppid,
                     fields.pgrp,
@@ -2377,11 +2506,11 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                     fields.start_ticks,
                     vsize,
                     rss);
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, stat_path);
         }
     }
     char io_path[PATH_MAX];
-    if (snprintf(io_path, sizeof(io_path), "%s/io", pid_dir) > 0) {
+    if (pathTruncateEntryPath(io_path, pid_dir, "io", only)) {
         write_text_file(io_path,
                         "rchar: 0\n"
                         "wchar: 0\n"
@@ -2392,57 +2521,58 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                         "cancelled_write_bytes: 0\n");
     }
     char cgroup_path[PATH_MAX];
-    if (snprintf(cgroup_path, sizeof(cgroup_path), "%s/cgroup", pid_dir) > 0) {
+    if (pathTruncateEntryPath(cgroup_path, pid_dir, "cgroup", only)) {
         write_text_file(cgroup_path, "0::/\n");
     }
     char limits_path[PATH_MAX];
-    if (snprintf(limits_path, sizeof(limits_path), "%s/limits", pid_dir) > 0) {
-        pathTruncateWriteProcLimits(limits_path);
+    if (pathTruncateEntryPath(limits_path, pid_dir, "limits", only)) {
+        pathTruncateWriteProcLimits(limits_path, pid);
     }
     char wchan_path[PATH_MAX];
-    if (snprintf(wchan_path, sizeof(wchan_path), "%s/wchan", pid_dir) > 0) {
+    if (pathTruncateEntryPath(wchan_path, pid_dir, "wchan", only)) {
         write_text_file(wchan_path, "0\n");
     }
     char sched_path[PATH_MAX];
-    if (snprintf(sched_path, sizeof(sched_path), "%s/sched", pid_dir) > 0) {
-        FILE *f = fopen(sched_path, "w");
+    if (pathTruncateEntryPath(sched_path, pid_dir, "sched", only)) {
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
-            fprintf(f, "%s (%d, #threads: 1)\n", proc_name, (int)pid);
+            fprintf(f, "%s (%d, #threads: 1)\n", comm, (int)pid);
             fprintf(f, "se.exec_start                                : 0.000000\n");
             fprintf(f, "se.vruntime                                  : 0.000000\n");
             fprintf(f, "se.sum_exec_runtime                          : 0.000000\n");
             fprintf(f, "nr_switches                                  : 0\n");
             fprintf(f, "nr_voluntary_switches                        : 0\n");
             fprintf(f, "nr_involuntary_switches                      : 0\n");
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, sched_path);
         }
     }
     char schedstat_path[PATH_MAX];
-    if (snprintf(schedstat_path, sizeof(schedstat_path), "%s/schedstat", pid_dir) > 0) {
+    if (pathTruncateEntryPath(schedstat_path, pid_dir, "schedstat", only)) {
         write_text_file(schedstat_path, "0 0 0\n");
     }
     char stack_path[PATH_MAX];
-    if (snprintf(stack_path, sizeof(stack_path), "%s/stack", pid_dir) > 0) {
+    if (pathTruncateEntryPath(stack_path, pid_dir, "stack", only)) {
         write_text_file(stack_path, "[<0>] userspace\n");
     }
     char cpuset_path[PATH_MAX];
-    if (snprintf(cpuset_path, sizeof(cpuset_path), "%s/cpuset", pid_dir) > 0) {
+    if (pathTruncateEntryPath(cpuset_path, pid_dir, "cpuset", only)) {
         write_text_file(cpuset_path, "/\n");
     }
     char oom_score_path[PATH_MAX];
-    if (snprintf(oom_score_path, sizeof(oom_score_path), "%s/oom_score", pid_dir) > 0) {
+    if (pathTruncateEntryPath(oom_score_path, pid_dir, "oom_score", only)) {
         write_text_file(oom_score_path, "0\n");
     }
     char oom_adj_path[PATH_MAX];
-    if (snprintf(oom_adj_path, sizeof(oom_adj_path), "%s/oom_score_adj", pid_dir) > 0) {
+    if (pathTruncateEntryPath(oom_adj_path, pid_dir, "oom_score_adj", only)) {
         write_text_file(oom_adj_path, "0\n");
     }
     char personality_path[PATH_MAX];
-    if (snprintf(personality_path, sizeof(personality_path), "%s/personality", pid_dir) > 0) {
+    if (pathTruncateEntryPath(personality_path, pid_dir, "personality", only)) {
         write_text_file(personality_path, "00000000\n");
     }
     char loginuid_path[PATH_MAX];
-    if (snprintf(loginuid_path, sizeof(loginuid_path), "%s/loginuid", pid_dir) > 0) {
+    if (pathTruncateEntryPath(loginuid_path, pid_dir, "loginuid", only)) {
         /* Linux sets this at login and every process started from that login keeps it;
          * what no login started has it unset. Every process here but the first comes
          * from a tab's login. `last` reads it to tell a live login from one that left
@@ -2456,46 +2586,46 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
         write_text_file(loginuid_path, loginuid_text);
     }
     char sessionid_path[PATH_MAX];
-    if (snprintf(sessionid_path, sizeof(sessionid_path), "%s/sessionid", pid_dir) > 0) {
+    if (pathTruncateEntryPath(sessionid_path, pid_dir, "sessionid", only)) {
         write_text_file(sessionid_path, "0\n");
     }
     char attr_dir[PATH_MAX];
-    if (snprintf(attr_dir, sizeof(attr_dir), "%s/attr", pid_dir) > 0) {
+    if (pathTruncateEntryPath(attr_dir, pid_dir, "attr", only)) {
         pathTruncateEnsureDir(attr_dir);
         char pathbuf[PATH_MAX];
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/current", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "current", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/prev", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "prev", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/exec", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "exec", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/fscreate", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "fscreate", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/keycreate", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "keycreate", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
-        if (snprintf(pathbuf, sizeof(pathbuf), "%s/sockcreate", attr_dir) > 0) {
+        if (pathTruncateEntryPath(pathbuf, attr_dir, "sockcreate", inner)) {
             write_text_file(pathbuf, "unconfined\n");
         }
     }
     char mounts_path[PATH_MAX];
-    if (snprintf(mounts_path, sizeof(mounts_path), "%s/mounts", pid_dir) > 0) {
+    if (pathTruncateEntryPath(mounts_path, pid_dir, "mounts", only)) {
         pathTruncateEnsureSymlink(mounts_path, "../mounts");
     }
     char net_path[PATH_MAX];
-    if (snprintf(net_path, sizeof(net_path), "%s/net", pid_dir) > 0) {
+    if (pathTruncateEntryPath(net_path, pid_dir, "net", only)) {
         pathTruncateEnsureSymlink(net_path, "../net");
     }
     char mountinfo_path[PATH_MAX];
-    if (snprintf(mountinfo_path, sizeof(mountinfo_path), "%s/mountinfo", pid_dir) > 0) {
+    if (pathTruncateEntryPath(mountinfo_path, pid_dir, "mountinfo", only)) {
         pathTruncateEnsureSymlink(mountinfo_path, "../mountinfo");
     }
     char task_dir[PATH_MAX];
-    if (snprintf(task_dir, sizeof(task_dir), "%s/task", pid_dir) > 0) {
+    if (pathTruncateEntryPath(task_dir, pid_dir, "task", only)) {
         pathTruncateEnsureDir(task_dir);
         char task_tid_dir[PATH_MAX];
         if (snprintf(task_tid_dir, sizeof(task_tid_dir), "%s/%d", task_dir, (int)pid) > 0) {
@@ -2506,17 +2636,18 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
             pathTruncateEnsureDir(task_tid_dir);
 
             char pathbuf[PATH_MAX];
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/comm", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "comm", inner)) {
                 char line[128];
-                snprintf(line, sizeof(line), "%s\n", proc_name);
+                snprintf(line, sizeof(line), "%s\n", comm);
                 write_text_file(pathbuf, line);
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/status", task_tid_dir) > 0) {
-                FILE *f = fopen(pathbuf, "w");
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "status", inner)) {
+                PathTruncateText whole;
+                FILE *f = pathTruncateTextBegin(&whole);
                 if (f) {
                     uid_t uid = getuid();
                     gid_t gid = getgid();
-                    fprintf(f, "Name:\t%s\n", proc_name);
+                    fprintf(f, "Name:\t%s\n", comm);
                     fprintf(f, "State:\tR (running)\n");
                     fprintf(f, "Tgid:\t%d\n", (int)pid);
                     fprintf(f, "Pid:\t%d\n", (int)pid);
@@ -2526,11 +2657,12 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                     fprintf(f, "Gid:\t%u\t%u\t%u\t%u\n",
                             (unsigned)gid, (unsigned)gid, (unsigned)gid, (unsigned)gid);
                     fprintf(f, "Threads:\t1\n");
-                    fclose(f);
+                    pathTruncateTextEnd(&whole, f, pathbuf);
                 }
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/stat", task_tid_dir) > 0) {
-                FILE *f = fopen(pathbuf, "w");
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "stat", inner)) {
+                PathTruncateText whole;
+                FILE *f = pathTruncateTextBegin(&whole);
                 if (f) {
                     long hz = sysconf(_SC_CLK_TCK);
                     if (hz <= 0) {
@@ -2541,7 +2673,7 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                     fprintf(f,
                             "%d (%s) %c %d %d %d %lu %d 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 %llu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                             (int)pid,
-                            proc_name,
+                            comm,
                             fields.state,
                             (int)ppid,
                             fields.pgrp,
@@ -2551,35 +2683,36 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                             fields.utime,
                             fields.stime,
                             fields.start_ticks);
-                    fclose(f);
+                    pathTruncateTextEnd(&whole, f, pathbuf);
                 }
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/sched", task_tid_dir) > 0) {
-                FILE *f = fopen(pathbuf, "w");
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "sched", inner)) {
+                PathTruncateText whole;
+                FILE *f = pathTruncateTextBegin(&whole);
                 if (f) {
-                    fprintf(f, "%s (%d, #threads: 1)\n", proc_name, (int)pid);
+                    fprintf(f, "%s (%d, #threads: 1)\n", comm, (int)pid);
                     fprintf(f, "se.exec_start                                : 0.000000\n");
                     fprintf(f, "se.vruntime                                  : 0.000000\n");
                     fprintf(f, "se.sum_exec_runtime                          : 0.000000\n");
                     fprintf(f, "nr_switches                                  : 0\n");
                     fprintf(f, "nr_voluntary_switches                        : 0\n");
                     fprintf(f, "nr_involuntary_switches                      : 0\n");
-                    fclose(f);
+                    pathTruncateTextEnd(&whole, f, pathbuf);
                 }
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/schedstat", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "schedstat", inner)) {
                 write_text_file(pathbuf, "0 0 0\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/stack", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "stack", inner)) {
                 write_text_file(pathbuf, "[<0>] userspace\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/wchan", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "wchan", inner)) {
                 write_text_file(pathbuf, "0\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/cgroup", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "cgroup", inner)) {
                 write_text_file(pathbuf, "0::/\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/io", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "io", inner)) {
                 write_text_file(pathbuf,
                                 "rchar: 0\n"
                                 "wchar: 0\n"
@@ -2589,65 +2722,274 @@ static void pathTruncateWriteProcPidEntries(const char *procdir,
                                 "write_bytes: 0\n"
                                 "cancelled_write_bytes: 0\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/cpuset", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "cpuset", inner)) {
                 write_text_file(pathbuf, "/\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/personality", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "personality", inner)) {
                 write_text_file(pathbuf, "00000000\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/children", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "children", inner)) {
                 write_text_file(pathbuf, "\n");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/cwd", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "cwd", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../cwd");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/exe", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "exe", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../exe");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/root", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "root", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../root");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/fd", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "fd", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../fd");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/fdinfo", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "fdinfo", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../fdinfo");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/mounts", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "mounts", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../mounts");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/mountinfo", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "mountinfo", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../mountinfo");
             }
-            if (snprintf(pathbuf, sizeof(pathbuf), "%s/net", task_tid_dir) > 0) {
+            if (pathTruncateEntryPath(pathbuf, task_tid_dir, "net", inner)) {
                 pathTruncateEnsureSymlink(pathbuf, "../../net");
             }
         }
     }
 
     char cwd_path[PATH_MAX];
-    if (snprintf(cwd_path, sizeof(cwd_path), "%s/cwd", pid_dir) > 0) {
-        char cwd_host[PATH_MAX];
-        if (!getcwd(cwd_host, sizeof(cwd_host))) {
-            snprintf(cwd_host, sizeof(cwd_host), "/");
-        }
+    if (pathTruncateEntryPath(cwd_path, pid_dir, "cwd", only)) {
         char cwd_virtual[PATH_MAX];
-        pathTruncateProcStripContainerPrefix(prefix, cwd_host, cwd_virtual, sizeof(cwd_virtual));
+        cwd_virtual[0] = '\0';
+#if defined(PSCAL_TARGET_IOS) || defined(VPROC_ENABLE_STUBS_FOR_TESTS)
+        /* A task's directory is its own: the host process stays in one. */
+        (void)vprocTaskCwd((int)pid, cwd_virtual, sizeof(cwd_virtual));
+#endif
+        if (!cwd_virtual[0]) {
+            char cwd_host[PATH_MAX];
+            if (!getcwd(cwd_host, sizeof(cwd_host))) {
+                snprintf(cwd_host, sizeof(cwd_host), "/");
+            }
+            pathTruncateProcStripContainerPrefix(prefix, cwd_host, cwd_virtual, sizeof(cwd_virtual));
+        }
         pathTruncateEnsureSymlink(cwd_path, cwd_virtual[0] ? cwd_virtual : "/");
     }
 
     char exe_path[PATH_MAX];
-    if (snprintf(exe_path, sizeof(exe_path), "%s/exe", pid_dir) > 0) {
+    if (pathTruncateEntryPath(exe_path, pid_dir, "exe", only)) {
         char exe_virtual[PATH_MAX];
         pathTruncateResolveExePath(prefix, exe_virtual, sizeof(exe_virtual));
         pathTruncateEnsureSymlink(exe_path, exe_virtual[0] ? exe_virtual : "/bin/exsh");
     }
     char root_path[PATH_MAX];
-    if (snprintf(root_path, sizeof(root_path), "%s/root", pid_dir) > 0) {
+    if (pathTruncateEntryPath(root_path, pid_dir, "root", only)) {
         pathTruncateEnsureSymlink(root_path, "/");
     }
 
-    pathTruncateWriteProcPidFds(prefix, pid_dir, pid);
+    if (!only) {
+        pathTruncateWriteProcPidFds(prefix, pid_dir, pid, -1);
+    }
+}
+
+static uint64_t pathTruncateMemTotalKb(void) {
+    uint64_t mem_bytes = 0;
+#if defined(__APPLE__)
+    size_t size = sizeof(mem_bytes);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &size, NULL, 0) != 0) {
+        mem_bytes = 0;
+    }
+#endif
+    return mem_bytes >= 1024ull ? mem_bytes / 1024ull : 1024ull * 1024ull;
+}
+
+/* Every task's row, for the caller to free. */
+static PathTruncateVProcSnapshot *pathTruncateAllTasks(size_t *count) {
+    size_t room = pathTruncateSnapshotVProcState(NULL, 0) + 32;
+    PathTruncateVProcSnapshot *rows = (PathTruncateVProcSnapshot *)calloc(room, sizeof(*rows));
+    *count = rows ? pathTruncateSnapshotVProcState(rows, room) : 0;
+    return rows;
+}
+
+/* /proc's `self` is one link for all tasks, so it says the last one that looked. Only the link itself
+ * is read as one: see pathTruncateOwnProcPath. */
+static void pathTruncateLinkSelf(const char *procdir, int pid) {
+    char link_path[PATH_MAX];
+    char target[64];
+    if (snprintf(link_path, sizeof(link_path), "%s/self", procdir) > 0) {
+        snprintf(target, sizeof(target), "%d", pid);
+        pathTruncateEnsureSymlink(link_path, target);
+    }
+    if (snprintf(link_path, sizeof(link_path), "%s/thread-self", procdir) > 0) {
+        snprintf(target, sizeof(target), "%d/task/%d", pid, pid);
+        pathTruncateEnsureSymlink(link_path, target);
+    }
+}
+
+static int pathTruncateOwnProcPid(void) {
+    int pid = pathTruncateCurrentVProcPid();
+    return pid > 0 ? pid : (int)getpid();
+}
+
+/* A name under /proc/self or /proc/thread-self with the task's number in it. Through the link it
+ * could be another task's, one that looked between this lookup and the open. */
+static const char *pathTruncateOwnProcPath(const char *path, char *buf, size_t size) {
+    const char *names = path;
+    if (strncmp(names, "/private/proc/", 14) == 0) {
+        names += 8;
+    }
+    int root = (int)(names + 5 - path);
+    int written = 0;
+    if (strncmp(names, "/proc/self/", 11) == 0) {
+        written = snprintf(buf, size, "%.*s/%d/%s", root, path, pathTruncateOwnProcPid(), names + 11);
+    } else if (strncmp(names, "/proc/thread-self/", 18) == 0) {
+        int pid = pathTruncateOwnProcPid();
+        written = snprintf(buf, size, "%.*s/%d/task/%d/%s", root, path, pid, pid, names + 18);
+    }
+    return written > 0 && (size_t)written < size ? buf : path;
+}
+
+/* Whether one of the names in `path` is `name`. */
+static bool pathTruncatePathHasName(const char *path, const char *name) {
+    size_t length = strlen(name);
+    for (const char *at = path; *at;) {
+        const char *end = strchr(at, '/');
+        size_t here = end ? (size_t)(end - at) : strlen(at);
+        if (here == length && strncmp(at, name, length) == 0) {
+            return true;
+        }
+        at += here;
+        while (*at == '/') {
+            at++;
+        }
+    }
+    return false;
+}
+
+/* Directories of tasks that are gone. A few at a time, unless every one has to go. */
+static void pathTruncatePruneTasks(const char *procdir,
+                                   const PathTruncateVProcSnapshot *rows,
+                                   size_t count,
+                                   int also,
+                                   bool all) {
+    uint64_t now_ms = pathTruncateMonotonicMs();
+    uint64_t interval_ms = g_procPrunePending ? 250 : 2000;
+    if (!all && now_ms != 0 && g_procRefreshLastPruneMs != 0 && now_ms > g_procRefreshLastPruneMs &&
+        now_ms - g_procRefreshLastPruneMs < interval_ms) {
+        return;
+    }
+    int *keep = (int *)calloc(count + 1, sizeof(int));
+    if (!keep) {
+        return;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i].pid > 0) {
+            keep[kept++] = rows[i].pid;
+        }
+    }
+    if (also > 0) {
+        keep[kept++] = also;
+    }
+    g_procPrunePending = pathTruncatePruneNumericDirectoryChildrenByPidList(procdir, keep, kept, all ? 0 : 64);
+    free(keep);
+    if (now_ms != 0) {
+        g_procRefreshLastPruneMs = now_ms;
+    }
+}
+
+/* Writes what a name in /proc/<pid> needs, `rest` being the part behind the number. */
+static void pathTruncateWriteTask(const char *procdir,
+                                  const char *prefix,
+                                  int pid,
+                                  const char *rest,
+                                  const PathTruncateVProcSnapshot *task) {
+    char pid_dir[PATH_MAX];
+    if (snprintf(pid_dir, sizeof(pid_dir), "%s/%d", procdir, pid) <= 0) {
+        return;
+    }
+    if (pathTruncateProcPrefixMatch(rest, "fd") || pathTruncateProcPrefixMatch(rest, "fdinfo")) {
+        pathTruncateEnsureDir(pid_dir);
+        const char *number = strchr(rest, '/');
+        char *end = NULL;
+        long only = number && isdigit((unsigned char)number[1]) ? strtol(number + 1, &end, 10) : -1;
+        if (only > INT_MAX - 1 || (end && *end != '\0' && *end != '/')) {
+            only = -1;
+        }
+        pathTruncateWriteProcPidFds(prefix, pid_dir, (pid_t)pid, only);
+        return;
+    }
+    pid_t parent = 0;
+    const char *name = "proc";
+    if (task) {
+        parent = task->parent_pid > 0 ? (pid_t)task->parent_pid : 0;
+        name = task->command[0] ? task->command : (task->comm[0] ? task->comm : "vproc");
+    } else if (pid == (int)getpid()) {
+        parent = getppid() > 0 ? getppid() : 0;
+    }
+    /* `root` is made last, so its directory has every name. */
+    struct stat st;
+    char last[PATH_MAX];
+    bool whole = pathTruncateEntryPath(last, pid_dir, "root", NULL) && lstat(last, &st) == 0;
+    if (!whole || *rest) {
+        pathTruncateWriteProcPidEntries(procdir,
+                                        prefix,
+                                        (pid_t)pid,
+                                        parent,
+                                        name,
+                                        task,
+                                        pathTruncateMemTotalKb(),
+                                        pathTruncateProcUptimeSecs(),
+                                        whole ? rest : "");
+    }
+}
+
+/* A directory for every task and for no other, and the links. With `rest`, the part of a pattern behind
+ * the numbers, also the names in them that it may match. */
+static void pathTruncateListTasks(const char *procdir, const char *prefix, const char *rest) {
+    size_t count = 0;
+    PathTruncateVProcSnapshot *rows = pathTruncateAllTasks(&count);
+    int own = pathTruncateOwnProcPid();
+    bool listed = false;
+    for (size_t i = 0; i < count; ++i) {
+        pathTruncateEnsureProcPidDir(procdir, rows[i].pid);
+        if (*rest && rows[i].pid > 0) {
+            pathTruncateWriteTask(procdir, prefix, rows[i].pid, rest, &rows[i]);
+        }
+        listed = listed || rows[i].pid == own;
+    }
+    /* The process itself is no task, unless there are none. */
+    int also = !listed && (count == 0 || own != (int)getpid()) ? own : 0;
+    pathTruncateEnsureProcPidDir(procdir, also);
+    pathTruncateLinkSelf(procdir, own);
+    pathTruncatePruneTasks(procdir, rows, count, also, true);
+    free(rows);
+}
+
+/* The same for one task: its files and no other's. `cat <(...)` opens /dev/fd/N, and writing every
+ * task's files for each of those made the work grow with the square of their number. No such task, no
+ * directory: `while [ -d /proc/$pid ]` has to end. */
+static void pathTruncateRefreshTask(const char *procdir, const char *prefix, int pid, const char *rest) {
+    char pid_dir[PATH_MAX];
+    if (snprintf(pid_dir, sizeof(pid_dir), "%s/%d", procdir, pid) <= 0) {
+        return;
+    }
+    size_t count = 0;
+    PathTruncateVProcSnapshot *rows = pathTruncateAllTasks(&count);
+    const PathTruncateVProcSnapshot *task = NULL;
+    for (size_t i = 0; i < count && !task; ++i) {
+        if (rows[i].pid == pid) {
+            task = &rows[i];
+        }
+    }
+    int own = pathTruncateOwnProcPid();
+    if (!task && pid != own) {
+        pathTruncateRemoveTree(pid_dir);
+    } else {
+        pathTruncateWriteTask(procdir, prefix, pid, rest, task);
+    }
+    pathTruncatePruneTasks(procdir, rows, count, own, false);
+    free(rows);
 }
 
 static void pathTruncateRefreshProc(const char *prefix, const char *request_path) {
@@ -2656,6 +2998,12 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
     }
     if (!pathTruncateMayProvision(prefix)) {
         return;
+    }
+    bool new_root = strcmp(g_procRefreshRoot, prefix) != 0;
+    if (new_root) {
+        snprintf(g_procRefreshRoot, sizeof(g_procRefreshRoot), "%s", prefix);
+        g_procRefreshLastFullMs = g_procRefreshLastNetMs = g_procRefreshLastDeviceMs = g_procRefreshLastVmMs = 0;
+        g_procRefreshLastDevicePruneMs = 0;
     }
     bool request_net = request_path &&
         (pathTruncateProcPrefixMatch(request_path, "/proc/net") ||
@@ -2673,97 +3021,53 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
          strcmp(request_path, "/private/proc/") == 0);
     int request_proc_pid = -1;
     bool request_proc_self = false;
-    bool request_proc_exact_dir = false;
+    const char *request_proc_rest = "";
     bool request_proc_pid_path = pathTruncateParseProcPidRequest(request_path,
                                                                  &request_proc_pid,
                                                                  &request_proc_self,
-                                                                 &request_proc_exact_dir);
+                                                                 &request_proc_rest);
 
     char procdir[PATH_MAX];
     if (snprintf(procdir, sizeof(procdir), "%s/proc", prefix) <= 0) {
         return;
     }
     pathTruncateEnsureDir(procdir);
+    if (new_root) {
+        /* What an earlier run of the app has left. */
+        pathTruncatePruneTasks(procdir, NULL, 0, 0, true);
+    }
 
     pid_t host_pid = getpid();
     if (host_pid <= 0) {
         host_pid = 1;
     }
 
-    if (request_proc_pid_path && request_proc_self) {
-        int current_vproc_pid = pathTruncateCurrentVProcPid();
-        int pid_to_ensure = current_vproc_pid > 0 ? current_vproc_pid : (int)host_pid;
-        if (pid_to_ensure > 0) {
-            pid_t host_ppid = getppid();
-            if (host_ppid < 0) {
-                host_ppid = 0;
-            }
-            double uptime_secs = pathTruncateProcUptimeSecs();
-            uint64_t mem_total_kb = 1024ull * 1024ull;
-            char self_path[PATH_MAX];
-            if (snprintf(self_path, sizeof(self_path), "%s/self", procdir) > 0) {
-                char pid_link[32];
-                snprintf(pid_link, sizeof(pid_link), "%d", pid_to_ensure);
-                pathTruncateEnsureSymlink(self_path, pid_link);
-            }
-            /* The entry is written again here, so it needs the task's row again: without it
-             * a look at /proc/self put the process on no terminal with no CPU time. */
-            PathTruncateVProcSnapshot *rows =
-                (PathTruncateVProcSnapshot *)calloc(512, sizeof(PathTruncateVProcSnapshot));
-            const PathTruncateVProcSnapshot *self_task = NULL;
-            size_t row_count = rows ? pathTruncateSnapshotVProcState(rows, 512) : 0;
-            for (size_t i = 0; i < row_count; ++i) {
-                if (rows[i].pid == pid_to_ensure) {
-                    self_task = &rows[i];
-                    break;
-                }
-            }
-            pathTruncateWriteProcPidEntries(procdir,
-                                            prefix,
-                                            (pid_t)pid_to_ensure,
-                                            self_task && self_task->parent_pid > 0
-                                                ? (pid_t)self_task->parent_pid
-                                                : host_ppid,
-                                            self_task && self_task->command[0] ? self_task->command : "proc",
-                                            self_task,
-                                            mem_total_kb,
-                                            uptime_secs);
-            free(rows);
-        }
-    }
-
-    /* A task's descriptors change from one command to the next, and a name under /proc/<pid>/fd
-     * must say what it is now, as /proc/self's does: not wait for the next full refresh. */
-    if (request_proc_pid_path && !request_proc_self && request_proc_pid > 0 &&
-        !request_net && !request_device && !request_vm) {
-        char pid_dir[PATH_MAX];
-        if (pathTruncateTaskHasFdTable((pid_t)request_proc_pid) &&
-            snprintf(pid_dir, sizeof(pid_dir), "%s/%d", procdir, request_proc_pid) > 0) {
-            pathTruncateEnsureDir(pid_dir);
-            pathTruncateWriteProcPidFds(prefix, pid_dir, (pid_t)request_proc_pid);
-        }
-    }
-
-    if (request_proc_pid_path &&
-        request_proc_exact_dir &&
-        !request_net &&
-        !request_device &&
-        !request_vm) {
-        int pid_to_ensure = request_proc_pid;
-        if (request_proc_self) {
-            int current_vproc_pid = pathTruncateCurrentVProcPid();
-            pid_to_ensure = current_vproc_pid > 0 ? current_vproc_pid : (int)host_pid;
-            char self_path[PATH_MAX];
-            if (snprintf(self_path, sizeof(self_path), "%s/self", procdir) > 0) {
-                char pid_link[32];
-                snprintf(pid_link, sizeof(pid_link), "%d", pid_to_ensure);
-                pathTruncateEnsureSymlink(self_path, pid_link);
-            }
-        }
-        if (pid_to_ensure > 0) {
-            pathTruncateEnsureProcPidDir(procdir, pid_to_ensure);
-        }
+    if (request_path && (strcmp(request_path, "/proc/thread-self") == 0 ||
+                         strcmp(request_path, "/private/proc/thread-self") == 0)) {
+        int pid = pathTruncateOwnProcPid();
+        pathTruncateLinkSelf(procdir, pid);
+        pathTruncateRefreshTask(procdir, prefix, pid, "");
         return;
+    }
+    if (request_proc_pid_path) {
+        int pid = request_proc_self ? pathTruncateOwnProcPid() : request_proc_pid;
+        if (request_proc_self) {
+            pathTruncateLinkSelf(procdir, pid);
+        }
+        pathTruncateRefreshTask(procdir, prefix, pid, request_proc_rest);
+        /* These three are links to what all tasks share. */
+        if (pathTruncatePathHasName(request_proc_rest, "net")) {
+            request_net = true;
+        } else if (!pathTruncatePathHasName(request_proc_rest, "mounts") &&
+                   !pathTruncatePathHasName(request_proc_rest, "mountinfo")) {
+            return;
+        }
+    }
+
+    if (request_proc_root) {
+        pathTruncateListTasks(procdir, prefix, "");
+    } else if (request_path && pathTruncateProcPatternOfTasks(request_path)) {
+        pathTruncateListTasks(procdir, prefix, request_proc_rest);
     }
 
     uint64_t now_ms = pathTruncateMonotonicMs();
@@ -2811,73 +3115,8 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
         g_procBootTime = now;
     }
 
-    if (request_proc_root && !seed_needed) {
-        int current_vproc_pid = pathTruncateCurrentVProcPid();
-        PathTruncateVProcSnapshot vproc_snapshots[512];
-        size_t vproc_snapshot_count = pathTruncateSnapshotVProcState(
-            vproc_snapshots,
-            sizeof(vproc_snapshots) / sizeof(vproc_snapshots[0]));
-        bool wrote_any = false;
-        bool current_in_snapshot = false;
-        int keep_pids[512];
-        size_t keep_count = 0;
-        for (size_t i = 0; i < vproc_snapshot_count; ++i) {
-            if (vproc_snapshots[i].pid <= 0) {
-                continue;
-            }
-            if (current_vproc_pid > 0 && vproc_snapshots[i].pid == current_vproc_pid) {
-                current_in_snapshot = true;
-            }
-            pathTruncateEnsureProcPidDir(procdir, vproc_snapshots[i].pid);
-            if (keep_count < (sizeof(keep_pids) / sizeof(keep_pids[0]))) {
-                keep_pids[keep_count++] = vproc_snapshots[i].pid;
-            }
-            wrote_any = true;
-        }
-        if (current_vproc_pid > 0 && !current_in_snapshot) {
-            pathTruncateEnsureProcPidDir(procdir, current_vproc_pid);
-            if (keep_count < (sizeof(keep_pids) / sizeof(keep_pids[0]))) {
-                keep_pids[keep_count++] = current_vproc_pid;
-            }
-            wrote_any = true;
-        }
-        if (!wrote_any && current_vproc_pid > 0) {
-            pathTruncateEnsureProcPidDir(procdir, current_vproc_pid);
-            keep_pids[keep_count++] = current_vproc_pid;
-            wrote_any = true;
-        }
-        if (!wrote_any) {
-            pathTruncateEnsureProcPidDir(procdir, (int)host_pid);
-            current_vproc_pid = (int)host_pid;
-            keep_pids[keep_count++] = (int)host_pid;
-        }
-        char self_path[PATH_MAX];
-        if (snprintf(self_path, sizeof(self_path), "%s/self", procdir) > 0) {
-            char pid_link[32];
-            int self_link_pid = current_vproc_pid > 0 ? current_vproc_pid : (int)host_pid;
-            snprintf(pid_link, sizeof(pid_link), "%d", self_link_pid);
-            pathTruncateEnsureSymlink(self_path, pid_link);
-        }
-        bool allow_vproc_prune = true;
-        uint64_t vproc_prune_interval_ms = g_procPrunePending ? 250 : 2000;
-        if (now_ms != 0 && g_procRefreshLastPruneMs != 0 && now_ms > g_procRefreshLastPruneMs) {
-            allow_vproc_prune = (now_ms - g_procRefreshLastPruneMs) >= vproc_prune_interval_ms;
-        }
-        if (allow_vproc_prune) {
-            g_procPrunePending = pathTruncatePruneNumericDirectoryChildrenByPidList(procdir,
-                                                                                     keep_pids,
-                                                                                     keep_count,
-                                                                                     64);
-            if (now_ms != 0) {
-                g_procRefreshLastPruneMs = now_ms;
-            }
-        }
-        return;
-    }
-
     int ncpu = 1;
     uint64_t freq = 0;
-    uint64_t mem_bytes = 0;
     char machine[128] = {0};
     char model[128] = {0};
 #if defined(__APPLE__)
@@ -2885,8 +3124,6 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
     sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0);
     sz = sizeof(freq);
     sysctlbyname("hw.cpufrequency", &freq, &sz, NULL, 0);
-    sz = sizeof(mem_bytes);
-    sysctlbyname("hw.memsize", &mem_bytes, &sz, NULL, 0);
     sz = sizeof(machine);
     sysctlbyname("hw.machine", machine, &sz, NULL, 0);
     sz = sizeof(model);
@@ -2895,30 +3132,12 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
     if (ncpu <= 0) {
         ncpu = 1;
     }
-    uint64_t mem_total_kb = mem_bytes / 1024ull;
-    if (mem_total_kb == 0) {
-        mem_total_kb = 1024ull * 1024ull;
-    }
-
-    int current_vproc_pid = pathTruncateCurrentVProcPid();
-    PathTruncateVProcSnapshot vproc_snapshots[512];
-    size_t vproc_snapshot_count = 0;
-    if (refresh_pid_entries) {
-        vproc_snapshot_count = pathTruncateSnapshotVProcState(
-            vproc_snapshots,
-            sizeof(vproc_snapshots) / sizeof(vproc_snapshots[0]));
-        if (vproc_snapshot_count == 0 && current_vproc_pid == (int)host_pid) {
-            current_vproc_pid = -1;
-        }
-        if (current_vproc_pid <= 0 && vproc_snapshot_count > 0 && vproc_snapshots[0].pid > 0) {
-            current_vproc_pid = vproc_snapshots[0].pid;
-        }
-    }
-    int proc_display_pid = current_vproc_pid > 0 ? current_vproc_pid : (int)host_pid;
+    uint64_t mem_total_kb = pathTruncateMemTotalKb();
 
     char cpuinfo_path[PATH_MAX];
     if (snprintf(cpuinfo_path, sizeof(cpuinfo_path), "%s/cpuinfo", procdir) > 0) {
-        FILE *f = fopen(cpuinfo_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             for (int i = 0; i < ncpu; ++i) {
                 fprintf(f, "processor\t: %d\n", i);
@@ -2931,13 +3150,14 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                         model[0] ? model : "");
                 fprintf(f, "\n");
             }
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, cpuinfo_path);
         }
     }
 
     char meminfo_path[PATH_MAX];
     if (snprintf(meminfo_path, sizeof(meminfo_path), "%s/meminfo", procdir) > 0) {
-        FILE *f = fopen(meminfo_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f, "MemTotal:       %llu kB\n", (unsigned long long)mem_total_kb);
             fprintf(f, "MemFree:        %llu kB\n", (unsigned long long)(mem_total_kb / 4));
@@ -2947,16 +3167,17 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
             fprintf(f, "SwapCached:     0 kB\n");
             fprintf(f, "SwapTotal:      0 kB\n");
             fprintf(f, "SwapFree:       0 kB\n");
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, meminfo_path);
         }
     }
 
     char uptime_path[PATH_MAX];
     if (snprintf(uptime_path, sizeof(uptime_path), "%s/uptime", procdir) > 0) {
-        FILE *f = fopen(uptime_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f, "%.2f %.2f\n", uptime_secs, uptime_secs);
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, uptime_path);
         }
     }
 
@@ -2977,7 +3198,8 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
 
     char stat_path[PATH_MAX];
     if (snprintf(stat_path, sizeof(stat_path), "%s/stat", procdir) > 0) {
-        FILE *f = fopen(stat_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             long hz = sysconf(_SC_CLK_TCK);
             if (hz <= 0) {
@@ -2997,20 +3219,21 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
             fprintf(f, "processes 1\n");
             fprintf(f, "procs_running 1\n");
             fprintf(f, "procs_blocked 0\n");
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, stat_path);
         }
     }
 
     char loadavg_path[PATH_MAX];
     if (snprintf(loadavg_path, sizeof(loadavg_path), "%s/loadavg", procdir) > 0) {
         char buf[128];
-        snprintf(buf, sizeof(buf), "0.00 0.00 0.00 1/1 %d\n", proc_display_pid);
+        snprintf(buf, sizeof(buf), "0.00 0.00 0.00 1/1 %d\n", pathTruncateOwnProcPid());
         write_text_file(loadavg_path, buf);
     }
 
     char interrupts_path[PATH_MAX];
     if (snprintf(interrupts_path, sizeof(interrupts_path), "%s/interrupts", procdir) > 0) {
-        FILE *f = fopen(interrupts_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f, "            ");
             for (int i = 0; i < ncpu; ++i) {
@@ -3027,13 +3250,14 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                 fprintf(f, " %10u", 0u);
             }
             fprintf(f, "  PSCAL-virt-io\n");
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, interrupts_path);
         }
     }
 
     char softirqs_path[PATH_MAX];
     if (snprintf(softirqs_path, sizeof(softirqs_path), "%s/softirqs", procdir) > 0) {
-        FILE *f = fopen(softirqs_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             fprintf(f, "                    ");
             for (int i = 0; i < ncpu; ++i) {
@@ -3048,7 +3272,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                 }
                 fprintf(f, "\n");
             }
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, softirqs_path);
         }
     }
 
@@ -3112,17 +3336,19 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
         table_count = table_capacity;
     }
     if (snprintf(mounts_path, sizeof(mounts_path), "%s/mounts", procdir) > 0) {
-        FILE *f = fopen(mounts_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             for (size_t i = 0; i < table_count; ++i) {
                 fprintf(f, "%s %s %s %s 0 0\n",
                         table[i].source, table[i].target, table[i].type, table[i].options);
             }
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, mounts_path);
         }
     }
     if (snprintf(mountinfo_path, sizeof(mountinfo_path), "%s/mountinfo", procdir) > 0) {
-        FILE *f = fopen(mountinfo_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             /* Mount 1 is the root, every other one is mounted on it. */
             for (size_t i = 0; i < table_count; ++i) {
@@ -3138,7 +3364,7 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                         table[i].source,
                         table[i].options);
             }
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, mountinfo_path);
         }
     }
     free(table);
@@ -3307,13 +3533,6 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
         }
     }
 
-    char thread_self_path[PATH_MAX];
-    if (snprintf(thread_self_path, sizeof(thread_self_path), "%s/thread-self", procdir) > 0) {
-        char target[64];
-        snprintf(target, sizeof(target), "%d/task/%d", proc_display_pid, proc_display_pid);
-        pathTruncateEnsureSymlink(thread_self_path, target);
-    }
-
     char dtree_dir[PATH_MAX];
     if (snprintf(dtree_dir, sizeof(dtree_dir), "%s/device-tree", procdir) > 0) {
         pathTruncateEnsureDir(dtree_dir);
@@ -3325,13 +3544,14 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
 
     char info_path[PATH_MAX];
     if (snprintf(info_path, sizeof(info_path), "%s/pscal_env", procdir) > 0) {
-        FILE *f = fopen(info_path, "w");
+        PathTruncateText whole;
+        FILE *f = pathTruncateTextBegin(&whole);
         if (f) {
             const char *pth = getenv("PATH_TRUNCATE");
             const char *home = getenv("HOME");
             fprintf(f, "PATH_TRUNCATE=%s\n", pth ? pth : "");
             fprintf(f, "HOME=%s\n", home ? home : "");
-            fclose(f);
+            pathTruncateTextEnd(&whole, f, info_path);
         }
     }
 
@@ -3573,130 +3793,6 @@ static void pathTruncateRefreshProc(const char *prefix, const char *request_path
                 char pid_link[32];
                 snprintf(pid_link, sizeof(pid_link), "%d", (int)host_pid);
                 pathTruncateEnsureSymlink(device_self_path, pid_link);
-            }
-        }
-
-        bool wrote_vproc = false;
-        bool current_in_snapshot = false;
-        bool host_pid_is_vproc = false;
-        for (size_t i = 0; i < vproc_snapshot_count; ++i) {
-            const PathTruncateVProcSnapshot *snapshot = &vproc_snapshots[i];
-            if (snapshot->pid <= 0) {
-                continue;
-            }
-            if (current_vproc_pid > 0 && snapshot->pid == current_vproc_pid) {
-                current_in_snapshot = true;
-            }
-            if (snapshot->pid == (int)host_pid) {
-                host_pid_is_vproc = true;
-            }
-            const char *name = snapshot->command[0] ? snapshot->command :
-                               (snapshot->comm[0] ? snapshot->comm : "vproc");
-            int parent_pid = snapshot->parent_pid;
-            if (parent_pid < 0) {
-                parent_pid = 0;
-            }
-            pathTruncateWriteProcPidEntries(procdir,
-                                            prefix,
-                                            (pid_t)snapshot->pid,
-                                            (pid_t)parent_pid,
-                                            name,
-                                            snapshot,
-                                            mem_total_kb,
-                                            uptime_secs);
-            wrote_vproc = true;
-        }
-
-        if (current_vproc_pid > 0 && !current_in_snapshot) {
-            pathTruncateWriteProcPidEntries(procdir,
-                                            prefix,
-                                            (pid_t)current_vproc_pid,
-                                            0,
-                                            "vproc",
-                                            NULL,
-                                            mem_total_kb,
-                                            uptime_secs);
-            wrote_vproc = true;
-            if (current_vproc_pid == (int)host_pid) {
-                host_pid_is_vproc = true;
-            }
-        }
-
-        if (!wrote_vproc && current_vproc_pid > 0) {
-            pathTruncateWriteProcPidEntries(procdir,
-                                            prefix,
-                                            (pid_t)current_vproc_pid,
-                                            0,
-                                            "vproc",
-                                            NULL,
-                                            mem_total_kb,
-                                            uptime_secs);
-            wrote_vproc = true;
-            if (current_vproc_pid == (int)host_pid) {
-                host_pid_is_vproc = true;
-            }
-        }
-        if (!wrote_vproc) {
-            pathTruncateWriteProcPidEntries(procdir,
-                                            prefix,
-                                            host_pid,
-                                            host_ppid,
-                                            "proc",
-                                            NULL,
-                                            mem_total_kb,
-                                            uptime_secs);
-            wrote_vproc = true;
-            host_pid_is_vproc = true;
-        }
-
-        char self_path[PATH_MAX];
-        if (snprintf(self_path, sizeof(self_path), "%s/self", procdir) > 0) {
-            char pid_link[32];
-            int self_link_pid = wrote_vproc ? proc_display_pid : (int)host_pid;
-            snprintf(pid_link, sizeof(pid_link), "%d", self_link_pid);
-            pathTruncateEnsureSymlink(self_path, pid_link);
-        }
-
-        int vproc_keep_pids[512];
-        size_t vproc_keep_count = 0;
-        if (wrote_vproc) {
-            for (size_t i = 0; i < vproc_snapshot_count; ++i) {
-                if (vproc_snapshots[i].pid > 0 &&
-                    vproc_keep_count < (sizeof(vproc_keep_pids) / sizeof(vproc_keep_pids[0]))) {
-                    vproc_keep_pids[vproc_keep_count++] = vproc_snapshots[i].pid;
-                }
-            }
-            if (vproc_snapshot_count == 0 && current_vproc_pid > 0 &&
-                vproc_keep_count < (sizeof(vproc_keep_pids) / sizeof(vproc_keep_pids[0]))) {
-                vproc_keep_pids[vproc_keep_count++] = current_vproc_pid;
-            }
-            if (vproc_keep_count == 0) {
-                int fallback_pid = proc_display_pid > 0 ? proc_display_pid : (int)host_pid;
-                if (fallback_pid > 0 &&
-                    vproc_keep_count < (sizeof(vproc_keep_pids) / sizeof(vproc_keep_pids[0]))) {
-                    vproc_keep_pids[vproc_keep_count++] = fallback_pid;
-                }
-            }
-        }
-        bool allow_vproc_prune = true;
-        uint64_t vproc_prune_interval_ms = g_procPrunePending ? 250 : 2000;
-        if (now_ms != 0 && g_procRefreshLastPruneMs != 0 && now_ms > g_procRefreshLastPruneMs) {
-            allow_vproc_prune = (now_ms - g_procRefreshLastPruneMs) >= vproc_prune_interval_ms;
-        }
-        if (allow_vproc_prune) {
-            g_procPrunePending = pathTruncatePruneNumericDirectoryChildrenByPidList(procdir,
-                                                                                     vproc_keep_pids,
-                                                                                     vproc_keep_count,
-                                                                                     64);
-            if (now_ms != 0) {
-                g_procRefreshLastPruneMs = now_ms;
-            }
-        }
-
-        if (!host_pid_is_vproc) {
-            char legacy_host_dir[PATH_MAX];
-            if (snprintf(legacy_host_dir, sizeof(legacy_host_dir), "%s/%d", procdir, (int)host_pid) > 0) {
-                pathTruncateRemoveTree(legacy_host_dir);
             }
         }
     }
@@ -4827,7 +4923,9 @@ bool pathTruncateExpand(const char *input_path, char *out, size_t out_size) {
         snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd%s", source_path + 7);
         source_path = proc_fd;
     }
+    char own_proc[PATH_MAX];
     if (pathTruncateIsProcRequestPath(source_path)) {
+        source_path = pathTruncateOwnProcPath(source_path, own_proc, sizeof(own_proc));
         pathTruncateRefreshProc(prefix, source_path);
     }
 

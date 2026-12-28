@@ -12,9 +12,11 @@
 #include <dirent.h>
 #include <assert.h>
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include "common/frontend_kind.h"
+#include "common/stack_guard.h"
 #include "ast/ast.h"
 #include "core/documented_units.h"
 #include "compiler/compiler.h"
@@ -71,6 +73,138 @@ static const uint16_t kCp437ToUnicode[128] = {
     0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
     0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0
 };
+
+int pscalWaitLockInit(pthread_mutex_t *lock) {
+#if defined(PSCAL_TARGET_IOS)
+    /* Darwin acts on a kill that comes just before the wait without the lock: by then another thread may hold
+     * it, and what a kill runs must not unlock it for that one. */
+    pthread_mutexattr_t kind;
+    pthread_mutexattr_init(&kind);
+    pthread_mutexattr_settype(&kind, PTHREAD_MUTEX_ERRORCHECK);
+    int rc = pthread_mutex_init(lock, &kind);
+    pthread_mutexattr_destroy(&kind);
+    return rc;
+#else
+    return pthread_mutex_init(lock, NULL);
+#endif
+}
+
+#if defined(PSCAL_TARGET_IOS)
+static void pscalUnlockAtKill(void *lock) {
+    (void)pthread_mutex_unlock((pthread_mutex_t *)lock);
+}
+#endif
+
+int pscalCondWait(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *deadline) {
+    int rc;
+#if defined(PSCAL_TARGET_IOS)
+    /* Darwin can lose a kill that comes right behind a wake-up (about 3 of 1,000): the thread waits on, and no
+     * other kill, signal or wake-up reaches it any more. At its next wait it hears of it, so none is endless. */
+    const bool endless = !deadline;
+    struct timespec look_again;
+    if (endless) {
+        clock_gettime(CLOCK_REALTIME, &look_again);
+        look_again.tv_sec += 1;
+        deadline = &look_again;
+    }
+    pthread_cleanup_push(pscalUnlockAtKill, lock);
+#endif
+    rc = deadline ? pthread_cond_timedwait(cond, lock, deadline) : pthread_cond_wait(cond, lock);
+#if defined(PSCAL_TARGET_IOS)
+    pthread_cleanup_pop(0);
+    if (endless && rc == ETIMEDOUT) {
+        rc = 0;
+    }
+#endif
+    return rc;
+}
+
+#ifdef SUPPRESS_EXIT
+static PSCAL_PER_THREAD struct VM_s *t_running_vm = NULL;
+static PSCAL_PER_THREAD struct VM_s *t_stopped_vm = NULL;
+static PSCAL_PER_THREAD bool t_run_failed = false;
+
+struct VM_s *pscalRunOnVm(struct VM_s *vm) {
+    struct VM_s *previous = t_running_vm;
+    t_running_vm = vm;
+    t_stopped_vm = NULL;
+    return previous;
+}
+
+struct VM_s *pscalRunVm(void) {
+    return t_running_vm;
+}
+
+void pscalRunFail(void) {
+    if (t_running_vm) {
+        t_stopped_vm = t_running_vm;
+        vmStopAfterError(t_running_vm);
+    } else {
+        t_run_failed = true;
+    }
+}
+
+bool pscalRunStopped(const struct VM_s *vm) {
+    return vm && vm == t_stopped_vm;
+}
+
+bool pscalRunFailed(void) {
+    bool failed = t_run_failed;
+    t_run_failed = false;
+    return failed;
+}
+#endif
+
+char *pscalReadTextWith(ssize_t (*get)(void *from, char *into, size_t room), void *from, size_t *length) {
+    /* To the end and not by its size: a program can come from a pipe, and a folder has one too. */
+    size_t capacity = 16384, used = 0;
+    ssize_t got = 0;
+    char *text = (char *)malloc(capacity);
+    while (text && (got = get(from, text + used, capacity - used - 1)) > 0) {
+        used += (size_t)got;
+        if (used + 1 < capacity) continue;
+        char *grown = capacity <= SIZE_MAX / 2 ? (char *)realloc(text, capacity * 2) : NULL;
+        if (!grown) free(text);
+        text = grown;
+        capacity *= 2;
+    }
+    if (!text) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (got < 0) {
+        int error = errno;
+        free(text);
+        errno = error ? error : EIO;
+        return NULL;
+    }
+    text[used] = '\0';
+    if (length) *length = used;
+    return text;
+}
+
+static ssize_t readFromStream(void *from, char *into, size_t room) {
+    size_t got = fread(into, 1, room, (FILE *)from);
+    return got == 0 && ferror((FILE *)from) ? -1 : (ssize_t)got;
+}
+
+char *pscalReadTextStream(FILE *stream, size_t *length) {
+    return pscalReadTextWith(readFromStream, stream, length);
+}
+
+char *pscalReadTextFile(const char *path, size_t *length) {
+    if (!path || !*path) {
+        errno = ENOENT;
+        return NULL;
+    }
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    char *text = pscalReadTextStream(file, length);
+    int error = errno;
+    fclose(file);
+    errno = error;
+    return text;
+}
 
 size_t encodeUtf8Codepoint(uint32_t codepoint, char out[5]) {
     if (!out) {
@@ -524,7 +658,7 @@ const char *builtinPascalTypeName(VarType type) {
 }
 
 const char *tokenTypeToString(TokenType type) {
-    static PSCAL_THREAD_LOCAL char unknown_buf[32];
+    static PSCAL_PER_THREAD char unknown_buf[32];
     switch (type) {
         case TOKEN_PROGRAM:       return "PROGRAM";
         case TOKEN_VAR:           return "VAR";
@@ -600,10 +734,12 @@ const char *tokenTypeToString(TokenType type) {
         case TOKEN_UNIT:          return "UNIT";
         case TOKEN_INTERFACE:     return "INTERFACE";
         case TOKEN_IMPLEMENTATION:return "IMPLEMENTATION";
+        case TOKEN_ENUM:          return "ENUM";
         case TOKEN_INITIALIZATION:return "INITIALIZATION";
         case TOKEN_IN:            return "IN";
         case TOKEN_IS:            return "IS";
         case TOKEN_BREAK:         return "BREAK";
+        case TOKEN_CONTINUE:      return "CONTINUE";
         case TOKEN_RETURN:        return "RETURN";
         case TOKEN_OUT:           return "OUT";
         case TOKEN_SET:           return "SET";
@@ -696,6 +832,7 @@ const char *astTypeToString(ASTNodeType type) {
         case AST_DEREFERENCE:    return "DEREFERENCE";
         case AST_ADDR_OF:        return "ADDR_OF";
         case AST_NIL:            return "NIL";
+        case AST_NEW:            return "NEW";
         case AST_MATCH:          return "MATCH";
         case AST_MATCH_BRANCH:   return "MATCH_BRANCH";
         case AST_PATTERN_BINDING:return "PATTERN_BINDING";
@@ -846,7 +983,7 @@ ChannelObj *createChannelObj(size_t capacity) {
         EXIT_FAILURE_HANDLER();
     }
     pscalObjHeaderInit(&ch->header, TYPE_CHANNEL);
-    pthread_mutex_init(&ch->lock, NULL);
+    pscalWaitLockInit(&ch->lock);
     pthread_cond_init(&ch->notEmpty, NULL);
     pthread_cond_init(&ch->notFull, NULL);
     // calloc checks capacity * sizeof(Value) for overflow; a capacity of
@@ -3070,7 +3207,7 @@ static int getRecordSlotCount(AST* recordType) {
 
 static bool recordTypeNeedsVTableSlot(AST* recordType) {
     recordType = resolveTypeAliasForRecord(recordType);
-    if (!recordType || recordType->type != AST_RECORD_TYPE) {
+    if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) {
         return false;
     }
 
@@ -3310,12 +3447,6 @@ static bool pascalVarTypeSize(VarType type, long long *out_bytes) {
     }
 }
 
-/* Deepest legitimate nesting of embedded records (fields embedding records
- * embedding records...) plus inheritance chains. Real programs stay in the
- * single digits; the limit only exists to turn an embedding CYCLE into a
- * diagnosable error instead of a stack-overflow segfault. */
-#define PSCAL_MAX_RECORD_EMBED_DEPTH 256
-
 // What createEmptyRecord works out from a record type's AST (and the
 // procedure/type tables, for inherited and virtual-method slots): each
 // field's name, declared type and slot, and which field's storage it uses.
@@ -3473,8 +3604,9 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
      * cycle back to itself would recurse forever through makeValueForType and
      * die as a bare segfault. Frontends are expected to make class-typed
      * fields references (rea) or reject incomplete embedded types (pascal),
-     * so tripping this means a frontend let a cycle through -- fail loudly. */
-    if (depth >= PSCAL_MAX_RECORD_EMBED_DEPTH) {
+     * so tripping this means a frontend let a cycle through -- fail loudly.
+     * depth counts the types below this one: a class may have that many ancestors. */
+    if (depth > PSCAL_MAX_RECORD_EMBED_DEPTH) {
         const char *typeName = (recordType->token && recordType->token->value)
                                    ? recordType->token->value : "<anonymous>";
         fprintf(stderr, "Error in createEmptyRecord: record type nesting exceeded %d levels "
@@ -3962,7 +4094,7 @@ void freeFieldValue(FieldValue *fv) {
 }
 
 // Value constructors
-static PSCAL_THREAD_LOCAL bool s_aetherLastIoOk = false;
+static PSCAL_PER_THREAD bool s_aetherLastIoOk = false;
 
 void pscalAetherSetLastIoOk(bool ok) {
     s_aetherLastIoOk = ok;
@@ -4176,7 +4308,50 @@ Value makeRecord(FieldValue *rec) {
     return v;
 }
 
+/* How many elements and fields a value of `type` has in all, counted without
+ * making one. The count stops once it is past `most`. */
+static size_t cellsOfType(AST *type, size_t most) {
+    if (most == 0) return 1;
+    if (pscalStackLow()) return most + 1;
+    type = resolveTypeAliasForRecord(type);
+    if (type && type->type == AST_ARRAY_TYPE && type->child_count > 0) {
+        size_t cells = 1;
+        for (int i = 0; i < type->child_count; i++) {
+            AST *range = type->children[i];
+            if (!range || range->type != AST_SUBRANGE) return 1;
+            Value low = evaluateCompileTimeValue(range->left);
+            Value high = evaluateCompileTimeValue(range->right);
+            long long from = 0, to = 0;
+            bool known = tryValueToOrdinal(&low, &from) && tryValueToOrdinal(&high, &to) && from <= to;
+            freeValue(&low);
+            freeValue(&high);
+            if (!known) return 1; // makeValueForType says what is wrong with it
+            size_t span = (size_t)to - (size_t)from;
+            if (span >= most || span + 1 > most / cells) return most + 1;
+            cells *= span + 1;
+        }
+        size_t each = cellsOfType(type->right, most / cells);
+        return each > most / cells ? most + 1 : cells * each;
+    }
+    if (type && type->type == AST_RECORD_TYPE) {
+        RecordTypeLayout *layout = recordTypeLayoutAcquire(type);
+        size_t cells = 0;
+        for (int i = 0; layout && i < layout->field_count && cells <= most; i++) {
+            VarType kind = layout->fields[i].declared_type;
+            bool holds = kind == TYPE_ARRAY || kind == TYPE_RECORD;
+            cells += holds ? cellsOfType(layout->fields[i].type_def, most - cells) : 1;
+        }
+        if (layout) recordTypeLayoutRelease(layout);
+        return cells ? cells : 1;
+    }
+    return 1;
+}
+
+/* Arrays inside one another may have this many elements in all: 2 GB of Values. */
+#define MAX_NESTED_ARRAY_CELLS ((size_t)1 << 27)
+
 Value makeArrayND(int dimensions, int *lower_bounds, int *upper_bounds, VarType element_type, AST *type_def) {
+    static PSCAL_PER_THREAD int inside = 0; // making the elements of an array already counted
     Value v = makeEmptyArray(element_type, type_def);
     ArrayObj *arr = PSCAL_VALUE_PTR(v, ArrayObj);
     arr->dimensions = dimensions;
@@ -4222,16 +4397,23 @@ Value makeArrayND(int dimensions, int *lower_bounds, int *upper_bounds, VarType 
         size_t dim_size = (size_t)size_i;
         // Check for potential integer overflow when calculating total_size
         if (__builtin_mul_overflow(total_size, dim_size, &total_size)) {
-            fprintf(stderr, "Error: Array size exceeds limits in makeArrayND.\n");
+            fprintf(stderr, "Error: an array with this many elements is too large; at most %zu fit.\n", absolute_cap);
             EXIT_FAILURE_HANDLER();
             goto fail;
         }
         if (total_size > absolute_cap) {
-            fprintf(stderr, "Error: Array size %zu exceeds safety cap (%zu elements / %zu bytes) in makeArrayND.\n",
-                    total_size, absolute_cap, MAX_ARRAY_BYTES);
+            fprintf(stderr, "Error: an array with %zu elements is too large; at most %zu fit.\n",
+                    total_size, absolute_cap);
             EXIT_FAILURE_HANDLER();
             goto fail;
         }
+    }
+    if ((element_type == TYPE_ARRAY || element_type == TYPE_RECORD) && inside == 0 && total_size > 0 &&
+        cellsOfType(type_def, MAX_NESTED_ARRAY_CELLS / total_size) > MAX_NESTED_ARRAY_CELLS / total_size) {
+        fprintf(stderr, "Error: an array with more than %zu elements inside its elements is too large.\n",
+                MAX_NESTED_ARRAY_CELLS);
+        EXIT_FAILURE_HANDLER();
+        goto fail;
     }
 
     if (use_packed) {
@@ -4280,10 +4462,12 @@ Value makeArrayND(int dimensions, int *lower_bounds, int *upper_bounds, VarType 
                 arr->elements[i].type = element_type;
             }
         } else {
+            inside++;
             for (size_t i = 0; i < total_size; i++) {
                 // Pass the element type definition node for complex types like records
                 arr->elements[i] = makeValueForType(element_type, type_def, NULL);
             }
+            inside--;
         }
     }
 
@@ -4326,6 +4510,10 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
     Value v;
     memset(&v, 0, sizeof(Value));
     v.type = type;
+    if (pscalStackLow()) {
+        fprintf(stderr, "Error: a type is nested too deeply to make a value of it.\n");
+        return makeNil();
+    }
 
     // --- MODIFICATION: Use context_symbol to find type definition if not passed directly ---
     AST* node_to_inspect = type_def_param;
@@ -5918,7 +6106,7 @@ static void ensureEnumMemberExported(AST* enum_type_node, AST* value_node, const
 }
 
 static void exportEnumMembersFromNode(AST* node, const char* unit_name) {
-    if (!node) return;
+    if (!node || astNoRoomFor(node)) return;
 
     if (node->type == AST_TYPE_DECL) {
         AST* type_node = node->left;
@@ -6344,7 +6532,7 @@ void toLowerString(char *str) {
 // printValueToStream follows at most this many pointers deep (a linked
 // structure can point back at itself).
 #define PRINT_POINTER_MAX_DEPTH 4
-static PSCAL_THREAD_LOCAL int s_printPointerDepth = 0;
+static PSCAL_PER_THREAD int s_printPointerDepth = 0;
 
 /* The name an enumeration value's ordinal has in its declaration, spelled as
  * the source spells it (Token.display), or NULL when the value has no

@@ -13,10 +13,12 @@
 #include "lexer/lexer.h"
 #include "backend_ast/builtin.h" // For isBuiltin
 #include "core/utils.h"
+#include "core/wide_int.h"
 #include "core/types.h"
 #include "core/globals.h"
 #include "core/type_registry.h"
 #include "common/frontend_kind.h"
+#include "common/stack_guard.h"
 #include "ast/ast.h"
 #include "symbol/symbol.h" // For access to the main global symbol table, if needed,
                            // though for bytecode compilation, we often build our own tables/mappings.
@@ -29,10 +31,20 @@
 static PSCAL_THREAD_LOCAL int compiler_debug = 0;
 #define DBG_PRINTF(...) do { if (compiler_debug) fprintf(stderr, __VA_ARGS__); } while(0)
 
-#define MAX_GLOBALS 256 // Define a reasonable limit for global variables for now
+#define MAX_LOCALS 256 // A local's slot is one byte in the bytecode
 #define NO_VTABLE_ENTRY -1
 
 static PSCAL_THREAD_LOCAL bool compiler_had_error = false;
+
+static bool compilerSucceeded(void) {
+#ifdef SUPPRESS_EXIT
+    /* An error that ends the process elsewhere, while the program was read or compiled. */
+    if (pscalRunFailed()) {
+        compiler_had_error = true;
+    }
+#endif
+    return !compiler_had_error;
+}
 /* "too many constants" came once per constant past the limit: 9,477 lines for
  * a 50,000-entry map literal (an Aether test campaign, 2026-12-16). Once per
  * compile. */
@@ -43,6 +55,25 @@ static void reportTooManyConstants(int line, int index) {
     if (compiler_reported_constant_limit) return;
     compiler_reported_constant_limit = true;
     fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n", line, index);
+}
+
+/* Every level of a program comes through compileNode, compileStatement, compileRValue or
+ * compileLValue, and each of them asks this first. Reported once per compile: what holds the
+ * part that was left out is compiled to its end. */
+static PSCAL_THREAD_LOCAL bool compiler_reported_nesting = false;
+
+static void reportNestedTooDeeply(int line) {
+    compiler_had_error = true;
+    if (compiler_reported_nesting) return;
+    compiler_reported_nesting = true;
+    fprintf(stderr, "L%d: Compiler error: " PSCAL_NESTED_TOO_DEEPLY ".\n", line);
+}
+
+/* A part of the tree was left out, or a pass had no room to look into it. */
+static bool reportTooDeepTree(void) {
+    int line = astTooDeepLine(NULL);
+    if (line) reportNestedTooDeeply(line);
+    return line != 0;
 }
 
 /* Adds a jump still to be patched to a CASE statement's list. Out of memory is a compile
@@ -394,7 +425,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
                                     AST* actual_type_def_node,
                                     BytecodeChunk* chunk,
                                     bool emit_initializer);
-static int resolveGlobalVariableIndex(BytecodeChunk* chunk, const char* name, int line);
+static void noteGlobalDeclared(const char* name);
 static bool valueToOrdinal(const Value* value, long long* out);
 static AST* resolveTypeAlias(AST* typeNode);
 
@@ -407,8 +438,6 @@ typedef struct {
     AST* decl_node;
 } CompilerLocal;
 
-#define MAX_LOOP_DEPTH 64 // Max nested loops (and C switches)
-
 typedef struct {
     int start;          // Address of the loop's start
     int* break_jumps;   // Dynamic array of jump instructions from 'break'
@@ -420,7 +449,9 @@ typedef struct {
     bool is_switch;     // C's switch: 'break' leaves it, 'continue' belongs to the loop around it
 } Loop;
 
-static PSCAL_THREAD_LOCAL Loop loop_stack[MAX_LOOP_DEPTH];
+// The loops (and C switches) around the statement that is being compiled
+static PSCAL_THREAD_LOCAL Loop* loop_stack = NULL;
+static PSCAL_THREAD_LOCAL int loop_capacity = 0;
 static PSCAL_THREAD_LOCAL int loop_depth = -1; // -1 means we are not in a loop
 
 typedef struct {
@@ -430,8 +461,8 @@ typedef struct {
 } LoopControlTarget;
 
 // On the heap, since a TLS block is per thread whether or not the thread compiles.
-#define LOOP_CONTROL_STACK_SIZE 64
 static PSCAL_THREAD_LOCAL LoopControlTarget* loop_control_stack = NULL;
+static PSCAL_THREAD_LOCAL int loop_control_capacity = 0;
 static PSCAL_THREAD_LOCAL int loop_control_depth = 0;
 
 typedef struct {
@@ -444,7 +475,7 @@ typedef struct {
 #define MAX_UPVALUES 256
 
 typedef struct FunctionCompilerState {
-    CompilerLocal locals[MAX_GLOBALS]; // Re-use MAX_GLOBALS for max locals per function
+    CompilerLocal locals[MAX_LOCALS];
     int local_count;
     int max_local_count;
     int max_slot_used;
@@ -1491,16 +1522,16 @@ static void endMyselfSave(BytecodeChunk* chunk, int slot, int line) {
 
 /* Whether the program calls a method on a record a call returns
  * (`Mk(5).Total`): a record-typed call that is another call's receiver. */
-static bool astHasRecordCallReceiver(AST* n, int depth) {
-    if (!n || depth > 4000) return false;
+static bool astHasRecordCallReceiver(AST* n) {
+    if (!n || astNoRoomFor(n)) return false;
     if (n->type == AST_PROCEDURE_CALL) {
         AST* r = n->left ? n->left : (n->child_count > 0 ? n->children[0] : NULL);
         if (r && r->type == AST_PROCEDURE_CALL && r->var_type == TYPE_RECORD) return true;
     }
-    if (astHasRecordCallReceiver(n->left, depth + 1) || astHasRecordCallReceiver(n->right, depth + 1) ||
-        astHasRecordCallReceiver(n->extra, depth + 1)) return true;
+    if (astHasRecordCallReceiver(astOwnLeft(n)) || astHasRecordCallReceiver(n->right) ||
+        astHasRecordCallReceiver(n->extra)) return true;
     for (int i = 0; i < n->child_count; i++) {
-        if (astHasRecordCallReceiver(n->children[i], depth + 1)) return true;
+        if (astHasRecordCallReceiver(n->children[i])) return true;
     }
     return false;
 }
@@ -1510,7 +1541,7 @@ static void ensureRecvTmpGlobalDefined(BytecodeChunk* chunk, AST* root, int line
      * method's receiver (see compileLValue); only programs that need it get
      * it, so other programs' bytecode is unchanged. */
     if (compiler_defined_recv_tmp_global || !frontendIsPascal()) return;
-    if (!astHasRecordCallReceiver(root, 0)) return;
+    if (!astHasRecordCallReceiver(root)) return;
     int nameIdx = addStringConstant(chunk, "__recv_tmp");
     emitConstant(chunk, addNilConstant(chunk), line);
     emitGlobalNameIdx(chunk, DEFINE_GLOBAL_SLOT, DEFINE_GLOBAL_SLOT, nameIdx, line);
@@ -1693,7 +1724,7 @@ static void declareLabel(Token* token) {
 }
 
 static void registerLabelDeclarations(AST* node) {
-    if (!current_label_table || !node) return;
+    if (!current_label_table || !node || astNoRoomFor(node)) return;
     if (node->type == AST_LABEL_DECL) {
         if (node->token) {
             declareLabel(node->token);
@@ -1848,7 +1879,7 @@ static int findVTableIndex(VTableInfo* tables, int table_count, const char* name
 }
 
 static bool mergeParentTable(VTableInfo* tables, int table_count, VTableInfo* vt) {
-    if (!vt || vt->merged) return true;
+    if (!vt || vt->merged || astNoRoomFor(NULL)) return true;
     AST* cls = lookupType(vt->class_name);
     const char* parent_name = NULL;
     if (cls && cls->extra && cls->extra->token) parent_name = cls->extra->token->value;
@@ -2351,6 +2382,7 @@ static bool pascalArrayLeafValue(AST* elemType, AST* leaf, int line, Value* out)
 /* Fills a static array's elements in order, dimension `dim` of `dims`. */
 static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, const int* ub,
                                     AST* elemType, Value* arr, int* flat, int line) {
+    if (astNoRoomFor(lit)) return false;
     if (dim == dims) {
         Value v;
         if (!pascalArrayLeafValue(elemType, lit, line, &v)) return false;
@@ -2405,6 +2437,7 @@ static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, 
 }
 
 static bool buildPascalArrayLiteral(AST* arrayType, AST* literal, int line, Value* out) {
+    if (astNoRoomFor(literal)) return false;
     AST* at = resolveTypeAlias(arrayType);
     if (!at || at->type != AST_ARRAY_TYPE) return false;
     AST* elemType = at->right;
@@ -2798,7 +2831,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
         }
     }
 
-    resolveGlobalVariableIndex(chunk, slot_name, line);
+    noteGlobalDeclared(slot_name);
 
     if (emit_initializer && var_decl->left) {
         emitGlobalInitializerForVar(var_decl, varNameNode, actual_type_def_node, chunk);
@@ -3704,7 +3737,7 @@ static bool collectInterfaceMethods(AST* interfaceType, AST*** methods, int* cou
     }
 
     interfaceType = resolveInterfaceAST(interfaceType);
-    if (!interfaceType) {
+    if (!interfaceType || astNoRoomFor(interfaceType)) {
         return true;
     }
 
@@ -4327,12 +4360,12 @@ static bool ensureInterfaceMethodLayout(AST* interfaceType) {
 
     interfaceType->i_val = 1;
     free(ifaceMethods);
-    return !compiler_had_error;
+    return compilerSucceeded();
 }
 
 static int ensureInterfaceMethodSlot(AST* interfaceType, const char* methodName) {
     interfaceType = resolveInterfaceAST(interfaceType);
-    if (!interfaceType || interfaceType->var_type != TYPE_INTERFACE || !methodName) {
+    if (!interfaceType || astNoRoomFor(interfaceType) || interfaceType->var_type != TYPE_INTERFACE || !methodName) {
         return -1;
     }
 
@@ -4371,7 +4404,7 @@ static int ensureInterfaceMethodSlot(AST* interfaceType, const char* methodName)
 
 static AST* findInterfaceMethodDecl(AST* interfaceType, const char* methodName) {
     interfaceType = resolveInterfaceAST(interfaceType);
-    if (!interfaceType || interfaceType->var_type != TYPE_INTERFACE || !methodName) {
+    if (!interfaceType || astNoRoomFor(interfaceType) || interfaceType->var_type != TYPE_INTERFACE || !methodName) {
         return NULL;
     }
 
@@ -4758,7 +4791,7 @@ static int getRecordFieldCount(AST* recordType) {
 // Retrieve zero-based offset of a field within a record hierarchy.
 static int getRecordFieldOffset(AST* recordType, const char* fieldName) {
     recordType = resolveTypeAlias(recordType);
-    if (!recordType || recordType->type != AST_RECORD_TYPE || !fieldName) return -1;
+    if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE || !fieldName) return -1;
 
     int parentCount = 0;
     if (recordType->extra && recordType->extra->token && recordType->extra->token->value) {
@@ -4824,7 +4857,7 @@ static AST* findRecordTypeByFieldName(const char* fieldName) {
 // Assumes the object instance is on top of the VM stack.
 static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line, bool hasVTable) {
     recordType = resolveTypeAlias(recordType);
-    if (!recordType || recordType->type != AST_RECORD_TYPE) return;
+    if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) return;
 
     if (recordType->extra && recordType->extra->token && recordType->extra->token->value) {
         AST* parent = lookupType(recordType->extra->token->value);
@@ -4881,7 +4914,7 @@ static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, in
 // Assumes the object instance is on top of the VM stack.
 static void emitDefaultFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line, bool hasVTable) {
     recordType = resolveTypeAlias(recordType);
-    if (!recordType || recordType->type != AST_RECORD_TYPE) return;
+    if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) return;
 
     if (recordType->extra && recordType->extra->token && recordType->extra->token->value) {
         AST* parent = lookupType(recordType->extra->token->value);
@@ -5068,7 +5101,7 @@ static void emitNewFieldInitializers(AST* node, AST* classType, bool hasVTable,
 static AST* argumentDeclaredType(AST* arg_node);
 
 static AST* getRecordTypeFromExpr(AST* expr) {
-    if (!expr) return NULL;
+    if (!expr || astNoRoomFor(expr)) return NULL;
     if (expr->type == AST_VARIABLE && expr->token && expr->token->value &&
         (strcasecmp(expr->token->value, "myself") == 0 ||
          strcasecmp(expr->token->value, "my") == 0) &&
@@ -5400,7 +5433,7 @@ static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const
 static bool compareTypeNodes(AST* a, AST* b) {
     a = resolveTypeAlias(a);
     b = resolveTypeAlias(b);
-    if (!a || !b) return a == b;
+    if (!a || astNoRoomFor(a) || !b) return a == b;
     if (a == b) return true;
     if (a->var_type != b->var_type) return false;
     switch (a->var_type) {
@@ -5557,7 +5590,7 @@ static VarType pascalNarrowedArgType(AST* param_type, AST* arg) {
  * accepted wherever its value was used: the front end's typed pass has judged the
  * argument, and it refuses a Void one. */
 static bool aetherArgTypeIsUnknown(AST* node) {
-    if (!node) return false;
+    if (!node || astNoRoomFor(node)) return false;
     if (node->type == AST_ARRAY_ACCESS && node->left) {
         /* A character of a Text: annotated as a pointer to a class named `str`. */
         AST* base = resolveTypeAlias(node->left->type_def);
@@ -5634,7 +5667,7 @@ static bool reportRecordArgumentMismatch(int line, long long argNo, const char* 
 }
 
 static bool typesMatch(AST* param_type, AST* arg_node, bool allow_coercion) {
-    if (!param_type || !arg_node) return false;
+    if (!param_type || astNoRoomFor(param_type) || !arg_node) return false;
 
     if (param_type->var_type == TYPE_INTERFACE) {
         return true;
@@ -6247,18 +6280,14 @@ static void compilePrintf(AST* node, BytecodeChunk* chunk, int line);
 static void compileArrayReadBase(AST* base, BytecodeChunk* chunk, int line);
 
 // --- Global/Module State for Compiler ---
-// For mapping global variable names to an index during this compilation pass.
-// This is a simplified approach for global variables.
-typedef struct {
-    char* name;
-} CompilerGlobalVarInfo;
+// The names of the globals declared so far in this compile: an open hash table, at most half full.
+static PSCAL_THREAD_LOCAL char** declared_globals = NULL;
+static PSCAL_THREAD_LOCAL size_t declared_global_count = 0;
+static PSCAL_THREAD_LOCAL size_t declared_global_capacity = 0; // a power of two
 
-static PSCAL_THREAD_LOCAL int compilerGlobalCount = 0;
-
-static PSCAL_THREAD_LOCAL CompilerGlobalVarInfo compilerGlobals[MAX_GLOBALS];
-
-static PSCAL_THREAD_LOCAL CompilerConstant compilerConstants[MAX_COMPILER_CONSTANTS];
+static PSCAL_THREAD_LOCAL CompilerConstant* compilerConstants = NULL;
 static PSCAL_THREAD_LOCAL int compilerConstantCount = 0;
+static PSCAL_THREAD_LOCAL int compilerConstantCapacity = 0;
 
 /* The source file whose constants are being declared or read. Two modules, or a
  * module and the main program, may each have a constant of one name: they were
@@ -6382,11 +6411,17 @@ static void registerVarDeclLocals(AST* varDecl, bool emitError) {
 }
 
 
-static void startLoop(int start_address) {
-    if (loop_depth + 1 >= MAX_LOOP_DEPTH) {
-        fprintf(stderr, "Compiler error: Loop nesting too deep.\n");
-        compiler_had_error = true;
-        return;
+static bool startLoop(int start_address) {
+    if (loop_depth + 1 >= loop_capacity) {
+        int capacity = loop_capacity ? loop_capacity * 2 : 16;
+        Loop* grown = realloc(loop_stack, sizeof(Loop) * (size_t)capacity);
+        if (!grown) {
+            fprintf(stderr, "Compiler error: out of memory.\n");
+            compiler_had_error = true;
+            return false;
+        }
+        loop_stack = grown;
+        loop_capacity = capacity;
     }
     loop_depth++;
     loop_stack[loop_depth].start = start_address;
@@ -6397,6 +6432,7 @@ static void startLoop(int start_address) {
     loop_stack[loop_depth].continue_target = -1;
     loop_stack[loop_depth].scope_depth = current_function_compiler ? current_function_compiler->scope_depth : 0;
     loop_stack[loop_depth].is_switch = false;
+    return true;
 }
 
 static void addBreakJump(BytecodeChunk* chunk, int line) {
@@ -6577,24 +6613,21 @@ static bool initLoopControlTargetFromAST(AST* node, LoopControlTarget* out) {
 }
 
 static bool pushLoopControlTarget(AST* node) {
-    if (loop_control_depth >= LOOP_CONTROL_STACK_SIZE) {
-        fprintf(stderr, "Compiler error: Loop control target nesting too deep.\n");
-        compiler_had_error = true;
-        return false;
-    }
-
     LoopControlTarget target;
     if (!initLoopControlTargetFromAST(node, &target)) {
         return false;
     }
 
-    if (!loop_control_stack) {
-        loop_control_stack = malloc(sizeof(LoopControlTarget) * LOOP_CONTROL_STACK_SIZE);
-        if (!loop_control_stack) {
+    if (loop_control_depth >= loop_control_capacity) {
+        int capacity = loop_control_capacity ? loop_control_capacity * 2 : 16;
+        LoopControlTarget* grown = realloc(loop_control_stack, sizeof(LoopControlTarget) * (size_t)capacity);
+        if (!grown) {
             fprintf(stderr, "Compiler error: Out of memory for loop control targets.\n");
             compiler_had_error = true;
             return false;
         }
+        loop_control_stack = grown;
+        loop_control_capacity = capacity;
     }
 
     loop_control_stack[loop_control_depth++] = target;
@@ -6874,7 +6907,7 @@ static bool astMatchesLoopControlTarget(AST* candidate, AST* target) {
 }
 
 static bool validateLoopBodyReadOnlyWrites(AST* node, AST* target) {
-    if (!node || !target) {
+    if (!node || !target || astNoRoomFor(node)) {
         return true;
     }
 
@@ -6899,7 +6932,7 @@ static bool validateLoopBodyReadOnlyWrites(AST* node, AST* target) {
         }
     }
 
-    if (node->left && !validateLoopBodyReadOnlyWrites(node->left, target)) {
+    if (node->left && !validateLoopBodyReadOnlyWrites(astOwnLeft(node), target)) {
         return false;
     }
     if (node->right && !validateLoopBodyReadOnlyWrites(node->right, target)) {
@@ -6918,7 +6951,7 @@ static bool validateLoopBodyReadOnlyWrites(AST* node, AST* target) {
 }
 
 static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool is_ref) {
-    if (fc->local_count >= MAX_GLOBALS) {
+    if (fc->local_count >= MAX_LOCALS) {
         /* Every further variable would say the same, and a variable of the
          * routine's own block is added twice, so Aether says it once. */
         if (!frontendIsAether()) {
@@ -6926,7 +6959,7 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
         } else if (!fc->locals_full) {
             fprintf(stderr, "L%d: Compiler error: Too many variables in one function: it can hold about %d.\n"
                             "hint: move a part of its work into a function of its own, or keep the values in a list\n",
-                    line, MAX_GLOBALS / 2);
+                    line, MAX_LOCALS / 2);
         }
         fc->locals_full = true;
         compiler_had_error = true;
@@ -7124,11 +7157,17 @@ static Value constDeclValue(AST* node) {
 
 // Helper to add a constant during compilation
 void addCompilerConstant(const char* name_original_case, const Value* value, int line) {
-    if (compilerConstantCount >= MAX_COMPILER_CONSTANTS) {
-        fprintf(stderr, "L%d: Compiler error: Too many compile-time constants.\n", line);
-        // Do not free value; caller is responsible.
-        compiler_had_error = true;
-        return;
+    if (compilerConstantCount >= compilerConstantCapacity) {
+        int capacity = compilerConstantCapacity ? compilerConstantCapacity * 2 : 64;
+        CompilerConstant* grown = realloc(compilerConstants, sizeof(CompilerConstant) * (size_t)capacity);
+        if (!grown) {
+            fprintf(stderr, "L%d: Compiler error: Out of memory for a constant.\n", line);
+            // Do not free value; caller is responsible.
+            compiler_had_error = true;
+            return;
+        }
+        compilerConstants = grown;
+        compilerConstantCapacity = capacity;
     }
     char canonical_name[MAX_SYMBOL_LENGTH];
     strncpy(canonical_name, name_original_case, sizeof(canonical_name) - 1);
@@ -7313,15 +7352,21 @@ static bool pascalFoldConstantCall(const char* name, AST* node, Value* out) {
         }
     } else if (strcasecmp(name, "succ") == 0 || strcasecmp(name, "pred") == 0) {
         int step = (tolower((unsigned char)name[0]) == 's') ? 1 : -1;
+        bool overflows;
         if (isInt) {
-            *out = makeInt(AS_INTEGER(arg) + step);
-            ok = true;
+            ok = pscalFoldIntegers(TOKEN_PLUS, arg, makeInt(step), out, &overflows) && !overflows;
         } else if (t == TYPE_CHAR) {
             int c = AS_CHAR(arg) + step;
             if (c >= 0 && c <= 255) {
                 *out = makeChar(c);
                 ok = true;
             }
+        } else if (t == TYPE_BOOLEAN) {
+            ok = (VAL_INT(arg) != 0) == (step < 0);
+            if (ok) *out = makeBoolean(step > 0);
+        } else if (t == TYPE_ENUM) {
+            *out = pscalEnumNeighbour(arg, step);
+            ok = VALUE_TYPE(*out) == TYPE_ENUM;
         }
     } else if (strcasecmp(name, "odd") == 0) {
         if (isInt) {
@@ -7331,23 +7376,23 @@ static bool pascalFoldConstantCall(const char* name, AST* node, Value* out) {
     } else if (strcasecmp(name, "sqr") == 0 || strcasecmp(name, "abs") == 0) {
         bool sq = (tolower((unsigned char)name[0]) == 's');
         if (isInt) {
-            long long v = AS_INTEGER(arg);
-            *out = makeInt(sq ? v * v : (v < 0 ? -v : v));
-            ok = true;
+            bool overflows;
+            if (sq) ok = pscalFoldIntegers(TOKEN_MUL, arg, arg, out, &overflows);
+            else if (wideIntOf(arg).neg) ok = pscalFoldIntegers(TOKEN_MINUS, makeInt(0), arg, out, &overflows);
+            else ok = pscalFoldIntegers(TOKEN_PLUS, makeInt(0), arg, out, &overflows);
         } else if (isReal) {
             long double v = AS_REAL(arg);
             *out = makeDouble((double)(sq ? v * v : fabsl(v)));
             ok = true;
         }
     } else if (isInt || isReal) {
-        long double v = isInt ? (long double)AS_INTEGER(arg) : AS_REAL(arg);
-        if (strcasecmp(name, "trunc") == 0) {
-            *out = makeInt((long long)truncl(v));
-            ok = true;
-        } else if (strcasecmp(name, "round") == 0) {
+        long double v = asLd(arg);
+        if (strcasecmp(name, "trunc") == 0 || strcasecmp(name, "round") == 0) {
             /* Free Pascal rounds half to even, as the run time does. */
-            *out = makeInt((long long)nearbyintl(v));
-            ok = true;
+            v = tolower((unsigned char)name[0]) == 't' ? truncl(v) : nearbyintl(v);
+            ok = v >= -9223372036854775808.0L && v < 9223372036854775808.0L;
+            if (ok) *out = pscalIntResultNarrow((long long)v);
+            else fprintf(stderr, "Compile-time Error: %s does not fit an Int64 in constant expression.\n", name);
         } else if (strcasecmp(name, "frac") == 0) {
             *out = makeDouble((double)(v - truncl(v)));
             ok = true;
@@ -7505,7 +7550,7 @@ static bool foldConstantSetOp(TokenType op, const Value* a, const Value* b, Valu
 /* The width of a not/and/or/xor operand as Free Pascal sees it: the widest
  * of its operands, so a QWord inside keeps the result 64 bits. */
 static VarType pasBitOpWidth(AST *n) {
-    if (!n) return TYPE_UNKNOWN;
+    if (!n || astNoRoomFor(n)) return TYPE_UNKNOWN;
     AST *td = resolveTypeAlias(n->type_def);
     VarType own = td ? td->var_type : n->var_type;
     TokenType op = n->token ? n->token->type : TOKEN_UNKNOWN;
@@ -7540,9 +7585,45 @@ static bool pascalIsNumberLiteral(AST* n) {
     return n && n->type == AST_NUMBER;
 }
 
+bool pscalFoldIntegers(TokenType op, Value left, Value right, Value* out, bool* overflows) {
+    WideInt x = wideIntOf(left), y = wideIntOf(right), r;
+    bool any_unsigned = VALUE_TYPE(left) == TYPE_UINT64 || VALUE_TYPE(right) == TYPE_UINT64, fits = true;
+    unsigned long long bits;
+    *overflows = false;
+    switch (op) {
+        case TOKEN_PLUS: fits = wideIntAdd(x, y, &r); break;
+        case TOKEN_MINUS: fits = wideIntSubtract(x, y, &r); break;
+        case TOKEN_MUL: fits = wideIntMultiply(x, y, &r); break;
+        case TOKEN_INT_DIV:
+        case TOKEN_SLASH:
+            if (y.mag == 0) return false;
+            r = wideIntDivide(x, y);
+            break;
+        case TOKEN_MOD:
+            if (y.mag == 0) return false;
+            r = wideIntModulo(x, y);
+            break;
+        default: return false;
+    }
+    if (!wideIntToBits(r, &bits)) fits = false;
+    bool fits_signed = fits && (r.neg || r.mag <= (unsigned long long)LLONG_MAX);
+    if (frontendIsPascal() && fits) {
+        /* Free Pascal takes the type from the value: High(Int64) + 1 is a QWord, a QWord 1 - 2 is -1. */
+        *out = !fits_signed ? makeUInt64(bits)
+               : any_unsigned ? makeInt64((long long)bits)
+                              : pscalIntResultLike2(left, right, (long long)bits);
+        return true;
+    }
+    *overflows = !(any_unsigned ? fits : fits_signed);
+    if (*overflows && !frontendHasMachineArithmetic()) return false;
+    *out = pscalIntResultLike2(left, right, (long long)bits);
+    return true;
+}
+
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
-    if (!node) return makeVoid(); // Or some error indicator
+    /* Too deep to look into is not a constant: the code generator says so when it gets there. */
+    if (!node || pscalStackLow()) return makeVoid();
 
     switch (node->type) {
         case AST_NUMBER:
@@ -7890,43 +7971,27 @@ Value evaluateCompileTimeValue(AST* node) {
                 } else { // Both operands are integers
                     long long a = VAL_INT(left_val);
                     long long b = VAL_INT(right_val);
+                    bool overflows = false;
                     switch (node->token->type) {
-                        case TOKEN_PLUS:
-                            result = pscalIntResultLike2(left_val, right_val, a + b);
-                            break;
-                        case TOKEN_MINUS:
-                            result = pscalIntResultLike2(left_val, right_val, a - b);
-                            break;
-                        case TOKEN_MUL:
-                            result = pscalIntResultLike2(left_val, right_val, a * b);
-                            break;
                         case TOKEN_SLASH:
-                            if (b == 0) {
-                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
-                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
-                            } else if (frontendIsPascal() || frontendIsAether() || gSlashIsReal) {
+                            if (b != 0 && (frontendIsPascal() || frontendIsAether() || gSlashIsReal)) {
                                 /* Pascal's / is real division: const Half = 1 / 2 is 0.5.
                                  * So is Aether's (D4), in a const too since D140: it
                                  * kept the Int part, `const H: Real = 10 / 4;` was 2. */
-                                result = makeReal((double)a / (double)b);
-                            } else {
-                                result = pscalIntResultLike2(left_val, right_val, a / b);
+                                result = makeReal(asDbl(left_val) / asDbl(right_val));
+                                break;
                             }
-                            break;
+                            /* fall through */
+                        case TOKEN_PLUS:
+                        case TOKEN_MINUS:
+                        case TOKEN_MUL:
                         case TOKEN_INT_DIV:
-                            if (b == 0) {
-                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
-                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
-                            } else {
-                                result = pscalIntResultLike2(left_val, right_val, a / b);
-                            }
-                            break;
                         case TOKEN_MOD:
-                            if (b == 0) {
-                                /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
-                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
-                            } else {
-                                result = pscalIntResultLike2(left_val, right_val, a % b);
+                            /* Aether names what is wrong, with a code, at the const (an Aether test campaign, 2026-12-16). */
+                            if (!pscalFoldIntegers(node->token->type, left_val, right_val, &result, &overflows) &&
+                                !frontendIsAether()) {
+                                fprintf(stderr, "Compile-time Error: %s in constant expression.\n",
+                                        overflows ? "Integer overflow" : "Division by zero");
                             }
                             break;
                         /* const Mask = (1 shl 1) or (1 shl 3): bitwise on two
@@ -8044,6 +8109,9 @@ void resetCompilerConstants(void) {
         freeValue(&compilerConstants[i].value);
     }
     compilerConstantCount = 0;
+    free(compilerConstants);
+    compilerConstants = NULL;
+    compilerConstantCapacity = 0;
 }
 
 static int getLine(AST* node) {
@@ -8053,34 +8121,46 @@ static int getLine(AST* node) {
     return 0;
 }
 
-static int resolveGlobalVariableIndex(BytecodeChunk* chunk, const char* name, int line) {
-    for (int i = 0; i < compilerGlobalCount; i++) {
-        if (compilerGlobals[i].name && strcmp(compilerGlobals[i].name, name) == 0) {
-            return i;
+static char** declaredGlobalSlot(char** table, size_t capacity, const char* name) {
+    size_t at = 2166136261u;
+    for (const char* c = name; *c; c++) at = (at ^ (unsigned char)*c) * 16777619u;
+    for (at &= capacity - 1; table[at] && strcmp(table[at], name) != 0; at = (at + 1) & (capacity - 1)) {}
+    return &table[at];
+}
+
+static void noteGlobalDeclared(const char* name) {
+    if (declared_global_count * 2 >= declared_global_capacity) {
+        size_t capacity = declared_global_capacity ? declared_global_capacity * 2 : 128;
+        char** grown = calloc(capacity, sizeof(char*));
+        if (!grown) {
+            fprintf(stderr, "Compiler error: Out of memory for a global variable.\n");
+            compiler_had_error = true;
+            return;
         }
-    }
-    if (compilerGlobalCount < MAX_GLOBALS) {
-        compilerGlobals[compilerGlobalCount].name = strdup(name);
-        if (!compilerGlobals[compilerGlobalCount].name) {
-            fprintf(stderr, "L%d: Compiler error: Memory allocation failed for global variable name '%s'.\n", line, name);
-            EXIT_FAILURE_HANDLER();
-            return -1;
+        for (size_t i = 0; i < declared_global_capacity; i++) {
+            if (declared_globals[i]) *declaredGlobalSlot(grown, capacity, declared_globals[i]) = declared_globals[i];
         }
-        return compilerGlobalCount++;
+        free(declared_globals);
+        declared_globals = grown;
+        declared_global_capacity = capacity;
     }
-    fprintf(stderr, "L%d: Compiler error: Too many global variables.\n", line);
-    EXIT_FAILURE_HANDLER();
-    return -1;
+    char** slot = declaredGlobalSlot(declared_globals, declared_global_capacity, name);
+    if (*slot) return;
+    *slot = strdup(name);
+    if (*slot) declared_global_count++;
 }
 
 // Check whether a global variable with the given name has already been declared.
 static bool globalVariableExists(const char* name) {
-    for (int i = 0; i < compilerGlobalCount; i++) {
-        if (compilerGlobals[i].name && strcmp(compilerGlobals[i].name, name) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return declared_globals && *declaredGlobalSlot(declared_globals, declared_global_capacity, name);
+}
+
+static void forgetDeclaredGlobals(void) {
+    for (size_t i = 0; i < declared_global_capacity; i++) free(declared_globals[i]);
+    free(declared_globals);
+    declared_globals = NULL;
+    declared_global_count = 0;
+    declared_global_capacity = 0;
 }
 
 // Set while a call's bare callee name is compiled as a value (an indirect call).
@@ -8656,7 +8736,7 @@ static VarType pascalPointerViewType(AST* t) {
 
 /* An expression whose type is a pointer to Char (a PChar). */
 static bool pascalIsPCharExpr(AST* n) {
-    if (!n || !frontendIsPascal()) return false;
+    if (!n || astNoRoomFor(n) || !frontendIsPascal()) return false;
     if (n->type == AST_PROCEDURE_CALL && n->token && n->token->value &&
         (strcasecmp(n->token->value, "pchar") == 0 || strcasecmp(n->token->value, "pansichar") == 0) &&
         !lookupType(n->token->value)) {
@@ -8701,9 +8781,9 @@ static void emitPascalToPChar(BytecodeChunk* chunk, AST* arg, int line) {
 
 /* Whether evaluating `node` a second time could do anything: a call might. */
 static bool expressionHasCall(const AST* node) {
-    if (!node) return false;
+    if (!node || astNoRoomFor(node)) return false;
     if (node->type == AST_PROCEDURE_CALL) return true;
-    if (expressionHasCall(node->left) || expressionHasCall(node->right) || expressionHasCall(node->extra)) return true;
+    if (expressionHasCall(astOwnLeft(node)) || expressionHasCall(node->right) || expressionHasCall(node->extra)) return true;
     for (int i = 0; i < node->child_count; i++) {
         if (expressionHasCall(node->children[i])) return true;
     }
@@ -8829,7 +8909,7 @@ static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool us
 
 /* The same question about statements not compiled yet. */
 static bool pascalTakesInteriorRef(AST* node) {
-    if (!node) return false;
+    if (!node || astNoRoomFor(node)) return false;
     if (node->type == AST_ADDR_OF && pascalIsInteriorLValue(node->left)) return true;
     if (node->type == AST_PROCEDURE_CALL && node->token && node->token->value) {
         bool interior = false;
@@ -8841,7 +8921,7 @@ static bool pascalTakesInteriorRef(AST* node) {
             if (decl->children[i] && decl->children[i]->by_ref && pascalIsInteriorLValue(node->children[i])) return true;
         }
     }
-    if (pascalTakesInteriorRef(node->left) || pascalTakesInteriorRef(node->right) ||
+    if (pascalTakesInteriorRef(astOwnLeft(node)) || pascalTakesInteriorRef(node->right) ||
         pascalTakesInteriorRef(node->extra)) return true;
     for (int i = 0; i < node->child_count; i++) {
         if (pascalTakesInteriorRef(node->children[i])) return true;
@@ -8908,7 +8988,7 @@ static long long pascalShortStringCap(AST* td) {
  * string operand (an AnsiString, a function result typed so) makes it long. */
 static int pascalShortConcatKind(AST* e) {
     /* 2: a ShortString operand, 1: a literal or Char, 0: anything else. */
-    if (!e) return 0;
+    if (!e || astNoRoomFor(e)) return 0;
     if (e->type == AST_STRING || e->var_type == TYPE_CHAR) return 1;
     if (e->type == AST_BINARY_OP && e->token && e->token->type == TOKEN_PLUS &&
         isPascalStringType(e->var_type)) {
@@ -8932,8 +9012,8 @@ static PSCAL_THREAD_LOCAL AST* gShortConcatInProgress = NULL;
 /* Whether evaluating `n` may call a routine of the program's (or a unit's)
  * or an I/O function such as IOResult: something whose effects the output
  * may show. */
-static bool pascalExprCallsRoutine(AST* n, int depth) {
-    if (!n || depth > 64) return false;
+static bool pascalExprCallsRoutine(AST* n) {
+    if (!n || astNoRoomFor(n)) return false;
     if (n->type == AST_PROCEDURE_CALL || n->type == AST_VARIABLE) {
         const char* name = n->token ? n->token->value : NULL;
         if (name) {
@@ -8952,11 +9032,11 @@ static bool pascalExprCallsRoutine(AST* n, int depth) {
             }
         }
     }
-    if (pascalExprCallsRoutine(n->left, depth + 1) || pascalExprCallsRoutine(n->right, depth + 1) ||
-        pascalExprCallsRoutine(n->extra, depth + 1))
+    if (pascalExprCallsRoutine(astOwnLeft(n)) || pascalExprCallsRoutine(n->right) ||
+        pascalExprCallsRoutine(n->extra))
         return true;
     for (int i = 0; i < n->child_count; i++)
-        if (pascalExprCallsRoutine(n->children[i], depth + 1)) return true;
+        if (pascalExprCallsRoutine(n->children[i])) return true;
     return false;
 }
 
@@ -8968,7 +9048,7 @@ static bool pascalExprCallsRoutine(AST* n, int depth) {
 static bool pascalWriteNeedsArgOrder(AST* node, int payloadStart) {
     if (!frontendIsPascal() || !node) return false;
     for (int i = payloadStart + 1; i < node->child_count; i++)
-        if (pascalExprCallsRoutine(node->children[i], 0)) return true;
+        if (pascalExprCallsRoutine(node->children[i])) return true;
     return false;
 }
 
@@ -9280,10 +9360,14 @@ static bool constIsClassMember(AST* node) {
  * field the front end left unannotated by its declaration in the base's
  * record (`Result.Inner.Tag`, `F(x).Inner.Tag`). */
 static AST* recordTypeForFieldBase(AST* base) {
+    if (!base || astNoRoomFor(base)) return NULL;
     AST* t = getRecordTypeFromExpr(base);
-    if (t || !base) return t;
+    if (t) return t;
     if (base->type == AST_PROCEDURE_CALL) {
-        return resolveTypeAlias(argumentDeclaredType(base));
+        AST* result = resolveTypeAlias(argumentDeclaredType(base));
+        /* Rea's objects are pointers; make().x reads a field of what the function made. */
+        if (result && result->type == AST_POINTER_TYPE && !frontendIsPascal()) result = resolveTypeAlias(result->right);
+        return result;
     }
     if (base->type != AST_FIELD_ACCESS || !base->left || !base->token || !base->token->value) {
         return NULL;
@@ -9339,6 +9423,9 @@ static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int l
         return false;
     }
 
+    /* What is wrong with the base is reported there, and not again for every field read from it. */
+    bool had_error = compiler_had_error;
+    compiler_had_error = false;
     if (base->var_type == TYPE_POINTER || fieldBaseIsValueOnly(base)) {
         /* A function's record result has no address: push the value itself;
          * LOAD_FIELD_VALUE takes a record value as well as a pointer. */
@@ -9346,6 +9433,8 @@ static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int l
     } else {
         compileLValue(base, chunk, getLine(base));
     }
+    if (compiler_had_error) return false;
+    compiler_had_error = had_error;
 
     AST* recType = recordTypeForFieldBase(base);
     if ((!recType || recType->type != AST_RECORD_TYPE) &&
@@ -9413,7 +9502,7 @@ static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int l
         }
     }
 
-    if (recordTypeHasVTable(recType)) fieldOffset++;
+    if (fieldOffset >= 0 && recordTypeHasVTable(recType)) fieldOffset++;
 
     if (fieldOffset < 0) {
         fprintf(stderr, "L%d: Compiler error: Unknown field '%s'.\n", line,
@@ -9431,6 +9520,10 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
     if (!node) return;
     int line = getLine(node);
     if (line <= 0) line = current_line_approx;
+    if (pscalStackLow()) {
+        reportNestedTooDeeply(line);
+        return;
+    }
 
     switch(node->type) {
         case AST_VARIABLE: {
@@ -10287,6 +10380,8 @@ cleanup:
 
 bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     if (!rootNode || !outputChunk) return false;
+    compiler_reported_nesting = false;
+    if (reportTooDeepTree()) return false;
     if (!ensureProcedureTableInitialized()) return false;
     // Type ASTs may change during a compile; record layouts cached before it
     // (core/utils.c) must not outlive it.
@@ -10303,9 +10398,10 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
         initializeVTableTracker(outputChunk);
     }
     gCurrentProgramRoot = rootNode;
-    compilerGlobalCount = 0;
+    forgetDeclaredGlobals();
     compiler_had_error = false;
     compiler_reported_constant_limit = false;
+    compiler_reported_nesting = false;
     current_function_compiler = NULL;
     resetNestedCallCaptures();
     compiler_defined_myself_global = false;
@@ -10343,6 +10439,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     }
 
     finalizeLabelTable(&program_labels, "program");
+    reportTooDeepTree();
 
     if (!compiler_had_error) {
         writeBytecodeChunk(outputChunk, HALT, rootNode ? getLine(rootNode) : 0);
@@ -10369,11 +10466,13 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
         popVTableTrackerState();
     }
     pscalNoteTypeTablesChanged();
-    return !compiler_had_error;
+    return compilerSucceeded();
 }
 
 bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
     if (!rootNode || !outputChunk) return false;
+    compiler_reported_nesting = false;
+    if (reportTooDeepTree()) return false;
     if (!ensureProcedureTableInitialized()) return false;
     resetAddressConstantTracking();
     if (!compiler_debug) {
@@ -10387,9 +10486,10 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
         initializeVTableTracker(outputChunk);
     }
     gCurrentProgramRoot = rootNode;
-    compilerGlobalCount = 0;
+    forgetDeclaredGlobals();
     compiler_had_error = false;
     compiler_reported_constant_limit = false;
+    compiler_reported_nesting = false;
     current_function_compiler = NULL;
     resetNestedCallCaptures();
     int saved_myself_flag = compiler_defined_myself_global;
@@ -10447,11 +10547,12 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
     compiler_myself_global_name_idx = saved_myself_idx;
 
     finalizeLabelTable(&module_labels, moduleName ? moduleName : "module");
+    reportTooDeepTree();
 
     if (vtable_state_pushed) {
         popVTableTrackerState();
     }
-    return !compiler_had_error;
+    return compilerSucceeded();
 }
 
 void compilerResetState(void) {
@@ -10464,11 +10565,12 @@ void compilerResetState(void) {
     current_label_table = NULL;
     compiler_defined_myself_global = false;
     compiler_myself_global_name_idx = -1;
-    compilerGlobalCount = 0;
+    forgetDeclaredGlobals();
     resetCompilerConstants();
     compilerSetConstantScope(NULL);
     compiler_had_error = false;
     compiler_reported_constant_limit = false;
+    compiler_reported_nesting = false;
     postpone_global_initializers = false;
     resetAddressConstantTracking();
     if (address_constant_entries) {
@@ -10508,7 +10610,12 @@ void compilerResetState(void) {
     freeTopLevelBlockScopes();
     free(loop_control_stack);
     loop_control_stack = NULL;
+    loop_control_capacity = 0;
     loop_control_depth = 0;
+    free(loop_stack);
+    loop_stack = NULL;
+    loop_capacity = 0;
+    loop_depth = -1;
 }
 
 static PSCAL_THREAD_LOCAL BytecodeChunk* current_init_chunk = NULL;
@@ -10519,7 +10626,7 @@ static PSCAL_THREAD_LOCAL BytecodeChunk* current_init_chunk = NULL;
  * assignments, one per record and per scalar element, which also lets a field
  * take any constant expression. */
 static bool pascalInitHasRecordLiteral(AST* init) {
-    if (!init) return false;
+    if (!init || astNoRoomFor(init)) return false;
     if (init->type == AST_RECORD_LITERAL) return true;
     if (init->type != AST_ARRAY_LITERAL) return false;
     for (int i = 0; i < init->child_count; i++) {
@@ -10540,6 +10647,7 @@ static AST* pascalResolvedTypeNode(AST* type_node) {
 
 static void pascalTypeRecordLiteral(AST* lit, AST* recType);
 static void pascalEmitStructuredInit(AST* target, AST* init, AST* type_node, int line) {
+    if (astNoRoomFor(init)) return;
     AST* actual = pascalResolvedTypeNode(type_node);
     if (init->type == AST_ARRAY_LITERAL && actual && actual->type == AST_ARRAY_TYPE &&
         actual->child_count >= 1) {
@@ -10602,7 +10710,7 @@ static void pascalEmitStructuredInit(AST* target, AST* init, AST* type_node, int
 static void pascalTypeRecordLiteral(AST* lit, AST* recType) {
     AST* rt = resolveTypeAlias(recType);
     if (rt && rt->type == AST_TYPE_DECL && rt->left) rt = resolveTypeAlias(rt->left);
-    if (!lit || !rt || rt->type != AST_RECORD_TYPE) return;
+    if (!lit || astNoRoomFor(lit) || !rt || rt->type != AST_RECORD_TYPE) return;
     if (!lit->type_def) {
         lit->type_def = rt;
         setTypeAST(lit, TYPE_RECORD);
@@ -10672,6 +10780,10 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
     if (!node) return;
     int line = getLine(node);
     if (line <= 0) line = current_line_approx;
+    if (pscalStackLow()) {
+        reportNestedTooDeeply(line);
+        return;
+    }
 
     switch (node->type) {
         case AST_BLOCK: {
@@ -10866,9 +10978,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     for (int i = 0; i < node->child_count; i++) {
                         AST* varNameNode = node->children[i];
                         if (varNameNode && varNameNode->token) {
-                            resolveGlobalVariableIndex(chunk,
-                                                       varNameNode->token->value,
-                                                       getLine(varNameNode));
+                            noteGlobalDeclared(varNameNode->token->value);
                         }
                     }
                     break;
@@ -10937,6 +11047,11 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     bool is_record_type = resolved_local_type && resolved_local_type->type == AST_RECORD_TYPE;
 
                     if (node->var_type == TYPE_ARRAY) {
+                        if (actual_type_def_node->type != AST_ARRAY_TYPE) {
+                            fprintf(stderr, "L%d: Compiler error: Malformed array definition for '%s'.\n", getLine(varNameNode), varNameNode->token->value);
+                            compiler_had_error = true;
+                            break;
+                        }
                         int dimension_count = actual_type_def_node->child_count;
                         if (dimension_count > 255) {
                             fprintf(stderr, "L%d: Compiler error: Maximum array dimensions (255) exceeded.\n", getLine(varNameNode));
@@ -11413,7 +11528,7 @@ static bool pascalIsOpenArrayVar(AST* n, const char* name) {
 }
 
 static void pascalRebaseOpenArrayUses(AST* node, const char* name) {
-    if (!node) return;
+    if (!node || astNoRoomFor(node)) return;
     if ((node->type == AST_PROCEDURE_DECL || node->type == AST_FUNCTION_DECL) &&
         pascalNameDeclaredIn(node, name)) {
         return;
@@ -11464,7 +11579,7 @@ static void pascalRebaseOpenArrayUses(AST* node, const char* name) {
         for (int i = 1; i < node->child_count; i++) pascalRebaseOpenArrayUses(node->children[i], name);
         return;
     }
-    pascalRebaseOpenArrayUses(node->left, name);
+    pascalRebaseOpenArrayUses(astOwnLeft(node), name);
     pascalRebaseOpenArrayUses(node->right, name);
     pascalRebaseOpenArrayUses(node->extra, name);
     for (int i = 0; i < node->child_count; i++) pascalRebaseOpenArrayUses(node->children[i], name);
@@ -11548,13 +11663,13 @@ static bool boxIsRoutineDecl(const AST* n) {
     return n && (n->type == AST_PROCEDURE_DECL || n->type == AST_FUNCTION_DECL);
 }
 
-static void boxCollectDecls(AST* n, BoxDeclList* decls, int depth) {
-    if (!n || depth > 4096) return;
+static void boxCollectDecls(AST* n, BoxDeclList* decls) {
+    if (!n || astNoRoomFor(n)) return;
     if (boxIsRoutineDecl(n)) boxDeclListAdd(decls, n);
-    boxCollectDecls(n->left, decls, depth + 1);
-    boxCollectDecls(n->right, decls, depth + 1);
-    boxCollectDecls(n->extra, decls, depth + 1);
-    for (int i = 0; i < n->child_count; i++) boxCollectDecls(n->children[i], decls, depth + 1);
+    boxCollectDecls(astOwnLeft(n), decls);
+    boxCollectDecls(n->right, decls);
+    boxCollectDecls(n->extra, decls);
+    for (int i = 0; i < n->child_count; i++) boxCollectDecls(n->children[i], decls);
 }
 
 static AST* boxFindDecl(const BoxDeclList* decls, const char* name) {
@@ -11566,8 +11681,8 @@ static AST* boxFindDecl(const BoxDeclList* decls, const char* name) {
 }
 
 // Marks escaping the routines named in a spawn or used other than by a call.
-static void boxFindEscapes(AST* n, const BoxDeclList* decls, BoxDeclList* escaping, int depth) {
-    if (!n || depth > 4096) return;
+static void boxFindEscapes(AST* n, const BoxDeclList* decls, BoxDeclList* escaping) {
+    if (!n || astNoRoomFor(n)) return;
     if (n->type == AST_THREAD_SPAWN && n->left && n->left->token && n->left->token->value) {
         AST* d = boxFindDecl(decls, n->left->token->value);
         if (d) boxDeclListAdd(escaping, d);
@@ -11576,15 +11691,15 @@ static void boxFindEscapes(AST* n, const BoxDeclList* decls, BoxDeclList* escapi
         AST* d = boxFindDecl(decls, n->token->value);
         if (d) boxDeclListAdd(escaping, d);
     }
-    boxFindEscapes(n->left, decls, escaping, depth + 1);
-    boxFindEscapes(n->right, decls, escaping, depth + 1);
-    boxFindEscapes(n->extra, decls, escaping, depth + 1);
-    for (int i = 0; i < n->child_count; i++) boxFindEscapes(n->children[i], decls, escaping, depth + 1);
+    boxFindEscapes(astOwnLeft(n), decls, escaping);
+    boxFindEscapes(n->right, decls, escaping);
+    boxFindEscapes(n->extra, decls, escaping);
+    for (int i = 0; i < n->child_count; i++) boxFindEscapes(n->children[i], decls, escaping);
 }
 
 // The identifiers in `n`; routines it names join `work`.
-static void boxCollectNames(AST* n, const BoxDeclList* decls, BoxDeclList* work, BoxNameList* names, int depth) {
-    if (!n || depth > 4096) return;
+static void boxCollectNames(AST* n, const BoxDeclList* decls, BoxDeclList* work, BoxNameList* names) {
+    if (!n || astNoRoomFor(n)) return;
     if (n->token && n->token->value && n->token->type == TOKEN_IDENTIFIER) {
         boxNameListAdd(names, n->token->value);
         if (!boxIsRoutineDecl(n)) {
@@ -11592,10 +11707,10 @@ static void boxCollectNames(AST* n, const BoxDeclList* decls, BoxDeclList* work,
             if (d) boxDeclListAdd(work, d);
         }
     }
-    boxCollectNames(n->left, decls, work, names, depth + 1);
-    boxCollectNames(n->right, decls, work, names, depth + 1);
-    boxCollectNames(n->extra, decls, work, names, depth + 1);
-    for (int i = 0; i < n->child_count; i++) boxCollectNames(n->children[i], decls, work, names, depth + 1);
+    boxCollectNames(astOwnLeft(n), decls, work, names);
+    boxCollectNames(n->right, decls, work, names);
+    boxCollectNames(n->extra, decls, work, names);
+    for (int i = 0; i < n->child_count; i++) boxCollectNames(n->children[i], decls, work, names);
 }
 
 static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, int first_boxable_end,
@@ -11605,7 +11720,7 @@ static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, i
         return;
     }
     BoxDeclList decls = {0};
-    boxCollectDecls(blockNode->children[0], &decls, 0);
+    boxCollectDecls(blockNode->children[0], &decls);
     if (decls.count == 0) return;
     BoxDeclList work = {0};
     for (int i = 0; i < decls.count; i++) {
@@ -11614,10 +11729,10 @@ static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, i
             boxDeclListAdd(&work, d);
         }
     }
-    boxFindEscapes(blockNode, &decls, &work, 0);
+    boxFindEscapes(blockNode, &decls, &work);
     BoxNameList names = {0};
     for (int w = 0; w < work.count; w++) {  // work grows with the routines named
-        boxCollectNames(work.items[w], &decls, &work, &names, 0);
+        boxCollectNames(work.items[w], &decls, &work, &names);
     }
     bool any = false;
     for (int l = 0; l < first_boxable_end && l < fc->local_count && l < 256; l++) {
@@ -11655,6 +11770,14 @@ static void emitPascalLocalBoxes(BytecodeChunk* chunk, int line) {
 }
 
 static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, int line) {
+    int levels = 1;
+    for (FunctionCompilerState* outer = current_function_compiler; outer; outer = outer->enclosing) levels++;
+    if (levels > MAX_ROUTINE_LEVELS) {
+        fprintf(stderr, "L%d: Compiler error: routines are declared inside one another more than %d deep.\n",
+                line, MAX_ROUTINE_LEVELS);
+        compiler_had_error = true;
+        return;
+    }
     pascalRebaseOpenArrayParams(func_decl_node);
     SymbolEnvSnapshot env_snap;
     saveLocalEnv(&env_snap);
@@ -12096,16 +12219,16 @@ static PSCAL_THREAD_LOCAL int inline_routine_depth = 0;
 /* A statement the front end lowers before compiling (Pascal's WITH and
  * FOR ... IN) still in a routine's declaration: the copy the routine's symbol
  * holds was taken before that lowering, so it cannot be inlined from. */
-static bool inlineBodyHasUnloweredStatement(const AST* node, int depth) {
-    if (!node || depth > 4000) return false;
+static bool inlineBodyHasUnloweredStatement(const AST* node) {
+    if (!node || astNoRoomFor(node)) return false;
     if (node->type == AST_WITH || node->type == AST_FOR_IN) return true;
-    if (inlineBodyHasUnloweredStatement(node->left, depth + 1) ||
-        inlineBodyHasUnloweredStatement(node->right, depth + 1) ||
-        inlineBodyHasUnloweredStatement(node->extra, depth + 1)) {
+    if (inlineBodyHasUnloweredStatement(astOwnLeft(node)) ||
+        inlineBodyHasUnloweredStatement(node->right) ||
+        inlineBodyHasUnloweredStatement(node->extra)) {
         return true;
     }
     for (int i = 0; i < node->child_count; i++) {
-        if (inlineBodyHasUnloweredStatement(node->children[i], depth + 1)) return true;
+        if (inlineBodyHasUnloweredStatement(node->children[i])) return true;
     }
     return false;
 }
@@ -12113,7 +12236,7 @@ static bool inlineBodyHasUnloweredStatement(const AST* node, int depth) {
 static bool inlineRoutineAllowed(Symbol* sym) {
     if (!sym || !current_function_compiler) return false;
     Symbol* target = sym->is_alias && sym->real_symbol ? sym->real_symbol : sym;
-    if (inlineBodyHasUnloweredStatement(target->type_def, 0)) return false;
+    if (inlineBodyHasUnloweredStatement(target->type_def)) return false;
     Symbol* cur = current_function_compiler->function_symbol;
     if (cur && (cur == sym || cur == target ||
                 (cur->type_def && cur->type_def == target->type_def))) {
@@ -12618,7 +12741,7 @@ static void compileCSwitch(AST* node, BytecodeChunk* chunk, int line) {
         compiler_had_error = true;
         return;
     }
-    startLoop(-1);
+    if (!startLoop(-1)) return;
     loop_stack[loop_depth].is_switch = true;
 
     compileRValue(node->left, chunk, line);
@@ -12698,6 +12821,10 @@ static void compileCompoundOperands(AST* node, AST* rvalue, BytecodeChunk* chunk
 
 static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_line_approx);
 static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_approx) {
+    if (pscalStackLow()) {
+        reportNestedTooDeeply(node && getLine(node) > 0 ? getLine(node) : current_line_approx);
+        return;
+    }
     compileStatementBody(node, chunk, current_line_approx);
     if (pascalIoCheckedCall(node)) {
         int line = getLine(node);
@@ -12964,7 +13091,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             break;
         }
         case AST_WHILE: {
-            startLoop(chunk->count); // <<< MODIFIED: Mark loop start
+            if (!startLoop(chunk->count)) break;
 
             int loopStart = chunk->count;
             // In WHILE, 'continue' jumps to re-evaluate the condition. C's for keeps its step
@@ -13138,7 +13265,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             break;
         }
         case AST_REPEAT: {
-            startLoop(chunk->count); // <<< MODIFIED
+            if (!startLoop(chunk->count)) break;
             int loopStart = chunk->count;
 
             if (node->left) {
@@ -13476,7 +13603,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 emitInt32(chunk, 0xFFFFFFFF, line);
                 compileLoopControlStore(var_node, chunk, line);
 
-                startLoop(-1);
+                if (!startLoop(-1)) break;
                 bool pushed_target = pushLoopControlTarget(var_node);
                 int body_start = chunk->count;
                 compileStatement(body_node, chunk, getLine(body_node));
@@ -13528,7 +13655,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             compileLoopControlStore(var_node, chunk, line);
 
             // 2. Setup loop context for handling 'break'
-            startLoop(-1); // Start address is not needed for FOR loop's break handling
+            if (!startLoop(-1)) break; // Start address is not needed for FOR loop's break handling
             bool pushed_loop_target = pushLoopControlTarget(var_node);
 
             // 3. Enter the loop only if start <= end (>= for downto).
@@ -13954,6 +14081,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -13964,6 +14092,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -13974,7 +14103,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
-
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -13985,16 +14114,20 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
+                    compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
+                writeBytecodeChunk(chunk, POP, line);
                 break;
             }
             if (strcasecmp(calleeName, "rcmutex") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
+                    compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
+                writeBytecodeChunk(chunk, POP, line);
                 break;
             }
 
@@ -14027,6 +14160,14 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 is_read_proc = false;
                 host_thread_helper = false;
                 callee_is_builtin = false;
+            }
+            if (host_thread_helper && !proc_symbol) {
+                /* As in an expression, with the value dropped. It had code of its own after
+                 * the loop that compiles a call's arguments, which compiled them again:
+                 * `WaitForThread(spawn w)` started two threads. */
+                compileRValue(node, chunk, line);
+                writeBytecodeChunk(chunk, POP, line);
+                break;
             }
 
             int arg_start = receiver_offset;
@@ -14781,90 +14922,57 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 }
                 endMyselfSave(chunk, myselfSaveSlot, line);
             } else {
-                // Fallback: map known host-threading helpers by name
-                if (strcasecmp(calleeName, "createthread") == 0) {
-                    // New signature: CreateThread(procAddr, argPtr)
-                    // Backward compatible: if only 1 arg given, push NIL for argPtr
-                    if (node->child_count < 1 || node->child_count > 2) {
-                        fprintf(stderr, "L%d: Compiler Error: CreateThread expects 1 or 2 arguments.\n", line);
-                    }
-                    if (node->child_count >= 1) {
-                        compileProcedureReferenceArgument(node->children[0], chunk, getLine(node->children[0]));
-                    } else {
-                        emitConstant(chunk, addIntConstant(chunk, 0), line); // push 0 as fallback addr
-                    }
-                    if (node->child_count >= 2) {
-                        compileRValue(node->children[1], chunk, getLine(node->children[1])); // arg ptr/value
-                    } else {
-                        emitConstant(chunk, addNilConstant(chunk), line); // default arg = nil
-                    }
-                    // [addr, arg, 1]: the spawn layout with one argument. The
-                    // bare [addr, arg] this used to emit could not be told
-                    // from [addr, argc] when arg was an integer.
-                    emitConstant(chunk, addIntConstant(chunk, 1), line);
-                    writeBytecodeChunk(chunk, CALL_HOST, line);
-                    writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_THREAD_ADDR, line);
-                } else if (strcasecmp(calleeName, "waitforthread") == 0) {
-                    if (node->child_count != 1) {
-                        fprintf(stderr, "L%d: Compiler Error: WaitForThread expects 1 argument (thread id).\n", line);
-                    } else {
-                        compileRValue(node->children[0], chunk, getLine(node->children[0]));
-                    }
-                    writeBytecodeChunk(chunk, CALL_HOST, line);
-                    writeBytecodeChunk(chunk, (uint8_t)HOST_FN_WAIT_THREAD, line);
-                } else {
-                    // Indirect call through a procedure pointer expression: arguments are already on stack.
-                    AST calleeExpr;
-                    memset(&calleeExpr, 0, sizeof(AST));
-                    AST *exprToCompile = NULL;
+                // Indirect call through a procedure pointer expression: arguments are already on stack.
+                AST calleeExpr;
+                memset(&calleeExpr, 0, sizeof(AST));
+                AST *exprToCompile = NULL;
 
-                    if (node->left) {
-                        if (node->token) {
-                            calleeExpr.type = AST_FIELD_ACCESS;
-                            calleeExpr.token = node->token;
-                            calleeExpr.left = node->left;
-                            calleeExpr.var_type = node->var_type;
-                            calleeExpr.type_def = node->type_def;
-                            exprToCompile = &calleeExpr;
-                        } else {
-                            exprToCompile = node->left;
-                        }
-                    } else {
-                        calleeExpr.type = AST_VARIABLE;
+                if (node->left) {
+                    if (node->token) {
+                        calleeExpr.type = AST_FIELD_ACCESS;
                         calleeExpr.token = node->token;
+                        calleeExpr.left = node->left;
                         calleeExpr.var_type = node->var_type;
                         calleeExpr.type_def = node->type_def;
                         exprToCompile = &calleeExpr;
+                    } else {
+                        exprToCompile = node->left;
                     }
-
-                    if (!exprToCompile) {
-                        fprintf(stderr, "L%d: Compiler error: Unable to resolve procedure pointer call target.\n", line);
-                        compiler_had_error = true;
-                        break;
-                    }
-
-                    AST *savedParent = NULL;
-                    if (exprToCompile == &calleeExpr && calleeExpr.left) {
-                        savedParent = calleeExpr.left->parent;
-                        calleeExpr.left->parent = &calleeExpr;
-                    }
-
-                    compiling_call_target = (exprToCompile == &calleeExpr && calleeExpr.type == AST_VARIABLE);
-                    bool errorsBefore = compiler_had_error;
-                    compileRValue(exprToCompile, chunk, line);
-                    compiling_call_target = false;
-                    if (!errorsBefore && compiler_had_error) {
-                        if (savedParent) calleeExpr.left->parent = savedParent;
-                        break;
-                    }
-
-                    if (savedParent) {
-                        calleeExpr.left->parent = savedParent;
-                    }
-
-                    writeBytecodeChunk(chunk, PROC_CALL_INDIRECT, line);
-                    writeBytecodeChunk(chunk, (uint8_t)call_arg_count, line);
+                } else {
+                    calleeExpr.type = AST_VARIABLE;
+                    calleeExpr.token = node->token;
+                    calleeExpr.var_type = node->var_type;
+                    calleeExpr.type_def = node->type_def;
+                    exprToCompile = &calleeExpr;
                 }
+
+                if (!exprToCompile) {
+                    fprintf(stderr, "L%d: Compiler error: Unable to resolve procedure pointer call target.\n", line);
+                    compiler_had_error = true;
+                    break;
+                }
+
+                AST *savedParent = NULL;
+                if (exprToCompile == &calleeExpr && calleeExpr.left) {
+                    savedParent = calleeExpr.left->parent;
+                    calleeExpr.left->parent = &calleeExpr;
+                }
+
+                compiling_call_target = (exprToCompile == &calleeExpr && calleeExpr.type == AST_VARIABLE);
+                bool errorsBefore = compiler_had_error;
+                compileRValue(exprToCompile, chunk, line);
+                compiling_call_target = false;
+                if (!errorsBefore && compiler_had_error) {
+                    if (savedParent) calleeExpr.left->parent = savedParent;
+                    break;
+                }
+
+                if (savedParent) {
+                    calleeExpr.left->parent = savedParent;
+                }
+
+                writeBytecodeChunk(chunk, PROC_CALL_INDIRECT, line);
+                writeBytecodeChunk(chunk, (uint8_t)call_arg_count, line);
             }
             break;
         }
@@ -14937,6 +15045,10 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
 /* FilePos(F), FileSize(F) in an expression: the {$I+} check runs after the
  * call, its result left on the stack. */
 static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_approx) {
+    if (pscalStackLow()) {
+        reportNestedTooDeeply(node && getLine(node) > 0 ? getLine(node) : current_line_approx);
+        return;
+    }
     compileRValueBody(node, chunk, current_line_approx);
     if (node && node->type == AST_PROCEDURE_CALL && pascalIoCheckedCall(node)) {
         int line = getLine(node);
@@ -16421,6 +16533,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 // New signature: CreateThread(procAddr, argPtr). If only 1 arg, default arg=nil.
                 if (node->child_count < 1 || node->child_count > 2) {
                     fprintf(stderr, "L%d: Compiler Error: CreateThread expects 1 or 2 arguments.\n", line);
+                    compiler_had_error = true;
                 }
                 if (node->child_count >= 1) {
                     compileProcedureReferenceArgument(node->children[0], chunk, getLine(node->children[0]));
@@ -16432,7 +16545,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 } else {
                     emitConstant(chunk, addNilConstant(chunk), line); // default arg
                 }
-                // [addr, arg, 1]; see the statement form above.
+                // [addr, arg, 1]: the spawn layout with one argument. The bare
+                // [addr, arg] this used to emit could not be told from
+                // [addr, argc] when arg was an integer.
                 emitConstant(chunk, addIntConstant(chunk, 1), line);
                 writeBytecodeChunk(chunk, CALL_HOST, line);
                 writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_THREAD_ADDR, line);
@@ -16443,6 +16558,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 // Expects 1 arg: integer thread id
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: WaitForThread expects 1 argument (thread id).\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -16454,6 +16570,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
+                    compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
                 break;
@@ -16462,6 +16579,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
                     fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
+                    compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
                 break;
@@ -16476,6 +16594,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -16486,6 +16605,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -16497,6 +16617,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
                     fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
+                    compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
                 }
@@ -17349,7 +17470,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
  * the global symbol table so the unit's routines compile against them. The
  * declaration may be a VAR_DECL or a compound of them. */
 static void compilePascalUnitVarDecl(AST* decl, BytecodeChunk* chunk) {
-    if (!decl) return;
+    if (!decl || astNoRoomFor(decl)) return;
     if (decl->type == AST_COMPOUND) {
         for (int i = 0; i < decl->child_count; i++) {
             compilePascalUnitVarDecl(decl->children[i], chunk);
@@ -17408,6 +17529,7 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
 
     // Set the compilation context for qualified lookups
     current_compilation_unit_name = unit_ast->token ? unit_ast->token->value : NULL;
+    compiler_had_error = false;
 
     /* The unit's own variables, from its interface and its implementation,
      * are globals defined (and initialized) here, in the code that runs before
@@ -17437,6 +17559,12 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
     if (frontendIsPascal() && unit_ast->right && unit_ast->right->type == AST_COMPOUND &&
         unit_ast->right->child_count > 0) {
         compileNode(unit_ast->right, outputChunk, getLine(unit_ast->right));
+    }
+
+    if (compiler_had_error) {
+        /* The program's own compile starts with a clean slate; the front end looks at this count. */
+        fprintf(stderr, "Unit '%s' has errors.\n", current_compilation_unit_name ? current_compilation_unit_name : "?");
+        pascal_semantic_error_count++;
     }
 
     // Reset the context after finishing the unit

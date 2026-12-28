@@ -38,6 +38,20 @@ static bool shellArithmeticFail(ShellArithmeticParser *parser, const char *messa
     return shellArithmeticFailAt(parser, message, parser->last_token, parser->length);
 }
 
+/* An expression with too many levels: brackets, `- - - x`, `a?b:c?d:e`, `a=b=c`. In bash's words,
+ * without the expression, which is long. */
+static bool shellArithmeticTooDeep(ShellArithmeticParser *parser) {
+    if (!pscalStackLow()) {
+        return false;
+    }
+    if (!parser->failed) {
+        shellReportRecoverableError(gShellCurrentVm, true, "%s%sexpression recursion level exceeded", parser->label,
+                                    parser->label[0] ? ": " : "");
+    }
+    parser->failed = true;
+    return true;
+}
+
 /* Every token comes after one of these, so this is where the last one read starts. At the end
  * there is no token, and the last one stands: `1+` names `+`. */
 static void shellArithmeticSkipWhitespace(ShellArithmeticParser *parser) {
@@ -231,7 +245,7 @@ static bool shellArithmeticStoreVariable(ShellArithmeticParser *parser, const Sh
         parser->failed = true;
         return false;
     }
-    bool ok = key ? shellArrayRegistrySetElement(name, key, buffer) : shellSetTrackedVariable(name, buffer, false);
+    bool ok = key ? shellArrayRegistrySetElement(name, key, buffer) : shellAssignVariable(name, buffer, false);
     free(key);
     if (!ok) {
         /* No expression and no label either. */
@@ -284,6 +298,9 @@ static bool shellArithmeticParsePrimary(ShellArithmeticParser *parser, long long
 }
 
 static bool shellArithmeticParseUnary(ShellArithmeticParser *parser, long long *out_value) {
+    if (shellArithmeticTooDeep(parser)) {
+        return false;
+    }
     shellArithmeticSkipWhitespace(parser);
     if (parser->pos >= parser->length) {
         return shellArithmeticFail(parser, "syntax error: operand expected");
@@ -446,6 +463,9 @@ static bool shellArithmeticApply(ShellArithmeticParser *parser, const char *op, 
 }
 
 static bool shellArithmeticParseBinary(ShellArithmeticParser *parser, int min_precedence, long long *out_value) {
+    if (shellArithmeticTooDeep(parser)) {
+        return false;
+    }
     long long lhs = 0;
     if (!shellArithmeticParseUnary(parser, &lhs)) {
         return false;
@@ -493,6 +513,9 @@ static bool shellArithmeticParseBinary(ShellArithmeticParser *parser, int min_pr
 }
 
 static bool shellArithmeticParseTernary(ShellArithmeticParser *parser, long long *out_value) {
+    if (shellArithmeticTooDeep(parser)) {
+        return false;
+    }
     long long condition = 0;
     if (!shellArithmeticParseBinary(parser, 1, &condition)) {
         return false;
@@ -557,6 +580,9 @@ static bool shellArithmeticPeekAssignment(const ShellArithmeticParser *parser, c
 }
 
 static bool shellArithmeticParseAssignment(ShellArithmeticParser *parser, long long *out_value) {
+    if (shellArithmeticTooDeep(parser)) {
+        return false;
+    }
     shellArithmeticSkipWhitespace(parser);
     size_t saved = parser->pos;
     ShellArithmeticLvalue lvalue;

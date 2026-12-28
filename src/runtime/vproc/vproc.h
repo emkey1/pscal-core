@@ -86,6 +86,8 @@ typedef struct {
 
 VProcOptions vprocDefaultOptions(void);
 VProc *vprocCreate(const VProcOptions *opts);
+/* Whether the task that asks may start that many more. */
+bool vprocRoomForTasks(size_t wanted);
 void vprocDestroy(VProc *vp);
 int vprocPid(VProc *vp);
 int vprocReservePid(void);
@@ -94,11 +96,26 @@ void vprocActivate(VProc *vp);
 void vprocDeactivate(void);
 VProc *vprocCurrent(void);
 bool vprocWaitIfStopped(VProc *vp);
+/* Goes up with each signal that any task is sent. While it stays the same there is nothing new to find in
+ * vprocWaitIfStopped, which takes the task table's lock. */
+extern unsigned gVprocSignalNews;
+/* Goes up whenever some task's descriptors 0 to 2, or a thread's terminal, may have become something else. A
+ * stream that was looked up for one of them is good until then on a thread of the same task, which
+ * vprocCurrentAddress tells without looking anything up. */
+extern unsigned gVprocStdioNews;
+const void *vprocCurrentAddress(void);
 
 size_t vprocSnapshot(VProcSnapshot *out, size_t capacity);
 /* The table of the vproc with this pid, whichever thread asks: its open slots numbered
- * below capacity, lowest first. Returns how many, or -1 if no vproc has the pid. */
+ * below capacity, lowest first. Returns how many, or -1 if no vproc has the pid. With no `out`
+ * it returns how many slots the table has. */
 ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity);
+/* The same for one slot: 1 if it is open, 0 if not, -1 if no vproc has the pid. */
+int vprocSnapshotFd(int pid, int fd, VProcFdSnapshot *out);
+/* That vproc's directory, as a path in the app, and one of its limits. False if no vproc has the
+ * pid. */
+bool vprocTaskCwd(int pid, char *out, size_t size);
+bool vprocTaskLimit(int pid, int resource, struct rlimit *limit);
 
 int vprocTranslateFd(VProc *vp, int fd);
 struct pscal_fd *vprocGetPscalFd(VProc *vp, int fd);
@@ -154,13 +171,13 @@ ssize_t vprocHostWriteForTask(int pid, int fd, const void *buf, size_t count);
 int vprocHostPoll(struct pollfd *fds, nfds_t nfds, int timeout);
 /* The host's signal disposition, not the one the current vproc has recorded. */
 int vprocHostSigaction(int sig, const struct sigaction *act, struct sigaction *oldact);
-/* fflush(NULL) locks every stream in the process, and a stream keeps its lock through a
+/* libc's fflush(NULL) locks every stream in the process, and a stream keeps its lock through a
  * read or write that blocks. Commands wait for each other through pipes, so that walk can
  * wait for ever: `pascal x | tr a b`, where tr needs pascal's end of the pipe closed. It
  * also writes another command's buffer to the caller's descriptor when the stream goes
  * through vproc slots. A stream that can block or that belongs to one vproc's descriptors
- * stays out of the walk, and whoever writes it flushes it. __SIGN is libc's own flag for
- * this. A refill clears it on a line-buffered or unbuffered stream, so a stream that reads
+ * stays out of the walk, and out of vprocFlushStreams, which the shims call instead:
+ * whoever writes it flushes it. __SIGN is libc's own flag for this. A refill clears it on a line-buffered or unbuffered stream, so a stream that reads
  * has to be fully buffered. */
 static inline void vprocStreamSkipFlushAll(FILE *stream) {
 #if defined(__SIGN)
@@ -232,6 +249,32 @@ int vprocPthreadCreateShim(pthread_t *thread,
                            const pthread_attr_t *attr,
                            void *(*start_routine)(void *),
                            void *arg);
+/* The same for the threads of a library, which waits for each of them: no kill of the task ends one
+ * in the middle of its work. pthread_create in what is built with PSCAL_VPROC_LIBRARY. */
+int vprocPthreadCreateLibrary(pthread_t *thread,
+                              const pthread_attr_t *attr,
+                              void *(*start_routine)(void *),
+                              void *arg);
+/* curl, SQLite, libgit2 and the resolver hold locks, and leave things half done, across calls where a
+ * kill acts, and the next to use them would wait for good. Between these two a kill of the task waits;
+ * the second, given what the first returned, lets it act. A call that can take long has to look for
+ * the kill itself: vprocCurrentDyingSignal. */
+int vprocKillsWait(void);
+void vprocKillsAct(int before);
+/* work(arg) on a thread that isn't the task's, for a library call that blocks and can't be told to
+ * stop. True once it is through: what arg holds is the caller's. False if the task is to end first,
+ * by a kill or Ctrl-C: drop(arg) then runs when the work is through. */
+bool vprocRunApart(void (*work)(void *), void (*drop)(void *), void *arg);
+/* getnameinfo, whose question to a name server can take long. */
+int vprocGetnameinfoShim(const struct sockaddr *addr, socklen_t addr_len, char *host, socklen_t host_len,
+                         char *service, socklen_t service_len, int flags);
+/* For libgit2, which takes none of the shims: as libc's, and a kill waits until they are through. */
+int vprocHostOpenWhole(const char *path, int flags, ...);
+ssize_t vprocHostReadWhole(int fd, void *buf, size_t count);
+ssize_t vprocHostWriteWhole(int fd, const void *buf, size_t count);
+ssize_t vprocHostPreadWhole(int fd, void *buf, size_t count, off_t offset);
+ssize_t vprocHostPwriteWhole(int fd, const void *buf, size_t count, off_t offset);
+int vprocHostCloseWhole(int fd);
 int vprocIsolationEnter(VProcIsolationDomain domain);
 int vprocIsolationTryEnter(VProcIsolationDomain domain);
 void vprocIsolationLeave(VProcIsolationDomain domain);
@@ -340,6 +383,27 @@ int vprocHostOpenMasked(const char *path, int flags, ...);
 int vprocHostOpenatMasked(int dirfd, const char *path, int flags, ...);
 int vprocHostMkdiratMasked(int dirfd, const char *path, mode_t mode);
 FILE *vprocHostFopenMasked(const char *path, const char *mode);
+int vprocHostFclose(FILE *stream);
+/* STREAM is the current task's until vprocHostFclose: vprocFlushStreams flushes it, and it is closed
+ * when the task ends. Returns STREAM. */
+FILE *vprocStreamOpened(FILE *stream);
+/* STREAM is libc's, on a host descriptor: its reads and writes wait where a signal or a kill reaches them. */
+void vprocStreamUseShims(FILE *stream);
+/* What the read and write functions behind a task's stream call, with FD as the shims take it. A kill
+ * acts in them, and the call of libc's they were made from is then never finished. They leave STREAM
+ * whole: its lock is free, and it holds no buffer that was only lent to it, which its end would free. */
+int vprocStreamRead(FILE *stream, int fd, char *buf, int len);
+int vprocStreamWrite(FILE *stream, int fd, const char *buf, int len);
+/* What STREAM has read ahead of FD goes back, as at a program's exit: the next command that shares the file
+ * goes on from there. Only a file can be set back. */
+void vprocStreamGiveBack(FILE *stream, int fd);
+/* STREAM outlives the task that opened it. */
+void vprocStreamForget(FILE *stream);
+/* The same for a directory. It has to be forgotten before it is closed. */
+DIR *vprocDirOpened(DIR *dir);
+void vprocDirForget(DIR *dir);
+/* fflush(NULL) for the current task. libc's is about every task's streams, and may never return. */
+int vprocFlushStreams(void);
 /* For a thread no task runs on, such as the Go runtime's: what it makes obeys `mask`, the file mask of
  * the task that started its program, not the host's. A negative mask is the host's. */
 int vprocHostOpenatWithMask(int mask, int dirfd, const char *path, int flags, mode_t mode);
@@ -364,11 +428,15 @@ int vprocSetgroupsShim(int size, const gid_t list[]);
 int vprocInitgroupsShim(const char *user, gid_t gid);
 /* What a normal user may not touch. host_path is the host's, after expansion; op is
  * VPROC_PERM_READ, VPROC_PERM_WRITE (a file's contents or attributes) or VPROC_PERM_ENTRY (making,
- * removing or renaming the name itself, which doesn't follow a final symlink). 0, or -1 with EACCES.
+ * removing or renaming the name itself, which doesn't follow a final symlink), with VPROC_PERM_REMOVE
+ * when it only goes. 0, or -1 with EACCES, or EIO for a tool that has been ended (vprocEndedHere).
  * Only a task is checked: the app's own threads have none. */
 #define VPROC_PERM_READ 1
 #define VPROC_PERM_WRITE 2
 #define VPROC_PERM_ENTRY 4
+#define VPROC_PERM_REMOVE 8
+/* The extended attribute that chown keeps a file's owner in. */
+#define VPROC_OWNER_XATTR "user.pscal.owner"
 int vprocHostPathPermit(const char *host_path, int op);
 /* The same for open's flags: what they read and write. */
 int vprocHostPathPermitOpen(const char *host_path, int flags);
@@ -550,6 +618,10 @@ int vprocSessionStdioInitWithPty(VProcSessionStdio *stdio_ctx,
                                  struct pscal_fd *pty_master,
                                  uint64_t session_id,
                                  int kernel_pid);
+/* Where a session's keys go. InitWithPty sets it as well, on the session's own thread; whoever starts
+ * that thread sets it first, or what is typed until the thread runs is lost. Both ends are retained. */
+void vprocSessionPtyRegister(uint64_t session_id, struct pscal_fd *pty_slave, struct pscal_fd *pty_master);
+void vprocSessionPtyUnregister(uint64_t session_id);
 int vprocAdoptPscalStdio(VProc *vp,
                          struct pscal_fd *stdin_fd,
                          struct pscal_fd *stdout_fd,
@@ -625,9 +697,10 @@ bool vprocTakeCaughtSignal(int pid, int sig);
 /* SIGINT stays blocked across the app for what polls it, on every task. A shell that is not at a
  * prompt takes its own at a command boundary with this, on its main thread. */
 bool vprocTakePendingSignal(int pid, int sig);
-/* What exec does: a caught signal goes back to its default, an ignored one stays. For a command the
- * shell starts. SIGINT and SIGQUIT stay as they are: the shell's commands poll SIGINT. */
-void vprocDefaultCaughtActions(int pid);
+/* The shell PID has called exec and is that program now: what it caught goes back to its default, what it
+ * ignored stays ignored, and a signal acts on it at once instead of waiting for the shell to look. The answer
+ * is for vprocSetShellTask when the program has ended. */
+bool vprocShellExecs(int pid);
 /* The signal that killed the current task, if its thread is still to unwind, or 0. A command on the
  * shell's own thread is never cancelled, so it has to ask. */
 int vprocCurrentDyingSignal(void);
@@ -643,8 +716,23 @@ void vprocDeliverSignalsHere(void);
 /* The VM asks after vprocWaitIfStopped: its task has been killed and its thread has not been cancelled,
  * as for a frontend on the shell's thread. */
 bool vprocTaskKilledHere(void);
+/* The same for a SIGINT that waits on its task, by Ctrl-C or `kill -INT`. What runs a program has it
+ * blocked and looks for it: after vprocWaitIfStopped, or with vprocInterruptPending. vprocTakeInterrupt
+ * takes it. */
+bool vprocTaskInterruptedHere(void);
+bool vprocInterruptPending(void);
+bool vprocTakeInterrupt(void);
+/* What the VM says about a wait of the thread that asks: no program's (a tool's, the shell's, or a thread's
+ * whose main program sees to Ctrl-C), a program's, which a SIGINT that waits for its task ends, or one that
+ * is over because the program or this thread of it is being ended (vmWaitBegin). */
+enum { VPROC_WAIT_IS_NOT_A_PROGRAMS, VPROC_WAIT_ENDS_WITH_INTERRUPT, VPROC_WAIT_IS_OVER };
+int vmWaitState(void);
+/* Has every wait look now whether it is over. Writes to a pipe: not with a lock that a kill must not leave. */
+void vprocWakeWaits(void);
 /* What ended this task, or 0. A stage on a thread that can't be cancelled may not have stopped for it. */
 int vprocTaskExitSignal(int pid);
+/* Was this task sent SIG, whatever became of it? A program may take Ctrl-C itself and end with status 130. */
+bool vprocTaskHadSignal(int pid, int sig);
 /* Where a program goes that has ended itself with a signal on a thread that has to go on, as with a
  * stage on the shell's thread. setjmp on env, then push: setjmp returns 128 + the signal. */
 typedef struct VProcProgramFrame {
@@ -668,9 +756,18 @@ void vprocUnwindAsThreadDoes(int pid);
 bool vprocSetShellTask(int pid, bool enabled);
 /* What this task does is the parent's own work, so no SIGCHLD for it. */
 void vprocSetSilentToParent(int pid, bool silent);
-/* A stage that only does the shell's own work, as `.` and `eval` do: getppid in what it starts gives
- * the shell. The stage is still the parent that waits for them. */
+/* A stage that only does the shell's own work, as `.`, `eval` and a builtin do: getppid in what it starts
+ * gives the shell, and signals for it are the shell's. The stage is still the parent that waits for them. */
 void vprocSetNotAProcess(int pid);
+/* The task a signal for this one goes to: itself, or the shell whose work it does. */
+int vprocSignalTaskPid(int pid);
+/* The shell on this thread is about to wait in a call, its own or a builtin's: these signals (1u << n) end
+ * the wait with EINTR. With FAILS every call of the builtin fails then, as a killed tool's does. 0 when it
+ * is over. */
+void vprocSetShellWaits(uint32_t signals, bool fails);
+/* The signal that has ended the calling tool, or 0. On its shell's thread it can't be cancelled, so its
+ * code runs on until it returns, and the calls it makes meanwhile fail. */
+int vprocEndedHere(void);
 /* As exec does: what the task caught goes back to default and what it ignored stays ignored.
  * SIGINT and SIGQUIT stay: an in-process stage gets Ctrl-C by polling, not by being ended. */
 void vprocResetCaughtSignals(int pid);
@@ -773,6 +870,7 @@ static inline VProcOptions vprocDefaultOptions(void) {
     return o;
 }
 static inline VProc *vprocCreate(const VProcOptions *opts) { (void)opts; return NULL; }
+static inline bool vprocRoomForTasks(size_t wanted) { (void)wanted; return true; }
 static inline void vprocDestroy(VProc *vp) { (void)vp; }
 static inline int vprocPid(VProc *vp) { (void)vp; return -1; }
 static inline int vprocReservePid(void) { return (int)getpid(); }
@@ -844,6 +942,8 @@ static inline int vprocHostPthreadCreate(pthread_t *thread,
 }
 static inline int vprocAdoptHostFd(VProc *vp, int host_fd) { (void)vp; return host_fd; }
 static inline int vprocPthreadCreateShim(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) { return pthread_create(t, a, fn, arg); }
+static inline int vprocKillsWait(void) { return 0; }
+static inline void vprocKillsAct(int before) { (void)before; }
 static inline int vprocIsolationEnter(VProcIsolationDomain domain) { (void)domain; return 0; }
 static inline int vprocIsolationTryEnter(VProcIsolationDomain domain) { (void)domain; return 0; }
 static inline void vprocIsolationLeave(VProcIsolationDomain domain) { (void)domain; }
@@ -1032,6 +1132,14 @@ static inline int vprocSessionStdioInitWithPty(VProcSessionStdio *stdio_ctx,
     errno = ENOTSUP;
     return -1;
 }
+static inline void vprocSessionPtyRegister(uint64_t session_id,
+                                           struct pscal_fd *pty_slave,
+                                           struct pscal_fd *pty_master) {
+    (void)session_id;
+    (void)pty_slave;
+    (void)pty_master;
+}
+static inline void vprocSessionPtyUnregister(uint64_t session_id) { (void)session_id; }
 static inline int vprocAdoptPscalStdio(VProc *vp,
                                        struct pscal_fd *stdin_fd,
                                        struct pscal_fd *stdout_fd,
@@ -1199,18 +1307,25 @@ static inline void vprocNoteCaughtSignal(int pid, int sig) { (void)pid; (void)si
 static inline uint32_t vprocCaughtSignals(int pid) { (void)pid; return 0; }
 static inline bool vprocTakeCaughtSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
 static inline bool vprocTakePendingSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
-static inline void vprocDefaultCaughtActions(int pid) { (void)pid; }
+static inline bool vprocShellExecs(int pid) { (void)pid; return false; }
 static inline int vprocCurrentDyingSignal(void) { return 0; }
 static inline void vprocSetUnwindsItself(int pid, bool enabled) { (void)pid; (void)enabled; }
 static inline int vprocHaltSession(void) { return -1; }
 static inline bool vprocTaskHalting(int pid) { (void)pid; return false; }
 static inline void vprocDeliverSignalsHere(void) {}
 static inline bool vprocTaskKilledHere(void) { return false; }
+static inline bool vprocTaskInterruptedHere(void) { return false; }
+static inline bool vprocInterruptPending(void) { return false; }
+static inline bool vprocTakeInterrupt(void) { return false; }
 static inline int vprocTaskExitSignal(int pid) { (void)pid; return 0; }
+static inline bool vprocTaskHadSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
 static inline void vprocUnwindAsThreadDoes(int pid) { (void)pid; }
 static inline bool vprocSetShellTask(int pid, bool enabled) { (void)pid; (void)enabled; return false; }
 static inline void vprocSetSilentToParent(int pid, bool silent) { (void)pid; (void)silent; }
 static inline void vprocSetNotAProcess(int pid) { (void)pid; }
+static inline int vprocSignalTaskPid(int pid) { return pid; }
+static inline void vprocSetShellWaits(uint32_t signals, bool fails) { (void)signals; (void)fails; }
+static inline int vprocEndedHere(void) { return 0; }
 static inline void vprocResetCaughtSignals(int pid) { (void)pid; }
 static inline void vprocFormatCpuTimes(int utime_cs, int stime_cs, double *utime_s, double *stime_s) {
     if (utime_s) {

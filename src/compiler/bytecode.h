@@ -158,7 +158,7 @@ typedef struct FieldIndexHint {
 
 // --- Bytecode Chunk Structure ---
 // A "chunk" represents a compiled piece of code (e.g., a procedure, function, or the main program block)
-typedef struct {
+typedef struct BytecodeChunk_s {
     uint32_t version;   // VM bytecode version this chunk targets
     // Which frontend's source-language conventions this chunk was compiled
     // under -- most visibly whether strings index from 0 (Aether, shell) or
@@ -222,7 +222,7 @@ typedef struct {
     // handed to interpretBytecode() or shared with a THREAD_CREATE-spawned
     // VM -- so no locking is needed for the allocation itself; the *values*
     // subsequently written into global_slots[i].symbol by DEFINE_GLOBAL_SLOT
-    // at runtime still go through globals_mutex, same as the pre-2b design.
+    // at runtime still go through the run's lock, as in the pre-2b design.
     int global_slot_count;         // Number of distinct globals (link-time constant)
     GlobalSlot* global_slots;      // Per-slot Symbol* payload, sized global_slot_count
     bool* global_slot_is_const;    // Per-slot const bit, sized global_slot_count; checked by SET_GSLOT
@@ -243,7 +243,7 @@ typedef struct {
 
     atomic_bool prepared_for_execution; // One-time-init guard for `caches` allocation (and, in PSCAL_VM_CODE_PROTECT
                                         // builds, for mprotect'ing `code` read-only) -- see interpretBytecode().
-                                        // Atomic: it is read outside globals_mutex (double-checked).
+                                        // Atomic: it is read outside the lock (double-checked).
     bool code_is_mapped;   // true if `code` is an mmap'd buffer (PSCAL_VM_CODE_PROTECT) rather than malloc'd
     size_t code_map_size;  // valid only when code_is_mapped
 
@@ -255,10 +255,18 @@ typedef struct {
     int file_span_count;
     const char* emit_file; // what writeBytecodeChunk last saw (not owned)
     int* lines;         // Array storing the source line number for each byte of code
+    // For addConstantToChunk: where a constant of a given value is. A hash table of positions in `constants`, -1 for a
+    // free place, with the first `constant_index_count` constants in it.
+    int* constant_index;
+    int constant_index_size;  // 0 or a power of two
+    int constant_index_count;
 } BytecodeChunk;
 
 // --- Function Prototypes for BytecodeChunk ---
 void initBytecodeChunk(BytecodeChunk* chunk);
+// One for a program that runs. Not on the stack: in the app a kill can end the main program's thread before the others.
+BytecodeChunk* newBytecodeChunk(void);
+void deleteBytecodeChunk(BytecodeChunk* chunk);
 // The file that the code written from now on comes from; NULL is the chunk's
 // own. The string must live until the next call.
 void bytecodeSetEmitFile(const char* path);

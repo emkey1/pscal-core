@@ -63,6 +63,10 @@ __attribute__((weak)) int pscalTtySignalCheck(void) {
     return 0;
 }
 
+__attribute__((weak)) bool pscalTtyStopHere(void) {
+    return false;
+}
+
 __attribute__((weak)) void pscalTtyCallerGiveUpTerminal(void) {
 }
 

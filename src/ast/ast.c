@@ -7,6 +7,7 @@
 #include "backend_ast/builtin.h"
 #include "lexer/lexer.h"
 #include "common/frontend_kind.h"
+#include "common/stack_guard.h"
 #include <string.h>
 
 bool isNodeInTypeTable(AST* nodeToFind) {
@@ -50,7 +51,7 @@ static AST* resolveTypeAlias(AST* type_node) {
 
 static AST* findRecordFieldDecl(AST* recordType, const char* fieldName) {
     recordType = resolveTypeAlias(recordType);
-    if (!recordType || !fieldName) {
+    if (!recordType || astNoRoomFor(recordType) || !fieldName) {
         return NULL;
     }
 
@@ -90,6 +91,7 @@ static AST* findRecordFieldDecl(AST* recordType, const char* fieldName) {
 }
 
 static void applyRecordLiteralType(AST *literal, AST *recordType) {
+    if (!literal || astNoRoomFor(literal)) return;
     AST *resolvedRecord = resolveTypeAlias(recordType);
     if (resolvedRecord && resolvedRecord->type == AST_TYPE_DECL && resolvedRecord->left) {
         resolvedRecord = resolveTypeAlias(resolvedRecord->left);
@@ -389,7 +391,8 @@ static bool verifyProcPointerTypesCompatible(AST* lhsProcPtr, AST* rhsProcPtr) {
 }
 
 AST *newASTNode(ASTNodeType type, Token *token) {
-    AST *node = malloc(sizeof(AST));
+    // Zeroed, so that a field added to the struct starts out false, 0 or NULL without a line here.
+    AST *node = calloc(1, sizeof(AST));
     if (!node) { fprintf(stderr, "Memory allocation error in new_ast_node\n"); EXIT_FAILURE_HANDLER(); }
 
     // Ensure token is copied correctly, handling NULL
@@ -400,34 +403,10 @@ AST *newASTNode(ASTNodeType type, Token *token) {
         EXIT_FAILURE_HANDLER();
     }
 
-    setTypeAST(node, TYPE_VOID); // Default type
-    node->by_ref = 0;
-    node->is_const_param = false;
-    node->left = node->right = node->extra = node->parent = NULL;
-    node->children = NULL;
-    node->child_count = 0;
-    node->child_capacity = 0;
     node->type = type;
-    node->is_global_scope = false;
-    node->is_inline = false;
-    node->is_forward_decl = false;
-    node->open_arrays_rebased = false;
-    node->untyped_param = false;
-    node->is_absolute = false;
+    setTypeAST(node, TYPE_VOID);
+    node->depth = 1;
     node->pas_checks = pscalLexerNodeChecks();
-    node->is_virtual = false;
-    /* Only ever set to true (by the rea/aether parsers, on `export`ed module
-     * decls), so leaving it uninitialised left every other node reading
-     * malloc garbage here. collectModuleExports() is the sole reader and
-     * treats any non-zero byte as "exported" -- benign only while fresh pages
-     * happened to be zero. UBSan caught it as a load of 190 into a bool. */
-    node->is_exported = false;
-    node->i_val = 0; // Initialize i_val
-    node->symbol_table = NULL; // Initialize symbol_table
-    node->unit_list = NULL; // Initialize unit_list
-    node->type_def = NULL; // Initialize type definition link
-    node->freed = false; // Guard flag must start false
-    node->record_layout = NULL;
 
     return node;
 }
@@ -465,7 +444,7 @@ AST *newGotoStatement(Token *labelToken) {
 #ifdef DEBUG
 #define MAX_DEBUG_DEPTH 50
 void debugAST(AST *node, int indent) {
-    if (!node) return;
+    if (!node || astNoRoomFor(node)) return;
     if (indent > MAX_DEBUG_DEPTH) {
         for (int i = 0; i < indent; i++) printf("  ");
         printf("... (Max recursion depth %d reached in debugAST)\n", MAX_DEBUG_DEPTH);
@@ -496,17 +475,75 @@ void debugAST(AST *node, int indent) {
     if (node->children && node->child_count > 0) {
         for (int i = 0; i < indent+1; i++) { printf("  "); }
         printf("Children (%d):\n", node->child_count);
-        for (int i = 0; i < node->child_count; i++) {
+        for (int i = astOwnLeft(node) == node->left ? 0 : 1; i < node->child_count; i++) {
             debugAST(node->children[i], indent + 2);
         }
     }
 }
 #endif // DEBUG
 
+static PSCAL_THREAD_LOCAL int gTooDeepLine = 0;
+
+static int astLine(const AST *node) {
+    return node && node->token && node->token->line > 0 ? node->token->line : 0;
+}
+
+void astForgetTooDeep(void) { gTooDeepLine = 0; }
+
+void astNoteTooDeep(int line) {
+    if (!gTooDeepLine) gTooDeepLine = line > 0 ? line : 1;
+}
+
+bool astHadNoRoomFor(const AST *node) {
+    astNoteTooDeep(astLine(node));
+    return true;
+}
+
+int astTooDeepLine(AST *root) {
+    if (gTooDeepLine || !root) return gTooDeepLine;
+    int most = pscalTreeDepthLimit() / 2;
+    if (root->depth <= most) return 0;
+    /* Down the deepest way to the level that is one too many, or the first one below it that has a line
+     * when none has so far. */
+    int line = 0;
+    for (AST *node = root; node && (most >= 0 || !line); most--) {
+        if (astLine(node)) line = astLine(node);
+        AST *deepest = node->left;
+        if (node->right && node->type != AST_TYPE_REFERENCE && (!deepest || node->right->depth > deepest->depth)) deepest = node->right;
+        if (node->extra && (!deepest || node->extra->depth > deepest->depth)) deepest = node->extra;
+        for (int i = 0; i < node->child_count; i++) {
+            AST *child = node->children[i];
+            if (child && (!deepest || child->depth > deepest->depth)) deepest = child;
+        }
+        node = deepest;
+    }
+    return line;
+}
+
+/* True when `parent` may take `child`: parent and what it hangs from are then as deep as that makes
+ * them. A tree is built from its leaves up, so the loop goes round once for nearly every node. */
+static bool astMayTake(AST *parent, const AST *child) {
+    if (!child) return true;
+    int below = child->depth, limit = pscalTreeDepthLimit();
+    for (AST *up = parent; up && up->depth <= below; up = up->parent) {
+        if (below >= limit) {
+            astNoteTooDeep(astLine(child));
+            return false;
+        }
+        up->depth = ++below;
+    }
+    return true;
+}
+
+void astTakeDepth(AST *to, const AST *from) {
+    if (to && from && to->depth < from->depth) to->depth = from->depth;
+}
+
 void addChild(AST *parent, AST *child) {
     if (!parent) {
         return;
     }
+    if (!astMayTake(parent, child)) return;
 
     if (parent->child_capacity == 0) {
         parent->child_capacity = 4;
@@ -528,7 +565,7 @@ void addChild(AST *parent, AST *child) {
 }
 
 void setLeft(AST *parent, AST *child) {
-    if (!parent) return;
+    if (!parent || !astMayTake(parent, child)) return;
     parent->left = child;
     if (child) {
 #ifdef DEBUG
@@ -543,7 +580,7 @@ void setLeft(AST *parent, AST *child) {
 }
 
 void setRight(AST *parent, AST *child) {
-    if (!parent) return;
+    if (!parent || !astMayTake(parent, child)) return;
     parent->right = child;
     if (child) {
 #ifdef DEBUG
@@ -557,7 +594,7 @@ void setRight(AST *parent, AST *child) {
     }
 }
 void setExtra(AST *parent, AST *child) {
-    if (!parent) return;
+    if (!parent || !astMayTake(parent, child)) return;
     parent->extra = child;
     if (child) child->parent = parent;
 }
@@ -577,7 +614,8 @@ void freeAST(AST *node) {
      * unique capability was catching a freeAST() call on an already-free()d
      * pointer, which the in-node flag cannot do; that is a genuine double free
      * and should crash rather than be absorbed by an address compare. */
-    if (node->freed) {
+    /* Without room to go on, a tree that is too deep to compile stays allocated. */
+    if (node->freed || pscalStackLow()) {
         return;
     }
     if (isNodeInTypeTable(node)) {
@@ -679,7 +717,7 @@ static void printIndent(int indent) { // Kept your original printIndent for text
 }
 
 void dumpAST(AST *node, int indent) { // This is your original textual dump
-    if (node == NULL) return;
+    if (node == NULL || astNoRoomFor(node)) return;
     printIndent(indent);
     printf("Node(type=%s", astTypeToString(node->type));
     if (node->token && node->token->value)
@@ -707,6 +745,10 @@ void dumpAST(AST *node, int indent) { // This is your original textual dump
         printf("Children (%d):\n", node->child_count);
         for (int i = 0; i < node->child_count; i++) {
             printIndent(indent + 2);
+            if (i == 0 && node->children[0] == node->left) {
+                printf("Child[0]: the left one\n");
+                continue;
+            }
             printf("Child[%d]:\n", i);
             dumpAST(node->children[i], indent + 3);
         }
@@ -884,7 +926,7 @@ static AST* matchSiblingDeclaration(AST* node, const char* varName) {
         return node;
     }
 
-    if (node->type == AST_COMPOUND && node->token && node->token->type == TOKEN_VAR) {
+    if (node->type == AST_COMPOUND && node->token && node->token->type == TOKEN_VAR && !astNoRoomFor(node)) {
         for (int i = 0; i < node->child_count; i++) {
             AST *child = node->children[i];
             if (!child) {
@@ -1110,7 +1152,7 @@ bool procPtrTypesHaveSameShape(AST* a, AST* b) {
 
 /* The program-level `var` declaration of name (not one inside a routine). */
 static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
-    if (!n || !name || depth > 64) return NULL;
+    if (!n || astNoRoomFor(n) || !name || depth > 64) return NULL;
     if (n->type == AST_PROCEDURE_DECL || n->type == AST_FUNCTION_DECL) return NULL;
     if (n->type == AST_VAR_DECL) {
         for (int i = 0; i < n->child_count; i++) {
@@ -1119,7 +1161,7 @@ static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
         }
         return NULL;
     }
-    AST* r = pascalFindProgramVarDecl(n->left, name, depth + 1);
+    AST* r = pascalFindProgramVarDecl(astOwnLeft(n), name, depth + 1);
     if (!r) r = pascalFindProgramVarDecl(n->right, name, depth + 1);
     for (int i = 0; !r && i < n->child_count; i++) r = pascalFindProgramVarDecl(n->children[i], name, depth + 1);
     return r;
@@ -2014,7 +2056,7 @@ static AST* pascalFindMethodInType(AST* t, const char* name, int depth) {
  * interface or record type, its bases and `inherit`ed records, or NULL. */
 static AST* pascalFindMethodInTypeEx(AST* t, const char* name, int depth, bool anyParams) {
     t = pascalFollowTypeRef(t);
-    if (!t || depth > 16) return NULL;
+    if (!t || astNoRoomFor(t) || depth > 16) return NULL;
     if (t->type != AST_RECORD_TYPE && t->var_type != TYPE_INTERFACE) return NULL;
     for (int i = 0; i < t->child_count; i++) {
         AST* c = t->children[i];
@@ -2046,7 +2088,7 @@ static AST* pascalFindMethodInTypeEx(AST* t, const char* name, int depth, bool a
  * declares none, -1 when t is not a known, filled-in interface. */
 static int pascalInterfaceDeclares(AST* t, const char* name, int depth) {
     t = pascalFollowTypeRef(t);
-    if (!t || depth > 16 || t->var_type != TYPE_INTERFACE || t->type == AST_RECORD_TYPE) return -1;
+    if (!t || astNoRoomFor(t) || depth > 16 || t->var_type != TYPE_INTERFACE || t->type == AST_RECORD_TYPE) return -1;
     bool any = false;
     for (int i = 0; i < t->child_count; i++) {
         AST* c = t->children[i];
@@ -2173,7 +2215,8 @@ static void pascalApplyProcTypeDefaults(AST *call, AST *scope, AST *globalProgra
 }
 
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
-    if (!node) return;
+    /* Nor a tree with a part left out: that compile has failed. */
+    if (!node || gTooDeepLine || astNoRoomFor(node)) return;
 
     AST *childScopeNode = currentScopeNode;
     if (node->type == AST_PROCEDURE_DECL || node->type == AST_FUNCTION_DECL) {
@@ -2184,7 +2227,7 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
         // Preserve is_global_scope as set during parsing; do not override here.
     }
 
-    if (node->left) annotateTypes(node->left, childScopeNode, globalProgramNode);
+    if (node->left) annotateTypes(astOwnLeft(node), childScopeNode, globalProgramNode);
     if (node->right) annotateTypes(node->right, childScopeNode, globalProgramNode);
     if (node->extra) annotateTypes(node->extra, childScopeNode, globalProgramNode);
     for (int i = 0; i < node->child_count; ++i) {
@@ -3726,47 +3769,47 @@ typedef struct {
     AST *copy;
 } ASTCopyPair;
 
+/* The nodes copied so far, by the address of the original: a node that is reached twice, as a call's
+ * receiver is, gets one copy. An open hash table that is at most half full; most copies are of a type
+ * with a few nodes, and stay in `few`. */
 typedef struct {
-    ASTCopyPair *pairs;
+    ASTCopyPair few[32];
+    ASTCopyPair *slots;
     size_t count;
-    size_t capacity;
+    size_t capacity; /* a power of two */
 } ASTCopyContext;
 
+static ASTCopyPair *copiedNodeSlot(ASTCopyPair *slots, size_t capacity, const AST *original) {
+    size_t at = (size_t)(((uint64_t)(uintptr_t)original * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & (capacity - 1);
+    while (slots[at].original && slots[at].original != original) at = (at + 1) & (capacity - 1);
+    return &slots[at];
+}
+
 static AST *lookupCopiedNode(ASTCopyContext *ctx, AST *original) {
-    if (!ctx || !original) return NULL;
-    for (size_t i = 0; i < ctx->count; ++i) {
-        if (ctx->pairs[i].original == original) {
-            return ctx->pairs[i].copy;
-        }
-    }
-    return NULL;
+    return original ? copiedNodeSlot(ctx->slots, ctx->capacity, original)->copy : NULL;
 }
 
 static bool registerCopiedNode(ASTCopyContext *ctx, AST *original, AST *copy) {
-    if (!ctx || !original || !copy) return false;
-    if (ctx->count == ctx->capacity) {
-        size_t newCap = ctx->capacity ? ctx->capacity * 2 : 32;
-        ASTCopyPair *newPairs = realloc(ctx->pairs, newCap * sizeof(ASTCopyPair));
-        if (!newPairs) {
-            return false;
+    if (ctx->count * 2 >= ctx->capacity) {
+        size_t capacity = ctx->capacity * 4;
+        ASTCopyPair *slots = calloc(capacity, sizeof(ASTCopyPair));
+        if (!slots) return false;
+        for (size_t i = 0; i < ctx->capacity; i++) {
+            if (ctx->slots[i].original) *copiedNodeSlot(slots, capacity, ctx->slots[i].original) = ctx->slots[i];
         }
-        ctx->pairs = newPairs;
-        ctx->capacity = newCap;
+        if (ctx->slots != ctx->few) free(ctx->slots);
+        ctx->slots = slots;
+        ctx->capacity = capacity;
     }
-    ctx->pairs[ctx->count].original = original;
-    ctx->pairs[ctx->count].copy = copy;
+    ASTCopyPair *slot = copiedNodeSlot(ctx->slots, ctx->capacity, original);
+    slot->original = original;
+    slot->copy = copy;
     ctx->count++;
     return true;
 }
 
-static void popCopiedNode(ASTCopyContext *ctx) {
-    if (ctx && ctx->count > 0) {
-        ctx->count--;
-    }
-}
-
 static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
-    if (!node) return NULL;
+    if (!node || astNoRoomFor(node)) return NULL;
 
     AST *memo = lookupCopiedNode(ctx, node);
     if (memo) {
@@ -3789,9 +3832,13 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
     newNode->untyped_param = node->untyped_param;
     newNode->is_absolute = node->is_absolute;
     newNode->pas_checks = node->pas_checks;
+    newNode->depth = node->depth;
     newNode->is_virtual = node->is_virtual;
     newNode->i_val = node->i_val;
-    newNode->unit_list = node->unit_list;
+    if (node->type == AST_USES_CLAUSE && node->unit_list) { // each frees its own
+        newNode->unit_list = createList();
+        for (ListNode *unit = node->unit_list->head; unit; unit = unit->next) listAppend(newNode->unit_list, unit->value);
+    }
     newNode->symbol_table = node->symbol_table;
     newNode->type_def = NULL;
 
@@ -3801,7 +3848,7 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
         return NULL;
     }
 
-    AST *copiedLeft = copyASTRecursive(node->left, ctx);
+    AST *copiedLeft = copyASTRecursive(astOwnLeft(node), ctx);
     AST *copiedExtra = copyASTRecursive(node->extra, ctx);
     AST *copiedRight = NULL;
 
@@ -3811,18 +3858,15 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
         copiedRight = copyASTRecursive(node->right, ctx);
     }
 
-    if (node->left && !copiedLeft) {
-        popCopiedNode(ctx);
+    if (astOwnLeft(node) && !copiedLeft) {
         freeAST(newNode);
         return NULL;
     }
     if (node->extra && !copiedExtra) {
-        popCopiedNode(ctx);
         freeAST(newNode);
         return NULL;
     }
     if (node->right && node->type != AST_TYPE_REFERENCE && !copiedRight) {
-        popCopiedNode(ctx);
         freeAST(newNode);
         return NULL;
     }
@@ -3852,7 +3896,6 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
         newNode->child_count = node->child_count;
         newNode->children = malloc(sizeof(AST*) * newNode->child_capacity);
         if (!newNode->children) {
-            popCopiedNode(ctx);
             freeAST(newNode);
             EXIT_FAILURE_HANDLER();
             return NULL;
@@ -3870,7 +3913,6 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
                 newNode->children = NULL;
                 newNode->child_count = 0;
                 newNode->child_capacity = 0;
-                popCopiedNode(ctx);
                 freeAST(newNode);
                 return NULL;
             }
@@ -3888,14 +3930,18 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
 
 AST *copyAST(AST *node) {
     if (!node) return NULL;
-    ASTCopyContext ctx = {0};
+    ASTCopyContext ctx;
+    memset(ctx.few, 0, sizeof(ctx.few));
+    ctx.slots = ctx.few;
+    ctx.count = 0;
+    ctx.capacity = sizeof(ctx.few) / sizeof(ctx.few[0]);
     AST *result = copyASTRecursive(node, &ctx);
-    free(ctx.pairs);
+    if (ctx.slots != ctx.few) free(ctx.slots);
     return result;
 }
 
 bool verifyASTLinks(AST *node, AST *expectedParent) {
-     if (!node) return true;
+     if (!node || astNoRoomFor(node)) return true;
      bool links_ok = true;
      #ifdef DEBUG
      fprintf(stderr, "[VERIFY_CHECK] Node %p (Type: %s, Token: '%s'), Actual Parent: %p, Expected Parent Param: %p\n",
@@ -3910,7 +3956,7 @@ bool verifyASTLinks(AST *node, AST *expectedParent) {
                  (void*)node->parent, (void*)expectedParent);
          links_ok = false;
      }
-     if (!verifyASTLinks(node->left, node)) links_ok = false;
+     if (!verifyASTLinks(astOwnLeft(node), node)) links_ok = false;
      if (!verifyASTLinks(node->right, node)) links_ok = false;
      if (!verifyASTLinks(node->extra, node)) links_ok = false;
      if (node->children) {
@@ -3964,13 +4010,9 @@ void freeTypeTableASTNodes(void) {
 // --- JSON DUMPING FUNCTIONS ---
 
 // Helper to escape strings for JSON
-static void escapeJSONString(FILE *out, const char *str) {
-    if (!str) {
-        fprintf(out, "null");
-        return;
-    }
+static void escapeJSONText(FILE *out, const char *str, size_t length) {
     fputc('"', out);
-    while (*str) {
+    for (const char *end = str + length; str < end; str++) {
         switch (*str) {
             case '"':  fprintf(out, "\\\""); break;
             case '\\': fprintf(out, "\\\\"); break;
@@ -3987,9 +4029,13 @@ static void escapeJSONString(FILE *out, const char *str) {
                 }
                 break;
         }
-        str++;
     }
     fputc('"', out);
+}
+
+static void escapeJSONString(FILE *out, const char *str) {
+    if (str) escapeJSONText(out, str, strlen(str));
+    else fprintf(out, "null");
 }
 
 // Forward declaration for the recursive helper
@@ -4012,7 +4058,7 @@ void dumpASTJSON(AST *node, FILE *outFile) {
 }
 
 static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool isLastChildInList) {
-    if (!node) {
+    if (!node || astNoRoomFor(node)) {
         printJSONIndent(outFile, indentLevel);
         fprintf(outFile, "null");
         if (!isLastChildInList) fprintf(outFile, ",");
@@ -4043,33 +4089,52 @@ static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool
         fprintf(outFile, "  \"type\": \"%s\",\n", tokenTypeToString(node->token->type));
         printJSONIndent(outFile, nextIndent + 1);
         fprintf(outFile, "  \"value\": ");
-        escapeJSONString(outFile, node->token->value);
+        if (node->type == AST_STRING && node->token->value) { // it may have a NUL in it
+            size_t length = strlen(node->token->value);
+            escapeJSONText(outFile, node->token->value, node->token->length > length ? node->token->length : length);
+        } else {
+            escapeJSONString(outFile, node->token->value);
+        }
+        if (node->token->display) {
+            fprintf(outFile, ",\n");
+            printJSONIndent(outFile, nextIndent + 1);
+            fprintf(outFile, "  \"display\": ");
+            escapeJSONString(outFile, node->token->display);
+        }
+        if (node->token->line > 0) {
+            fprintf(outFile, ",\n");
+            printJSONIndent(outFile, nextIndent + 1);
+            fprintf(outFile, "  \"line\": %d", node->token->line);
+        }
         fprintf(outFile, "\n");
         printJSONIndent(outFile, nextIndent);
         fprintf(outFile, "}");
     }
 
-    PRINT_JSON_FIELD_SEPARATOR();
-    printJSONIndent(outFile, nextIndent);
-    fprintf(outFile, "\"var_type_annotated\": \"%s\"", varTypeToString(node->var_type));
+    #define PRINT_JSON_FIELD(...) \
+        do { \
+            PRINT_JSON_FIELD_SEPARATOR(); \
+            printJSONIndent(outFile, nextIndent); \
+            fprintf(outFile, __VA_ARGS__); \
+        } while (0)
 
-    if (node->type == AST_VAR_DECL && node->parent &&
-        (node->parent->type == AST_PROCEDURE_DECL || node->parent->type == AST_FUNCTION_DECL)) {
-        PRINT_JSON_FIELD_SEPARATOR();
-        printJSONIndent(outFile, nextIndent);
-        fprintf(outFile, "\"by_ref\": %s", node->by_ref ? "true" : "false");
+    PRINT_JSON_FIELD("\"var_type_annotated\": \"%s\"", varTypeToString(node->var_type));
+    if (node->var_type == TYPE_FLOAT || node->var_type == TYPE_DOUBLE) { // They share a name
+        PRINT_JSON_FIELD("\"var_type_id\": %d", (int)node->var_type);
     }
 
-    if (node->type == AST_ENUM_VALUE || node->type == AST_NUMBER) {
-        PRINT_JSON_FIELD_SEPARATOR();
-        printJSONIndent(outFile, nextIndent);
-        fprintf(outFile, "\"i_val\": %d", node->i_val);
+    bool is_routine = node->type == AST_PROCEDURE_DECL || node->type == AST_FUNCTION_DECL;
+    bool is_parameter = node->type == AST_VAR_DECL && node->parent &&
+                        (node->parent->type == AST_PROCEDURE_DECL || node->parent->type == AST_FUNCTION_DECL);
+    if (is_parameter || node->by_ref) PRINT_JSON_FIELD("\"by_ref\": %s", node->by_ref ? "true" : "false");
+    if (node->is_const_param) PRINT_JSON_FIELD("\"is_const_param\": true");
+    if (node->type == AST_ENUM_VALUE || node->type == AST_NUMBER || node->i_val) {
+        PRINT_JSON_FIELD("\"i_val\": %d", node->i_val);
     }
-    if (node->type == AST_PROCEDURE_DECL || node->type == AST_FUNCTION_DECL) {
-        PRINT_JSON_FIELD_SEPARATOR();
-        printJSONIndent(outFile, nextIndent);
-        fprintf(outFile, "\"is_inline\": %s", node->is_inline ? "true" : "false");
-    }
+    if (is_routine) PRINT_JSON_FIELD("\"is_inline\": %s", node->is_inline ? "true" : "false");
+    if (node->is_virtual) PRINT_JSON_FIELD("\"is_virtual\": true");
+    if (node->is_forward_decl) PRINT_JSON_FIELD("\"is_forward_decl\": true");
+    if (node->pas_checks) PRINT_JSON_FIELD("\"pas_checks\": %d", node->pas_checks);
     // --- End Common Node Attributes ---
 
 
@@ -4098,9 +4163,7 @@ static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool
             fprintf(outFile, "]");
         }
     } else if (node->type == AST_BLOCK) {
-        PRINT_JSON_FIELD_SEPARATOR();
-        printJSONIndent(outFile, nextIndent);
-        fprintf(outFile, "\"is_global_scope\": %s", node->is_global_scope ? "true" : "false");
+        PRINT_JSON_FIELD("\"is_global_scope\": %s", node->is_global_scope ? "true" : "false");
 
         PRINT_JSON_FIELD_SEPARATOR();
         printJSONIndent(outFile, nextIndent);
@@ -4146,7 +4209,11 @@ static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool
             fprintf(outFile, "\"left\": \n");
             dumpASTJSONRecursive(node->left, outFile, nextIndent, true);
         }
-        if (node->right) {
+        // A method call's receiver, which is also its first child, is written once.
+        int first = astOwnLeft(node) == node->left ? 0 : 1;
+        if (first) PRINT_JSON_FIELD("\"left_is_first_child\": true");
+        // A named type is written where it is declared, not again wherever it is used.
+        if (node->right && !(node->type == AST_TYPE_REFERENCE && node->token)) {
             PRINT_JSON_FIELD_SEPARATOR();
             printJSONIndent(outFile, nextIndent);
             fprintf(outFile, "\"right\": \n");
@@ -4159,11 +4226,11 @@ static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool
             dumpASTJSONRecursive(node->extra, outFile, nextIndent, true);
         }
         
-        if (node->child_count > 0 && node->children) {
+        if (node->child_count > first && node->children) {
             PRINT_JSON_FIELD_SEPARATOR();
             printJSONIndent(outFile, nextIndent);
             fprintf(outFile, "\"children\": [\n");
-            for (int i = 0; i < node->child_count; i++) {
+            for (int i = first; i < node->child_count; i++) {
                 dumpASTJSONRecursive(node->children[i], outFile, nextIndent + 1, (i == node->child_count - 1));
             }
             printJSONIndent(outFile, nextIndent);

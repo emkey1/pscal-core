@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <netdb.h>
 #include <termios.h>
 #include <limits.h>
 #include <sys/time.h>
@@ -40,6 +41,9 @@
 #include <sys/xattr.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <xlocale.h>
 #include <sys/syscall.h>
 #include <sys/event.h>
@@ -66,6 +70,7 @@ typedef enum {
 
 static void vprocResourceTrack(VProc *vp, int host_fd, VProcResourceKind kind);
 static void vprocResourceRemove(VProc *vp, int host_fd);
+static void vprocStreamsEnd(VProc *vp);
 
 #if defined(PSCAL_TARGET_IOS)
 #define PATH_VIRTUALIZATION_NO_MACROS 1
@@ -74,20 +79,16 @@ static void vprocResourceRemove(VProc *vp, int host_fd);
 #endif
 
 #if defined(PSCAL_TARGET_IOS)
-__attribute__((weak)) void pscalRuntimeRequestSigint(void);
-/* The runtime's (builtin.c) replaces this; a binary without a VM has no flag to raise. */
-__attribute__((weak)) void pscalRuntimeNoteSigint(void) {
-}
-__attribute__((weak)) void pscalRuntimeRequestSigtstp(void);
 __attribute__((weak)) void pscalRuntimeDebugLog(const char *message);
 __attribute__((weak)) PSCALRuntimeContext *PSCALRuntimeGetCurrentRuntimeContext(void);
 __attribute__((weak)) void PSCALRuntimeSetCurrentRuntimeContext(PSCALRuntimeContext *ctx);
 __attribute__((weak)) int pscalRuntimeCurrentForegroundPgid(void);
-#if defined(VPROC_ENABLE_STUBS_FOR_TESTS)
-void __attribute__((weak)) pscalRuntimeRequestSigtstp(void) {
+#endif
+
+/* For the tests, which have no VM. */
+__attribute__((weak)) int vmWaitState(void) {
+    return VPROC_WAIT_IS_NOT_A_PROGRAMS;
 }
-#endif
-#endif
 
 #if defined(__APPLE__)
 extern ssize_t __read_nocancel(int, void *, size_t) __attribute__((weak_import));
@@ -907,6 +908,32 @@ static bool vprocHostFdLooksLikeKqueue(int fd) {
 #endif
 }
 
+/* Which task has a host descriptor on its list: one at most. A task closes what is on its list when it
+ * ends, so a number has to leave it when the descriptor is closed, whoever closes it, or the task
+ * would close the number again when it is another task's. */
+#define VPROC_OWNED_FD_MAX 65536
+static VProc *gHostFdOwner[VPROC_OWNED_FD_MAX];
+
+static void vprocHostFdSetOwner(int fd, VProc *vp) {
+    if (fd >= 0 && fd < VPROC_OWNED_FD_MAX) {
+        __atomic_store_n(&gHostFdOwner[fd], vp, __ATOMIC_RELEASE);
+    }
+}
+
+static bool vprocHostFdIsOwnedBy(int fd, const VProc *vp) {
+    return fd >= VPROC_OWNED_FD_MAX || __atomic_load_n(&gHostFdOwner[fd], __ATOMIC_ACQUIRE) == vp;
+}
+
+/* Whether it was still vp's, and so vp's to close. */
+static bool vprocHostFdDisown(int fd, VProc *vp) {
+    if (fd >= VPROC_OWNED_FD_MAX) {
+        return true;
+    }
+    VProc *owner = vp;
+    return __atomic_compare_exchange_n(&gHostFdOwner[fd], &owner, NULL, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 static int vprocHostCloseRaw(int fd) {
     static int (*fn)(int) = NULL;
     if (vprocProtectKqueueCloseActive() &&
@@ -914,6 +941,7 @@ static int vprocHostCloseRaw(int fd) {
         vprocHostFdLooksLikeKqueue(fd)) {
         return 0;
     }
+    vprocHostFdSetOwner(fd, NULL);
 #if defined(__APPLE__)
     if (&__close_nocancel) {
         vprocInterposeBypassEnter();
@@ -1412,7 +1440,7 @@ static int vprocHostMkdirRaw(const char *path, mode_t mode) {
 }
 
 static int vprocHostRmdirRaw(const char *path) {
-    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     static int (*fn)(const char *) = NULL;
@@ -1430,7 +1458,7 @@ static int vprocHostRmdirRaw(const char *path) {
 }
 
 static int vprocHostUnlinkRaw(const char *path) {
-    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     static int (*fn)(const char *) = NULL;
@@ -1448,7 +1476,7 @@ static int vprocHostUnlinkRaw(const char *path) {
 }
 
 static int vprocHostRemoveRaw(const char *path) {
-    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY) != 0) {
+    if (vprocHostPathPermit(path, VPROC_PERM_ENTRY | VPROC_PERM_REMOVE) != 0) {
         return -1;
     }
     static int (*fn)(const char *) = NULL;
@@ -1592,6 +1620,10 @@ static int vprocHostSelectRaw(int nfds,
                               fd_set *exceptfds,
                               struct timeval *timeout) {
     static int (*fn)(int, fd_set *, fd_set *, fd_set *, struct timeval *) = NULL;
+    if (!fn) {
+        /* The one that takes numbers above FD_SETSIZE, which <sys/select.h> declares by default. */
+        fn = (int (*)(int, fd_set *, fd_set *, fd_set *, struct timeval *))vprocResolveSymbol("select$DARWIN_EXTSN");
+    }
     if (!fn) {
         fn = (int (*)(int, fd_set *, fd_set *, fd_set *, struct timeval *))vprocResolveSymbol("select");
     }
@@ -2207,17 +2239,12 @@ static bool gKernelThreadStarted = false;
 static pthread_cond_t gKernelThreadCv = PTHREAD_COND_INITIALIZER;
 static bool gKernelThreadReady = false;
 typedef enum {
-    VPROC_KERNEL_EVENT_CONTROL_SIGNAL = 0,
-    VPROC_KERNEL_EVENT_CONTINUE_PGID,
+    VPROC_KERNEL_EVENT_CONTINUE_PGID = 0,
     VPROC_KERNEL_EVENT_SIGCHLD_AGGREGATE
 } VProcKernelEventType;
 
 typedef struct {
     VProcKernelEventType type;
-    int shell_pid;
-    int sig;
-    bool allow_runtime_fallback;
-    int sid;
     int pgid;
     int target_pid;
 } VProcKernelControlEvent;
@@ -2225,8 +2252,8 @@ static VProcKernelControlEvent *gKernelControlQueue = NULL;
 static size_t gKernelControlQueueCap = 0;
 static size_t gKernelControlQueueCount = 0;
 static size_t gKernelControlQueueHead = 0;
-static pthread_t gShellSelfTid;
-static bool gShellSelfTidValid = false;
+/* This is the thread of a tab's shell. Each tab has one. */
+static _Thread_local bool gThreadIsShells = false;
 static VProcSessionStdio gSessionStdioDefault = {
     .stdin_host_fd = -1,
     .stdout_host_fd = -1,
@@ -2331,6 +2358,7 @@ static void vprocResourceTrackLocked(VProc *vp, int host_fd, VProcResourceKind k
     for (size_t i = 0; i < vp->resource_count; ++i) {
         if (vp->resources[i].host_fd == host_fd) {
             vp->resources[i].kind = kind;
+            vprocHostFdSetOwner(host_fd, vp);
             return;
         }
     }
@@ -2339,6 +2367,7 @@ static void vprocResourceTrackLocked(VProc *vp, int host_fd, VProcResourceKind k
         vp->resources[vp->resource_count].host_fd = host_fd;
         vp->resources[vp->resource_count].kind = kind;
         vp->resource_count++;
+        vprocHostFdSetOwner(host_fd, vp);
     }
 }
 
@@ -2364,6 +2393,7 @@ static bool vprocResourceRemoveLocked(VProc *vp, int host_fd) {
             vp->resources[i] = vp->resources[last];
         }
         vp->resource_count--;
+        (void)vprocHostFdDisown(host_fd, vp);
         return true;
     }
     return false;
@@ -2384,7 +2414,7 @@ static bool vprocResourceContainsLocked(VProc *vp, int host_fd) {
     }
     for (size_t i = 0; i < vp->resource_count; ++i) {
         if (vp->resources[i].host_fd == host_fd) {
-            return true;
+            return vprocHostFdIsOwnedBy(host_fd, vp);
         }
     }
     return false;
@@ -2397,7 +2427,7 @@ static bool vprocResourceIsSocketLocked(VProc *vp, int host_fd) {
     }
     for (size_t i = 0; i < vp->resource_count; ++i) {
         if (vp->resources[i].host_fd == host_fd) {
-            return vp->resources[i].kind == VPROC_RESOURCE_SOCKET;
+            return vp->resources[i].kind == VPROC_RESOURCE_SOCKET && vprocHostFdIsOwnedBy(host_fd, vp);
         }
     }
     return false;
@@ -2433,7 +2463,7 @@ static void vprocResourceCloseAllLocked(VProc *vp) {
     }
     for (size_t i = 0; i < vp->resource_count; ++i) {
         int fd = vp->resources[i].host_fd;
-        if (fd < 0) {
+        if (fd < 0 || !vprocHostFdDisown(fd, vp)) {
             continue;
         }
 #if defined(PSCAL_TARGET_IOS)
@@ -2579,13 +2609,17 @@ static void vprocCondWaitCancelled(void *mu) {
     pthread_mutex_unlock((pthread_mutex_t *)mu);
 }
 
+static int vprocCondTimedWait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline);
+
+/* Every caller looks again at what it waits for. Darwin can lose a cancel that comes right behind a wake-up (about 3 of
+ * 1,000), and a kill does both: the thread waited on, out of reach of any other cancel, signal or
+ * wake-up. It hears of it at its next wait, so no wait is endless. */
 static int vprocCondWait(pthread_cond_t *cv, pthread_mutex_t *mu) {
-    int rc;
-    pthread_cleanup_push(vprocCondWaitCancelled, mu);
-    pthread_testcancel();
-    rc = pthread_cond_wait(cv, mu);
-    pthread_cleanup_pop(0);
-    return rc;
+    struct timespec look_again;
+    clock_gettime(CLOCK_REALTIME, &look_again);
+    look_again.tv_sec += 1;
+    const int rc = vprocCondTimedWait(cv, mu, &look_again);
+    return rc == ETIMEDOUT ? 0 : rc;
 }
 
 /* pthread_cond_timedwait to a CLOCK_REALTIME deadline, as the callers work it out just
@@ -3456,6 +3490,7 @@ typedef struct {
     bool shell_task; /* a shell runs under it: what it sends itself waits, as on a thread that unwinds */
     bool silent_to_parent;
     bool not_a_process;
+    uint32_t had_signals; /* queued for it, taken since or not */
     bool orphaned; /* its parent ended first, so nothing waits for it */
     uint32_t caught_signals;
     bool sigchld_delivery_queued;
@@ -3528,6 +3563,7 @@ typedef struct {
     int shell_self_pid;
     int kernel_pid;
     bool detach;
+    bool library;
     VProcEnv *env;
     PSCALRuntimeContext *runtime_ctx;
     FrontendKind frontend_kind;
@@ -3537,6 +3573,7 @@ typedef struct {
 } VProcThreadStartCtx;
 
 static VProcTaskEntry *vprocTaskFindLocked(int pid);
+static int vprocEndedHereLocked(VProcTaskEntry *entry);
 static VProcTaskEntry *vprocTaskEnsureSlotLocked(int pid);
 static void vprocClearEntryLocked(VProcTaskEntry *entry);
 static void vprocQueuePendingSignalLocked(VProcTaskEntry *entry, int sig);
@@ -4638,6 +4675,20 @@ static VProcSignalAction vprocDefaultSignalAction(int sig) {
     }
 }
 
+/* As exec does: what it caught goes back to its default action, what it ignored stays ignored. A command the
+ * shell starts keeps what it has for SIGINT and SIGQUIT (KEYS_TOO false), as those are looked for. */
+static void vprocDefaultCaughtLocked(VProcTaskEntry *entry, bool keys_too) {
+    for (int sig = 1; entry && sig < 32; ++sig) {
+        if (entry->actions[sig].sa_handler == SIG_IGN || entry->actions[sig].sa_handler == SIG_DFL ||
+            (!keys_too && (sig == SIGINT || sig == SIGQUIT))) {
+            continue;
+        }
+        sigemptyset(&entry->actions[sig].sa_mask);
+        entry->actions[sig].sa_handler = SIG_DFL;
+        entry->actions[sig].sa_flags = 0;
+    }
+}
+
 /* The action delivering `sig` to `entry` takes, given the disposition it has
  * installed. Callers hold gVProcTasks.mu. */
 static VProcSignalAction vprocEffectiveSignalActionLocked(VProcTaskEntry *entry, int sig) {
@@ -4712,10 +4763,17 @@ static void vprocInvokeHandlerLocked(VProcTaskEntry *entry, int sig) {
     entry->blocked_signals = saved_blocked;
 }
 
+/* After the change, and still under the table's lock, which whoever sees the new number waits for. */
+static void vprocSignalNewsLocked(void) {
+    __atomic_add_fetch(&gVprocSignalNews, 1, __ATOMIC_RELEASE);
+}
+
 static void vprocQueuePendingSignalLocked(VProcTaskEntry *entry, int sig) {
     uint32_t mask = vprocSigMask(sig);
     if (mask != 0) {
+        vprocSignalNewsLocked();
         entry->pending_signals |= mask;
+        entry->had_signals |= mask;
         if (sig > 0 && sig < 32) {
             if (entry->pending_counts[sig] < INT_MAX) {
                 entry->pending_counts[sig]++;
@@ -4779,14 +4837,19 @@ static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
             vprocQueuePendingSignalLocked(entry, sig);
             return;
         }
+        vprocSignalNewsLocked();
         entry->stopped = true;
         entry->continued = false;
         entry->exited = false;
         entry->stop_signo = sig;
+        entry->had_signals |= vprocSigMask(sig);
         entry->exit_signal = 0;
         entry->status = 128 + sig;
         entry->zombie = false;
         vprocNotifyParentSigchldLocked(entry, VPROC_SIGCHLD_EVENT_STOP);
+#if defined(PSCAL_TARGET_IOS) || defined(VPROC_ENABLE_STUBS_FOR_TESTS)
+        pscalTtyWakeForSignal(); /* it takes nothing that is typed from now on */
+#endif
     } else if (action == VPROC_SIG_CONT) {
         entry->stopped = false;
         entry->stop_signo = 0;
@@ -4795,6 +4858,7 @@ static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
         entry->continued = true;
         vprocNotifyParentSigchldLocked(entry, VPROC_SIGCHLD_EVENT_CONT);
     } else if (sig > 0) {
+        vprocSignalNewsLocked();
         entry->status = entry->status & 0xff;
         entry->exit_signal = sig;
         entry->stopped = false;
@@ -4877,16 +4941,117 @@ static bool vprocStopWaitDebugEnabled(void) {
     return true;
 }
 
-/* What the VM's check before each instruction found, for what is on a thread it can't cancel. */
+/* Ended by a signal: dying while its thread unwinds, or, for a command on the shell's thread with
+ * no thread of its own, marked ended at once while its code still runs there. */
+static bool vprocEntryKilledLocked(const VProcTaskEntry *entry) {
+    return entry && (entry->dying_since_ns != 0 || (entry->exited && entry->exit_signal != 0));
+}
+
+/* A lone builtin, `eval`, `source` or function is the shell itself at work. It has a task of its own for
+ * what it redirects, and a signal for it is for the shell that task stands on: the one this gives. */
+static VProcTaskEntry *vprocSignalTargetLocked(VProcTaskEntry *entry) {
+    for (size_t hops = 0; entry && entry->not_a_process && !entry->adopted && hops < gVProcTasks.count; ++hops) {
+        VProcTaskEntry *under = vprocTaskFindLocked(entry->parent_pid);
+        if (!under || under->pid == vprocGetKernelPid()) {
+            break;
+        }
+        entry = under;
+    }
+    return entry;
+}
+
+/* The signals the shell on this thread would act on now, while it is in a call that waits. They end the
+ * call, as they do for a process with a handler for them. PID is that shell's: a tool that a substitution
+ * runs meanwhile has signals of its own. */
+static _Thread_local struct {
+    uint32_t signals;
+    int pid;
+    bool fails; /* a builtin that only writes: its calls fail, as a killed tool's do */
+} gVprocShellWaits;
+
+static bool vprocShellSignalComesLocked(VProcTaskEntry *shell) {
+    const uint32_t wanted = gVprocShellWaits.signals;
+    if (wanted == 0 || !shell || shell->pid != gVprocShellWaits.pid) {
+        return false;
+    }
+    if (shell->caught_signals & wanted) {
+        return true;
+    }
+    for (int sig = 1; sig < 32; ++sig) {
+        if (!(shell->pending_signals & wanted & vprocSigMask(sig)) || vprocSignalIgnoredLocked(shell, sig) ||
+            (sig != SIGINT && vprocSignalBlockedLocked(shell, sig))) {
+            continue;
+        }
+        const VProcSignalAction action = vprocEffectiveSignalActionLocked(shell, sig);
+        if (action == VPROC_SIG_KILL || action == VPROC_SIG_HANDLER) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whatever this task waits for, is that over? For one a signal has ended, for a builtin whose shell has
+ * ended or has a signal to act on, and for a program at Ctrl-C or at its end. About the calling thread. */
+static bool vprocWaitIsOverLocked(VProcTaskEntry *entry) {
+    if (!entry) {
+        return false;
+    }
+    VProcTaskEntry *shell = vprocSignalTargetLocked(entry);
+    if (vprocEntryKilledLocked(entry) || vprocEntryKilledLocked(shell) ||
+        (entry->not_a_process && entry->adopted) || vprocShellSignalComesLocked(shell)) {
+        return true;
+    }
+    const int state = vmWaitState();
+    return state == VPROC_WAIT_IS_OVER ||
+           (state == VPROC_WAIT_ENDS_WITH_INTERRUPT && (entry->pending_signals & vprocSigMask(SIGINT)) &&
+            !vprocSignalIgnoredLocked(entry, SIGINT));
+}
+
+void vprocWakeWaits(void) {
+    pscal_fd_poll_wakeup(NULL, POLLIN);
+    pscalTtyWakeForSignal();
+}
+
+unsigned gVprocSignalNews = 0;
+
+/* What the VM's check between instructions found, for what is on a thread it can't cancel. */
 static _Thread_local bool gVprocKilledHere = false;
+static _Thread_local bool gVprocInterruptedHere = false;
 
 bool vprocTaskKilledHere(void) {
     return gVprocKilledHere;
 }
 
+bool vprocTaskInterruptedHere(void) {
+    return gVprocInterruptedHere;
+}
+
+static bool vprocLookForInterrupt(bool take) {
+    VProc *vp = vprocCurrent();
+    int pid = vp ? vprocPid(vp) : 0;
+    if (pid <= 0) {
+        return false;
+    }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    bool found = entry && (take ? vprocConsumePendingSignalLocked(entry, SIGINT)
+                                : (entry->pending_signals & vprocSigMask(SIGINT)) != 0);
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return found;
+}
+
+bool vprocInterruptPending(void) {
+    return vprocLookForInterrupt(false);
+}
+
+bool vprocTakeInterrupt(void) {
+    return vprocLookForInterrupt(true);
+}
+
 bool vprocWaitIfStopped(VProc *vp) {
     /* Each call answers for the task it was asked about, the shell's included. */
     gVprocKilledHere = false;
+    gVprocInterruptedHere = false;
     if (!vp) {
         return false;
     }
@@ -4902,7 +5067,18 @@ bool vprocWaitIfStopped(VProc *vp) {
     pthread_t self = pthread_self();
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    gVprocKilledHere = entry && entry->dying_since_ns != 0;
+    VProcTaskEntry *target = vprocSignalTargetLocked(entry);
+    gVprocKilledHere = vprocEntryKilledLocked(entry) || vprocEntryKilledLocked(target);
+    gVprocInterruptedHere = target && (target->pending_signals & vprocSigMask(SIGINT)) != 0;
+    if (target != entry) {
+        /* What stops a builtin's shell stops the builtin. */
+        entry = target;
+        pid = target->pid;
+        if (pid == shell_pid) {
+            pthread_mutex_unlock(&gVProcTasks.mu);
+            return false;
+        }
+    }
     if (entry &&
         entry->stop_unsupported &&
         entry->cooperative_stop_wait &&
@@ -4966,11 +5142,11 @@ bool vprocWaitIfStopped(VProc *vp) {
         pthread_mutex_unlock(&gVProcTasks.mu);
         return false;
     }
-    bool stop_wait_debug = vprocStopWaitDebugEnabled();
     uint64_t wait_start_ns = 0;
     uint64_t last_log_ns = 0;
     bool should_wait = (entry && entry->stopped && !entry->exited);
-    if (should_wait && stop_wait_debug) {
+    const bool stop_wait_debug = should_wait && vprocStopWaitDebugEnabled();
+    if (stop_wait_debug) {
         wait_start_ns = vprocNowMonoNs();
         last_log_ns = wait_start_ns;
         vprocDebugLogf("[vproc-stopwait] begin pid=%d sid=%d pgid=%d stop_sig=%d stop_unsup=%d coop=%d pending=0x%08x tid=%p",
@@ -5090,7 +5266,7 @@ static bool vprocDeliverPendingSignalsLocked(VProcTaskEntry *entry) {
 }
 
 /*
- * True when the calling thread's vproc has a pending signal that should
+ * True when the calling thread's vproc has ended or has a pending signal that should
  * interrupt a blocking wait (in-proc pipe read/write, poll/select). Mirrors
  * iSH's poll_wait recheck of `pending & ~blocked`, but also skips signals whose
  * effective disposition is ignore/no-op so we don't spuriously EINTR on
@@ -5099,12 +5275,6 @@ static bool vprocDeliverPendingSignalsLocked(VProcTaskEntry *entry) {
  * pipe op (vprocInvokeHandlerLocked drops the table lock before running
  * handlers), so the order pipe->mu -> gVProcTasks.mu never inverts.
  */
-/* Ended by a signal: dying while its thread unwinds, or, for a command on the shell's thread with
- * no thread of its own, marked ended at once while its code still runs there. */
-static bool vprocEntryKilledLocked(const VProcTaskEntry *entry) {
-    return entry && (entry->dying_since_ns != 0 || (entry->exited && entry->exit_signal != 0));
-}
-
 static bool vprocCurrentHasInterruptingSignal(void) {
     VProc *vp = vprocCurrent();
     if (!vp) {
@@ -5117,7 +5287,7 @@ static bool vprocCurrentHasInterruptingSignal(void) {
     bool interrupt = false;
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    if (entry && vprocEntryKilledLocked(entry)) {
+    if (vprocWaitIsOverLocked(entry)) {
         interrupt = true;
     } else if (entry && entry->pending_signals) {
         for (int sig = 1; sig < 32; ++sig) {
@@ -5183,7 +5353,7 @@ static __attribute__((unused)) bool vprocHostWaitInterrupted(void) {
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
     if (entry) {
-        interrupt = entry->dying_since_ns != 0;
+        interrupt = vprocWaitIsOverLocked(entry);
         for (int sig = 1; pending && !interrupt && sig < 32; ++sig) {
             if (!(entry->pending_signals & vprocSigMask(sig)) ||
                 vprocSignalBlockedLocked(entry, sig) || vprocSignalIgnoredLocked(entry, sig)) {
@@ -5227,18 +5397,25 @@ static bool vprocHostWaitEndedFor(int pid) {
     return ended;
 }
 
+/* What select() says of one descriptor within that time. An fd_set ends at FD_SETSIZE, and the app can have
+ * more files open than that. */
+static int vprocHostReadyWithin(int host, bool for_write, int timeout_ms) {
+    int32_t bits[host / 32 + 1];
+    memset(bits, 0, sizeof(bits));
+    bits[host / 32] = (int32_t)(1u << (host % 32));
+    fd_set *asked = (fd_set *)(void *)bits;
+    struct timeval limit = { 0, timeout_ms * 1000 };
+    return vprocHostSelectRaw(host + 1, for_write ? NULL : asked, for_write ? asked : NULL, NULL, &limit);
+}
+
 static int vprocWaitHostFdFor(int host, bool for_write, int pid) {
-    if (host < 0 || host >= FD_SETSIZE) {
+    if (host < 0) {
         return 0;
     }
     for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(host, &fds);
-        struct timeval slice = { 0, 100000 };
         int ready;
         pthread_cleanup_push(vprocHostWaitCancelled, NULL);
-        ready = vprocHostSelectRaw(host + 1, for_write ? NULL : &fds, for_write ? &fds : NULL, NULL, &slice);
+        ready = vprocHostReadyWithin(host, for_write, 100);
         pthread_cleanup_pop(0);
         if (ready > 0 || (ready < 0 && errno != EINTR)) {
             /* Ready, or nothing select can say about: the call itself decides. */
@@ -5261,25 +5438,81 @@ static bool vprocHostFdBlocks(int host) {
     return flags >= 0 && !(flags & O_NONBLOCK);
 }
 
+static bool vprocHostIsPipe(const struct stat *st) {
+    return S_ISFIFO(st->st_mode) || S_ISSOCK(st->st_mode);
+}
+
+/* After select() has said that a pipe has text or room another task can take it first, and the read or write
+ * would then wait where neither a kill nor Ctrl-C reaches it. So the last look and the call are one step,
+ * under a lock that all descriptors on one pipe share and that is never held in a wait. */
+static pthread_mutex_t gVprocHostPipeLocks[16] = { [0 ... 15] = PTHREAD_MUTEX_INITIALIZER };
+
+/* Reads into INTO, or writes what FROM holds. False when that would have to wait. */
+static bool vprocHostPipeTry(const struct stat *st, int host, void *into, const void *from, size_t count, ssize_t *result) {
+    pthread_mutex_t *lock = &gVprocHostPipeLocks[(uint64_t)st->st_ino % 16];
+    int cancel = PTHREAD_CANCEL_ENABLE;
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+    pthread_mutex_lock(lock);
+    const int ready = vprocHostReadyWithin(host, from != NULL, 0);
+    const bool goes = ready > 0 || (ready < 0 && errno != EINTR);
+    if (goes) {
+        *result = from ? vprocHostWrite(host, from, count) : vprocHostRead(host, into, count);
+    }
+    const int error = errno;
+    pthread_mutex_unlock(lock);
+    (void)pthread_setcancelstate(cancel, NULL);
+    errno = error;
+    return goes;
+}
+
 /* A pipe or socket says it is writable with room for PIPE_BUF bytes, and a write of more could
  * then block where no cancel reaches it. A longer write was never one unit anyway. */
 static ssize_t vprocHostWriteKillableFor(int host, const void *buf, size_t count, int pid) {
     struct stat st;
-    if (count == 0 || !vprocHostFdBlocks(host) || vprocHostFstatRaw(host, &st) != 0 ||
-        !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+    pthread_testcancel();  // a write to a file or to /dev/null never waits, and this is all a tool may ever do
+    if (count == 0 || vprocHostFstatRaw(host, &st) != 0 || !vprocHostIsPipe(&st) || !vprocHostFdBlocks(host)) {
         return vprocHostWrite(host, buf, count);
     }
     const char *bytes = (const char *)buf;
     size_t done = 0;
     while (done < count) {
-        size_t chunk = count - done < PIPE_BUF ? count - done : PIPE_BUF;
-        ssize_t wrote = vprocWaitHostFdFor(host, true, pid) < 0 ? -1 : vprocHostWrite(host, bytes + done, chunk);
+        const size_t chunk = count - done < PIPE_BUF ? count - done : PIPE_BUF;
+        ssize_t wrote = -1;
+        pthread_testcancel();
+        if (!vprocHostPipeTry(&st, host, NULL, bytes + done, chunk, &wrote) &&
+            vprocWaitHostFdFor(host, true, pid) == 0) {
+            continue;
+        }
         if (wrote < 0) {
             return done > 0 ? (ssize_t)done : -1;
         }
         done += (size_t)wrote;
     }
     return (ssize_t)done;
+}
+
+static ssize_t vprocHostReadKillable(int host, void *buf, size_t count) {
+    struct stat st;
+    if (count == 0 || vprocHostFstatRaw(host, &st) != 0) {
+        return vprocHostRead(host, buf, count);
+    }
+    pthread_testcancel();
+    ssize_t got = -1;
+    while (!S_ISREG(st.st_mode)) {
+        if (vprocHostIsPipe(&st) && vprocHostPipeTry(&st, host, buf, NULL, count, &got)) {
+            return got;
+        }
+        if (!vprocHostFdBlocks(host)) {
+            break;
+        }
+        if (vprocWaitHostFd(host, false) < 0) {
+            return -1;
+        }
+        if (!vprocHostIsPipe(&st)) {
+            break;
+        }
+    }
+    return vprocHostRead(host, buf, count);
 }
 
 static ssize_t vprocHostWriteKillable(int host, const void *buf, size_t count) {
@@ -5420,6 +5653,7 @@ static int vprocHostOpenFifoKillable(const char *path, int flags, mode_t mode, b
 }
 #else
 #define vprocHostWriteKillable(host, buf, count) vprocHostWrite((host), (buf), (count))
+#define vprocHostReadKillable(host, buf, count) vprocHostRead((host), (buf), (count))
 
 ssize_t vprocHostWriteForTask(int pid, int fd, const void *buf, size_t count) {
     (void)pid;
@@ -5428,9 +5662,6 @@ ssize_t vprocHostWriteForTask(int pid, int fd, const void *buf, size_t count) {
 #endif
 
 
-static bool vprocRequestControlSignalForSessionInternal(uint64_t session_id,
-                                                        int sig,
-                                                        bool allow_runtime_fallback);
 static bool vprocKernelQueueContinuePgid(int pgid);
 static bool vprocKernelQueueSigchldAggregate(int target_pid, bool ensure_kernel);
 
@@ -5682,9 +5913,9 @@ static void vprocSessionResolveOutputFd(VProcSessionStdio *session, int fd, bool
     }
 }
 
-static void vprocSessionPtyRegister(uint64_t session_id,
-                                    struct pscal_fd *pty_slave,
-                                    struct pscal_fd *pty_master) {
+void vprocSessionPtyRegister(uint64_t session_id,
+                             struct pscal_fd *pty_slave,
+                             struct pscal_fd *pty_master) {
     if (session_id == 0 || !pty_slave || !pty_master) {
         return;
     }
@@ -5716,7 +5947,7 @@ static void vprocSessionPtyRegister(uint64_t session_id,
     pthread_mutex_unlock(&gVProcSessionPtys.mu);
 }
 
-static void vprocSessionPtyUnregister(uint64_t session_id) {
+void vprocSessionPtyUnregister(uint64_t session_id) {
     if (session_id == 0) {
         return;
     }
@@ -6172,9 +6403,7 @@ ssize_t vprocSessionWriteToMaster(uint64_t session_id, const void *buf, size_t l
     return vprocSessionWriteToMasterMode(session_id, buf, len, true);
 }
 
-static bool vprocDispatchControlSignalToForeground(int shell_pid,
-                                                   int sig,
-                                                   bool allow_runtime_fallback) {
+static bool vprocDispatchControlSignalToForeground(int shell_pid, int sig) {
     if (vprocSoftSignalingDisabledByEnv()) {
         return false;
     }
@@ -6221,7 +6450,7 @@ static bool vprocDispatchControlSignalToForeground(int shell_pid,
                     shell_pgid,
                     target_fgid);
         }
-        /* Ended, the group can't take it, and the fallbacks below are what stops the command. */
+        /* Ended, the group can't take it. Then no one does: another tab's command isn't meant. */
         int rc = vprocKillLive(-target_fgid, sig);
         if (vprocToolDebugEnabled()) {
             fprintf(stderr,
@@ -6232,13 +6461,6 @@ static bool vprocDispatchControlSignalToForeground(int shell_pid,
                     errno);
         }
         if (rc == 0) {
-#if defined(PSCAL_TARGET_IOS)
-            /* A VM program polls the runtime's flag, not its task's pending signals: the key's
-             * SIGINT was only queued on it, and a ReadKey or a busy loop never ended. */
-            if (sig == SIGINT) {
-                pscalRuntimeNoteSigint();
-            }
-#endif
             return true;
         }
 #if defined(PSCAL_TARGET_IOS)
@@ -6247,27 +6469,8 @@ static bool vprocDispatchControlSignalToForeground(int shell_pid,
                 return true;
             }
         }
-        if (allow_runtime_fallback && sig == SIGINT && pscalRuntimeRequestSigint) {
-            pscalRuntimeRequestSigint();
-            return true;
-        }
-        if (allow_runtime_fallback && sig == SIGTSTP && pscalRuntimeRequestSigtstp) {
-            pscalRuntimeRequestSigtstp();
-            return true;
-        }
 #endif
-        return false;
     }
-#if defined(PSCAL_TARGET_IOS)
-    if (allow_runtime_fallback && sig == SIGINT && pscalRuntimeRequestSigint) {
-        pscalRuntimeRequestSigint();
-        return true;
-    }
-    if (allow_runtime_fallback && sig == SIGTSTP && pscalRuntimeRequestSigtstp) {
-        pscalRuntimeRequestSigtstp();
-        return true;
-    }
-#endif
     return false;
 }
 
@@ -6362,6 +6565,10 @@ ssize_t vprocSessionReadInputShimMode(void *buf, size_t count, bool nonblocking)
         errno = EBADF;
         return -1;
     }
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
+        return -1;
+    }
     if (session->pty_slave) {
         if (gVprocTerminalInterrupted && gVprocPipelineStage) {
             return 0;
@@ -6374,7 +6581,7 @@ ssize_t vprocSessionReadInputShimMode(void *buf, size_t count, bool nonblocking)
         pscal_fd_close(slave);
         /* A caller polling with reads that don't wait still has to hear of a signal, as a
          * wait would have (L10). */
-        if (res == _EAGAIN && pscalTtySignalCheck() < 0) {
+        if (res == _EAGAIN && pscalTtySignalCheck() == _EINTR) {
             res = _EINTR;
         }
         return vprocTerminalReadDone(res);
@@ -6704,6 +6911,16 @@ static int vprocAllocSlot(VProc *vp) {
     return idx;
 }
 
+unsigned gVprocStdioNews = 1;
+
+/* After every change of a slot, still under the table's lock: whoever sees the new count then sees the new slot.
+ * A new table needs none, as no thread has it yet. */
+static void vprocSlotChanged(int fd) {
+    if (fd <= STDERR_FILENO) {
+        __atomic_add_fetch(&gVprocStdioNews, 1, __ATOMIC_RELEASE);
+    }
+}
+
 // NOTE: Caller must hold vp->mu, or wrap this
 static int vprocInsertLocked(VProc *vp, int host_fd) {
     if (!vp || host_fd < 0) {
@@ -6719,6 +6936,7 @@ static int vprocInsertLocked(VProc *vp, int host_fd) {
     vp->entries[slot].kind = VPROC_FD_HOST;
     vp->entries[slot].inherit = false;
     vprocResourceTrackLocked(vp, host_fd, VPROC_RESOURCE_GENERIC);
+    vprocSlotChanged(slot);
     return slot;
 }
 
@@ -6753,6 +6971,7 @@ int vprocInsertPscalFd(VProc *vp, struct pscal_fd *fd) {
         vp->entries[slot].pscal_fd = retained;
         vp->entries[slot].kind = VPROC_FD_PSCAL;
         vp->entries[slot].inherit = false;
+        vprocSlotChanged(slot);
     }
     pthread_mutex_unlock(&vp->mu);
     if (slot < 0) {
@@ -7939,6 +8158,7 @@ static void vprocCopyFdEntry(VProc *from, VProc *to, int fd) {
         to->entries[fd].pscal_fd = pscal;
         to->entries[fd].kind = pscal ? VPROC_FD_PSCAL : VPROC_FD_HOST;
         to->entries[fd].inherit = true;
+        vprocSlotChanged(fd);
     } else if (pscal) {
         pscal_fd_close(pscal);
     } else {
@@ -7953,17 +8173,32 @@ static void vprocInheritFds(VProc *vp, VProc *from) {
     if (!from) {
         return;
     }
-    int fds[32];
+    int few[32];
+    int *fds = few;
+    size_t room = sizeof(few) / sizeof(few[0]);
     size_t count = 0;
     pthread_mutex_lock(&from->mu);
-    for (size_t fd = STDERR_FILENO + 1; fd < from->capacity && count < sizeof(fds) / sizeof(fds[0]); ++fd) {
-        if (from->entries[fd].inherit && from->entries[fd].kind != VPROC_FD_NONE) {
-            fds[count++] = (int)fd;
+    for (size_t fd = STDERR_FILENO + 1; fd < from->capacity; ++fd) {
+        if (!from->entries[fd].inherit || from->entries[fd].kind == VPROC_FD_NONE) {
+            continue;
         }
+        if (count == room) {
+            int *all = (int *)malloc(from->capacity * sizeof(int));
+            if (!all) {
+                break;
+            }
+            memcpy(all, few, sizeof(few));
+            fds = all;
+            room = from->capacity;
+        }
+        fds[count++] = (int)fd;
     }
     pthread_mutex_unlock(&from->mu);
     for (size_t i = 0; i < count; ++i) {
         vprocCopyFdEntry(from, vp, fds[i]);
+    }
+    if (fds != few) {
+        free(fds);
     }
 }
 
@@ -7978,7 +8213,56 @@ void vprocMarkFdInherited(VProc *vp, int fd) {
     pthread_mutex_unlock(&vp->mu);
 }
 
+/* Every task lives in this one process and so shares its limit on open files, by default 256 on
+ * Apple's systems, which a hundred subshells use up. The process takes as many as the system gives any
+ * program. What a task sees is made from the limit the process was started with. */
+#define VPROC_HOST_OPEN_FILES 10240
+static struct rlimit gVProcStartFiles;
+
+static void vprocRaiseHostOpenFiles(void) {
+    if (getrlimit(RLIMIT_NOFILE, &gVProcStartFiles) != 0) {
+        gVProcStartFiles.rlim_cur = RLIM_INFINITY;
+        gVProcStartFiles.rlim_max = RLIM_INFINITY;
+        return;
+    }
+    struct rlimit wanted = gVProcStartFiles;
+    wanted.rlim_cur = wanted.rlim_max < VPROC_HOST_OPEN_FILES ? wanted.rlim_max : VPROC_HOST_OPEN_FILES;
+    while (wanted.rlim_cur > gVProcStartFiles.rlim_cur && setrlimit(RLIMIT_NOFILE, &wanted) != 0) {
+        wanted.rlim_cur /= 2;
+    }
+}
+
+/* How many tasks there may be at once, in all tabs together, unless the host has fewer: a thread of its
+ * own takes each about 3 MB. `ulimit -u` shows it and can lower it. */
+#define VPROC_MOST_TASKS 1000
+/* On a device the system ends an app that takes more memory than it may have, and every tab with it. */
+#define VPROC_MEMORY_KEPT_FREE ((size_t)64 << 20)
+
+static bool vprocHasRoomFor(const VProc *active, size_t wanted) {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    size_t left = os_proc_available_memory();
+    if (left > 0 && left < VPROC_MEMORY_KEPT_FREE) {
+        return false;
+    }
+#endif
+    pthread_mutex_lock(&gVProcRegistryMu);
+    size_t tasks = gVProcRegistryCount;
+    pthread_mutex_unlock(&gVProcRegistryMu);
+    return !active || active->limits[RLIMIT_NPROC].rlim_cur == RLIM_INFINITY ||
+           tasks + wanted <= active->limits[RLIMIT_NPROC].rlim_cur;
+}
+
+bool vprocRoomForTasks(size_t wanted) {
+    return vprocHasRoomFor(vprocCurrent(), wanted);
+}
+
 static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
+    static pthread_once_t files_raised = PTHREAD_ONCE_INIT;
+    pthread_once(&files_raised, vprocRaiseHostOpenFiles);
+    if (!vprocHasRoomFor(active, 1)) {
+        errno = EAGAIN;
+        return NULL;
+    }
     VProcOptions local = opts ? *opts : vprocDefaultOptions();
     if (gNextSyntheticPid == 0) {
         gNextSyntheticPid = vprocNextPidSeed();
@@ -8039,6 +8323,8 @@ static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
     for (int resource = 0; resource < RLIM_NLIMITS; ++resource) {
         if (active) {
             vp->limits[resource] = active->limits[resource];
+        } else if (resource == RLIMIT_NOFILE) {
+            vp->limits[resource] = gVProcStartFiles;
         } else if (getrlimit(resource, &vp->limits[resource]) != 0) {
             vp->limits[resource].rlim_cur = RLIM_INFINITY;
             vp->limits[resource].rlim_max = RLIM_INFINITY;
@@ -8048,6 +8334,11 @@ static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
      * few hundred would be too few. Linux starts a process at this. */
     if (!active && vp->limits[RLIMIT_NOFILE].rlim_cur < 1024 && vp->limits[RLIMIT_NOFILE].rlim_max >= 1024) {
         vp->limits[RLIMIT_NOFILE].rlim_cur = 1024;
+    }
+    if (!active) {
+        struct rlimit *tasks = &vp->limits[RLIMIT_NPROC];
+        if (tasks->rlim_max == RLIM_INFINITY || tasks->rlim_max > VPROC_MOST_TASKS) tasks->rlim_max = VPROC_MOST_TASKS;
+        if (tasks->rlim_cur == RLIM_INFINITY || tasks->rlim_cur > tasks->rlim_max) tasks->rlim_cur = tasks->rlim_max;
     }
     vp->next_fd = 3;
     vp->winsize.cols = (local.winsize_cols > 0) ? local.winsize_cols : 80;
@@ -8168,6 +8459,7 @@ static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
     }
 
     if (stdin_src < 0 || stdout_src < 0 || stderr_src < 0) {
+        int error = errno;
         if (stdin_src >= 0) vprocHostClose(stdin_src);
         if (stdout_src >= 0) vprocHostClose(stdout_src);
         if (stderr_src >= 0) vprocHostClose(stderr_src);
@@ -8177,6 +8469,7 @@ static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
         }
         vprocDiscard(vp->pid);
         vprocDestroy(vp);
+        errno = error;
         return NULL;
     }
     vp->entries[0].host_fd = stdin_src;
@@ -8257,6 +8550,7 @@ int vprocAdoptPscalStdio(VProc *vp,
     vp->stdout_host_fd = -1;
     vp->stderr_host_fd = -1;
     vp->stdin_from_session = false;
+    vprocSlotChanged(STDIN_FILENO);
     pthread_mutex_unlock(&vp->mu);
     return 0;
 }
@@ -8288,6 +8582,7 @@ int vprocAdoptPscalFd(VProc *vp, int target_fd, struct pscal_fd *pscal_fd) {
     } else if (target_fd == STDERR_FILENO) {
         vp->stderr_host_fd = -1;
     }
+    vprocSlotChanged(target_fd);
     pthread_mutex_unlock(&vp->mu);
     if (vprocVprocDebugEnabled()) {
         fprintf(stderr, "[vproc] adopt pscal fd=%d ptr=%p rc=0\n",
@@ -8341,6 +8636,7 @@ int vprocReplaceStdio(VProc *vp, int target_fd, int host_src) {
     } else {
         vp->stderr_host_fd = cloned;
     }
+    vprocSlotChanged(target_fd);
     pthread_mutex_unlock(&vp->mu);
     return target_fd;
 }
@@ -8378,12 +8674,14 @@ static void vprocCloseDescriptorsLocked(VProc *vp) {
         vp->stderr_host_fd = -1;
     }
     vprocResourceCloseAllLocked(vp);
+    vprocSlotChanged(STDIN_FILENO);
 }
 
 void vprocCloseDescriptors(VProc *vp) {
     if (!vp) {
         return;
     }
+    vprocStreamsEnd(vp);
     pthread_mutex_lock(&vp->mu);
     vprocCloseDescriptorsLocked(vp);
     pthread_mutex_unlock(&vp->mu);
@@ -8395,6 +8693,7 @@ void vprocDestroy(VProc *vp) {
     }
     vprocRegistryRemove(vp);
     vprocWaitForPins(vp);
+    vprocStreamsEnd(vp);
     // Lock shouldn't strictly be needed here if refcount is 0, but good practice
     pthread_mutex_lock(&vp->mu);
     vprocCloseDescriptorsLocked(vp);
@@ -8477,6 +8776,10 @@ VProc *vprocCurrent(void) {
     return vprocForThread();
 }
 
+const void *vprocCurrentAddress(void) {
+    return gVProcCurrent;
+}
+
 VProc *vprocPinCurrent(void) {
     return vprocPin(vprocForThread());
 }
@@ -8530,6 +8833,7 @@ void vprocTerminateSession(int sid) {
         if (entry->sid != sid) continue;
 
         vprocMaybeStampRusageLocked(entry);
+        vprocSignalNewsLocked();
         entry->exit_signal = SIGKILL;
         entry->status = W_EXITCODE(128 + SIGKILL, 0);
         entry->exited = true;
@@ -8644,11 +8948,15 @@ void vprocEndAbandoned(VProc *keep) {
 static void vprocEndAllAbandoned(void *unused) {
     (void)unused;
     vprocEndAbandoned(NULL);
+    vprocStreamsEnd(NULL);
 }
 
 static void *vprocThreadTrampoline(void *arg) {
     VProcThreadStartCtx *ctx = (VProcThreadStartCtx *)arg;
 
+    if (ctx && ctx->library) {
+        (void)vprocKillsWait();
+    }
     PSCALRuntimeContext *prev_runtime_ctx = NULL;
     bool runtime_ctx_swapped = false;
 #if defined(PSCAL_TARGET_IOS)
@@ -8728,10 +9036,11 @@ static void *vprocThreadTrampoline(void *arg) {
     return res;
 }
 
-int vprocPthreadCreateShim(pthread_t *thread,
-                           const pthread_attr_t *attr,
-                           void *(*start_routine)(void *),
-                           void *arg) {
+static int vprocPthreadCreateFor(pthread_t *thread,
+                                 const pthread_attr_t *attr,
+                                 void *(*start_routine)(void *),
+                                 void *arg,
+                                 bool library) {
     if (vprocInterposeBypassActive() ||
         vprocThreadIsInterposeBypassed(pthread_self())) {
         int rc = vprocHostPthreadCreateRaw(thread, attr, start_routine, arg);
@@ -8755,6 +9064,7 @@ int vprocPthreadCreateShim(pthread_t *thread,
     ctx->kernel_pid = vprocGetKernelPid();
     ctx->frontend_kind = frontendGetKind();
     ctx->detach = false;
+    ctx->library = library;
     ctx->env = vprocEnvRetain(vprocEnvCurrent());
 #if defined(PSCAL_TARGET_IOS)
     if (PSCALRuntimeGetCurrentRuntimeContext) {
@@ -8775,6 +9085,209 @@ int vprocPthreadCreateShim(pthread_t *thread,
         errno = rc;
     }
     return rc;
+}
+
+int vprocPthreadCreateShim(pthread_t *thread,
+                           const pthread_attr_t *attr,
+                           void *(*start_routine)(void *),
+                           void *arg) {
+    return vprocPthreadCreateFor(thread, attr, start_routine, arg, false);
+}
+
+int vprocPthreadCreateLibrary(pthread_t *thread,
+                              const pthread_attr_t *attr,
+                              void *(*start_routine)(void *),
+                              void *arg) {
+    return vprocPthreadCreateFor(thread, attr, start_routine, arg, true);
+}
+
+int vprocKillsWait(void) {
+    int before = PTHREAD_CANCEL_ENABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &before);
+    return before;
+}
+
+void vprocKillsAct(int before) {
+    pthread_setcancelstate(before, NULL);
+    if (before == PTHREAD_CANCEL_ENABLE) {
+        pthread_testcancel();
+    }
+}
+
+/* What vprocRunApart and its thread share. The last of the two to go frees it. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t through;
+    bool ended;
+    bool left;
+    void (*work)(void *);
+    void (*drop)(void *);
+    void *arg;
+} VProcApart;
+
+static void vprocApartFree(VProcApart *apart) {
+    pthread_cond_destroy(&apart->through);
+    pthread_mutex_destroy(&apart->mu);
+    free(apart);
+}
+
+static void *vprocApartMain(void *arg) {
+    VProcApart *apart = (VProcApart *)arg;
+    apart->work(apart->arg);
+    pthread_mutex_lock(&apart->mu);
+    apart->ended = true;
+    bool left = apart->left;
+    pthread_cond_signal(&apart->through);
+    pthread_mutex_unlock(&apart->mu);
+    if (left) {
+        apart->drop(apart->arg);
+        vprocApartFree(apart);
+    }
+    return NULL;
+}
+
+bool vprocRunApart(void (*work)(void *), void (*drop)(void *), void *arg) {
+    /* The wait looks for the kill: it takes no cancel, so nothing has to be put right after one. */
+    int kills = vprocKillsWait();
+    VProcApart *apart = vprocCurrent() ? (VProcApart *)calloc(1, sizeof(*apart)) : NULL;
+    bool started = false;
+    if (apart) {
+        pthread_mutex_init(&apart->mu, NULL);
+        pthread_cond_init(&apart->through, NULL);
+        apart->work = work;
+        apart->drop = drop;
+        apart->arg = arg;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        started = vprocHostPthreadCreateRaw(&thread, &attr, vprocApartMain, apart) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    bool ended = true;
+    if (!started) {
+        if (apart) {
+            vprocApartFree(apart);
+        }
+        work(arg);
+    } else {
+        pthread_mutex_lock(&apart->mu);
+        while (!apart->ended && !apart->left) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_nsec += 50L * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec += 1;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&apart->through, &apart->mu, &deadline);
+            if (!apart->ended &&
+                (vprocCurrentDyingSignal() != 0 || vprocInterruptPending() || vmWaitState() == VPROC_WAIT_IS_OVER)) {
+                apart->left = true;
+            }
+        }
+        ended = apart->ended;
+        pthread_mutex_unlock(&apart->mu);
+        if (ended) {
+            vprocApartFree(apart);
+        }
+    }
+    vprocKillsAct(kills);
+    return ended;
+}
+
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    char host[1025];
+    char service[64];
+    bool wants_host;
+    bool wants_service;
+    int flags;
+    int rc;
+    int error;
+} VProcNameLookup;
+
+static void vprocNameLookupRun(void *arg) {
+    VProcNameLookup *lookup = (VProcNameLookup *)arg;
+    lookup->rc = (getnameinfo)((struct sockaddr *)&lookup->addr, lookup->addr_len,
+                               lookup->wants_host ? lookup->host : NULL,
+                               lookup->wants_host ? (socklen_t)sizeof(lookup->host) : 0,
+                               lookup->wants_service ? lookup->service : NULL,
+                               lookup->wants_service ? (socklen_t)sizeof(lookup->service) : 0,
+                               lookup->flags);
+    lookup->error = errno;
+}
+
+int vprocGetnameinfoShim(const struct sockaddr *addr, socklen_t addr_len, char *host, socklen_t host_len,
+                         char *service, socklen_t service_len, int flags) {
+    VProcNameLookup *lookup = NULL;
+    if (!addr || addr_len > sizeof(lookup->addr) || !(lookup = (VProcNameLookup *)calloc(1, sizeof(*lookup)))) {
+        return (getnameinfo)(addr, addr_len, host, host_len, service, service_len, flags);
+    }
+    memcpy(&lookup->addr, addr, addr_len);
+    lookup->addr_len = addr_len;
+    lookup->wants_host = host && host_len > 0;
+    lookup->wants_service = service && service_len > 0;
+    lookup->flags = flags;
+    if ((flags & NI_NUMERICHOST) || !lookup->wants_host) {
+        int kills = vprocKillsWait();
+        vprocNameLookupRun(lookup);
+        vprocKillsAct(kills);
+    } else if (!vprocRunApart(vprocNameLookupRun, free, lookup)) {
+        errno = EINTR;
+        return EAI_SYSTEM;
+    }
+    int rc = lookup->rc;
+    if (rc == 0 && ((lookup->wants_host && strlcpy(host, lookup->host, host_len) >= host_len) ||
+                    (lookup->wants_service && strlcpy(service, lookup->service, service_len) >= service_len))) {
+        rc = EAI_OVERFLOW;
+    }
+    int error = lookup->error;
+    free(lookup);
+    errno = error;
+    return rc;
+}
+
+/* With the errno of the call, and no test for the kill after it: libgit2 has its locks still. */
+#define VPROC_WHOLE(type, call)                       \
+    int before = PTHREAD_CANCEL_ENABLE;               \
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &before); \
+    type result = (call);                             \
+    int error = errno;                                \
+    pthread_setcancelstate(before, NULL);             \
+    errno = error;                                    \
+    return result
+
+int vprocHostOpenWhole(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    VPROC_WHOLE(int, vprocHostOpenMasked(path, flags, mode));
+}
+
+ssize_t vprocHostReadWhole(int fd, void *buf, size_t count) {
+    VPROC_WHOLE(ssize_t, (read)(fd, buf, count));
+}
+
+ssize_t vprocHostWriteWhole(int fd, const void *buf, size_t count) {
+    VPROC_WHOLE(ssize_t, (write)(fd, buf, count));
+}
+
+ssize_t vprocHostPreadWhole(int fd, void *buf, size_t count, off_t offset) {
+    VPROC_WHOLE(ssize_t, (pread)(fd, buf, count, offset));
+}
+
+ssize_t vprocHostPwriteWhole(int fd, const void *buf, size_t count, off_t offset) {
+    VPROC_WHOLE(ssize_t, (pwrite)(fd, buf, count, offset));
+}
+
+int vprocHostCloseWhole(int fd) {
+    VPROC_WHOLE(int, (close)(fd));
 }
 
 int vprocIsolationEnter(VProcIsolationDomain domain) {
@@ -9213,6 +9726,7 @@ int vprocDupAbove(VProc *vp, int fd, int min) {
     vp->entries[slot].pscal_fd = pscal;
     vp->entries[slot].kind = pscal ? VPROC_FD_PSCAL : VPROC_FD_HOST;
     vp->entries[slot].inherit = false;
+    vprocSlotChanged(slot);
     if (!pscal) {
         vprocResourceTrackLocked(vp, host, VPROC_RESOURCE_GENERIC);
     }
@@ -9295,6 +9809,7 @@ int vprocDup2(VProc *vp, int fd, int target) {
         vp->entries[target].pscal_fd = pscal_fd;
         vp->entries[target].kind = VPROC_FD_PSCAL;
         vp->entries[target].inherit = target > STDERR_FILENO;
+        vprocSlotChanged(target);
         pthread_mutex_unlock(&vp->mu);
         return target;
     }
@@ -9330,6 +9845,7 @@ int vprocDup2(VProc *vp, int fd, int target) {
     // Clone calls fcntl on host, safe to do while holding lock as it doesn't re-enter vproc
     int cloned = vprocCloneFd(host_fd);
     if (cloned < 0) {
+        vprocSlotChanged(target);
         pthread_mutex_unlock(&vp->mu);
         return -1;
     }
@@ -9342,6 +9858,7 @@ int vprocDup2(VProc *vp, int fd, int target) {
         vprocMoveSavedStdinLocked(vp, cloned);
     }
 #endif
+    vprocSlotChanged(target);
     pthread_mutex_unlock(&vp->mu);
     return target;
 }
@@ -9374,6 +9891,7 @@ int vprocRestoreHostFd(VProc *vp, int target_fd, int host_src) {
     }
     int cloned = vprocCloneFd(host_src);
     if (cloned < 0) {
+        vprocSlotChanged(target_fd);
         pthread_mutex_unlock(&vp->mu);
         return -1;
     }
@@ -9385,6 +9903,7 @@ int vprocRestoreHostFd(VProc *vp, int target_fd, int host_src) {
         vprocMoveSavedStdinLocked(vp, cloned);
     }
 #endif
+    vprocSlotChanged(target_fd);
     pthread_mutex_unlock(&vp->mu);
     return target_fd;
 }
@@ -9415,6 +9934,7 @@ int vprocClose(VProc *vp, int fd) {
     if (kind == VPROC_FD_HOST) {
         vprocForgetSavedStdioLocked(vp, host);
     }
+    vprocSlotChanged(fd);
     pthread_mutex_unlock(&vp->mu);
     if (kind == VPROC_FD_PSCAL && pscal_fd) {
         int rc = pscal_fd_close(pscal_fd);
@@ -10419,6 +10939,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     entry->shell_task = false;
     entry->silent_to_parent = false;
     entry->not_a_process = false;
+    entry->had_signals = 0;
     entry->orphaned = false;
     entry->caught_signals = 0;
     entry->ignored_signals = 0;
@@ -10730,12 +11251,13 @@ pid_t vprocWaitPidShim(pid_t pid, int *status_out, int options) {
             }
 
             if (ready->exited) {
-                if (ready->group_exit) {
-                    status = W_EXITCODE(ready->group_exit_code & 0xff, 0);
-                } else if (ready->exit_signal > 0) {
+                if (!ready->group_exit && ready->exit_signal > 0) {
                     status = (ready->exit_signal & 0x7f);
                 } else {
-                    status = W_EXITCODE(ready->status & 0xff, 0);
+                    const int code = (ready->group_exit ? ready->group_exit_code : ready->status) & 0xff;
+                    /* A program that looks for Ctrl-C itself ends with this when it has found it. */
+                    const bool interrupted = code == 128 + SIGINT && (ready->had_signals & vprocSigMask(SIGINT));
+                    status = interrupted ? SIGINT : W_EXITCODE(code, 0);
                 }
             } else if (ready->stopped && ready->stop_signo > 0) {
                 status = W_STOPCODE(ready->stop_signo & 0xff);
@@ -10787,6 +11309,12 @@ pid_t vprocWaitPidShim(pid_t pid, int *status_out, int options) {
             if (status_out) *status_out = 0;
             pthread_mutex_unlock(&gVProcTasks.mu);
             return 0;
+        }
+        /* A tool that has been ended waits for no child that goes on. */
+        if (vprocEndedHereLocked(vprocTaskFindLocked(waiter_pid)) != 0) {
+            pthread_mutex_unlock(&gVProcTasks.mu);
+            errno = ECHILD;
+            return -1;
         }
 
         if (killed_running) {
@@ -10910,6 +11438,56 @@ static VProcHeldHelper vprocHeldHelperHereLocked(const VProcTaskEntry *entry) {
     return VPROC_NOT_HELD;
 }
 
+/* The signal that has ended the calling task although its code still runs, or 0. Its thread is its shell's
+ * and can't be cancelled, so a tool there goes on until it returns. Every call it makes from here on fails,
+ * which ends it soon and keeps it from changing anything more: `sort -o f` whose input was broken off must
+ * not put half of it in the file's place. */
+static int vprocEndedHereLocked(VProcTaskEntry *entry) {
+    if (!entry || !vprocCurrentIsEntryLocked(entry)) {
+        return 0;
+    }
+    if (!vprocEntryKilledLocked(entry)) {
+        return gVprocShellWaits.fails && vprocShellSignalComesLocked(vprocSignalTargetLocked(entry)) ? SIGINT : 0;
+    }
+    const pthread_t self = pthread_self();
+    const bool goes_on = vprocThreadUnwindsItselfLocked(self) || vprocThreadRunsOtherShellLocked(self, entry) ||
+                         vprocHeldHelperHereLocked(entry) != VPROC_NOT_HELD;
+    return !goes_on ? 0 : entry->exit_signal > 0 ? entry->exit_signal : SIGKILL;
+}
+
+/* What vprocDeliverPendingSignalsAt, which every call begins with, last found. */
+static _Thread_local int gVprocEndedHere = 0;
+
+int vprocEndedHere(void) {
+    VProc *vp = vprocCurrent();
+    const int pid = vp ? vprocPid(vp) : 0;
+    if (pid <= 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const int sig = vprocEndedHereLocked(vprocTaskFindLocked(pid));
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return sig;
+}
+
+/* Made since the calling task began, so its own: what it wrote aside and takes away again. */
+static bool vprocPathIsNewerThanTask(const char *host_path) {
+    struct stat st;
+    struct timespec now;
+    VProc *vp = vprocCurrent();
+    if (!vp || (lstat)(host_path, &st) != 0 || clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        return false;
+    }
+    const uint64_t mono = vprocNowMonoNs();
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocTaskFindLocked(vprocPid(vp));
+    const uint64_t began = entry ? entry->start_mono_ns : 0;
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    const int64_t file_age = (int64_t)(now.tv_sec - st.st_birthtimespec.tv_sec) * 1000000000ll +
+                             (now.tv_nsec - st.st_birthtimespec.tv_nsec);
+    return began != 0 && file_age <= (int64_t)(mono - began);
+}
+
 static void vprocCancelHeldHelpersLocked(VProcTaskEntry *entry) {
     if (entry->helpers_held_ns == 0) {
         return;
@@ -10952,8 +11530,6 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
                                         pthread_t **cancel_list,
                                         size_t *cancel_count,
                                         size_t *cancel_capacity,
-                                        bool *request_runtime_sigint,
-                                        bool *request_runtime_sigtstp,
                                         bool *die_here) {
     if (!entry || entry->pid <= 0) {
         return false;
@@ -10973,12 +11549,9 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
                 (int)requested_pid, sig, entry->pid, (void *)entry->tid);
     }
 
-    /* In-process workers often execute on the same pthread as the shell, so
-     * thread-id equality alone is not enough to classify "the shell".
-     * Restrict shell-special signal routing to the actual shell pid. */
+    /* The shell of the sender's tab, and not what runs on that shell's thread. */
     int shell_pid = vprocGetShellSelfPid();
-    bool shell_thread = (shell_pid > 0 && entry->pid == shell_pid &&
-                         gShellSelfTidValid && pthread_equal(entry->tid, gShellSelfTid));
+    bool is_shell = shell_pid > 0 && entry->pid == shell_pid && entry->tid;
     VProc *active_vp = vprocCurrent();
     bool active_entry_thread = (active_vp &&
                                 vprocPid(active_vp) == entry->pid &&
@@ -10994,12 +11567,7 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
         return true;
     }
 
-    if (shell_thread && (sig == SIGINT || sig == SIGTSTP)) {
-#if defined(PSCAL_TARGET_IOS)
-        if (sig == SIGINT && request_runtime_sigint) {
-            *request_runtime_sigint = true;
-        }
-#endif
+    if (is_shell && (sig == SIGINT || sig == SIGTSTP)) {
         vprocQueuePendingSignalLocked(entry, sig);
         return true;
     }
@@ -11010,11 +11578,6 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
          * signal so polling paths can observe Ctrl-C/Z without tearing down
          * the thread immediately. Only keep SIGTSTP cooperative for entries
          * that explicitly opted out of hard-stop semantics. */
-#if defined(PSCAL_TARGET_IOS)
-        if (sig == SIGINT && request_runtime_sigint) {
-            *request_runtime_sigint = true;
-        }
-#endif
         vprocQueuePendingSignalLocked(entry, sig);
         return true;
     }
@@ -11144,10 +11707,13 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
     pthread_t *cancel_list = NULL;
     size_t cancel_count = 0;
     size_t cancel_capacity = 0;
-    bool request_runtime_sigint = false;
-    bool request_runtime_sigtstp = false;
     bool die_here = false;
     pthread_mutex_lock(&gVProcTasks.mu);
+    if (broadcast_all) {
+        /* `kill -1` spares its sender, and a builtin's is the shell it runs in. */
+        const VProcTaskEntry *sender = vprocSignalTargetLocked(vprocTaskFindLocked(self_pid));
+        self_pid = sender ? sender->pid : self_pid;
+    }
     if (pid == 0) {
         int caller_pgid = vprocTaskPgidByPidLocked(caller_for_zero);
         if (caller_pgid <= 0) {
@@ -11180,12 +11746,13 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
 
     if (!broadcast_all && !target_group) {
         VProcTaskEntry *entry = vprocTaskFindLocked(target);
+        if (entry && !entry->zombie && !entry->exited && !die_later) {
+            entry = vprocSignalTargetLocked(entry);
+        }
         if (entry && (entry->zombie || entry->exited)) {
             found_ended = true;
         } else if (entry && vprocKillDeliverEntryLocked(entry, pid, sig, dbg, self, die_later,
                                                         &cancel_list, &cancel_count, &cancel_capacity,
-                                                        &request_runtime_sigint,
-                                                        &request_runtime_sigtstp,
                                                         &die_here)) {
             delivered = true;
         }
@@ -11208,11 +11775,11 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
                 found_ended = true;
                 continue;
             }
+            /* A builtin's shell has its turn here as well. */
+            if (vprocSignalTargetLocked(entry) != entry) continue;
 
             if (vprocKillDeliverEntryLocked(entry, requested_pid, sig, dbg, self, die_later,
                                             &cancel_list, &cancel_count, &cancel_capacity,
-                                            &request_runtime_sigint,
-                                            &request_runtime_sigtstp,
                                             &die_here)) {
                 delivered = true;
             }
@@ -11233,13 +11800,6 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
         pthread_cancel(cancel_list[i]);
     }
     free(cancel_list);
-
-    if (request_runtime_sigint && pscalRuntimeRequestSigint) {
-        pscalRuntimeRequestSigint();
-    }
-    if (request_runtime_sigtstp && pscalRuntimeRequestSigtstp) {
-        pscalRuntimeRequestSigtstp();
-    }
 
     if (die_here && !die_later) {
         vprocDieHere(true);
@@ -11456,6 +12016,7 @@ static void vprocCloseAllFdsLocked(VProc *vp) {
     vp->stdout_host_fd = -1;
     vp->stderr_host_fd = -1;
     vp->stdin_from_session = false;
+    vprocSlotChanged(STDIN_FILENO);
 }
 
 static bool vprocSimForkCloneFdTable(VProc *child, VProc *parent) {
@@ -11595,6 +12156,7 @@ static bool vprocSimForkCloneFdTable(VProc *child, VProc *parent) {
                     : -1;
     child->stdin_from_session =
             parent_stdin_from_session && (child->stdin_host_fd >= 0);
+    vprocSlotChanged(STDIN_FILENO);
     pthread_mutex_unlock(&child->mu);
 
     vprocSimForkFdCloneCleanup(clone_entries, parent_cap, true);
@@ -11655,15 +12217,25 @@ static void *vprocSimExecThread(void *arg) {
  * action. What was ignored stays ignored, and the mask and what is pending stay as they are. */
 static void vprocSimExecResetCaughtSignals(int pid) {
     pthread_mutex_lock(&gVProcTasks.mu);
+    vprocDefaultCaughtLocked(vprocTaskFindLocked(pid), true);
+    pthread_mutex_unlock(&gVProcTasks.mu);
+}
+
+bool vprocShellExecs(int pid) {
+    bool ran_shell_code = false;
+    pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    for (int sig = 1; entry && sig < 32; ++sig) {
-        if (entry->actions[sig].sa_handler != SIG_IGN && entry->actions[sig].sa_handler != SIG_DFL) {
-            sigemptyset(&entry->actions[sig].sa_mask);
-            entry->actions[sig].sa_handler = SIG_DFL;
-            entry->actions[sig].sa_flags = 0;
-        }
+    if (entry) {
+        vprocDefaultCaughtLocked(entry, true);
+        /* Which a shell blocks to look for them itself. */
+        entry->blocked_signals &= ~(vprocSigMask(SIGINT) | vprocSigMask(SIGQUIT));
+        ran_shell_code = entry->shell_task;
+        entry->shell_task = false;
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
+    /* What came before the exec, which the shell would have looked for. */
+    vprocDeliverPendingSignalsForCurrent();
+    return ran_shell_code;
 }
 
 static int vprocSimSpawnChild(VProc *vp, VProcExecEntryFn entry, char *const argv[]) {
@@ -11748,6 +12320,10 @@ pid_t vprocSimulatedForkWithEnv(const char *label,
     if (!parent_env) {
         errno = EINVAL;
         vprocSimForkLog("[vproc-fork] missing caller env");
+        return -1;
+    }
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
         return -1;
     }
 
@@ -11899,6 +12475,10 @@ static void vprocDieHere(bool now) {
     }
     VProcProgramFrame *frame = gVprocProgramFrame;
     if (now && frame && frame->pid == pid) {
+        /* What it runs in its own task, as find -exec does, ends with it. */
+        while (frame->prev && frame->prev->pid == pid) {
+            frame = frame->prev;
+        }
         gVprocProgramFrame = frame->prev;
         frame->pushed = false;
         gVprocHandlerTask = frame->handler_task;
@@ -11918,6 +12498,10 @@ pid_t vprocSpawnEntry(const char *label,
                       char *const argv[]) {
     if (!entry) {
         errno = ENOENT;
+        return (pid_t)-1;
+    }
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
         return (pid_t)-1;
     }
     VProcCommandScope scope;
@@ -13019,12 +13603,11 @@ void vprocApplyPathTruncation(const char *prefix) {
 }
 
 void vprocSetShellSelfTid(pthread_t tid) {
-    gShellSelfTid = tid;
-    gShellSelfTidValid = true;
+    gThreadIsShells = pthread_equal(tid, pthread_self()) != 0;
 }
 
 bool vprocIsShellSelfThread(void) {
-    return gShellSelfTidValid && pthread_equal(pthread_self(), gShellSelfTid);
+    return gThreadIsShells;
 }
 
 static void *vprocKernelThreadMain(void *arg) {
@@ -13067,13 +13650,6 @@ static void *vprocKernelThreadMain(void *arg) {
         }
 
         switch (ev.type) {
-            case VPROC_KERNEL_EVENT_CONTROL_SIGNAL:
-                if (ev.sig == SIGINT || ev.sig == SIGTSTP) {
-                    (void)vprocDispatchControlSignalToForeground(ev.shell_pid,
-                                                                 ev.sig,
-                                                                 ev.allow_runtime_fallback);
-                }
-                break;
             case VPROC_KERNEL_EVENT_CONTINUE_PGID:
                 if (ev.pgid > 0) {
                     (void)vprocKillShim(-ev.pgid, SIGCONT);
@@ -13192,9 +13768,7 @@ static bool vprocKernelQueueEventInternal(const VProcKernelControlEvent *event, 
     return queued;
 }
 
-static bool vprocRequestControlSignalForShellInternal(int shell_pid,
-                                                      int sig,
-                                                      bool allow_runtime_fallback) {
+bool vprocRequestControlSignalForShell(int shell_pid, int sig) {
     if (vprocSoftSignalingDisabledByEnv()) {
         return false;
     }
@@ -13207,21 +13781,14 @@ static bool vprocRequestControlSignalForShellInternal(int shell_pid,
         int fg_pgid = -1;
         (void)vprocGetShellJobControlState(&shell_pid, &shell_pgid, &sid, &fg_pgid);
     }
-    return vprocDispatchControlSignalToForeground(shell_pid, sig, allow_runtime_fallback);
-}
-
-bool vprocRequestControlSignalForShell(int shell_pid, int sig) {
-    return vprocRequestControlSignalForShellInternal(shell_pid, sig, false);
+    return vprocDispatchControlSignalToForeground(shell_pid, sig);
 }
 
 bool vprocRequestControlSignal(int sig) {
-    int shell_pid = vprocGetShellSelfPid();
-    return vprocRequestControlSignalForShellInternal(shell_pid, sig, false);
+    return vprocRequestControlSignalForShell(vprocGetShellSelfPid(), sig);
 }
 
-static bool vprocRequestControlSignalForSessionInternal(uint64_t session_id,
-                                                        int sig,
-                                                        bool allow_runtime_fallback) {
+bool vprocRequestControlSignalForSession(uint64_t session_id, int sig) {
     if (session_id == 0 || (sig != SIGINT && sig != SIGTSTP)) {
         return false;
     }
@@ -13268,8 +13835,7 @@ static bool vprocRequestControlSignalForSessionInternal(uint64_t session_id,
         shell_pid = sid;
     }
 
-    if (shell_pid > 0 &&
-        vprocRequestControlSignalForShellInternal(shell_pid, sig, allow_runtime_fallback)) {
+    if (shell_pid > 0 && vprocRequestControlSignalForShell(shell_pid, sig)) {
         return true;
     }
 
@@ -13282,10 +13848,6 @@ static bool vprocRequestControlSignalForSessionInternal(uint64_t session_id,
     }
 
     return false;
-}
-
-bool vprocRequestControlSignalForSession(uint64_t session_id, int sig) {
-    return vprocRequestControlSignalForSessionInternal(session_id, sig, false);
 }
 
 static bool vprocKernelQueueContinuePgid(int pgid) {
@@ -13448,7 +14010,11 @@ void vprocSessionStdioInit(VProcSessionStdio *stdio_ctx, int kernel_pid) {
 }
 
 void vprocSessionStdioActivate(VProcSessionStdio *stdio_ctx) {
+    VProcSessionStdio *const before = gSessionStdioTls;
     gSessionStdioTls = stdio_ctx ? stdio_ctx : &gSessionStdioDefault;
+    if (gSessionStdioTls != before) {
+        __atomic_add_fetch(&gVprocStdioNews, 1, __ATOMIC_RELEASE);
+    }
     vprocIoTrace("[vproc-io] activate stdio=%p session=%llu pty_active=%d host=(%d,%d,%d) pscal=(%p,%p,%p)",
                  (void *)gSessionStdioTls,
                  (unsigned long long)(gSessionStdioTls ? gSessionStdioTls->session_id : 0),
@@ -14152,6 +14718,7 @@ static VProc *vprocResolveShellVprocForPathOps(void) {
 }
 
 static void vprocDeliverPendingSignalsAt(bool safe_point) {
+    gVprocEndedHere = 0;
     VProc *vp = vprocForThread();
     if (!vp) {
         return;
@@ -14171,6 +14738,7 @@ static void vprocDeliverPendingSignalsAt(bool safe_point) {
              vprocEntryIsCurrentThreadLocked(entry))) {
             exit_current = true;
         }
+        gVprocEndedHere = vprocEndedHereLocked(entry);
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
     if (exit_current) {
@@ -14195,6 +14763,14 @@ int vprocTaskExitSignal(int pid) {
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
     return sig;
+}
+
+bool vprocTaskHadSignal(int pid, int sig) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    const bool had = entry && (entry->exit_signal == sig || (entry->had_signals & vprocSigMask(sig)));
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return had;
 }
 
 int vprocDeliverTaskSignals(int pid) {
@@ -14299,25 +14875,16 @@ int vprocCurrentDyingSignal(void) {
     int sig = 0;
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = pid > 0 ? vprocTaskFindLocked(pid) : NULL;
-    if (entry && vprocEntryKilledLocked(entry)) {
+    VProcTaskEntry *shell = vprocSignalTargetLocked(entry);
+    if (vprocEntryKilledLocked(entry)) {
         sig = entry->exit_signal;
+    } else if (vprocEntryKilledLocked(shell)) {
+        sig = shell->exit_signal;
+    } else if (entry && entry->not_a_process && entry->adopted) {
+        sig = SIGKILL; /* its shell is gone */
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
     return sig;
-}
-
-void vprocDefaultCaughtActions(int pid) {
-    pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    for (int sig = 1; entry && sig < 32; ++sig) {
-        if (sig != SIGINT && sig != SIGQUIT && entry->actions[sig].sa_handler != SIG_DFL &&
-            entry->actions[sig].sa_handler != SIG_IGN) {
-            sigemptyset(&entry->actions[sig].sa_mask);
-            entry->actions[sig].sa_handler = SIG_DFL;
-            entry->actions[sig].sa_flags = 0;
-        }
-    }
-    pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
 bool vprocSetShellTask(int pid, bool enabled) {
@@ -14368,18 +14935,24 @@ void vprocSetNotAProcess(int pid) {
     pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
+int vprocSignalTaskPid(int pid) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocSignalTargetLocked(vprocTaskFindLocked(pid));
+    const int target = entry ? entry->pid : pid;
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return target;
+}
+
+void vprocSetShellWaits(uint32_t signals, bool fails) {
+    VProc *vp = signals != 0 ? vprocForThread() : NULL;
+    gVprocShellWaits.pid = vp ? vprocSignalTaskPid(vprocPid(vp)) : 0;
+    gVprocShellWaits.signals = vp ? signals : 0;
+    gVprocShellWaits.fails = vp && fails;
+}
+
 void vprocResetCaughtSignals(int pid) {
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    for (int sig = 1; entry && sig < 32; ++sig) {
-        if (sig == SIGINT || sig == SIGQUIT || entry->actions[sig].sa_handler == SIG_DFL ||
-            entry->actions[sig].sa_handler == SIG_IGN) {
-            continue;
-        }
-        sigemptyset(&entry->actions[sig].sa_mask);
-        entry->actions[sig].sa_handler = SIG_DFL;
-        entry->actions[sig].sa_flags = 0;
-    }
+    vprocDefaultCaughtLocked(vprocTaskFindLocked(pid), false);
     pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
@@ -14663,6 +15236,10 @@ int vprocFilenoShim(FILE *stream) {
 }
 
 int vprocFtruncateShim(int fd, off_t length) {
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
+        return -1;
+    }
     int host = shimTranslate(fd, 1);
     return host < 0 ? -1 : ftruncate(host, length);
 }
@@ -15054,6 +15631,10 @@ ssize_t vprocPreadShim(int fd, void *buf, size_t count, off_t offset) {
 }
 
 ssize_t vprocPwriteShim(int fd, const void *buf, size_t count, off_t offset) {
+    if (vprocEndedHere() != 0) {
+        errno = EIO;
+        return -1;
+    }
     struct pscal_fd *pscal_fd = NULL;
     int host = vprocResolveFdForShim(vprocForThread(), fd, 1, &pscal_fd);
     if (pscal_fd) {
@@ -15067,13 +15648,47 @@ ssize_t vprocPwriteShim(int fd, const void *buf, size_t count, off_t offset) {
 /* The registry lock keeps the vproc alive, since vprocDestroy takes it out of the
  * registry first, and its own lock keeps each host descriptor open while it is asked.
  * A pscal_fd has a lock of its own, so it is asked after both are let go. */
-ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity) {
-    if (pid <= 0 || !out || capacity == 0) {
-        errno = EINVAL;
-        return -1;
+/* The vproc with this pid. Caller holds gVProcRegistryMu, and keeps it while it uses the answer. */
+static VProc *vprocOfTaskLocked(int pid) {
+    for (size_t i = 0; i < gVProcRegistryCount; ++i) {
+        if (gVProcRegistry[i] && gVProcRegistry[i]->pid == pid) {
+            return gVProcRegistry[i];
+        }
     }
-    pid = vprocTaskTablePid(pid);
-    struct pscal_fd **pscal_fds = (struct pscal_fd **)calloc(capacity, sizeof(*pscal_fds));
+    return NULL;
+}
+
+bool vprocTaskCwd(int pid, char *out, size_t size) {
+    if (pid <= 0 || !out || size == 0) {
+        return false;
+    }
+    pthread_mutex_lock(&gVProcRegistryMu);
+    VProc *vp = vprocOfTaskLocked(pid);
+    if (vp) {
+        vprocCurrentVirtualCwd(vp, out, size);
+    }
+    pthread_mutex_unlock(&gVProcRegistryMu);
+    return vp != NULL;
+}
+
+bool vprocTaskLimit(int pid, int resource, struct rlimit *limit) {
+    if (pid <= 0 || !limit || resource < 0 || resource >= RLIM_NLIMITS) {
+        return false;
+    }
+    pthread_mutex_lock(&gVProcRegistryMu);
+    VProc *vp = vprocOfTaskLocked(pid);
+    if (vp) {
+        pthread_mutex_lock(&vp->mu);
+        *limit = vp->limits[resource];
+        pthread_mutex_unlock(&vp->mu);
+    }
+    pthread_mutex_unlock(&gVProcRegistryMu);
+    return vp != NULL;
+}
+
+/* The open slots of a task's table from `first` on and below `end`. */
+static ssize_t vprocSnapshotSlots(int pid, size_t first, size_t end, VProcFdSnapshot *out) {
+    struct pscal_fd **pscal_fds = (struct pscal_fd **)calloc(end - first, sizeof(*pscal_fds));
     if (!pscal_fds) {
         return -1;
     }
@@ -15089,7 +15704,7 @@ ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity) {
         }
         count = 0;
         pthread_mutex_lock(&vp->mu);
-        for (size_t fd = 0; fd < vp->capacity && fd < capacity; ++fd) {
+        for (size_t fd = first; fd < vp->capacity && fd < end; ++fd) {
             const VProcFdEntry *entry = &vp->entries[fd];
             int open_flags = 0;
             off_t pos = 0;
@@ -15119,6 +15734,35 @@ ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity) {
     free(pscal_fds);
     pthread_setcancelstate(cancel_state, NULL);
     return count;
+}
+
+ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity) {
+    if (pid <= 0 || (!out && capacity > 0) || (out && capacity == 0)) {
+        errno = EINVAL;
+        return -1;
+    }
+    pid = vprocTaskTablePid(pid);
+    if (out) {
+        return vprocSnapshotSlots(pid, 0, capacity, out);
+    }
+    ssize_t slots = -1;
+    pthread_mutex_lock(&gVProcRegistryMu);
+    VProc *vp = vprocOfTaskLocked(pid);
+    if (vp) {
+        pthread_mutex_lock(&vp->mu);
+        slots = (ssize_t)vp->capacity;
+        pthread_mutex_unlock(&vp->mu);
+    }
+    pthread_mutex_unlock(&gVProcRegistryMu);
+    return slots;
+}
+
+int vprocSnapshotFd(int pid, int fd, VProcFdSnapshot *out) {
+    if (pid <= 0 || fd < 0 || !out) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int)vprocSnapshotSlots(vprocTaskTablePid(pid), (size_t)fd, (size_t)fd + 1, out);
 }
 
 static int vprocSetCompatErrno(int err) {
@@ -15347,7 +15991,7 @@ bool pscalTtySignalIgnoredOrBlocked(int sig) {
         return false;
     }
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(vprocPid(vp));
+    VProcTaskEntry *entry = vprocSignalTargetLocked(vprocTaskFindLocked(vprocPid(vp)));
     const bool refused = entry && (vprocSignalBlockedLocked(entry, sig) || vprocSignalIgnoredLocked(entry, sig));
     pthread_mutex_unlock(&gVProcTasks.mu);
     return refused;
@@ -15453,12 +16097,26 @@ int pscalTtyAfterJobSignal(int sig) {
         return 0;
     }
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(vprocPid(vp));
+    VProcTaskEntry *entry = vprocSignalTargetLocked(vprocTaskFindLocked(vprocPid(vp)));
     const bool restarts = entry && vprocSigIndexValid(sig) &&
                           vprocEffectiveSignalActionLocked(entry, sig) == VPROC_SIG_HANDLER &&
                           (entry->actions[sig].sa_flags & SA_RESTART);
     pthread_mutex_unlock(&gVProcTasks.mu);
     return restarts ? 0 : _EINTR;
+}
+
+/* A stopped task takes nothing from its terminal until it is continued. True when it was stopped here. A
+ * command on a tab's own thread can't be: its shell would be with it. */
+bool pscalTtyStopHere(void) {
+    VProc *vp = vprocForThread();
+    if (!vp || vprocIsShellSelfThread()) {
+        return false;
+    }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocSignalTargetLocked(vprocTaskFindLocked(vprocPid(vp)));
+    const bool stopped = entry && entry->stopped && !entry->exited;
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return stopped && vprocWaitIfStopped(vp);
 }
 
 /* A terminal wait asking whether a signal ends it (L10). A stop stops here, and the call
@@ -15471,6 +16129,9 @@ int pscalTtySignalCheck(void) {
     if (!vp) {
         return 0;
     }
+    if (pscalTtyStopHere() && vprocCurrentDyingSignal() == 0) {
+        return PSCAL_TTY_START_OVER;
+    }
     const int pid = vprocPid(vp);
     if (pid <= 0) {
         return 0;
@@ -15480,9 +16141,7 @@ int pscalTtySignalCheck(void) {
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
     if (entry) {
-        /* Killed already: dying while its thread unwinds, or, for a stage on the shell's thread
-         * with no thread of its own, marked ended at once while its code still runs here. */
-        interrupt = vprocEntryKilledLocked(entry);
+        interrupt = vprocWaitIsOverLocked(entry);
         for (int sig = 1; !interrupt && sig < 32; ++sig) {
             if (!(entry->pending_signals & vprocSigMask(sig)) ||
                 vprocSignalBlockedLocked(entry, sig) || vprocSignalIgnoredLocked(entry, sig)) {
@@ -15590,8 +16249,7 @@ static bool vprocSessionFdIsTerminal(VProcSessionStdio *session, struct pscal_fd
 }
 
 
-/* Holds the calling task a fatal signal it can't act on where it is: a command on the
- * shell's own thread, or one that unwinds itself. */
+/* Holds the calling task a fatal signal it can't act on where it is? A shell run as a command does. */
 static bool vprocCurrentHoldsFatalSignal(void) {
     VProc *vp = vprocCurrent();
     const int pid = vp ? vprocPid(vp) : 0;
@@ -15601,11 +16259,6 @@ static bool vprocCurrentHoldsFatalSignal(void) {
     bool holds = false;
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    /* A command the shell runs on its own thread, ended by the interrupt key: its signal was
-     * acted on, and the task is dying, but its thread is the shell's and goes on. */
-    if (entry && vprocEntryKilledLocked(entry) && entry->exit_signal == SIGINT) {
-        holds = true;
-    }
     if (entry && (entry->unwinds_itself || entry->shell_task)) {
         for (int sig = 1; !holds && sig < 32; ++sig) {
             holds = (entry->pending_signals & vprocSigMask(sig)) &&
@@ -15617,10 +16270,10 @@ static bool vprocCurrentHoldsFatalSignal(void) {
     return holds;
 }
 
-/* What a read of the session's terminal gives (L20). A command on the shell's thread can't be
- * ended where it reads when the interrupt key's signal comes, and many loops read again on
- * EINTR, so its input ends instead, for good, and the shell turns that into the status of a
- * command the signal ended (vprocTakeTerminalInterrupted). */
+/* What a read of the session's terminal gives (L20). A shell on another's thread can't be ended
+ * where it reads when the interrupt key's signal comes, and many loops read again on EINTR, so
+ * its input ends instead, for good, and the shell above turns that into the status of a command
+ * the signal ended (vprocTakeTerminalInterrupted). */
 static ssize_t vprocTerminalReadDone(ssize_t res) {
     if (res >= 0) {
         return res;
@@ -15637,6 +16290,11 @@ static ssize_t vprocTerminalReadDone(ssize_t res) {
 
 ssize_t vprocReadShim(int fd, void *buf, size_t count) {
     vprocDeliverPendingSignalsForCurrent();
+    if (gVprocEndedHere != 0) {
+        /* Not the end of the input: a tool would go on with half of it. */
+        errno = EIO;
+        return -1;
+    }
     VProc *vp = vprocForThread();
     struct pscal_fd *pscal_fd = NULL;
     int host = vprocResolveFdForShim(vp, fd, 1, &pscal_fd);
@@ -15699,12 +16357,7 @@ ssize_t vprocReadShim(int fd, void *buf, size_t count) {
         errno = EINTR;
         return -1;
     }
-#if defined(PSCAL_TARGET_IOS)
-    if (vprocHostFdBlocks(host) && vprocWaitHostFd(host, false) < 0) {
-        return -1;
-    }
-#endif
-    return vprocHostRead(host, buf, count);
+    return vprocHostReadKillable(host, buf, count);
 }
 
 static _Thread_local int gVprocStdioWriteError[2];
@@ -15729,6 +16382,14 @@ static ssize_t vprocWriteShimImpl(int fd, const void *buf, size_t count, bool ra
         return (ssize_t)count;
     }
     vprocDeliverPendingSignalsForCurrent();
+    if (gVprocEndedHere != 0) {
+        /* What it has to say of the calls that fail now is no news. */
+        if (fd == STDERR_FILENO) {
+            return (ssize_t)count;
+        }
+        errno = gVprocEndedHere == SIGPIPE ? EPIPE : EIO;
+        return -1;
+    }
     VProc *vp = vprocForThread();
     struct pscal_fd *pscal_fd = NULL;
     int host = vprocResolveFdForShim(vp, fd, 1, &pscal_fd);
@@ -17215,6 +17876,266 @@ FILE *vprocHostFopenMasked(const char *path, const char *mode) {
         errno = saved_errno;
     }
     return stream;
+}
+
+static void vprocStreamUnlock(void *stream) {
+    funlockfile((FILE *)stream);
+}
+
+/* fread lends a stream its caller's buffer for a long read. The stream's own is out of reach then, and
+ * goes with whatever else the killed program had in memory. */
+static void vprocStreamReadCut(void *arg) {
+    FILE *stream = (FILE *)arg;
+    stream->_flags = (short)(stream->_flags & ~__SMBF);
+    stream->_bf._base = NULL;
+    stream->_bf._size = 0;
+    stream->_p = NULL;
+    stream->_r = 0;
+    funlockfile(stream);
+}
+
+int vprocStreamRead(FILE *stream, int fd, char *buf, int len) {
+    ssize_t got;
+    pthread_cleanup_push(vprocStreamReadCut, stream);
+    got = vprocReadShim(fd, buf, len > 0 ? (size_t)len : 0);
+    pthread_cleanup_pop(0);
+    return (int)got;
+}
+
+int vprocStreamWrite(FILE *stream, int fd, const char *buf, int len) {
+    ssize_t wrote;
+    pthread_cleanup_push(vprocStreamUnlock, stream);
+    wrote = vprocWriteShim(fd, buf, len > 0 ? (size_t)len : 0);
+    pthread_cleanup_pop(0);
+    return (int)wrote;
+}
+
+/* libc's own wait where no kill can act: a tool killed at a FIFO that nobody wrote to stayed for good,
+ * with its files, and one on endless input went on at full speed. */
+static int vprocStreamHostRead(void *cookie, char *buf, int len) {
+    FILE *stream = (FILE *)cookie;
+    return vprocStreamRead(stream, vprocTagHostFd((fileno)(stream)), buf, len);
+}
+
+static int vprocStreamHostWrite(void *cookie, const char *buf, int len) {
+    FILE *stream = (FILE *)cookie;
+    return vprocStreamWrite(stream, vprocTagHostFd((fileno)(stream)), buf, len);
+}
+
+/* The streams and directories that tasks have open, in the order they were opened. libc knows no tasks: its
+ * fflush(NULL) waits for the lock of every stream in the app, and some never come free. A stream that
+ * is closed and opened again gets a new lock, so whoever waits for the old one is not woken. One killed
+ * `wc` was enough for every program after it to hang at its end. So a task flushes its own streams, and
+ * what it leaves open ends with it, as with a process. */
+typedef struct {
+    FILE *stream;
+    DIR *dir; /* this or the stream, the other is NULL */
+    VProc *vp; /* NULL when the task has ended and the thread that opened it goes on */
+    pthread_t thread;
+    unsigned long long number;
+} VProcStream;
+
+static struct {
+    pthread_mutex_t mu;
+    VProcStream *items;
+    size_t count;
+    size_t capacity;
+    unsigned long long opened;
+} gVProcStreams = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0 };
+
+static void vprocStreamForgetLocked(const void *opened) {
+    for (size_t i = gVProcStreams.count; i-- > 0;) {
+        if (gVProcStreams.items[i].stream == opened || gVProcStreams.items[i].dir == opened) {
+            gVProcStreams.count--;
+            memmove(&gVProcStreams.items[i], &gVProcStreams.items[i + 1],
+                    (gVProcStreams.count - i) * sizeof(gVProcStreams.items[0]));
+            return;
+        }
+    }
+}
+
+static void vprocStreamForgetAny(const void *opened) {
+    if (opened) {
+        pthread_mutex_lock(&gVProcStreams.mu);
+        vprocStreamForgetLocked(opened);
+        pthread_mutex_unlock(&gVProcStreams.mu);
+    }
+}
+
+void vprocStreamForget(FILE *stream) {
+    vprocStreamForgetAny(stream);
+}
+
+void vprocDirForget(DIR *dir) {
+    vprocStreamForgetAny(dir);
+}
+
+static void vprocStreamNote(VProc *vp, FILE *stream, DIR *dir) {
+    pthread_mutex_lock(&gVProcStreams.mu);
+    vprocStreamForgetLocked(stream ? (const void *)stream : (const void *)dir);
+    if (gVProcStreams.count == gVProcStreams.capacity) {
+        size_t capacity = gVProcStreams.capacity ? gVProcStreams.capacity * 2 : 16;
+        VProcStream *items = realloc(gVProcStreams.items, capacity * sizeof(*items));
+        if (items) {
+            gVProcStreams.items = items;
+            gVProcStreams.capacity = capacity;
+        }
+    }
+    if (gVProcStreams.count < gVProcStreams.capacity) {
+        gVProcStreams.items[gVProcStreams.count++] =
+            (VProcStream){ stream, dir, vp, pthread_self(), ++gVProcStreams.opened };
+    }
+    pthread_mutex_unlock(&gVProcStreams.mu);
+}
+
+void vprocStreamUseShims(FILE *stream) {
+    /* libc's stream on a descriptor. One made with functions of its own has them already. */
+    if (stream->_cookie == stream) {
+        stream->_read = vprocStreamHostRead;
+        stream->_write = vprocStreamHostWrite;
+    }
+}
+
+void vprocStreamGiveBack(FILE *stream, int fd) {
+    if (ftrylockfile(stream) != 0) {
+        return;
+    }
+    const int error = errno;
+    const unsigned char *const own = stream->_bf._base;
+    /* What was put back can be in a buffer of its own, and _ur then says what is left in the stream's. */
+    const bool put_back = own && (stream->_p < own || stream->_p > own + stream->_bf._size);
+    const off_t ahead = (off_t)stream->_r + (put_back ? (off_t)stream->_ur : 0);
+    if (ahead > 0 && vprocLseekShim(fd, -ahead, SEEK_CUR) >= 0) {
+        (void)fpurge(stream);
+    }
+    errno = error;
+    funlockfile(stream);
+}
+
+FILE *vprocStreamOpened(FILE *stream) {
+    VProc *vp = stream ? vprocForThread() : NULL;
+    if (vp) {
+        vprocStreamUseShims(stream);
+        vprocStreamNote(vp, stream, NULL);
+    }
+    return stream;
+}
+
+DIR *vprocDirOpened(DIR *dir) {
+    VProc *vp = dir ? vprocForThread() : NULL;
+    if (vp) {
+        vprocStreamNote(vp, NULL, dir);
+    }
+    return dir;
+}
+
+/* Flushes a stream whose lock this thread has, and gives the lock back. */
+static int vprocStreamFlushTaken(FILE *stream) {
+    int result;
+    pthread_cleanup_push(vprocStreamUnlock, stream);
+    result = (fflush)(stream);
+    pthread_cleanup_pop(1);
+    return result;
+}
+
+int vprocFlushStreams(void) {
+    VProc *vp = vprocForThread();
+    int result = 0;
+    /* What code past the shims has printed. */
+    if (ftrylockfile(stdout) == 0) {
+        result = vprocStreamFlushTaken(stdout);
+    }
+    unsigned long long last = 0;
+    int tries = 0;
+    while (vp) {
+        FILE *stream = NULL;
+        bool taken = false;
+        pthread_mutex_lock(&gVProcStreams.mu);
+        for (size_t i = 0; !stream && i < gVProcStreams.count; ++i) {
+            const VProcStream *item = &gVProcStreams.items[i];
+            int flags = item->stream ? item->stream->_flags : 0;
+            if (item->vp == vp && item->number > last && (flags & (__SWR | __SRW)) && !(flags & __SIGN)) {
+                stream = item->stream;
+                taken = ftrylockfile(stream) == 0;
+                /* Another thread of the program is writing: again in a moment, for a second at most. */
+                if (taken || ++tries == 1000) {
+                    last = item->number;
+                    tries = 0;
+                }
+            }
+        }
+        pthread_mutex_unlock(&gVProcStreams.mu);
+        if (!stream) {
+            break;
+        }
+        if (!taken) {
+            usleep(1000);
+        } else if (vprocStreamFlushTaken(stream) != 0) {
+            result = EOF;
+        }
+    }
+    return result;
+}
+
+/* fclose closes the descriptor past the shims, and it may be one on the task's list. */
+static int vprocStreamClose(VProc *vp, FILE *stream) {
+    int fd = (fileno)(stream);
+    if (fd >= 0) {
+        vprocResourceRemove(vp, fd);
+        vprocHostFdSetOwner(fd, NULL);
+    }
+    return (fclose)(stream);
+}
+
+int vprocHostFclose(FILE *stream) {
+    vprocStreamForget(stream);
+    return vprocStreamClose(vprocForThread(), stream);
+}
+
+/* What VP has left open, or with NULL what this thread has left of tasks that ended before it. A file
+ * gets what is still in the buffer, as at an exit(). Nothing else does: a pipe may have no reader any
+ * more, and a stream through one of the task's slots would reach the caller's. The slot itself goes with
+ * the task. What another thread opened that is still running is that thread's to close: it may be in the
+ * middle of using it. */
+static void vprocStreamsEnd(VProc *vp) {
+    pthread_t self = pthread_self();
+    for (;;) {
+        VProcStream item = { 0 };
+        pthread_mutex_lock(&gVProcStreams.mu);
+        for (size_t i = 0; !item.number && i < gVProcStreams.count; ++i) {
+            VProcStream *at = &gVProcStreams.items[i];
+            bool own = pthread_equal(at->thread, self);
+            if (at->vp != vp || (!vp && !own)) {
+                continue;
+            }
+            if (!own && pthread_kill(at->thread, 0) == 0) {
+                at->vp = NULL;
+                if (at->stream && (fileno)(at->stream) >= 0) {
+                    vprocResourceRemove(vp, (fileno)(at->stream));
+                }
+                continue;
+            }
+            item = *at;
+            vprocStreamForgetLocked(item.stream ? (const void *)item.stream : (const void *)item.dir);
+        }
+        pthread_mutex_unlock(&gVProcStreams.mu);
+        if (!item.number) {
+            return;
+        }
+        if (item.dir) {
+            (void)(closedir)(item.dir);
+            continue;
+        }
+        struct stat st;
+        int fd = (fileno)(item.stream);
+        if (fd < 0) {
+            pscalPathVirtualized_streamLeaveSlot(item.stream);
+        }
+        if (fd < 0 || vprocHostFstatRaw(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            (void)fpurge(item.stream);
+        }
+        (void)vprocStreamClose(vp, item.stream);
+    }
 }
 
 /* The app's names: relative to the task's directory, and absolute ones under its root. */
@@ -18783,8 +19704,18 @@ ssize_t vprocReadRedirectedStdin(void *buf, size_t count) {
     if (host < 0) {
         return -1;
     }
-    struct pollfd pfd = { .fd = host, .events = POLLIN, .revents = 0 };
-    int ready = vprocHostPollRaw(&pfd, 1, 0);
+    struct stat st;
+    ssize_t got = -1;
+    if (vprocHostFstatRaw(host, &st) != 0) {
+        return -1;
+    }
+    if (vprocHostIsPipe(&st)) {
+        if (!vprocHostPipeTry(&st, host, buf, NULL, count, &got)) {
+            errno = EAGAIN;
+        }
+        return got;
+    }
+    const int ready = vprocHostReadyWithin(host, false, 0);
     if (ready == 0 || (ready < 0 && errno == EINTR)) {
         errno = EAGAIN;
         return -1;
@@ -18796,6 +19727,11 @@ ssize_t vprocReadRedirectedStdin(void *buf, size_t count) {
 
 int vprocPollShim(struct pollfd *fds, nfds_t nfds, int timeout) {
     vprocDeliverPendingSignalsForCurrent();
+    if (gVprocEndedHere != 0 && fds && nfds > 0) {
+        /* Nor EINTR, on which many loops only ask again. */
+        errno = EIO;
+        return -1;
+    }
     VProc *vp = vprocForThread();
     if (!vp) {
         return vprocHostPollRaw(fds, nfds, timeout);
@@ -18937,9 +19873,9 @@ int vprocPollShim(struct pollfd *fds, nfds_t nfds, int timeout) {
 
             bool timer_limited = false;
             int effective_wait = vprocClampTimeoutByCurrentRealTimer(vp, wait_timeout, &timer_limited);
-            /* A signal has to end this wait with EINTR. Only a pscal_fd brings the wake pipe, so
-             * a wait on host descriptors alone looks for one every so often. */
-            if (!wake_enabled && (effective_wait < 0 || effective_wait > VPROC_POLL_SIGNAL_CHECK_MS)) {
+            /* A signal has to end this wait with EINTR. Only a pscal_fd brings the wake pipe, which
+             * another wait can empty first, so this one looks every so often. */
+            if (effective_wait < 0 || effective_wait > VPROC_POLL_SIGNAL_CHECK_MS) {
                 effective_wait = VPROC_POLL_SIGNAL_CHECK_MS;
                 timer_limited = false;
             }
@@ -19178,6 +20114,10 @@ int vprocSelectShim(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptf
 
 int vprocOpenShim(const char *path, int flags, ...) {
     vprocDeliverPendingSignalsForCurrent();
+    if (gVprocEndedHere != 0) {
+        errno = EIO;
+        return -1;
+    }
     int mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -20196,6 +21136,11 @@ int vprocHostPathPermit(const char *host_path, int op) {
     if (!vp || !host_path || host_path[0] == '\0') {
         return 0;
     }
+    /* A tool that has been ended changes nothing more, but takes away what it left half made. */
+    if (vprocEndedHere() != 0 && !((op & VPROC_PERM_REMOVE) && vprocPathIsNewerThanTask(host_path))) {
+        errno = EIO;
+        return -1;
+    }
     /* A read-only filesystem is read-only to root too. */
     if ((op & (VPROC_PERM_WRITE | VPROC_PERM_ENTRY)) && pathTruncateMountsReadOnly()) {
         char canonical[PATH_MAX];
@@ -20247,8 +21192,6 @@ int vprocHostPathPermitOpen(const char *host_path, int flags) {
     }
     return vprocHostPathPermit(host_path, op);
 }
-
-#define VPROC_OWNER_XATTR "user.pscal.owner"
 
 /* A recorded owner, which chown as root writes; otherwise what the installer put in /etc is root's,
  * and anything else stays the one real user's. */

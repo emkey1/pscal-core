@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "core/utils.h"
 #include "backend_ast/builtin.h"
 #include "common/path_virtualization.h"
@@ -22,10 +23,11 @@ static Value vmBuiltinFileExists(struct VM_s* vm, int arg_count, Value* args) {
     }
     /* Free Pascal's FileExists is false for a directory (DirectoryExists
      * asks about those); fopen opens one for reading on some systems. */
-    if (frontendIsPascal()) {
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return makeBoolean(0);
-    }
+    struct stat st;
+    const bool known = stat(path, &st) == 0;
+    if (known && S_ISDIR(st.st_mode) && frontendIsPascal()) return makeBoolean(0);
+    /* Opening a FIFO waits for its other end. */
+    if (known && S_ISFIFO(st.st_mode)) return makeBoolean(access(path, R_OK) == 0);
     FILE* f = fopen(path, "r");
     if (f) {
         fclose(f);

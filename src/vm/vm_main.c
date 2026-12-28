@@ -56,6 +56,8 @@ int pscalvm_main(int argc, char* argv[]) {
     HashTable* previousProcedureTable = procedure_table;
     HashTable* previousCurrentProcedureTable = current_procedure_table;
     bool ownsSymbolTables = false;
+    int previousSuppressSpacing = gSuppressWriteSpacing;
+    int previousUppercaseBooleans = gUppercaseBooleans;
 #define PSCALVM_RETURN(value)                                     \
     do {                                                          \
         int __vm_rc = (value);                                    \
@@ -68,10 +70,11 @@ int pscalvm_main(int argc, char* argv[]) {
             procedure_table = previousProcedureTable;             \
             current_procedure_table = previousCurrentProcedureTable; \
         }                                                         \
+        gSuppressWriteSpacing = previousSuppressSpacing;          \
+        gUppercaseBooleans = previousUppercaseBooleans;           \
         frontendPopKind(previousKind);                            \
         return __vm_rc;                                           \
     } while (0)
-    vmInitTerminalState();
     if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         printf("%s", PSCALVM_USAGE);
         PSCALVM_RETURN(vmExitWithCleanup(EXIT_SUCCESS));
@@ -107,9 +110,8 @@ int pscalvm_main(int argc, char* argv[]) {
     ownsSymbolTables = true;
     registerAllBuiltins();
 
-    BytecodeChunk chunk;
-    initBytecodeChunk(&chunk);
-    if (!loadBytecodeFromFile(bytecode_path, &chunk)) {  // reports why itself
+    BytecodeChunk* chunk = newBytecodeChunk();
+    if (!loadBytecodeFromFile(bytecode_path, chunk)) {  // reports why itself
         PSCALVM_RETURN(vmExitWithCleanup(EXIT_FAILURE));
     }
 
@@ -124,20 +126,29 @@ int pscalvm_main(int argc, char* argv[]) {
      * frontend-specific too. FRONTEND_KIND_UNKNOWN means the producer
      * didn't record one (a hand-assembled .asm, tools/tiny); leaving Pascal
      * pushed for those keeps their long-standing behaviour exactly. */
-    if (chunk.frontend_kind != FRONTEND_KIND_UNKNOWN) {
-        frontendPushKind(chunk.frontend_kind);
+    if (chunk->frontend_kind != FRONTEND_KIND_UNKNOWN) {
+        frontendPushKind(chunk->frontend_kind);
+        /* As the front ends' own mains set them: whether Write puts spaces between its arguments, and
+         * how it spells a Boolean. */
+        gSuppressWriteSpacing = frontendIsPascal() || frontendIsAether();
+        gUppercaseBooleans = frontendIsPascal();
     }
 
-    VM vm;
-    initVM(&vm);
+    VM* vm = vmNew();
+    if (!vm) {
+        deleteBytecodeChunk(chunk);
+        PSCALVM_RETURN(vmExitWithCleanup(EXIT_FAILURE));
+    }
     // --native: as the front ends' flag, the program translated to C and
     // compiled (cached), the VM where that fails.
-    if (native && !gPscalOptDisabled) vmNativePrepare(&chunk, procedure_table, false);
-    InterpretResult result = interpretBytecode(&vm, &chunk, globalSymbols, constGlobalSymbols, procedure_table, 0);
-    freeVM(&vm);
-    freeBytecodeChunk(&chunk);
+    if (native && !gPscalOptDisabled) vmNativePrepare(chunk, procedure_table, false);
+    vmInitTerminalState(chunk);
+    InterpretResult result = interpretBytecode(vm, chunk, globalSymbols, constGlobalSymbols, procedure_table, 0);
+    int status = vmRunExitStatus(vm, result);
+    vmDelete(vm);
+    deleteBytecodeChunk(chunk);
 
-    PSCALVM_RETURN(vmExitWithCleanup(result == INTERPRET_OK ? EXIT_SUCCESS : EXIT_FAILURE));
+    PSCALVM_RETURN(vmExitWithCleanup(status));
 }
 #undef PSCALVM_RETURN
 

@@ -17,6 +17,7 @@
 #endif
 
 struct VM_s;
+struct BytecodeChunk_s;
 struct ShellRuntimeState;
 typedef struct ShellRuntimeState ShellRuntimeState;
 
@@ -148,8 +149,19 @@ FILE* pscalRuntimeVmStdin(void);
 FILE* pscalRuntimeVmStdout(void);
 FILE* pscalRuntimeVmStderr(void);
 bool pscalRuntimeVmIsSharedFileStream(FILE* stream);
+/* What a program prints to when it names no file: its own stream in the app, stdout elsewhere. */
+FILE* pscalRuntimeVmOutput(void);
 /* Writes out this thread's VM output. Empty where a process exit does it for us. */
 void pscalRuntimeVmFlushOutput(void);
+#if defined(PSCAL_TARGET_IOS)
+/* What the program has read ahead of its redirected input goes back to the file, as at a process's exit. */
+void pscalRuntimeVmGiveBackInput(void);
+#endif
+/* In the app a program's threads share its standard streams, which on a host are the process's. A thread's creator
+ * shares them (NULL in a shell, whose threads get their own); the thread takes them, or they are dropped. */
+void *pscalRuntimeVmShareStreams(void);
+void pscalRuntimeVmTakeStreams(void *shared);
+void pscalRuntimeVmDropStreams(void *shared);
 
 /* VM-native general built-ins */
 Value vmBuiltinInttostr(struct VM_s* vm, int arg_count, Value* args);
@@ -177,6 +189,7 @@ Value vmBuiltinScreencols(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinScreenrows(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinSqr(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinChr(struct VM_s* vm, int arg_count, Value* args);
+Value pscalEnumNeighbour(Value member, int step);
 Value vmBuiltinSucc(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinUpcase(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPos(struct VM_s* vm, int arg_count, Value* args);
@@ -522,6 +535,7 @@ typedef struct {
     bool active;
     int saved_subshell_pid;
     int shell_task;
+    bool was_shell_task;
     char *cwd;
     mode_t mask;
     char *pwd;
@@ -533,6 +547,8 @@ void shellCwdScopeLeave(ShellCwdScope *scope);
 int shellRuntimeLastStatus(void);
 void shellRuntimeRecordHistory(const char *line);
 void shellRuntimeSetArg0(const char *name);
+bool shellTextLooksBinary(const char *text, size_t length, size_t most);
+size_t shellDropNulls(char *text, size_t length);
 const char *shellRuntimeGetArg0(void);
 void shellRuntimeInitJobControl(void);
 void shellRuntimeRestoreForeground(void);
@@ -542,11 +558,21 @@ void shellRuntimeInitExports(void);
 void *shellRuntimeProgramEnvEnter(void);
 void shellRuntimeProgramEnvLeave(void *scope);
 void shellRuntimeProcessPendingSignals(void);
+/* Whether Ctrl-C waits for this shell to act on it, which it does after the command it runs. */
+bool shellRuntimeInterruptPending(void);
+/* Ctrl-C came as a key a command read. */
+void shellRuntimeNoteInterrupt(void);
+/* At the prompt: what came while the shell waited there was not meant for the line that runs next. */
+void shellRuntimeForgetInterrupt(void);
+/* Whether Ctrl-C ended the line that ran, whatever its last command gave. Asked once. */
+bool shellRuntimeTakeLineInterrupt(void);
+bool shellRuntimeLineInterrupted(void);
 bool shellRuntimeParseSignal(const char *text, int *out_signo);
 bool shellRuntimeSignalName(int signo, bool include_prefix, char *buffer, size_t buffer_len);
 bool shellRuntimeSetSignalTrap(int signo, ShellTrapAction action, const char *command);
 bool shellRuntimeSetExitTrap(ShellTrapAction action, const char *command);
 void shellRuntimeRefreshTrapEnabled(void);
+bool shellRuntimeHasExitTrap(void);
 void shellRuntimeRunExitTrap(void);
 ShellTrapAction shellRuntimeGetSignalTrapAction(int signo);
 void shellRuntimeRunSignalTrap(int signo);
@@ -558,6 +584,7 @@ ShellRuntimeState *shellRuntimeCreateContext(void);
 void shellRuntimeContextInheritLocals(ShellRuntimeState *ctx, size_t skip_top);
 void shellRuntimeContextResetReturnScope(ShellRuntimeState *ctx);
 void shellRuntimeContextSetTextDepth(ShellRuntimeState *ctx, int depth);
+void shellRuntimeContextIsSubstitution(ShellRuntimeState *ctx);
 ShellRuntimeState *shellRuntimeCurrentContext(void);
 ShellRuntimeState *shellRuntimeActivateContext(ShellRuntimeState *ctx);
 bool shellRuntimeCurrentBuiltinBackground(void);
@@ -677,7 +704,8 @@ BuiltinRoutineType getBuiltinType(const char *name);
 void registerAllBuiltins(void);
 
 /* Save and restore terminal state for the VM. */
-void vmInitTerminalState(void);
+/* PROGRAM is what is about to run; NULL takes the terminal out of line mode for any program. */
+void vmInitTerminalState(struct BytecodeChunk_s *program);
 /* A new run asks again whether stdout is a terminal (see vmBuiltinWrite). */
 void vmResetStdoutFlushMode(void);
 /* True when stdout is a terminal, which then sees each write when it is made. */
@@ -685,13 +713,11 @@ bool vmStdoutFlushEachWrite(void);
 /* The formatter behind printf and fprintf (vm.c). `args` are the values after the format. */
 long long vmPrintfTo(struct VM_s* vm, FILE* out, const char* fmt, const Value* args, int arg_count, bool escapes);
 
-// Returns true if SIGINT was requested via pscalRuntimeRequestSigint (e.g. UI)
-// and clears any pending flag/pipe.
+// Returns true if a SIGINT of the whole process was caught (a host's terminal), and clears any pending
+// flag/pipe. In the app Ctrl-C waits on the task it was sent to instead.
 bool pscalRuntimeConsumeSigint(void);
 bool pscalRuntimeConsumeSigtstp(void);
 void pscalRuntimeRequestSigint(void);
-void pscalRuntimeNoteSigint(void);
-void pscalRuntimeRequestSigtstp(void);
 bool pscalRuntimeSigintPending(void);
 bool pscalRuntimeSigtstpPending(void);
 bool pscalRuntimeInterruptFlag(void);
@@ -704,6 +730,25 @@ void vmPauseBeforeExit(void);
 
 /* Exit the VM after pausing and then restoring the terminal state. */
 int vmExitWithCleanup(int status);
+
+/* Prints what a front end holds back (vmSetHaltHook), cleans up and ends the process. */
+void vmHaltProcess(int status);
+
+/* fopen and fread for a program's files. Both can wait for ever, for a FIFO's other end or for input, and
+ * are over, with errno EINTR, when the program or this thread of it is being ended (vmWaitBegin). */
+FILE *vmOpenFile(struct VM_s *vm, const char *path, const char *mode);
+size_t vmReadFile(struct VM_s *vm, void *into, size_t size, size_t count, FILE *stream);
+
+#if !defined(PSCAL_TARGET_IOS)
+/* The program is being ended although something of it was writing: what its streams still hold goes into the
+ * pipes it has opened as far as there is room, and closing them doesn't wait for a reader. OUTPUT_TOO: the
+ * same for standard output and error. A signal handler may call it. In the app vmWaitState says so to every
+ * write. */
+void vmLetGoOfPipes(bool output_too);
+/* The end of that for standard output and error, which others may be writing to as well: what is left of
+ * the text goes as far as there is room, and their writes wait again. */
+void vmLeaveOutputPipes(void);
+#endif
 
 /* A function halt() calls before it exits, for the calling thread's run only;
  * NULL clears it. */

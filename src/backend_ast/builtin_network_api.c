@@ -33,6 +33,7 @@
 #include "common/frontend_kind.h"
 #include "common/path_virtualization.h"
 #include "runtime/vproc/vproc.h"
+#include "backend_ast/http_call.h"
 
 static Value httpAsyncTaskValue(int id, VM* vm, uint32_t generation);
 static TaskObj* httpAsyncTaskArg(VM* vm, Value v, TaskObj* scratch);
@@ -48,17 +49,8 @@ static void ensure_winsock(void) {
 }
 #endif
 
-static int g_socket_last_error = 0;
-static char g_socket_last_error_msg[256];
-
-typedef struct SocketInfo_s {
-    int fd;
-    int family;
-    int socktype;
-    struct SocketInfo_s* next;
-} SocketInfo;
-
-static SocketInfo* g_socket_info_list = NULL;
+/* socketLastError: this thread's last call. */
+static PSCAL_PER_THREAD int g_socket_last_error = 0;
 
 static int stringsEqualIgnoreCase(const char* a, const char* b) {
     if (!a || !b) {
@@ -89,7 +81,6 @@ static int isLocalhostName(const char* host) {
 
 static Value makeLocalhostFallbackResult(void) {
     g_socket_last_error = 0;
-    g_socket_last_error_msg[0] = '\0';
     return makeString("127.0.0.1");
 }
 
@@ -161,47 +152,25 @@ static int valueIsNullCharPointer(const Value* value) {
            AS_POINTER(*value) == NULL;
 }
 
-static void registerSocketInfo(int fd, int family, int socktype) {
-    SocketInfo* info = (SocketInfo*)malloc(sizeof(SocketInfo));
-    if (!info) {
-        // Allocation failure should not abort socket creation; fall back to
-        // treating the socket as IPv4-only in lookups.
-        return;
-    }
-    info->fd = fd;
-    info->family = family;
-    info->socktype = socktype;
-    info->next = g_socket_info_list;
-    g_socket_info_list = info;
-}
-
-static void unregisterSocketInfo(int fd) {
-    SocketInfo* prev = NULL;
-    SocketInfo* cur = g_socket_info_list;
-    while (cur) {
-        if (cur->fd == fd) {
-            if (prev) {
-                prev->next = cur->next;
-            } else {
-                g_socket_info_list = cur->next;
-            }
-            free(cur);
-            return;
-        }
-        prev = cur;
-        cur = cur->next;
-    }
-}
-
-static int lookupSocketInfo(int fd, int* family_out, int* socktype_out) {
-    for (SocketInfo* cur = g_socket_info_list; cur; cur = cur->next) {
-        if (cur->fd == fd) {
-            if (family_out) *family_out = cur->family;
-            if (socktype_out) *socktype_out = cur->socktype;
-            return 0;
-        }
-    }
-    return -1;
+/* What kind of socket s is, or IPv4 and a stream when the system can't say. */
+static void socketKind(int s, int* family, int* socktype) {
+    *family = AF_INET;
+    if (socktype) *socktype = SOCK_STREAM;
+#ifdef _WIN32
+    WSAPROTOCOL_INFO info;
+    int size = sizeof(info);
+    if (getsockopt(s, SOL_SOCKET, SO_PROTOCOL_INFO, (char*)&info, &size) != 0) return;
+    *family = info.iAddressFamily;
+    if (socktype) *socktype = info.iSocketType;
+#else
+    struct sockaddr_storage address;
+    socklen_t size = sizeof(address);
+    memset(&address, 0, sizeof(address));
+    if (getsockname(s, (struct sockaddr*)&address, &size) == 0 && address.ss_family != AF_UNSPEC) *family = address.ss_family;
+    int type;
+    size = sizeof(type);
+    if (socktype && getsockopt(s, SOL_SOCKET, SO_TYPE, &type, &size) == 0) *socktype = type;
+#endif
 }
 
 #ifdef AF_INET6
@@ -240,24 +209,17 @@ static int mapSocketError(int err) {
 
 static void setSocketError(int err) {
     g_socket_last_error = mapSocketError(err);
-#ifdef _WIN32
-    snprintf(g_socket_last_error_msg, sizeof(g_socket_last_error_msg), "err %d", err);
-#else
-    snprintf(g_socket_last_error_msg, sizeof(g_socket_last_error_msg), "%s", strerror(err));
-#endif
 }
 
-/* A blocked socket call gives up on Ctrl-C. On macOS and Linux a front end's own
- * SIGINT handler (pascal, clike, rea) sets the VM's abort flags and not the
- * runtime's SIGINT flag, so look at both; a worker thread's VM answers to its
- * owner's. Before, a server blocked in socketAccept outlived Ctrl-C. */
+/* A blocked socket call gives up on Ctrl-C, as a request does (vmCallInterrupted). In a task it is
+ * for the main program to take: the whole program ends with it, and that ends the call. */
 static bool socketConsumeInterrupt(VM *vm) {
     VM *root = vm ? (vm->threadOwner ? vm->threadOwner : vm) : NULL;
     bool aborted = (vm && vm->abort_requested) || (root && root->abort_requested);
-    if (!aborted && !pscalRuntimeConsumeSigint()) {
+    if (!aborted && !vmCallInterrupted(vm)) {
         return false;
     }
-    if (vm) {
+    if (vm && !frontendIsShell()) {
         vm->abort_requested = true;
         vm->exit_requested = true;
     }
@@ -306,7 +268,105 @@ static int socketWaitReadable(VM *vm, int fd) {
         return -1;
     }
 }
+
+/* Whether a socket's calls wait, and the flags it has. */
+static bool socketWaits(int fd, int *flags) {
+    *flags = fcntl(vprocTagHostFd(fd), F_GETFL, 0);
+    return *flags != -1 && !(*flags & O_NONBLOCK);
+}
+
+/* Several threads may wait for one socket, and the first to run takes what has come. The others wait on:
+ * this gives -1 and EAGAIN then, where accept() alone would wait and hear of nothing else. */
+static int socketAccept(int fd) {
+    int flags;
+    if (socketWaits(fd, &flags)) {
+        (void)fcntl(vprocTagHostFd(fd), F_SETFL, flags | O_NONBLOCK);
+    }
+    int r = (int)accept(fd, NULL, NULL);
+    /* On Apple's systems the new socket has the listening one's flags. */
+    if (r >= 0 && (flags = fcntl(vprocTagHostFd(r), F_GETFL, 0)) != -1 && (flags & O_NONBLOCK)) {
+        (void)fcntl(vprocTagHostFd(r), F_SETFL, flags & ~O_NONBLOCK);
+    }
+    return r;
+}
+
+/* connect() and send() on a socket that waits, which can take as long as the other side likes: these give
+ * up when the program is to end. */
+static int socketConnectTo(VM *vm, int fd, const struct sockaddr *addr, socklen_t len) {
+    int flags;
+    if (!socketWaits(fd, &flags) || fcntl(vprocTagHostFd(fd), F_SETFL, flags | O_NONBLOCK) != 0) {
+        return connect(fd, addr, len);
+    }
+    int error = connect(fd, addr, len) == 0 ? 0 : errno;
+    while (error == EINPROGRESS || error == EINTR) {
+        if (socketConsumeInterrupt(vm)) {
+            error = EINTR;
+            break;
+        }
+        short revents = 0;
+        int ready = socketPollOne(fd, POLLOUT, 200, &revents);
+        if (ready > 0) {
+            socklen_t size = sizeof(error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
+                error = errno;
+            }
+            break;
+        }
+        if (ready < 0 && errno != EINTR) {
+            error = errno;
+        }
+    }
+    (void)fcntl(vprocTagHostFd(fd), F_SETFL, flags);
+    errno = error;
+    return error == 0 ? 0 : -1;
+}
+
+static ssize_t socketSendAll(VM *vm, int fd, const char *data, size_t len) {
+    int flags;
+    if (!socketWaits(fd, &flags)) {
+        return send(fd, data, len, 0);
+    }
+#if defined(__APPLE__)
+    /* send() takes no notice of MSG_DONTWAIT there. It gives up after this time, and says what it has sent. */
+    const struct timeval slice = {0, 200 * 1000};
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &slice, sizeof(slice));
 #endif
+    size_t sent = 0;
+    for (;;) {
+        ssize_t n = send(fd, data + sent, len - sent, MSG_DONTWAIT);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return sent > 0 ? (ssize_t)sent : -1;
+        }
+        sent += n > 0 ? (size_t)n : 0;
+        if (n >= 0 && sent == len) {
+            return (ssize_t)sent;
+        }
+        if (socketConsumeInterrupt(vm)) {
+            errno = EINTR;
+            return -1;
+        }
+        short revents = 0;
+        (void)socketPollOne(fd, POLLOUT, 200, &revents);
+    }
+}
+#endif
+
+/* A name lookup can take half a minute. In the app the program's wait for it ends with the program
+ * (vprocRunApart); a host's resolver can't be broken off. */
+static int socketLookUp(VM *vm, const char *host, const char *port, const struct addrinfo *hints,
+                        struct addrinfo **res) {
+#if defined(PSCAL_TARGET_IOS)
+    if (!vmWaitBegin(vm)) {
+        return EAI_FAIL;
+    }
+    int error = pscalHostsGetAddrInfo(host, port, hints, res);
+    vmWaitEnd(vm);
+    return error;
+#else
+    (void)vm;
+    return pscalHostsGetAddrInfo(host, port, hints, res);
+#endif
+}
 
 static void setSocketAddrInfoError(int err) {
 #ifdef _WIN32
@@ -333,9 +393,6 @@ static void setSocketAddrInfoError(int err) {
             g_socket_last_error = 1;
             break;
     }
-    const char* msg = gai_strerrorA(err);
-    if (!msg) msg = "name resolution failure";
-    snprintf(g_socket_last_error_msg, sizeof(g_socket_last_error_msg), "%s", msg);
 #else
     switch (err) {
 #ifdef EAI_AGAIN
@@ -355,9 +412,6 @@ static void setSocketAddrInfoError(int err) {
             g_socket_last_error = 1;
             break;
     }
-    const char* msg = gai_strerror(err);
-    if (!msg) msg = "name resolution failure";
-    snprintf(g_socket_last_error_msg, sizeof(g_socket_last_error_msg), "%s", msg);
 #endif
 }
 
@@ -836,6 +890,9 @@ static size_t headerAccumCallback(char *buffer, size_t size, size_t nitems, void
 
 #define MAX_HTTP_SESSIONS 32
 static HttpSession g_http_sessions[MAX_HTTP_SESSIONS];
+// The run (vmRunKey) that has the slot, or NULL. In the app every tab's programs share the table:
+// a session is only there for the run that opened it, and goes with it.
+static _Atomic(const void*) g_http_session_run[MAX_HTTP_SESSIONS];
 static unsigned int g_http_session_gen = 0;
 
 // One lock per session slot. The program's thread is not the only one that
@@ -856,9 +913,9 @@ static void httpSessionLocksInit(void) {
 }
 
 // Locks session slot `id` and returns it, or returns -1 (nothing locked) for
-// an id outside the table.
-static int httpSessionLock(int id) {
-    if (id < 0 || id >= MAX_HTTP_SESSIONS) return -1;
+// an id outside the table or a session that isn't this run's.
+static int httpSessionLock(VM* vm, int id) {
+    if (id < 0 || id >= MAX_HTTP_SESSIONS || atomic_load(&g_http_session_run[id]) != vmRunKey(vm)) return -1;
     pthread_once(&g_http_session_locks_once, httpSessionLocksInit);
     pthread_mutex_lock(&g_http_session_locks[id]);
     return id;
@@ -868,13 +925,34 @@ static void httpSessionUnlock(int locked) {
     if (locked >= 0) pthread_mutex_unlock(&g_http_session_locks[locked]);
 }
 
-static int httpAllocSession(void) {
+static void httpFreeSession(int id);
+
+// The run is over: what it left open is closed.
+static void httpRunEnded(const void* run) {
     for (int i = 0; i < MAX_HTTP_SESSIONS; i++) {
-    httpSessionLock(i);
-    if (!g_http_sessions[i].active) {
+        if (atomic_load(&g_http_session_run[i]) != run) continue;
+        pthread_once(&g_http_session_locks_once, httpSessionLocksInit);
+        pthread_mutex_lock(&g_http_session_locks[i]);
+        if (atomic_load(&g_http_session_run[i]) == run) httpFreeSession(i);
+        httpSessionUnlock(i);
+    }
+}
+
+static int httpAllocSession(VM* vm) {
+    const void* run = vmRunKey(vm);
+    vmAtRunEnd(httpRunEnded);
+    for (int i = 0; i < MAX_HTTP_SESSIONS; i++) {
+        // Taken before it is locked: the lock of a slot in use is held for a whole request.
+        const void* none = NULL;
+        if (!atomic_compare_exchange_strong(&g_http_session_run[i], &none, run)) continue;
+        httpSessionLock(vm, i);
         memset(&g_http_sessions[i], 0, sizeof(HttpSession));
         g_http_sessions[i].curl = curl_easy_init();
-        if (!g_http_sessions[i].curl) { httpSessionUnlock(i); return -1; }
+        if (!g_http_sessions[i].curl) {
+            atomic_store(&g_http_session_run[i], NULL);
+            httpSessionUnlock(i);
+            return -1;
+        }
         g_http_sessions[i].timeout_ms = 15000; // default 15s
         g_http_sessions[i].follow_redirects = 1;
         g_http_sessions[i].user_agent = strdup("PscalInterpreter/1.0");
@@ -890,8 +968,6 @@ static int httpAllocSession(void) {
         g_http_sessions[i].gen = __atomic_add_fetch(&g_http_session_gen, 1, __ATOMIC_RELAXED);
         httpSessionUnlock(i);
         return i;
-    }
-    httpSessionUnlock(i);
     }
     return -1;
 }
@@ -921,28 +997,62 @@ static void httpFreeSession(int id) {
     if (s->last_headers) { free(s->last_headers); s->last_headers = NULL; }
     if (s->last_error_msg) { free(s->last_error_msg); s->last_error_msg = NULL; }
     s->active = 0;
+    atomic_store(&g_http_session_run[id], NULL);
 }
 
-static HttpSession* httpGet(int id) {
-    if (id < 0 || id >= MAX_HTTP_SESSIONS) return NULL;
+static HttpSession* httpGet(VM* vm, int id) {
+    if (id < 0 || id >= MAX_HTTP_SESSIONS || atomic_load(&g_http_session_run[id]) != vmRunKey(vm)) return NULL;
     if (!g_http_sessions[id].active) return NULL;
     return &g_http_sessions[id];
 }
 
+#if LIBCURL_VERSION_NUM >= 0x072000
+static int httpStopCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+#else
+static int httpStopCallback(void* clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
+#endif
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return vmCallInterrupted((VM*)clientp) ? 1 : 0;
+}
+
+CURLcode pscalHttpPerform(VM* vm, CURL* easy) {
+#if LIBCURL_VERSION_NUM >= 0x072000
+    curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, httpStopCallback);
+    curl_easy_setopt(easy, CURLOPT_XFERINFODATA, vm);
+#else
+    curl_easy_setopt(easy, CURLOPT_PROGRESSFUNCTION, httpStopCallback);
+    curl_easy_setopt(easy, CURLOPT_PROGRESSDATA, vm);
+#endif
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+    return curl_easy_perform(easy);
+}
+
+// The wait before another try. False if the program is to end.
+static bool httpWaitToRetry(VM* vm, long ms) {
+    while (ms > 0) {
+        long slice = ms > 50 ? 50 : ms;
+        if (vmCallInterrupted(vm)) return false;
+        sleep_ms(slice);
+        ms -= slice;
+    }
+    return !vmCallInterrupted(vm);
+}
+
 // httpSession(): Integer
-Value vmBuiltinHttpSession(VM* vm, int arg_count, Value* args) {
+static Value httpSessionWork(VM* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) {
         runtimeError(vm, "httpSession expects no arguments.");
         return makeInt(-1);
     }
-    int id = httpAllocSession();
+    int id = httpAllocSession(vm);
     if (id < 0) {
         runtimeError(vm, "httpSession: no free session slots or curl init failed.");
         return makeInt(-1);
     }
     return makeInt(id);
 }
+PSCAL_CURL_BUILTIN(vmBuiltinHttpSession, httpSessionWork)
 
 // httpClose(session): void
 static Value httpCloseUnlocked(VM* vm, int arg_count, Value* args) {
@@ -1015,7 +1125,7 @@ static Value httpSetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpSetHeader expects (session:int, name:string, value:string).");
         return makeVoid();
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) { runtimeError(vm, "httpSetHeader: invalid session id."); return makeVoid(); }
     size_t line_len = strlen(AS_STRING(args[1])) + 2 + strlen(AS_STRING(args[2])) + 1;
     char* line = (char*)malloc(line_len);
@@ -1032,7 +1142,7 @@ static Value httpClearHeadersUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpClearHeaders expects 1 integer session id.");
         return makeVoid();
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) { runtimeError(vm, "httpClearHeaders: invalid session id."); return makeVoid(); }
     if (s->headers) { curl_slist_free_all(s->headers); s->headers = NULL; }
     return makeVoid();
@@ -1044,7 +1154,7 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpSetOption expects (session:int, key:string, value:int|string).");
         return makeVoid();
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) { runtimeError(vm, "httpSetOption: invalid session id."); return makeVoid(); }
     const char* key = AS_STRING(args[1]);
     if (strcasecmp(key, "timeout_ms") == 0 && IS_INTLIKE(args[2])) {
@@ -1159,7 +1269,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpRequest expects (session:int, method:string, url:string, body:string|mstream|nil, out:mstream).");
         return makeInt(-1);
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) { runtimeError(vm, "httpRequest: invalid session id."); return makeInt(-1); }
 
     const char* method = AS_STRING(args[1]) ? AS_STRING(args[1]) : "GET";
@@ -1194,7 +1304,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
             AS_MSTREAM(args[4])->buffer[0] = '\0';
         }
 
-        FILE* f = fopen(path, "rb");
+        FILE* f = vmOpenFile(vm, path, "rb");
         if (!f) {
             if (s->last_error_msg) { free(s->last_error_msg); }
             s->last_error_msg = strdup("cannot open local file");
@@ -1204,7 +1314,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         }
         unsigned char buf[8192];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        while ((n = vmReadFile(vm, buf, 1, sizeof(buf), f)) > 0) {
             if (AS_MSTREAM(args[4])->capacity < AS_MSTREAM(args[4])->size + (int)n + 1) {
                 int newcap = AS_MSTREAM(args[4])->size + (int)n + 1;
                 unsigned char* newbuf = (unsigned char*)realloc(AS_MSTREAM(args[4])->buffer, (size_t)newcap);
@@ -1228,7 +1338,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         AS_MSTREAM(args[4])->buffer[nread] = '\0';
         // If an out_file is configured, mirror content to that file
         if (s->out_file && s->out_file[0] && AS_MSTREAM(args[4]) && AS_MSTREAM(args[4])->buffer) {
-            FILE* of = fopen(s->out_file, "wb");
+            FILE* of = vmOpenFile(vm, s->out_file, "wb");
             if (of) {
                 fwrite(AS_MSTREAM(args[4])->buffer, 1, (size_t)AS_MSTREAM(args[4])->size, of);
                 fclose(of);
@@ -1310,7 +1420,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         AS_MSTREAM(args[4])->buffer[payload.length] = '\0';
 
         if (s->out_file && s->out_file[0]) {
-            FILE* of = fopen(s->out_file, "wb");
+            FILE* of = vmOpenFile(vm, s->out_file, "wb");
             if (of) {
                 if (payload.length > 0) fwrite(payload.data, 1, payload.length, of);
                 fclose(of);
@@ -1351,7 +1461,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     FILE* tmp_out_file = NULL; // closed before return
     DualSink dual = (DualSink){0};
     if (s->out_file && s->out_file[0]) {
-        tmp_out_file = fopen(s->out_file, "wb");
+        tmp_out_file = vmOpenFile(vm, s->out_file, "wb");
         if (!tmp_out_file) {
             s->last_error_code = 2;
             if (s->last_error_msg) free(s->last_error_msg);
@@ -1389,7 +1499,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     }
     FILE* upload_fp = NULL;
     if (s->upload_file && s->upload_file[0]) {
-        upload_fp = fopen(s->upload_file, "rb");
+        upload_fp = vmOpenFile(vm, s->upload_file, "rb");
         if (!upload_fp) {
             s->last_error_code = 2;
             if (s->last_error_msg) free(s->last_error_msg);
@@ -1469,8 +1579,8 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     long delay = s->retry_delay_ms;
     int attempt = 0;
     while (1) {
-        res = tls_res == CURLE_OK ? curl_easy_perform(s->curl) : tls_res;
-        if (tls_res != CURLE_OK) break;
+        res = tls_res == CURLE_OK ? pscalHttpPerform(vm, s->curl) : tls_res;
+        if (tls_res != CURLE_OK || res == CURLE_ABORTED_BY_CALLBACK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(s->curl, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -1483,7 +1593,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
         if (AS_MSTREAM(args[4])->buffer && AS_MSTREAM(args[4])->capacity > 0) AS_MSTREAM(args[4])->buffer[0] = '\0';
         if (tmp_out_file) {
             fclose(tmp_out_file);
-            tmp_out_file = fopen(s->out_file, "wb");
+            tmp_out_file = vmOpenFile(vm, s->out_file, "wb");
             if (!tmp_out_file) {
                 s->last_error_code = 2;
                 if (s->last_error_msg) free(s->last_error_msg);
@@ -1493,7 +1603,8 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
             dual.f = tmp_out_file;
         }
         if (upload_fp) fseeko(upload_fp, 0, SEEK_SET);
-        if (delay > 0) { sleep_ms(delay); delay *= 2; }
+        if (!httpWaitToRetry(vm, delay)) break;
+        delay *= 2;
     }
 
     if (upload_fp) fclose(upload_fp);
@@ -1533,7 +1644,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpRequestToFile expects (session:int, method:string, url:string, body:string|mstream|nil, out:string).");
         return makeInt(-1);
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) { runtimeError(vm, "httpRequestToFile: invalid session id."); return makeInt(-1); }
 
     const char* method = AS_STRING(args[1]) ? AS_STRING(args[1]) : "GET";
@@ -1564,14 +1675,14 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     // Handle file:// specially
     if (url && strncasecmp(url, "file://", 7) == 0) {
         const char* path = url + 7;
-        FILE* in = fopen(path, "rb");
+        FILE* in = vmOpenFile(vm, path, "rb");
         if (!in) {
             s->last_error_code = 2;
             s->last_error_msg = strdup("cannot open local file");
             runtimeError(vm, "httpRequestToFile: cannot open local file '%s'", path);
             return makeInt(-1);
         }
-        FILE* out = fopen(out_path, "wb");
+        FILE* out = vmOpenFile(vm, out_path, "wb");
         if (!out) {
             fclose(in);
             s->last_error_code = 2;
@@ -1580,7 +1691,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
             return makeInt(-1);
         }
         char buf[8192]; size_t total = 0; size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        while ((n = vmReadFile(vm, buf, 1, sizeof(buf), in)) > 0) {
             fwrite(buf, 1, n, out); total += n;
         }
         fclose(in); fclose(out);
@@ -1616,7 +1727,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
             return makeInt(-1);
         }
 
-        FILE* out = fopen(out_path, "wb");
+        FILE* out = vmOpenFile(vm, out_path, "wb");
         if (!out) {
             s->last_error_code = 2;
             if (s->last_error_msg) free(s->last_error_msg);
@@ -1648,7 +1759,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     }
 
     // Network path
-    FILE* out = fopen(out_path, "wb");
+    FILE* out = vmOpenFile(vm, out_path, "wb");
     if (!out) {
         s->last_error_code = 2;
         s->last_error_msg = strdup("cannot open out file");
@@ -1680,7 +1791,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     }
     FILE* upload_fp = NULL;
     if (s->upload_file && s->upload_file[0]) {
-        upload_fp = fopen(s->upload_file, "rb");
+        upload_fp = vmOpenFile(vm, s->upload_file, "rb");
         if (!upload_fp) {
             s->last_error_code = 2;
             s->last_error_msg = strdup("cannot open upload file");
@@ -1744,8 +1855,8 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     long delay = s->retry_delay_ms;
     int attempt = 0;
     while (1) {
-        res = tls_res == CURLE_OK ? curl_easy_perform(s->curl) : tls_res;
-        if (tls_res != CURLE_OK) break;
+        res = tls_res == CURLE_OK ? pscalHttpPerform(vm, s->curl) : tls_res;
+        if (tls_res != CURLE_OK || res == CURLE_ABORTED_BY_CALLBACK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(s->curl, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -1756,7 +1867,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
         if (s->last_error_msg) { free(s->last_error_msg); s->last_error_msg = NULL; }
         if (upload_fp) fseeko(upload_fp, 0, SEEK_SET);
         fclose(out);
-        out = fopen(out_path, "wb");
+        out = vmOpenFile(vm, out_path, "wb");
         if (!out) {
             s->last_error_code = 2;
             if (s->last_error_msg) free(s->last_error_msg);
@@ -1766,7 +1877,8 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
             return makeInt(-1);
         }
         curl_easy_setopt(s->curl, CURLOPT_WRITEDATA, out);
-        if (delay > 0) { sleep_ms(delay); delay *= 2; }
+        if (!httpWaitToRetry(vm, delay)) break;
+        delay *= 2;
     }
     if (upload_fp) fclose(upload_fp);
     if (res == CURLE_OK && http_code < 500) {
@@ -1799,7 +1911,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
    - requestBody can be a string or a memory stream.
    Returns: a memory stream containing the API response.
 */
-Value vmBuiltinApiSend(VM* vm, int arg_count, Value* args) {
+static Value apiSendWork(VM* vm, int arg_count, Value* args) {
     if (arg_count != 2) {
         runtimeError(vm, "apiSend expects 2 arguments (URL: String, RequestBody: String/MStream).");
         return makeVoid(); // Return void on error
@@ -1873,7 +1985,7 @@ Value vmBuiltinApiSend(VM* vm, int arg_count, Value* args) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)request_body_length);
     }
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = pscalHttpPerform(vm, curl);
     long http_code = 0;
     if (res == CURLE_OK) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -1881,7 +1993,9 @@ Value vmBuiltinApiSend(VM* vm, int arg_count, Value* args) {
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK) {
-        runtimeError(vm, "apiSend: curl_easy_perform() failed: %s", curl_easy_strerror(res));
+        if (res != CURLE_ABORTED_BY_CALLBACK) {
+            runtimeError(vm, "apiSend: curl_easy_perform() failed: %s", curl_easy_strerror(res));
+        }
         // Free response_stream here as it's an error condition
         releaseMStream(response_stream);
         return makeVoid();
@@ -1895,6 +2009,7 @@ Value vmBuiltinApiSend(VM* vm, int arg_count, Value* args) {
     // Return the response as a memory stream
     return makeMStream(response_stream);
 }
+PSCAL_CURL_BUILTIN(vmBuiltinApiSend, apiSendWork)
 
 Value vmBuiltinApiReceive(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1) {
@@ -1981,7 +2096,6 @@ Value vmBuiltinSocketCreate(VM* vm, int arg_count, Value* args) {
 #endif
     }
 #endif
-    registerSocketInfo(s, family, socktype);
     g_socket_last_error = 0;
     return makeInt(s);
 }
@@ -2000,7 +2114,6 @@ Value vmBuiltinSocketClose(VM* vm, int arg_count, Value* args) {
     if (r != 0) setSocketError(errno);
 #endif
     if (r != 0) return makeInt(-1);
-    unregisterSocketInfo(s);
     g_socket_last_error = 0;
     return makeInt(0);
 }
@@ -2019,9 +2132,8 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
     if (!host) host = "";
     int port = (int)AS_INTEGER(args[2]);
     char portstr[16]; snprintf(portstr, sizeof(portstr), "%d", port);
-    int family = AF_INET;
-    int socktype = SOCK_STREAM;
-    lookupSocketInfo(s, &family, &socktype);
+    int family, socktype;
+    socketKind(s, &family, &socktype);
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -2047,7 +2159,7 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
         hints.ai_flags |= AI_ADDRCONFIG;
     }
 #endif
-    int gai_err = pscalHostsGetAddrInfo(host, portstr, &hints, &res);
+    int gai_err = socketLookUp(vm, host, portstr, &hints, &res);
     if (gai_err != 0) {
         if (res) pscalHostsFreeAddrInfo(res);
         setSocketAddrInfoError(gai_err);
@@ -2073,7 +2185,7 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
 #ifdef _WIN32
             if (connect(s, rp->ai_addr, (int)rp->ai_addrlen) == 0) {
 #else
-            if (connect(s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
+            if (socketConnectTo(vm, s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
 #endif
                 connected = 1;
                 break;
@@ -2086,7 +2198,7 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
 #ifdef _WIN32
                 if (connect(s, rp->ai_addr, (int)rp->ai_addrlen) == 0) {
 #else
-                if (connect(s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
+                if (socketConnectTo(vm, s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
 #endif
                     connected = 1;
                     break;
@@ -2098,7 +2210,7 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
 #ifdef _WIN32
                 if (connect(s, (struct sockaddr*)&mapped, sizeof(mapped)) == 0) {
 #else
-                if (connect(s, (struct sockaddr*)&mapped, (socklen_t)sizeof(mapped)) == 0) {
+                if (socketConnectTo(vm, s, (struct sockaddr*)&mapped, (socklen_t)sizeof(mapped)) == 0) {
 #endif
                     connected = 1;
                     break;
@@ -2113,7 +2225,7 @@ Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
 #ifdef _WIN32
             if (connect(s, rp->ai_addr, (int)rp->ai_addrlen) == 0) {
 #else
-            if (connect(s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
+            if (socketConnectTo(vm, s, rp->ai_addr, (socklen_t)rp->ai_addrlen) == 0) {
 #endif
                 connected = 1;
                 break;
@@ -2160,8 +2272,8 @@ Value vmBuiltinSocketBind(VM* vm, int arg_count, Value* args) {
     }
     int s = (int)AS_INTEGER(args[0]);
     int port = (int)AS_INTEGER(args[1]);
-    int family = AF_INET;
-    lookupSocketInfo(s, &family, NULL);
+    int family;
+    socketKind(s, &family, NULL);
     int r = -1;
     int optval = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&optval, sizeof(optval));
@@ -2205,8 +2317,8 @@ Value vmBuiltinSocketBindAddr(VM* vm, int arg_count, Value* args) {
     const char* host = valueToCStringLike(&args[1]);
     if (!host) host = "127.0.0.1";
     int port = (int)AS_INTEGER(args[2]);
-    int family = AF_INET;
-    lookupSocketInfo(s, &family, NULL);
+    int family;
+    socketKind(s, &family, NULL);
     int r = -1;
     int optval = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&optval, sizeof(optval));
@@ -2293,21 +2405,19 @@ Value vmBuiltinSocketAccept(VM* vm, int arg_count, Value* args) {
         return makeInt(-1);
     }
     int s = (int)AS_INTEGER(args[0]);
-    int parent_family = AF_INET;
-    int parent_type = SOCK_STREAM;
-    lookupSocketInfo(s, &parent_family, &parent_type);
     int r = -1;
     for (;;) {
 #ifndef _WIN32
         if (socketWaitReadable(vm, s) != 0) {
             return makeInt(-1);
         }
+        r = socketAccept(s);
 #else
         if (socketConsumeInterrupt(vm)) {
             return makeInt(-1);
         }
-#endif
         r = (int)accept(s, NULL, NULL);
+#endif
         if (r >= 0) {
             break;
         }
@@ -2325,7 +2435,6 @@ Value vmBuiltinSocketAccept(VM* vm, int arg_count, Value* args) {
 #endif
         return makeInt(-1);
     }
-    registerSocketInfo(r, parent_family, parent_type);
     g_socket_last_error = 0;
     return makeInt(r);
 }
@@ -2388,7 +2497,11 @@ Value vmBuiltinSocketSend(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "socketSend data must be string or mstream.");
         return makeInt(-1);
     }
+#ifdef _WIN32
     int sent = (int)send(s, data, len, 0);
+#else
+    int sent = (int)socketSendAll(vm, s, data, len);
+#endif
     if (sent < 0) {
 #ifdef _WIN32
         int e = WSAGetLastError();
@@ -2424,13 +2537,14 @@ Value vmBuiltinSocketReceive(VM* vm, int arg_count, Value* args) {
             releaseMStream(ms);
             return makeMStream(NULL);
         }
+        n = (int)recv(s, ms->buffer, maxlen, MSG_DONTWAIT);  /* another thread may have been faster */
 #else
         if (socketConsumeInterrupt(vm)) {
             releaseMStream(ms);
             return makeMStream(NULL);
         }
-#endif
         n = (int)recv(s, ms->buffer, maxlen, 0);
+#endif
         if (n >= 0) {
             break;
         }
@@ -2468,10 +2582,10 @@ Value vmBuiltinSocketSetBlocking(VM* vm, int arg_count, Value* args) {
     int r = ioctlsocket(s, FIONBIO, &mode);
     if (r != 0) setSocketError(WSAGetLastError());
 #else
-    int flags = fcntl(s, F_GETFL, 0);
+    int flags = fcntl(vprocTagHostFd(s), F_GETFL, 0);
     if (flags < 0) { setSocketError(errno); return makeInt(-1); }
     if (blocking) flags &= ~O_NONBLOCK; else flags |= O_NONBLOCK;
-    int r = fcntl(s, F_SETFL, flags);
+    int r = fcntl(vprocTagHostFd(s), F_SETFL, flags);
     if (r != 0) setSocketError(errno);
 #endif
     if (r != 0) return makeInt(-1);
@@ -2513,7 +2627,11 @@ Value vmBuiltinSocketPoll(VM* vm, int arg_count, Value* args) {
     if (flags & 1) events |= POLLIN;
     if (flags & 2) events |= POLLOUT;
     short revents = 0;
-    int r = socketPollOne(s, events, timeout, &revents);
+    int r = -1;
+    if (vmWaitBegin(vm)) {
+        r = socketPollOne(s, events, timeout, &revents);
+        vmWaitEnd(vm);
+    }
     if (r < 0) {
         setSocketError(errno);
         return makeInt(-1);
@@ -2560,7 +2678,7 @@ Value vmBuiltinDnsLookup(VM* vm, int arg_count, Value* args) {
             pscalHostsFreeAddrInfo(res);
             res = NULL;
         }
-        e = pscalHostsGetAddrInfo(host, NULL, &hints, &res);
+        e = socketLookUp(vm, host, NULL, &hints, &res);
         if (e == 0) {
             break;
         }
@@ -2741,7 +2859,7 @@ static int httpJobCancelRequested(HttpAsyncJob* j) {
     if (!j || !j->threadVm) return 0;
     // Cancel, kill and pool shutdown alike: a transfer still running at
     // program exit would otherwise hold up the exit until it finished.
-    return vmThreadStopRequested(j->threadVm) ? 1 : 0;
+    return vmCallInterrupted(j->threadVm) ? 1 : 0;
 }
 
 #if LIBCURL_VERSION_NUM >= 0x072000
@@ -2902,7 +3020,7 @@ static void httpAsyncJobFree(void* user_data) {
     free(job);
 }
 
-static void httpAsyncWork(VM* threadVm, void* user_data) {
+static void httpAsyncTransfer(VM* threadVm, void* user_data) {
     HttpAsyncJob* job = (HttpAsyncJob*)user_data;
     if (!job || !threadVm) {
         return;
@@ -2938,7 +3056,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
     // file:// fast-path
     if (job->url && strncasecmp(job->url, "file://", 7) == 0) {
         const char* path = job->url + 7;
-        FILE* in = fopen(path, "rb");
+        FILE* in = vmOpenFile(threadVm, path, "rb");
         if (!in) {
             job->status = -1;
             job->error = strdup("cannot open local file");
@@ -2963,7 +3081,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
                 httpAsyncFinish(threadVm, job);
         return;
             }
-            n = fread(buf, 1, sizeof(buf), in);
+            n = vmReadFile(threadVm, buf, 1, sizeof(buf), in);
             if (n == 0) break;
             writeCallback(buf, 1, n, job->result);
             total += n;
@@ -3015,7 +3133,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
         return;
         }
         if (job->out_file && job->out_file[0] && job->result && job->result->buffer) {
-            FILE* of = fopen(job->out_file, "wb");
+            FILE* of = vmOpenFile(threadVm, job->out_file, "wb");
             if (of) { fwrite(job->result->buffer, 1, (size_t)job->result->size, of); fclose(of); }
         }
         // headers
@@ -3073,7 +3191,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
         job->result->buffer[payload.length] = '\0';
 
         if (job->out_file && job->out_file[0]) {
-            FILE* of = fopen(job->out_file, "wb");
+            FILE* of = vmOpenFile(threadVm, job->out_file, "wb");
             if (of) {
                 if (payload.length > 0) fwrite(payload.data, 1, payload.length, of);
                 fclose(of);
@@ -3120,7 +3238,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
     FILE* tmp_file = NULL;
     DualSink dual = (DualSink){0};
     if (job->out_file && job->out_file[0]) {
-        tmp_file = fopen(job->out_file, "wb");
+        tmp_file = vmOpenFile(threadVm, job->out_file, "wb");
         if (tmp_file) { dual.f = tmp_file; }
         dual.ms = job->result;
         curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, dualWriteCallback);
@@ -3165,7 +3283,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
 #endif
     FILE* upload_fp = NULL;
     if (job->upload_file && job->upload_file[0]) {
-        upload_fp = fopen(job->upload_file, "rb");
+        upload_fp = vmOpenFile(threadVm, job->upload_file, "rb");
         if (!upload_fp) {
             job->status = -1; job->error = strdup("cannot open upload file");
             if (tmp_file) fclose(tmp_file);
@@ -3224,7 +3342,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
     int attempt = 0;
     while (1) {
         res = tls_res == CURLE_OK ? curl_easy_perform(eh) : tls_res;
-        if (tls_res != CURLE_OK) break;
+        if (tls_res != CURLE_OK || res == CURLE_ABORTED_BY_CALLBACK) break;
         if (res == CURLE_OK) {
             curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &http_code);
             if (http_code < 500) break;
@@ -3236,7 +3354,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
         if (job->result) { job->result->size = 0; if (job->result->buffer) job->result->buffer[0] = '\0'; }
         if (tmp_file) {
             fclose(tmp_file);
-            tmp_file = fopen(job->out_file, "wb");
+            tmp_file = vmOpenFile(threadVm, job->out_file, "wb");
             if (!tmp_file) {
                 job->status = -1;
                 job->last_error_code = 2;
@@ -3250,7 +3368,8 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
             dual.f = tmp_file;
         }
         if (upload_fp) fseeko(upload_fp, 0, SEEK_SET);
-        if (delay > 0) { sleep_ms(delay); delay *= 2; }
+        if (!httpWaitToRetry(threadVm, delay)) break;
+        delay *= 2;
     }
     if (upload_fp) fclose(upload_fp);
     if (res == CURLE_OK && http_code < 500) {
@@ -3272,6 +3391,12 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
     if (eh) curl_easy_cleanup(eh);
     httpAsyncFinish(threadVm, job);
         return;
+}
+
+static void httpAsyncWork(VM* threadVm, void* user_data) {
+    int kills = vprocKillsWait();
+    httpAsyncTransfer(threadVm, user_data);
+    vprocKillsAct(kills);
 }
 
 // HttpRequestAsync(session, method, url, bodyStrOrMStreamOrNil): Integer (async id)
@@ -3299,7 +3424,7 @@ static Value httpRequestAsyncUnlocked(VM* vm, int arg_count, Value* args) {
         }
     }
     // Snapshot session options for thread safety
-    HttpSession* s = httpGet(job->session);
+    HttpSession* s = httpGet(vm, job->session);
     if (s) {
         job->session_valid = true;
         job->session_gen = s->gen;
@@ -3389,7 +3514,7 @@ static Value httpRequestAsyncToFileUnlocked(VM* vm, int arg_count, Value* args) 
     }
     job->out_file = strdup(AS_STRING(args[4]));
     // Snapshot session options for thread safety
-    HttpSession* s = httpGet(job->session);
+    HttpSession* s = httpGet(vm, job->session);
     if (s) {
         job->session_valid = true;
         job->session_gen = s->gen;
@@ -3489,8 +3614,8 @@ static int httpTaskAwaitAndExtract(VM* vm, TaskObj* t, Value* outMstream) {
     Value* sessionField = httpFindRecordField(result, "session");
     Value* genField = httpFindRecordField(result, "session_gen");
     int locked = (sessionField && IS_INTLIKE(*sessionField))
-                     ? httpSessionLock((int)AS_INTEGER(*sessionField)) : -1;
-    HttpSession* s = locked >= 0 ? httpGet(locked) : NULL;
+                     ? httpSessionLock(vm, (int)AS_INTEGER(*sessionField)) : -1;
+    HttpSession* s = locked >= 0 ? httpGet(vm, locked) : NULL;
     if (s && genField && IS_INTLIKE(*genField) &&
         s->gen == (unsigned int)AS_INTEGER(*genField)) {
         Value* headersField = httpFindRecordField(result, "headers");
@@ -3628,7 +3753,7 @@ static Value httpLastErrorUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpLastError expects 1 integer session id.");
         return makeString("");
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) return makeString("invalid session");
     if (s->last_error_msg) return makeString(s->last_error_msg);
     return makeString("");
@@ -3640,7 +3765,7 @@ static Value httpGetLastHeadersUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpGetLastHeaders expects 1 integer session id.");
         return makeString("");
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) return makeString("invalid session");
     if (s->last_headers) return makeString(s->last_headers);
     return makeString("");
@@ -3652,7 +3777,7 @@ static Value httpErrorCodeUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpErrorCode expects 1 integer session id.");
         return makeInt(-1);
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s) return makeInt(-1);
     return makeInt(s->last_error_code);
 }
@@ -3663,7 +3788,7 @@ static Value httpGetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpGetHeader expects (session:int, name:string).");
         return makeString("");
     }
-    HttpSession* s = httpGet((int)AS_INTEGER(args[0]));
+    HttpSession* s = httpGet(vm, (int)AS_INTEGER(args[0]));
     if (!s || !s->last_headers) return makeString("");
     const char* name = AS_STRING(args[1]) ? AS_STRING(args[1]) : "";
     size_t name_len = strlen(name);
@@ -3761,14 +3886,17 @@ Value vmBuiltinJsonGet(VM* vm, int arg_count, Value* args) {
 
 // The session builtins, each holding its session's lock for the whole call
 // (see g_http_session_locks). runtimeError only records the error, so every
-// path through the unlocked bodies returns here.
+// path through the unlocked bodies returns here. A kill waits for the end of
+// the call, see PSCAL_CURL_BUILTIN: it would leave the session locked.
 #define HTTP_SESSION_LOCKED_BUILTIN(name, body)                         \
     Value name(VM* vm, int arg_count, Value* args) {                    \
+        int kills = vprocKillsWait();                                   \
         int locked = (arg_count >= 1 && IS_INTLIKE(args[0]))            \
-                         ? httpSessionLock((int)AS_INTEGER(args[0]))   \
+                         ? httpSessionLock(vm, (int)AS_INTEGER(args[0])) \
                          : -1;                                          \
         Value result = body(vm, arg_count, args);                       \
         httpSessionUnlock(locked);                                      \
+        vprocKillsAct(kills);                                           \
         return result;                                                  \
     }
 HTTP_SESSION_LOCKED_BUILTIN(vmBuiltinHttpClose, httpCloseUnlocked)

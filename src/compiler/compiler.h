@@ -3,8 +3,6 @@
 
 #include "ast/ast.h"
 #include "compiler/bytecode.h"
-// Assuming MAX_COMPILER_CONSTANTS is defined here or in another included header like types.h/globals.h
-// If not, define it here. For example: #define MAX_COMPILER_CONSTANTS 128
 
 typedef struct {
     char* name;
@@ -12,7 +10,6 @@ typedef struct {
     char* scope; /* the file it belongs to; NULL: the main program's, or every file's */
 } CompilerConstant;
 
-#define MAX_COMPILER_CONSTANTS 128 // Adjust as needed
 
 void resetCompilerConstants(void);
 void addCompilerConstant(const char* name_original_case, const Value* value, int line);
@@ -25,6 +22,10 @@ void compilerConstantsLeaveRoutine(int outer);
 void compilerSetConstantScope(const char* scope);
 const char* compilerGetConstantScope(void);
 Value evaluateCompileTimeValue(AST* node); // For parser to evaluate const expressions
+// left op right (+ - * div mod) for two integer constants, exactly. *overflows says that the result
+// does not fit: it is the wrapped one in Pascal and CLike, as at run time, and there is none (false) in
+// the languages that make it an error. There is none either (false) for a division by zero.
+bool pscalFoldIntegers(TokenType op, Value left, Value right, Value* out, bool* overflows);
 /* The value of a constant declared with `type` (TYPE_UNKNOWN: with none). A number takes the declared
  * type: `const x: Double = 3` is 3.0, and a QWord is unsigned in q - 6. */
 Value evaluateConstantDeclaration(AST* expr, VarType type);

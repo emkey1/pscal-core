@@ -20,7 +20,14 @@
 #endif
 
 #ifdef SUPPRESS_EXIT
-    #define EXIT_FAILURE_HANDLER() fprintf(stderr, "Suppressed exit call from %s:%d\n", __FILE__, __LINE__)
+    /* A fatal error there can't end the process, in which every other tab lives too. It ends this run:
+     * the program stops before its next instruction, or doesn't compile. The caller goes on until
+     * then, so it still has to leave things whole. */
+    #ifdef __cplusplus
+    extern "C"
+    #endif
+    void pscalRunFail(void);
+    #define EXIT_FAILURE_HANDLER() pscalRunFail()
 #else
     #define EXIT_FAILURE_HANDLER() exit(EXIT_FAILURE)
 #endif
@@ -43,6 +50,15 @@
 #else
 #define PSCAL_THREAD_LOCAL
 #endif
+#endif
+
+// What a call leaves for the next one on the same thread to read, as errno is: IOResult,
+// socketLastError. Per thread on every target, since a program has threads on a host too.
+// (__thread in C++: a thread_local that C defines has no wrapper function to link with.)
+#if defined(__cplusplus)
+#define PSCAL_PER_THREAD __thread
+#else
+#define PSCAL_PER_THREAD _Thread_local
 #endif
 
 // --- Forward Declarations and Typedefs needed by this file ---
@@ -108,7 +124,10 @@ void crtAttributesCapture(CrtAttributes *out);
 void crtAttributesApply(const CrtAttributes *in);
 
 // --- Other Globals ---
-#define MAX_RECURSION_DEPTH 10
+#define MAX_UNIT_DEPTH 200 /* units that use one another */
+/* Routines declared inside one another. The run-time searches for a routine go down their tables, on
+ * a thread's small stack too. */
+#define MAX_ROUTINE_LEVELS 255
 extern PSCAL_THREAD_LOCAL int gParamCount;
 extern PSCAL_THREAD_LOCAL char **gParamValues;
 extern PSCAL_THREAD_LOCAL bool gParamValuesOwned;
@@ -118,7 +137,7 @@ extern PSCAL_THREAD_LOCAL const char *gProgramPath;
 // Per thread, like Free Pascal's InOutRes: Write/BlockRead/BlockWrite set
 // it without a lock, so as a process global one thread's I/O clobbered
 // another thread's IOResult.
-extern PSCAL_THREAD_LOCAL int last_io_error;
+extern PSCAL_PER_THREAD int last_io_error;
 extern PSCAL_THREAD_LOCAL int typeWarn;
 
 #ifdef DEBUG
@@ -137,9 +156,6 @@ extern PSCAL_THREAD_LOCAL int gUppercaseBooleans;    // Non-zero prints TRUE/FAL
 extern PSCAL_THREAD_LOCAL int pascal_semantic_pass_active; // Non-zero only during the main Pascal semantic-analysis pass
 extern PSCAL_THREAD_LOCAL int pascal_semantic_error_count; // Count of semantic/type errors during analysis
 extern PSCAL_THREAD_LOCAL int pascal_parser_error_count;   // Count of parser (syntax) errors
-
-// Mutex protecting shared global tables
-extern pthread_mutex_t globals_mutex;
 
 #define DEFAULT_STRING_CAPACITY 255
 

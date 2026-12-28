@@ -1,4 +1,5 @@
 #include "backend_ast/builtin.h"
+#include "backend_ast/http_call.h"
 #include "core/utils.h"
 #include "common/frontend_kind.h"
 #ifdef ENABLE_EXT_BUILTIN_YYJSON
@@ -269,7 +270,7 @@ static bool openaiAppendHeader(struct curl_slist **headers, const char *value) {
     return true;
 }
 
-static Value vmBuiltinOpenAIChatCompletions(struct VM_s *vm, int arg_count,
+static Value openaiChatWork(struct VM_s *vm, int arg_count,
                                             Value *args) {
     if (arg_count < 2 || arg_count > 5) {
         runtimeError(vm,
@@ -381,10 +382,12 @@ static Value vmBuiltinOpenAIChatCompletions(struct VM_s *vm, int arg_count,
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = pscalHttpPerform(vm, curl);
     if (res != CURLE_OK) {
-        runtimeError(vm, "OpenAIChatCompletions request failed: %s",
-                     curl_easy_strerror(res));
+        if (res != CURLE_ABORTED_BY_CALLBACK) {
+            runtimeError(vm, "OpenAIChatCompletions request failed: %s",
+                         curl_easy_strerror(res));
+        }
         if (buffer.data) {
             free(buffer.data);
         }
@@ -408,6 +411,8 @@ static Value vmBuiltinOpenAIChatCompletions(struct VM_s *vm, int arg_count,
     free(auth_header);
     return result;
 }
+
+static PSCAL_CURL_BUILTIN(vmBuiltinOpenAIChatCompletions, openaiChatWork)
 
 void registerOpenAIChatCompletionsBuiltin(void) {
     registerVmBuiltin("openaichatcompletions", vmBuiltinOpenAIChatCompletions,

@@ -11,7 +11,7 @@
 // These variables are declared as 'extern' in globals.h.
 
 // I/O and type conversion globals
-PSCAL_THREAD_LOCAL int last_io_error = 0; // Error code of this thread's last I/O operation.
+PSCAL_PER_THREAD int last_io_error = 0; // Error code of this thread's last I/O operation.
 PSCAL_THREAD_LOCAL int typeWarn = 1; // Flag to control type warning messages (e.g., 1 for enabled, 0 for disabled).
 
 #ifdef DEBUG
@@ -117,26 +117,3 @@ PSCAL_THREAD_LOCAL Symbol *current_function_symbol = NULL;
 
 // Note: Other global SDL/Audio variables declared in globals.h are typically
 // defined and initialized in their respective .c files (sdl.c, audio.c).
-
-// Mutex definition guarding shared global tables.  Use a recursive mutex so
-// a thread may reacquire the lock when builtins invoke helpers that also
-// touch global interpreter state.
-#if defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER)
-pthread_mutex_t globals_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
-#elif defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP)
-pthread_mutex_t globals_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-#else
-pthread_mutex_t globals_mutex;
-static void initGlobalsMutex(void) __attribute__((constructor));
-static void initGlobalsMutex(void) {
-    pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-#ifdef PTHREAD_MUTEX_RECURSIVE
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-#else
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE_NP);
-#endif
-    pthread_mutex_init(&globals_mutex, &attr);
-    pthread_mutexattr_destroy(&attr);
-}
-#endif

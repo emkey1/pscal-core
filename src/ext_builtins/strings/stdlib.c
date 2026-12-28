@@ -30,6 +30,7 @@
 #include "backend_ast/builtin.h"
 #include "common/path_virtualization.h"
 #include "common/frontend_kind.h"
+#include "vm/vm_fx_policy.h"
 
 /* ------------------------------------------------------------------ */
 /* Argument helpers                                                    */
@@ -1127,14 +1128,14 @@ static const char *stdErrnoText(int err) {
 /* Read a whole file into b. `quiet` (the try_ helpers, D73) reports nothing and
  * just returns false; otherwise a failure is a runtime error. */
 static bool stdReadWholeFileQ(VM *vm, const char *who, const char *path, StdBuf *b, bool quiet) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = vmOpenFile(vm, path, "rb");
     if (!f) {
         if (!quiet) runtimeError(vm, "%s: cannot open '%s': %s.", who, path, stdErrnoText(errno));
         return false;
     }
     char chunk[65536];
     size_t got;
-    while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    while ((got = vmReadFile(vm, chunk, 1, sizeof(chunk), f)) > 0) {
         stdBufAppend(b, chunk, got);
         if (b->failed || b->len > STD_MAX_TEXT_BYTES) {
             fclose(f);
@@ -1287,7 +1288,7 @@ static Value stdWriteImpl(VM *vm, int arg_count, Value *args, const char *mode, 
         runtimeError(vm, "%s expects Text to write.", who);
         return makeVoid();
     }
-    FILE *f = fopen(path, mode);
+    FILE *f = vmOpenFile(vm, path, mode);
     if (!f) {
         runtimeError(vm, "%s: cannot open '%s': %s.", who, path, stdErrnoText(errno));
         return makeVoid();
@@ -1452,37 +1453,7 @@ static Value vmBuiltinStdCpuCount(struct VM_s *vm, int arg_count, Value *args) {
 
 /* aether_cost_note(name, budget_ms, start_ms): one timed call of a function with
  * an @cost budget, under aether --check-cost. The front end reads the clock at
- * the function's entry and calls this at each of its exits; the tally is
- * process-wide (par branches note from their own threads), and the budgets
- * that ran over are reported on stderr when the process exits. */
-typedef struct {
-    char *name;
-    long long budget;
-    long long calls;
-    long long over;
-    long long longest;
-} StdCostRow;
-
-static pthread_mutex_t g_std_cost_mutex = PTHREAD_MUTEX_INITIALIZER;
-static StdCostRow *g_std_cost_rows = NULL;
-static size_t g_std_cost_count = 0;
-static size_t g_std_cost_cap = 0;
-static bool g_std_cost_atexit = false;
-
-static void stdCostReport(void) {
-    pthread_mutex_lock(&g_std_cost_mutex);
-    for (size_t i = 0; i < g_std_cost_count; i++) {
-        const StdCostRow *r = &g_std_cost_rows[i];
-        if (r->over <= 0) continue;
-        fprintf(stderr,
-                "warning: [COST-001] `%s` ran over its @cost budget of %lld ms in %lld of %lld "
-                "call%s; the longest took %lld ms.\n",
-                r->name, r->budget, r->over, r->calls, r->calls == 1 ? "" : "s", r->longest);
-    }
-    fflush(stderr);
-    pthread_mutex_unlock(&g_std_cost_mutex);
-}
-
+ * the function's entry and calls this at each of its exits (pscalCostNote). */
 static Value vmBuiltinStdCostNote(struct VM_s *vm, int arg_count, Value *args) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -1499,46 +1470,7 @@ static Value vmBuiltinStdCostNote(struct VM_s *vm, int arg_count, Value *args) {
         runtimeError(vm, "aether_cost_note expects (Text, Int, Int).");
         return makeVoid();
     }
-    long long budget = (long long)AS_INTEGER(*bv);
-    long long elapsed = now - (long long)AS_INTEGER(*sv);
-    if (elapsed < 0) elapsed = 0;
-    pthread_mutex_lock(&g_std_cost_mutex);
-    StdCostRow *row = NULL;
-    for (size_t i = 0; i < g_std_cost_count; i++) {
-        if (g_std_cost_rows[i].budget == budget && strcmp(g_std_cost_rows[i].name, name) == 0) {
-            row = &g_std_cost_rows[i];
-            break;
-        }
-    }
-    if (!row) {
-        if (g_std_cost_count == g_std_cost_cap) {
-            size_t cap = g_std_cost_cap ? g_std_cost_cap * 2 : 16;
-            StdCostRow *grown = (StdCostRow *)realloc(g_std_cost_rows, cap * sizeof(*grown));
-            if (!grown) {
-                pthread_mutex_unlock(&g_std_cost_mutex);
-                return makeVoid();
-            }
-            g_std_cost_rows = grown;
-            g_std_cost_cap = cap;
-        }
-        char *copy = strdup(name);
-        if (!copy) {
-            pthread_mutex_unlock(&g_std_cost_mutex);
-            return makeVoid();
-        }
-        row = &g_std_cost_rows[g_std_cost_count++];
-        memset(row, 0, sizeof(*row));
-        row->name = copy;
-        row->budget = budget;
-    }
-    row->calls++;
-    if (elapsed > budget) row->over++;
-    if (elapsed > row->longest) row->longest = elapsed;
-    if (!g_std_cost_atexit) {
-        g_std_cost_atexit = true;
-        atexit(stdCostReport);
-    }
-    pthread_mutex_unlock(&g_std_cost_mutex);
+    pscalCostNote(name, (long long)AS_INTEGER(*bv), now - (long long)AS_INTEGER(*sv));
     return makeVoid();
 }
 
@@ -2489,7 +2421,7 @@ static Value stdTryWriteImpl(VM *vm, int arg_count, Value *args, const char *mod
         runtimeError(vm, "%s expects Text to write.", who);
         return makeBoolean(false);
     }
-    FILE *f = fopen(path, mode);
+    FILE *f = vmOpenFile(vm, path, mode);
     if (!f) return makeBoolean(false);
     size_t n = strlen(text);
     bool bad = n > 0 && fwrite(text, 1, n, f) != n;
@@ -2514,7 +2446,7 @@ static Value vmBuiltinStdTryMStreamSave(struct VM_s *vm, int arg_count, Value *a
     char pb[5];
     const char *path = stdPathArg(vm, &args[1], "try_mstream_save", pb);
     if (!ms || !path) return makeBoolean(false);
-    FILE *f = fopen(path, "wb");
+    FILE *f = vmOpenFile(vm, path, "wb");
     if (!f) return makeBoolean(false);
     bool bad = ms->buffer && ms->size > 0 && fwrite(ms->buffer, 1, (size_t)ms->size, f) != (size_t)ms->size;
     if (fclose(f) != 0) bad = true;

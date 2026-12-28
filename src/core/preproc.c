@@ -1,5 +1,8 @@
 #include "core/preproc.h"
+#include "ast/ast.h"
 #include "backend_ast/builtin.h"
+#include "core/globals.h"
+#include "core/utils.h"
 #include "ext_builtins/registry.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -12,6 +15,24 @@ typedef struct {
     bool outer_active;
     bool branch_taken;
 } IfState;
+
+/* The #ifs around the line being read. Out of memory, one of them would go unnoticed. */
+typedef struct {
+    IfState *levels;
+    int depth;
+    int capacity;
+} IfStack;
+
+static void pushIf(IfStack *stack, bool outer_active, bool taken) {
+    if (stack->depth == stack->capacity) {
+        int capacity = stack->capacity ? stack->capacity * 2 : 16;
+        IfState *grown = (IfState *)realloc(stack->levels, sizeof(IfState) * (size_t)capacity);
+        if (!grown) return;
+        stack->levels = grown;
+        stack->capacity = capacity;
+    }
+    stack->levels[stack->depth++] = (IfState){outer_active, taken};
+}
 
 static bool isPreprocDirectiveName(const char *directive) {
     if (!directive || !*directive) {
@@ -165,8 +186,7 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
     }
     size_t out_pos = 0;
 
-    IfState stack[64];
-    int sp = 0;
+    IfStack ifs = {0};
     bool emit = true;
 
     const char *p = source;
@@ -225,19 +245,15 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
 
             if (strcmp(directive, "ifdef") == 0) {
                 bool cond = preprocConditionHolds(arg_text, defines, define_count);
-                if (sp < (int)(sizeof(stack) / sizeof(stack[0]))) {
-                    stack[sp++] = (IfState){emit, cond && emit};
-                    emit = cond && emit;
-                }
+                pushIf(&ifs, emit, cond && emit);
+                emit = cond && emit;
             } else if (strcmp(directive, "ifndef") == 0) {
                 bool cond = !preprocConditionHolds(arg_text, defines, define_count);
-                if (sp < (int)(sizeof(stack) / sizeof(stack[0]))) {
-                    stack[sp++] = (IfState){emit, cond && emit};
-                    emit = cond && emit;
-                }
+                pushIf(&ifs, emit, cond && emit);
+                emit = cond && emit;
             } else if (strcmp(directive, "elif") == 0 || strcmp(directive, "elseif") == 0) {
-                if (sp > 0) {
-                    IfState *st = &stack[sp - 1];
+                if (ifs.depth > 0) {
+                    IfState *st = &ifs.levels[ifs.depth - 1];
                     if (!st->outer_active || st->branch_taken) {
                         emit = false;
                     } else {
@@ -249,8 +265,8 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
                     }
                 }
             } else if (strcmp(directive, "else") == 0) {
-                if (sp > 0) {
-                    IfState *st = &stack[sp - 1];
+                if (ifs.depth > 0) {
+                    IfState *st = &ifs.levels[ifs.depth - 1];
                     if (!st->outer_active || st->branch_taken) {
                         emit = false;
                     } else {
@@ -259,8 +275,8 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
                     }
                 }
             } else if (strcmp(directive, "endif") == 0) {
-                if (sp > 0) {
-                    IfState st = stack[--sp];
+                if (ifs.depth > 0) {
+                    IfState st = ifs.levels[--ifs.depth];
                     emit = st.outer_active;
                 }
             } else if (strcmp(directive, "import") == 0) {
@@ -290,6 +306,7 @@ line_done:
     }
 
     out[out_pos] = '\0';
+    free(ifs.levels);
     return out;
 }
 
@@ -361,6 +378,7 @@ typedef struct {
     const char *p;
     PasDefs *defs;
     bool ok;
+    bool too_deep;
 } PasExpr;
 
 static void pasSkipWs(PasExpr *e) {
@@ -412,6 +430,12 @@ static long long pasValueOfName(PasExpr *e, const char *name, size_t n) {
 }
 
 static long long pasExprFactor(PasExpr *e) {
+    if (pscalStackLow()) {
+        e->ok = false;
+        e->too_deep = true;
+        e->p += strlen(e->p);
+        return 0;
+    }
     pasSkipWs(e);
     /* and, or, xor and not work on the bits, as in Free Pascal; a truth
      * value is 0 or 1, so `not` of one is the other. */
@@ -531,21 +555,20 @@ static long long pasExprOr(PasExpr *e) {
     return v;
 }
 
-/* *ok is false when the expression uses something this pass cannot
- * evaluate; the caller then keeps the directive for the compiler to see. */
-static bool pasEvalIf(const char *text, PasDefs *defs, bool *ok) {
-    PasExpr e = {text, defs, true};
+/* The condition of the $IF or $ELSEIF at source[at]; false when it uses something this pass
+ * cannot evaluate. */
+static bool pasEvalIf(const char *text, PasDefs *defs, const char *source, size_t at) {
+    PasExpr e = {.p = text, .defs = defs, .ok = true};
     long long v = pasExprOr(&e);
     pasSkipWs(&e);
     if (*e.p) e.ok = false;
-    *ok = e.ok;
-    return v != 0;
+    if (e.too_deep) {
+        int line = 1;
+        for (size_t i = 0; i < at; i++) line += source[i] == '\n';
+        astNoteTooDeep(line); /* the parser reports it */
+    }
+    return e.ok && v != 0;
 }
-
-typedef struct {
-    bool outer_active;
-    bool branch_taken;
-} PasIf;
 
 static void pasPredefine(PasDefs *d) {
     static const char *const flags[] = {
@@ -640,6 +663,23 @@ static size_t pasCommentEnd(const char *source, size_t len, size_t open, bool br
     return len;
 }
 
+#define PAS_MAX_INCLUDE_DEPTH 16 /* as in Free Pascal */
+static PSCAL_THREAD_LOCAL bool gPasIncludesTooDeep = false;
+
+/* A {$I file} still there when the includes have been put in, in text that is compiled. */
+static void pasReportInclude(const char *file, const char *source, size_t at) {
+    int line = 1;
+    for (size_t i = 0; i < at; i++) line += source[i] == '\n';
+    int len = (int)strlen(file);
+    if (len >= 2 && file[0] == '\'' && file[len - 1] == '\'') {
+        file++;
+        len -= 2;
+    }
+    fprintf(stderr, "Parser error at line %d: cannot include '%.*s': the file cannot be opened%s.\n", line, len, file,
+            gPasIncludesTooDeep ? ", or is nested more than 16 deep" : "");
+    pascal_parser_error_count++;
+}
+
 char *preprocessPascalDirectives(const char *source) {
     if (!source) return NULL;
     size_t len = strlen(source);
@@ -649,8 +689,7 @@ char *preprocessPascalDirectives(const char *source) {
 
     PasDefs defs = {0};
     pasPredefine(&defs);
-    PasIf stack[64];
-    int sp = 0;
+    IfStack ifs = {0};
     bool active = true;
     bool changed = false;
     size_t active_from = 0; /* start of the active text not yet scanned for constants */
@@ -718,9 +757,7 @@ char *preprocessPascalDirectives(const char *source) {
             bool cond = false;
             if (active) {
                 if (strcmp(name, "if") == 0) {
-                    bool ok = true;
-                    cond = pasEvalIf(arg, &defs, &ok);
-                    if (!ok) cond = false;
+                    cond = pasEvalIf(arg, &defs, source, start);
                 } else if (strcmp(name, "ifopt") == 0) {
                     cond = false;
                 } else {
@@ -730,30 +767,26 @@ char *preprocessPascalDirectives(const char *source) {
                     cond = (name[2] == 'd') ? def : !def;
                 }
             }
-            if (sp < 64) {
-                stack[sp++] = (PasIf){active, active && cond};
-                active = active && cond;
-            }
+            pushIf(&ifs, active, active && cond);
+            active = active && cond;
         } else if (strcmp(name, "elseif") == 0) {
-            if (sp > 0) {
-                PasIf *st = &stack[sp - 1];
+            if (ifs.depth > 0) {
+                IfState *st = &ifs.levels[ifs.depth - 1];
                 if (!st->outer_active || st->branch_taken) {
                     active = false;
                 } else {
-                    bool ok = true;
-                    bool cond = pasEvalIf(arg, &defs, &ok);
-                    active = ok && cond;
+                    active = pasEvalIf(arg, &defs, source, start);
                     if (active) st->branch_taken = true;
                 }
             }
         } else if (strcmp(name, "else") == 0) {
-            if (sp > 0) {
-                PasIf *st = &stack[sp - 1];
+            if (ifs.depth > 0) {
+                IfState *st = &ifs.levels[ifs.depth - 1];
                 active = st->outer_active && !st->branch_taken;
                 if (active) st->branch_taken = true;
             }
         } else if (strcmp(name, "endif") == 0 || strcmp(name, "ifend") == 0) {
-            if (sp > 0) active = stack[--sp].outer_active;
+            if (ifs.depth > 0) active = ifs.levels[--ifs.depth].outer_active;
         } else if (strcmp(name, "define") == 0) {
             if (active && idlen) {
                 const char *val = "";
@@ -768,6 +801,10 @@ char *preprocessPascalDirectives(const char *source) {
             if (active && idlen) pasUnset(&defs, arg, idlen);
         } else {
             handled = false;
+            if (active && alen > 0 && !strchr("+-%", arg[0]) &&
+                (strcmp(name, "i") == 0 || strcmp(name, "include") == 0)) {
+                pasReportInclude(arg, source, start);
+            }
         }
         free(arg);
 
@@ -821,6 +858,7 @@ char *preprocessPascalDirectives(const char *source) {
         active_from = i;
     }
 
+    free(ifs.levels);
     free(defs.macros);
     free(defs.consts);
     (void)changed;
@@ -850,23 +888,8 @@ static bool pasBufAdd(PasBuf *b, const char *s, size_t n) {
     return true;
 }
 
-static char *pasReadFile(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long size = ftell(f);
-    if (size < 0) { fclose(f); return NULL; }
-    rewind(f);
-    char *text = (char *)malloc((size_t)size + 1);
-    if (!text) { fclose(f); return NULL; }
-    size_t got = fread(text, 1, (size_t)size, f);
-    fclose(f);
-    text[got] = '\0';
-    return text;
-}
-
-/* The included file's path, or NULL: as written, then with .inc, .pas, .pp. */
-static char *pasFindInclude(const char *name, const char *base_dir) {
+/* The included file's text and its path, or NULL: as written, then with .inc, .pas, .pp. */
+static char *pasReadInclude(const char *name, const char *base_dir, char **found) {
     static const char *const exts[] = {"", ".inc", ".pas", ".pp"};
     for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
         char path[4096];
@@ -877,10 +900,10 @@ static char *pasFindInclude(const char *name, const char *base_dir) {
             n = snprintf(path, sizeof(path), "%s/%s%s", base_dir, name, exts[e]);
         }
         if (n <= 0 || (size_t)n >= sizeof(path)) continue;
-        FILE *f = fopen(path, "rb");
-        if (f) {
-            fclose(f);
-            return strdup(path);
+        char *text = pscalReadTextFile(path, NULL);
+        if (text) {
+            *found = strdup(path);
+            return text;
         }
     }
     return NULL;
@@ -959,11 +982,10 @@ static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir,
             memmove(name, name + 1, an - 2);
             name[an - 2] = '\0';
         }
-        char *path = pasFindInclude(name, base_dir);
-        if (!path) continue;
-        char *text = pasReadFile(path);
-        char *inc_dir = pasDirOf(path);
-        if (text && hook->on_file) hook->on_file(path, hook->ctx);
+        char *path = NULL;
+        char *text = pasReadInclude(name, base_dir, &path);
+        char *inc_dir = path ? pasDirOf(path) : NULL;
+        if (path && hook->on_file) hook->on_file(path, hook->ctx);
         free(path);
         if (!text || !inc_dir) {
             free(text);
@@ -972,9 +994,10 @@ static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir,
         }
         if (!pasBufAdd(out, source + copied, start - copied)) { free(text); free(inc_dir); return false; }
         bool ok = true;
-        if (depth < 16) {
+        if (depth < PAS_MAX_INCLUDE_DEPTH - 1) {
             ok = pasExpandInto(out, text, inc_dir, depth + 1, changed, hook);
         } else {
+            gPasIncludesTooDeep = true;
             ok = pasBufAdd(out, text, strlen(text));
         }
         /* The included text ends its own line. */
@@ -993,6 +1016,7 @@ char *expandPascalIncludes(const char *source, const char *base_dir,
     if (!source) return NULL;
     PasBuf out = {0};
     bool changed = false;
+    gPasIncludesTooDeep = false;
     PasIncludeHook hook = {on_file, ctx};
     if (!pasExpandInto(&out, source, base_dir, 0, &changed, &hook) || !changed) {
         free(out.buf);

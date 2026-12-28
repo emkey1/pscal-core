@@ -35,7 +35,15 @@ typedef struct TypeEntry_s { // Use a named tag for robustness
     char *name;
     struct AST *typeAST; // Uses forward-declared struct AST
     struct TypeEntry_s *next;
+    int levels;          // Records and arrays a value of it holds inside each other (type_registry.c)
 } TypeEntry;
+
+/* Deepest legitimate nesting of embedded records (fields embedding records
+ * embedding records...). Real programs stay in the single digits; declaring a
+ * type that goes deeper is an error (type_registry.c), and at run time the
+ * limit turns an embedding CYCLE into a diagnosable error instead of a
+ * stack-overflow segfault. */
+#define PSCAL_MAX_RECORD_EMBED_DEPTH 256
 
 struct ValueStruct;
 typedef struct FieldValue FieldValue;

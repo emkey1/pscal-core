@@ -63,9 +63,34 @@ void reserveTypePlaceholder(const char *name, VarType kind) {
 
     setTypeAST(placeholder, kind);
     entry->typeAST = placeholder;
+    entry->levels = 0;
     entry->next = type_table;
     type_table = entry;
     pscalNoteTypeTablesChanged();
+}
+
+int typeLevels(const AST *type) {
+    if (!type || astNoRoomFor(type)) return 0;
+    int most = 0;
+    switch (type->type) {
+        case AST_TYPE_REFERENCE:
+        case AST_VARIABLE: {
+            const TypeEntry *named = type->token ? findTypeEntry(type->token->value) : NULL;
+            return named ? named->levels : 0;
+        }
+        case AST_ARRAY_TYPE:
+            return 1 + typeLevels(type->right);
+        case AST_RECORD_TYPE:
+            for (int i = 0; i < type->child_count; i++) {
+                const AST *field = type->children[i];
+                if (!field || field->type != AST_VAR_DECL) continue;
+                int levels = typeLevels(field->right);
+                if (levels > most) most = levels;
+            }
+            return 1 + most;
+        default:
+            return 0;
+    }
 }
 
 void insertType(const char *name, AST *typeAST) {
@@ -74,6 +99,11 @@ void insertType(const char *name, AST *typeAST) {
     }
 
     TypeEntry *existing = findTypeEntry(name);
+    /* A value is made and copied one level of its type inside another. */
+    int levels = typeLevels(typeAST);
+    if (levels > PSCAL_MAX_RECORD_EMBED_DEPTH) {
+        astNoteTooDeep(typeAST->token ? typeAST->token->line : 0);
+    }
     AST *copy = copyAST(typeAST);
     if (!copy) {
         EXIT_FAILURE_HANDLER();
@@ -99,6 +129,7 @@ void insertType(const char *name, AST *typeAST) {
             freeAST(existing->typeAST);
         }
         existing->typeAST = copy;
+        existing->levels = levels;
         pscalNoteTypeTablesChanged();
         return;
     }
@@ -119,6 +150,7 @@ void insertType(const char *name, AST *typeAST) {
     }
 
     entry->typeAST = copy;
+    entry->levels = levels;
     entry->next = type_table;
     type_table = entry;
     pscalNoteTypeTablesChanged();
