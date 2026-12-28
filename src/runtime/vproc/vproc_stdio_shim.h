@@ -19,13 +19,11 @@ static inline int pscalStdioFdForStream(FILE *stream) {
     return (stream == stderr) ? STDERR_FILENO : STDOUT_FILENO;
 }
 
-/* What the stream's flag would have said, for ferror and fflush below. Not a reader that left:
- * a stage writing to a pipe's closed end goes on ending quietly. */
+/* What the stream's flag would have said, for ferror and fflush below. When the reader has left only a program that
+ * ignores SIGPIPE comes this far. */
 static inline void pscalStdioNoteWriteFailure(int fd) {
     int err = errno;
-    if (err != EPIPE) {
-        vprocStdioSetWriteError(fd, err);
-    }
+    vprocStdioSetWriteError(fd, err);
     errno = err;
 }
 

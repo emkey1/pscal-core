@@ -71,6 +71,7 @@ typedef enum {
 static void vprocResourceTrack(VProc *vp, int host_fd, VProcResourceKind kind);
 static void vprocResourceRemove(VProc *vp, int host_fd);
 static void vprocStreamsEnd(VProc *vp);
+static void vprocStreamsLoseThread(pthread_t tid);
 
 #if defined(PSCAL_TARGET_IOS)
 #define PATH_VIRTUALIZATION_NO_MACROS 1
@@ -3490,7 +3491,9 @@ typedef struct {
     bool shell_task; /* a shell runs under it: what it sends itself waits, as on a thread that unwinds */
     bool silent_to_parent;
     bool not_a_process;
+    bool reserved; /* only its number so far, for a task that is still to be made */
     uint32_t had_signals; /* queued for it, taken since or not */
+    int dies_of; /* the signal a task that unwinds itself is ending with */
     bool orphaned; /* its parent ended first, so nothing waits for it */
     uint32_t caught_signals;
     bool sigchld_delivery_queued;
@@ -3562,8 +3565,10 @@ typedef struct {
     VProcSessionStdio *session_stdio;
     int shell_self_pid;
     int kernel_pid;
-    bool detach;
     bool library;
+    bool own_task; /* vp is the thread's own, and not one whose program starts another thread */
+    int holders;   /* 2 where the creator puts the thread on the task's list as well */
+    bool left;     /* the thread is on its way out and on no list any more; under the table's lock */
     VProcEnv *env;
     PSCALRuntimeContext *runtime_ctx;
     FrontendKind frontend_kind;
@@ -3578,13 +3583,16 @@ static VProcTaskEntry *vprocTaskEnsureSlotLocked(int pid);
 static void vprocClearEntryLocked(VProcTaskEntry *entry);
 static void vprocQueuePendingSignalLocked(VProcTaskEntry *entry, int sig);
 static void vprocCancelListAdd(pthread_t **list, size_t *count, size_t *capacity, pthread_t tid);
+static void vprocCancelListRunLocked(const pthread_t *list, size_t count);
 static void vprocTaskTableRepairLocked(void);
 static int vprocPtyNumForPid(int pid);
 static int vprocSetForegroundPgidInternal(int sid, int fg_pgid, bool sync_tty);
 static void vprocSyncForegroundPgidToSessionTty(int sid, int fg_pgid);
-static void vprocUnregisterThreadByPid(int pid, pthread_t tid);
-static void vprocRegisterStartedThread(int pid, pthread_t tid);
-static void vprocThreadLeavesStarter(void *arg);
+static bool vprocRegisterStartedThreadLocked(int pid, pthread_t tid, char *name, size_t name_size, bool *rename);
+static bool vprocRegisterStartedThread(int pid, pthread_t tid);
+static void vprocThreadIsListed(pthread_t tid);
+static void vprocThreadLeavesLists(void *arg);
+static void vprocThreadStartRelease(void *arg);
 static void vprocCancelHeldHelpersLocked(VProcTaskEntry *entry);
 static void vprocScratchTlsCleanupCurrentThread(void);
 static __thread bool gVprocPipelineStage = false;
@@ -7951,6 +7959,7 @@ int vprocReservePid(void) {
      * pgid/fg_pgid or later kill/pgid lookups will miss the pre-start task. */
     entry->pgid = pid;
     entry->fg_pgid = pid;
+    entry->reserved = true;
     if (parent_entry && parent_pid > 0) {
         if (!vprocAddChildLocked(parent_entry, pid)) {
             entry->parent_pid = 0;
@@ -8403,9 +8412,19 @@ static VProc *vprocCreateFrom(const VProcOptions *opts, VProc *active) {
     if (parent_pid > 0) {
         parent_entry = vprocTaskFindLocked(parent_pid);
     }
+    /* Its group can be killed while only the number is there. Then the task has ended, and no thread takes it up. */
+    const bool ended = slot->reserved && slot->exited;
+    const int ended_status = slot->status;
+    const int ended_by = slot->exit_signal;
     /* Reinitialize the slot in place for this pid. */
     vprocClearEntryLocked(slot);
     vprocInitEntryDefaultsLocked(slot, vp->pid, parent_entry);
+    if (ended) {
+        slot->status = ended_status;
+        slot->exit_signal = ended_by;
+        slot->exited = true;
+        slot->zombie = true;
+    }
     slot->parent_pid = parent_pid;
     if (parent_entry && parent_pid > 0) {
         if (!vprocAddChildLocked(parent_entry, vp->pid)) {
@@ -8856,6 +8875,7 @@ void vprocTerminateSession(int sid) {
             target_indices[target_index++] = i;
         }
     }
+    vprocCancelListRunLocked(cancel, cancel_count);
     if (clear_direct) {
         for (size_t i = 0; i < gVProcTasks.count; ++i) {
             VProcTaskEntry *entry = &gVProcTasks.items[i];
@@ -8873,10 +8893,6 @@ void vprocTerminateSession(int sid) {
     }
     pthread_cond_broadcast(&gVProcTasks.cv);
     pthread_mutex_unlock(&gVProcTasks.mu);
-
-    for (size_t i = 0; i < cancel_count; ++i) {
-        pthread_cancel(cancel[i]);
-    }
     free(cancel);
     free(target_indices);
 }
@@ -8948,7 +8964,6 @@ void vprocEndAbandoned(VProc *keep) {
 static void vprocEndAllAbandoned(void *unused) {
     (void)unused;
     vprocEndAbandoned(NULL);
-    vprocStreamsEnd(NULL);
 }
 
 static void *vprocThreadTrampoline(void *arg) {
@@ -8972,10 +8987,6 @@ static void *vprocThreadTrampoline(void *arg) {
     (void)runtime_ctx_swapped;
 #endif
 
-    if (ctx && ctx->detach) {
-        pthread_detach(pthread_self());
-    }
-
     if (ctx) {
         vprocSetShellSelfPid(ctx->shell_self_pid);
         vprocSetKernelPid(ctx->kernel_pid);
@@ -8992,11 +9003,17 @@ static void *vprocThreadTrampoline(void *arg) {
      * mark the pointer as checked, and the next vprocCurrent would hand it out. The version
      * is read first: a vproc destroyed after the check is noticed at the next use. */
     unsigned long long registry_version = __atomic_load_n(&gVProcRegistryVersion, __ATOMIC_ACQUIRE);
+    bool may_run = false;
     if (vp && vprocRegistryHoldsPid(vp, vp_pid)) {
         vprocActivate(vp);
         gVProcRegistrySeenVersion = registry_version;
         vp_activated = true;
-        vprocRegisterStartedThread(vp_pid, pthread_self());
+        may_run = vprocRegisterStartedThread(vp_pid, pthread_self());
+    }
+    if (ctx && ctx->own_task && !may_run) {
+        /* Its task was killed before this began, and may have been waited for since. It ends where a thread
+         * that the kill had found here would: at the first place where a cancel acts. */
+        pthread_cancel(pthread_self());
     }
 
     /* A thread of a program reads the program's environment, as its creator does. */
@@ -9005,10 +9022,10 @@ static void *vprocThreadTrampoline(void *arg) {
         vprocEnvActivate(thread_env);
     }
     void *res = NULL;
-    pthread_cleanup_push(free, ctx); /* A cancelled thread, or one that ends itself, leaves here. */
+    pthread_cleanup_push(vprocThreadStartRelease, ctx); /* A cancelled thread, or one that ends itself, leaves here. */
     /* Threads share the owning vproc; do not mark the process as exited on
      * thread teardown. A cancelled thread leaves its starter's list here too. */
-    pthread_cleanup_push(vprocThreadLeavesStarter, (void *)(intptr_t)(vp_activated ? vp_pid : 0));
+    pthread_cleanup_push(vprocThreadLeavesLists, ctx);
     pthread_cleanup_push(vprocThreadEnvCleanup, thread_env);
     pthread_cleanup_push(vprocEndAllAbandoned, NULL);
     if (ctx && ctx->start_routine) {
@@ -9064,21 +9081,14 @@ static int vprocPthreadCreateFor(pthread_t *thread,
     ctx->shell_self_pid = vprocGetShellSelfPid();
     ctx->kernel_pid = vprocGetKernelPid();
     ctx->frontend_kind = frontendGetKind();
-    ctx->detach = false;
     ctx->library = library;
+    ctx->holders = 1;
     ctx->env = vprocEnvRetain(vprocEnvCurrent());
 #if defined(PSCAL_TARGET_IOS)
     if (PSCALRuntimeGetCurrentRuntimeContext) {
         ctx->runtime_ctx = PSCALRuntimeGetCurrentRuntimeContext();
     }
 #endif
-    if (attr) {
-        int detach_state = 0;
-        if (pthread_attr_getdetachstate(attr, &detach_state) == 0 &&
-            detach_state == PTHREAD_CREATE_DETACHED) {
-            ctx->detach = true;
-        }
-    }
     int rc = vprocHostPthreadCreateRaw(thread, attr, vprocThreadTrampoline, ctx);
     if (rc != 0) {
         vprocEnvRelease(ctx->env);
@@ -10147,6 +10157,7 @@ int vprocRegisterTidHint(int pid, pthread_t tid) {
             return -1;
         }
         vprocTaskAddThreadLocked(entry, tid);
+        vprocThreadIsListed(tid);
     }
     vprocTaskRunsOnThreadLocked(entry, tid);
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
@@ -10171,10 +10182,11 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
     char thread_name[16];
     bool rename_thread = false;
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskEnsureSlotLocked(vp->pid);
-    if (!entry) {
+    /* Killed before it had a thread, a task has ended at once, and whoever waited for it may have it already. */
+    VProcTaskEntry *entry = vprocTaskFindLocked(vp->pid);
+    if (!entry || entry->exited) {
         pthread_mutex_unlock(&gVProcTasks.mu);
-        errno = ENOMEM;
+        errno = ESRCH;
         if (vdbg) {
             vprocDebugLogf( "[vproc] register thread failed pid=%d tid=%p\n", vp->pid, (void *)tid);
         }
@@ -10188,6 +10200,7 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
             return -1;
         }
         vprocTaskAddThreadLocked(entry, tid);
+        vprocThreadIsListed(tid);
     }
     vprocTaskRunsOnThreadLocked(entry, tid);
     rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
@@ -10203,78 +10216,133 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
 }
 
 /* Registers a thread by pid alone, for callers whose vproc may be gone. A task that has
- * ended stays ended: no thread is added to it, and no slot is made for a pid already reaped. */
-static void vprocRegisterStartedThread(int pid, pthread_t tid) {
-    if (pid <= 0) {
-        return;
+ * ended stays ended: no thread is added to it, and no slot is made for a pid already reaped.
+ * False if the task has ended, or a kill is ending it, so that nothing new is to run on it. */
+static bool vprocRegisterStartedThreadLocked(int pid, pthread_t tid, char *name, size_t name_size, bool *rename) {
+    *rename = false;
+    VProcTaskEntry *entry = pid > 0 ? vprocTaskFindLocked(pid) : NULL;
+    if (!entry || entry->exited) {
+        return false;
     }
+    bool duplicate = vprocTaskEntryHasThreadLocked(entry, tid);
+    if (duplicate || vprocEnsureThreadCapacityLocked(entry, entry->thread_count + 1)) {
+        if (!duplicate) {
+            vprocTaskAddThreadLocked(entry, tid);
+            entry->thread_cpu[entry->thread_count - 1].helper = entry->tid != 0;
+        }
+        /* A thread it starts doesn't take over. On the shell's task that hid the shell's own thread,
+         * which a kill then cancelled by way of a stage running on it. */
+        if (!entry->tid) {
+            entry->tid = tid;
+        }
+        /* Only a thread itself can take a name. */
+        *rename = pthread_equal(tid, pthread_self()) && vprocPrepareThreadNameLocked(entry, name, name_size);
+    }
+    return entry->dying_since_ns == 0;
+}
+
+static bool vprocRegisterStartedThread(int pid, pthread_t tid) {
     char thread_name[16];
     bool rename_thread = false;
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
-    if (entry && !entry->exited) {
-        bool duplicate = vprocTaskEntryHasThreadLocked(entry, tid);
-        if (duplicate || vprocEnsureThreadCapacityLocked(entry, entry->thread_count + 1)) {
-            if (!duplicate) {
-                vprocTaskAddThreadLocked(entry, tid);
-                entry->thread_cpu[entry->thread_count - 1].helper = entry->tid != 0;
-            }
-            /* A thread it starts doesn't take over. On the shell's task that hid the shell's own thread,
-             * which a kill then cancelled by way of a stage running on it. */
-            if (!entry->tid) {
-                entry->tid = tid;
-            }
-            rename_thread = vprocPrepareThreadNameLocked(entry, thread_name, sizeof(thread_name));
-        }
-    }
+    const bool may_run = vprocRegisterStartedThreadLocked(pid, tid, thread_name, sizeof(thread_name), &rename_thread);
     pthread_mutex_unlock(&gVProcTasks.mu);
     if (rename_thread) {
         vprocApplyThreadName(thread_name);
     }
+    return may_run;
 }
 
-static void vprocThreadLeavesStarter(void *arg) {
-    vprocUnregisterThreadByPid((int)(intptr_t)arg, pthread_self());
+static void vprocTaskLosesThreadLocked(VProcTaskEntry *entry, pthread_t tid) {
+    bool cleared_primary = false;
+    if (entry->tid && pthread_equal(entry->tid, tid)) {
+        entry->tid = 0;
+        cleared_primary = true;
+    }
+    for (size_t i = 0; i < entry->thread_count; ++i) {
+        if (entry->threads[i] && pthread_equal(entry->threads[i], tid)) {
+            vprocTaskThreadLeavesLocked(entry, i);
+            entry->threads[i] = entry->threads[entry->thread_count - 1];
+            entry->thread_cpu[i] = entry->thread_cpu[entry->thread_count - 1];
+            entry->thread_count--;
+            break;
+        }
+    }
+    if (cleared_primary) {
+        vprocCancelHeldHelpersLocked(entry);
+    }
+    if (cleared_primary && entry->thread_count > 0) {
+        /* Keep tid anchored to a live registered thread so snapshots/jobs
+         * do not misclassify resumable stopped tasks as threadless. */
+        entry->tid = entry->threads[entry->thread_count - 1];
+    }
+}
+
+/* What lists a thread are the tasks it runs on or was started by, and the streams it has opened. It leaves them all
+ * before it ends, cancelled or not. After that its handle is another thread's or points to memory that is gone, so what
+ * a list names is a thread for as long as the list is locked. One that the trampoline started leaves there, any other as
+ * its thread-specific values go. */
+static pthread_key_t gVprocListedKey;
+
+static void vprocListedThreadEnds(void *listed) {
+    (void)listed;
+    vprocThreadLeavesLists(NULL);
+}
+
+static void vprocListedKeyMake(void) {
+    (void)pthread_key_create(&gVprocListedKey, vprocListedThreadEnds);
+}
+
+static void vprocThreadSetListed(const void *listed) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)pthread_once(&once, vprocListedKeyMake);
+    (void)pthread_setspecific(gVprocListedKey, listed);
+}
+
+static void vprocThreadIsListed(pthread_t tid) {
+    if (pthread_equal(tid, pthread_self())) {
+        vprocThreadSetListed(&gVprocListedKey);
+    }
+}
+
+static void vprocThreadLeavesLists(void *arg) {
+    VProcThreadStartCtx *ctx = (VProcThreadStartCtx *)arg;
+    const pthread_t self = pthread_self();
+    vprocStreamsEnd(NULL);
+    pthread_mutex_lock(&gVProcTasks.mu);
+    for (size_t i = 0; i < gVProcTasks.count; ++i) {
+        if (gVProcTasks.items[i].pid > 0) {
+            vprocTaskLosesThreadLocked(&gVProcTasks.items[i], self);
+        }
+    }
+    if (ctx) {
+        ctx->left = true;
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    vprocStreamsLoseThread(self);
+    vprocThreadSetListed(NULL);
+}
+
+static void vprocThreadStartRelease(void *arg) {
+    VProcThreadStartCtx *ctx = (VProcThreadStartCtx *)arg;
+    if (ctx && __atomic_sub_fetch(&ctx->holders, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(ctx);
+    }
 }
 
 static void vprocUnregisterThreadByPid(int pid, pthread_t tid) {
-    if (pid <= 0) {
-        return;
-    }
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    VProcTaskEntry *entry = pid > 0 ? vprocTaskFindLocked(pid) : NULL;
     if (entry) {
-        bool cleared_primary = false;
-        if (entry->tid && pthread_equal(entry->tid, tid)) {
-            entry->tid = 0;
-            cleared_primary = true;
-        }
-        for (size_t i = 0; i < entry->thread_count; ++i) {
-            if (entry->threads[i] && pthread_equal(entry->threads[i], tid)) {
-                vprocTaskThreadLeavesLocked(entry, i);
-                entry->threads[i] = entry->threads[entry->thread_count - 1];
-                entry->thread_cpu[i] = entry->thread_cpu[entry->thread_count - 1];
-                entry->thread_count--;
-                break;
-            }
-        }
-        if (cleared_primary) {
-            vprocCancelHeldHelpersLocked(entry);
-        }
-        if (cleared_primary && entry->thread_count > 0) {
-            /* Keep tid anchored to a live registered thread so snapshots/jobs
-             * do not misclassify resumable stopped tasks as threadless. */
-            entry->tid = entry->threads[entry->thread_count - 1];
-        }
+        vprocTaskLosesThreadLocked(entry, tid);
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
 void vprocUnregisterThread(VProc *vp, pthread_t tid) {
-    if (!vp || vp->pid <= 0) {
-        return;
+    if (vp) {
+        vprocUnregisterThreadByPid(vp->pid, tid);
     }
-    vprocUnregisterThreadByPid(vp->pid, tid);
 }
 
 int vprocSpawnThread(VProc *vp, void *(*start_routine)(void *), void *arg, pthread_t *thread_out) {
@@ -10296,7 +10364,8 @@ int vprocSpawnThread(VProc *vp, void *(*start_routine)(void *), void *arg, pthre
     ctx->shell_self_pid = vprocGetShellSelfPid();
     ctx->kernel_pid = vprocGetKernelPid();
     ctx->frontend_kind = frontendGetKind();
-    ctx->detach = false;
+    ctx->own_task = true;
+    ctx->holders = 2;
 #if defined(PSCAL_TARGET_IOS)
     if (PSCALRuntimeGetCurrentRuntimeContext) {
         ctx->runtime_ctx = PSCALRuntimeGetCurrentRuntimeContext();
@@ -10325,8 +10394,14 @@ int vprocSpawnThread(VProc *vp, void *(*start_routine)(void *), void *arg, pthre
         return rc;
     }
     /* A kill from here on cancels the thread, even one that has not run yet. It may also have
-     * finished and destroyed vp already, so this goes by the pid. */
-    vprocRegisterStartedThread(vp_pid, thread);
+     * finished and destroyed vp already, so this goes by the pid, and one that has left stays off the list. */
+    pthread_mutex_lock(&gVProcTasks.mu);
+    if (!ctx->left) {
+        bool rename_thread;
+        (void)vprocRegisterStartedThreadLocked(vp_pid, thread, NULL, 0, &rename_thread);
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    vprocThreadStartRelease(ctx);
     if (thread_out) {
         *thread_out = thread;
     }
@@ -10396,6 +10471,8 @@ void vprocMarkExit(VProc *vp, int status) {
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(vp->pid);
     if (entry) {
+        /* By a kill that found no thread, or whose thread took too long: its parent has heard of that. */
+        const bool reported = entry->exited;
         int pgid = entry->pgid;
         int linked[VPROC_EXIT_GROUPS_MAX];
         const size_t linked_count = vprocExitLinkedGroupsLocked(entry, linked, VPROC_EXIT_GROUPS_MAX);
@@ -10404,6 +10481,9 @@ void vprocMarkExit(VProc *vp, int status) {
         }
         if (entry->exit_signal == 0) {
             entry->status = status;
+            if (entry->dies_of > 0 && status == 128 + entry->dies_of) {
+                entry->exit_signal = entry->dies_of;
+            }
         }
         vprocMaybeStampRusageLocked(entry);
         entry->exited = true;
@@ -10451,7 +10531,7 @@ void vprocMarkExit(VProc *vp, int status) {
         if (discard_zombie) {
             entry->zombie = false;
             vprocClearEntryLocked(entry);
-        } else {
+        } else if (!reported) {
             vprocNotifyParentSigchldLocked(entry, VPROC_SIGCHLD_EVENT_EXIT);
         }
         vprocMaybeNotifyPgidEmptyLocked(pgid);
@@ -10941,6 +11021,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     entry->silent_to_parent = false;
     entry->not_a_process = false;
     entry->had_signals = 0;
+    entry->dies_of = 0;
     entry->orphaned = false;
     entry->caught_signals = 0;
     entry->ignored_signals = 0;
@@ -11357,6 +11438,15 @@ static void vprocCancelListAdd(pthread_t **list, size_t *count, size_t *capacity
         *capacity = new_cap;
     }
     (*list)[(*count)++] = tid;
+}
+
+/* With the table still locked: a thread leaves its tasks' lists under that lock before it ends, so each one here is
+ * there. Cancelled after the lock was given back, it could have ended in between. Darwin's pthread_cancel then wrote to
+ * memory that was gone, which ended the app, or cancelled the thread that had got the same address since. */
+static void vprocCancelListRunLocked(const pthread_t *list, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        pthread_cancel(list[i]);
+    }
 }
 
 /* An inline stage runs on the thread of the shell that started it. Cancelling that thread would
@@ -11786,9 +11876,11 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
             }
         }
     }
-    
+
+    vprocCancelListRunLocked(cancel_list, cancel_count);
     pthread_cond_broadcast(&gVProcTasks.cv);
     pthread_mutex_unlock(&gVProcTasks.mu);
+    free(cancel_list);
 
     /* gVProcTasks.cv only wakes waiters parked on the task table (waitpid,
      * stop-wait). Threads blocked in poll/select sleep on the global poll-wake
@@ -11796,11 +11888,6 @@ static int vprocKillTasks(pid_t pid, int sig, bool live_only, bool die_later) {
      * wake pipe so a queued signal (Ctrl-C/Ctrl-Z) is observed promptly as
      * EINTR rather than only at the next cooperative checkpoint. */
     pscal_fd_poll_wakeup(NULL, POLLIN);
-
-    for (size_t i = 0; i < cancel_count; ++i) {
-        pthread_cancel(cancel_list[i]);
-    }
-    free(cancel_list);
 
     if (die_here && !die_later) {
         vprocDieHere(true);
@@ -11834,7 +11921,7 @@ int vprocKillLive(pid_t pid, int sig) {
  * default ends it, and only a writer that ignores, blocks or catches it sees EPIPE. Here the writer may
  * hold a lock of its own, stdio's or the VM's, so a fatal one marks the task dying and it ends at its
  * next check or cancellation point, as when it is killed from elsewhere: a VM before its next
- * instruction, an applet when it returns, a shell before its next command. */
+ * instruction, an applet at its next read or write, a shell before its next command. */
 static void vprocRaiseClosedPipe(int pid) {
     if (pid <= 0) {
         return;
@@ -12178,16 +12265,16 @@ static void vprocSimExecFinish(void *arg) {
     free(ctx);
 }
 
-/* True when the task was killed before this, its first thread, was there to be cancelled. */
+/* True when the task was killed before this, its first thread, was there to be cancelled. It may have been waited for. */
 static bool vprocSimExecAlreadyKilled(VProc *vp) {
-    bool exited = false;
-    pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = vp ? vprocTaskFindLocked(vp->pid) : NULL;
-    if (entry) {
-        exited = entry->exited;
+    if (!vp) {
+        return false;
     }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const VProcTaskEntry *entry = vprocTaskFindLocked(vp->pid);
+    const bool ended = !entry || entry->exited;
     pthread_mutex_unlock(&gVProcTasks.mu);
-    return exited;
+    return ended;
 }
 
 static void *vprocSimExecThread(void *arg) {
@@ -12207,6 +12294,7 @@ static void *vprocSimExecThread(void *arg) {
     /* A signal from before the exec, which nothing else here would look at. */
     vprocDeliverPendingSignalsForCurrent();
     if (ctx->entry && !vprocSimExecAlreadyKilled(ctx->vp)) {
+        pthread_testcancel(); /* A kill from before this began. The program would come as far as its first blocking call. */
         ctx->status = ctx->entry(ctx->argc, ctx->argv);
     }
     status = ctx->status;
@@ -14795,6 +14883,15 @@ bool vprocTaskHadSignal(int pid, int sig) {
     return had;
 }
 
+void vprocTaskDiesOf(int pid, int sig) {
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    if (entry) {
+        entry->dies_of = sig;
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+}
+
 int vprocDeliverTaskSignals(int pid) {
     if (pid <= 0) {
         return 0;
@@ -14891,20 +14988,33 @@ bool vprocTakePendingSignal(int pid, int sig) {
     return taken;
 }
 
+static int vprocDyingSignalLocked(VProcTaskEntry *entry) {
+    VProcTaskEntry *shell = vprocSignalTargetLocked(entry);
+    if (vprocEntryKilledLocked(entry)) {
+        return entry->exit_signal;
+    }
+    if (vprocEntryKilledLocked(shell)) {
+        return shell->exit_signal;
+    }
+    return entry && entry->not_a_process && entry->adopted ? SIGKILL : 0; /* its shell is gone */
+}
+
 int vprocCurrentDyingSignal(void) {
     VProc *vp = vprocCurrent();
     int pid = vp ? vprocPid(vp) : 0;
-    int sig = 0;
     pthread_mutex_lock(&gVProcTasks.mu);
-    VProcTaskEntry *entry = pid > 0 ? vprocTaskFindLocked(pid) : NULL;
-    VProcTaskEntry *shell = vprocSignalTargetLocked(entry);
-    if (vprocEntryKilledLocked(entry)) {
-        sig = entry->exit_signal;
-    } else if (vprocEntryKilledLocked(shell)) {
-        sig = shell->exit_signal;
-    } else if (entry && entry->not_a_process && entry->adopted) {
-        sig = SIGKILL; /* its shell is gone */
+    int sig = vprocDyingSignalLocked(pid > 0 ? vprocTaskFindLocked(pid) : NULL);
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return sig;
+}
+
+int vprocTaskDyingSignal(int pid) {
+    if (pid <= 0) {
+        return 0;
     }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    int sig = entry ? vprocDyingSignalLocked(entry) : SIGKILL;
     pthread_mutex_unlock(&gVProcTasks.mu);
     return sig;
 }
@@ -16310,8 +16420,15 @@ static ssize_t vprocTerminalReadDone(ssize_t res) {
     return vprocSetCompatErrno((int)res);
 }
 
-ssize_t vprocReadShim(int fd, void *buf, size_t count) {
+/* read() and write() are places where a cancel acts. A pipe of the app's own may never have to wait, and a program whose
+ * reader had gone, or that was killed, went on from write to write. */
+static void vprocEndsHereIfKilled(void) {
     vprocDeliverPendingSignalsForCurrent();
+    pthread_testcancel();
+}
+
+ssize_t vprocReadShim(int fd, void *buf, size_t count) {
+    vprocEndsHereIfKilled();
     if (gVprocEndedHere != 0) {
         /* Not the end of the input: a tool would go on with half of it. */
         errno = EIO;
@@ -16403,7 +16520,7 @@ static ssize_t vprocWriteShimImpl(int fd, const void *buf, size_t count, bool ra
     if (gVprocTerminalInterrupted) {
         return (ssize_t)count;
     }
-    vprocDeliverPendingSignalsForCurrent();
+    vprocEndsHereIfKilled();
     if (gVprocEndedHere != 0) {
         /* What it has to say of the calls that fail now is no news. */
         if (fd == STDERR_FILENO) {
@@ -16436,6 +16553,7 @@ static ssize_t vprocWriteShimImpl(int fd, const void *buf, size_t count, bool ra
                 gVprocClosedPipe = true;
                 if (raise_sigpipe && vp) {
                     vprocRaiseClosedPipe(vprocPid(vp));
+                    vprocEndsHereIfKilled();
                 }
             }
             return vprocSetCompatErrno((int)res);
@@ -16545,17 +16663,22 @@ static ssize_t vprocWriteShimImpl(int fd, const void *buf, size_t count, bool ra
         vprocDebugLogf( "[vwrite] fd=%d -> host=%d write_fd=%d count=%zu\n", fd, host, write_fd, count);
     }
     ssize_t res = vprocHostWriteKillable(write_fd, buf, count);
+    bool raised = false;
     if (res < 0 && errno == EPIPE) {
         gVprocClosedPipe = true;
         if (raise_sigpipe && vp) {
             vprocRaiseClosedPipe(vprocPid(vp));
+            raised = true;
         }
     }
+    int saved_errno = errno;
     if (write_fd != host) {
-        int saved_errno = errno;
         vprocHostClose(write_fd);
-        errno = saved_errno;
     }
+    if (raised) {
+        vprocEndsHereIfKilled();
+    }
+    errno = saved_errno;
     return res;
 }
 
@@ -17953,7 +18076,7 @@ typedef struct {
     FILE *stream;
     DIR *dir; /* this or the stream, the other is NULL */
     VProc *vp; /* NULL when the task has ended and the thread that opened it goes on */
-    pthread_t thread;
+    pthread_t thread; /* what opened it, or 0 once that has ended */
     unsigned long long number;
 } VProcStream;
 
@@ -18006,6 +18129,17 @@ static void vprocStreamNote(VProc *vp, FILE *stream, DIR *dir) {
     if (gVProcStreams.count < gVProcStreams.capacity) {
         gVProcStreams.items[gVProcStreams.count++] =
             (VProcStream){ stream, dir, vp, pthread_self(), ++gVProcStreams.opened };
+        vprocThreadIsListed(pthread_self());
+    }
+    pthread_mutex_unlock(&gVProcStreams.mu);
+}
+
+static void vprocStreamsLoseThread(pthread_t tid) {
+    pthread_mutex_lock(&gVProcStreams.mu);
+    for (size_t i = 0; i < gVProcStreams.count; ++i) {
+        if (gVProcStreams.items[i].thread && pthread_equal(gVProcStreams.items[i].thread, tid)) {
+            gVProcStreams.items[i].thread = 0;
+        }
     }
     pthread_mutex_unlock(&gVProcStreams.mu);
 }
@@ -18126,11 +18260,11 @@ static void vprocStreamsEnd(VProc *vp) {
         pthread_mutex_lock(&gVProcStreams.mu);
         for (size_t i = 0; !item.number && i < gVProcStreams.count; ++i) {
             VProcStream *at = &gVProcStreams.items[i];
-            bool own = pthread_equal(at->thread, self);
+            bool own = at->thread && pthread_equal(at->thread, self);
             if (at->vp != vp || (!vp && !own)) {
                 continue;
             }
-            if (!own && pthread_kill(at->thread, 0) == 0) {
+            if (!own && at->thread) {
                 at->vp = NULL;
                 if (at->stream && (fileno)(at->stream) >= 0) {
                     vprocResourceRemove(vp, (fileno)(at->stream));

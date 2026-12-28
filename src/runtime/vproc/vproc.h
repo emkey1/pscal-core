@@ -284,6 +284,8 @@ int vprocGetWinsize(VProc *vp, VProcWinsize *out);
 
 /* Task lifecycle management for virtual processes (iOS clean-room). */
 int vprocRegisterTidHint(int pid, pthread_t tid);
+/* -1 with errno ESRCH when the task has ended, as by a kill that came before it had a thread: nothing is to run on
+ * it any more. */
 int vprocRegisterThread(VProc *vp, pthread_t tid);
 void vprocUnregisterThread(VProc *vp, pthread_t tid);
 int vprocSpawnThread(VProc *vp, void *(*start_routine)(void *), void *arg, pthread_t *thread_out);
@@ -687,6 +689,9 @@ void vprocClearSigchldPending(int pid);
 /* Runs the handlers of what waits on this task, if the caller is its main thread. Returns a
  * signal that would end a task that unwinds itself, taken off the queue, or 0. */
 int vprocDeliverTaskSignals(int pid);
+/* The task ends with this signal, handed to it by the call above: its parent hears of that and not of an exit
+ * status, if the task ends with 128 and the signal. */
+void vprocTaskDiesOf(int pid, int sig);
 /* For a handler that only notes its signal, as the shell's does: any of a task's threads may run
  * it, so it notes on vprocHandlerTaskPid(), and the note stays with the task until its main thread
  * takes it. Masks hold 1u << sig. */
@@ -704,6 +709,9 @@ bool vprocShellExecs(int pid);
 /* The signal that killed the current task, if its thread is still to unwind, or 0. A command on the
  * shell's own thread is never cancelled, so it has to ask. */
 int vprocCurrentDyingSignal(void);
+/* The same for the task PID, asked by a thread that watches over it while its own is where a kill has to
+ * wait (vprocKillsWait). A task that is there no more was ended with its tab: SIGKILL. */
+int vprocTaskDyingSignal(int pid);
 /* A shell's task: a signal that would end it waits for vprocDeliverTaskSignals, since cancelling
  * the thread would leave whatever the shell holds, and what started it waiting. */
 void vprocSetUnwindsItself(int pid, bool enabled);
@@ -1309,6 +1317,7 @@ static inline bool vprocTakeCaughtSignal(int pid, int sig) { (void)pid; (void)si
 static inline bool vprocTakePendingSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
 static inline bool vprocShellExecs(int pid) { (void)pid; return false; }
 static inline int vprocCurrentDyingSignal(void) { return 0; }
+static inline int vprocTaskDyingSignal(int pid) { (void)pid; return 0; }
 static inline void vprocSetUnwindsItself(int pid, bool enabled) { (void)pid; (void)enabled; }
 static inline int vprocHaltSession(void) { return -1; }
 static inline bool vprocTaskHalting(int pid) { (void)pid; return false; }
