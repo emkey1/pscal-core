@@ -7622,8 +7622,8 @@ bool pscalFoldIntegers(TokenType op, Value left, Value right, Value* out, bool* 
 
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
-    /* Too deep to look into is not a constant: the code generator says so when it gets there. */
-    if (!node || pscalStackLow()) return makeVoid();
+    /* Too deep to look into is not a constant. That is kept, so a parser doesn't blame the expression for it. */
+    if (!node || astNoRoomFor(node)) return makeVoid();
 
     switch (node->type) {
         case AST_NUMBER:
