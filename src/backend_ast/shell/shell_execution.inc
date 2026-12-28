@@ -3761,10 +3761,6 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             bool stopped_job = false;
             bool saw_state = false;
 
-            if (job_control) {
-                shellJobControlSetForeground(job_pgid);
-            }
-
             for (size_t i = 0; i < ctx->launched; ++i) {
                 pid_t pid = (ctx->pids && i < ctx->stage_count) ? ctx->pids[i] : -1;
                 if (pid <= 0) {
@@ -6399,6 +6395,13 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             worker->shell_cwd[0] = '\0';
         }
 
+        /* The terminal is the job's before its thread runs: see shellCommandComesInFront. */
+        shellEnsureJobControl();
+        const bool in_front = shellMonitorOn() && job_pgid > 0;
+        if (in_front) {
+            shellJobControlSetForeground(job_pgid);
+        }
+
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, SHELL_TOOL_THREAD_STACK_SZ);
@@ -6407,6 +6410,9 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
         int rc = pthread_create(&stage_thread, &attr, shellInProcessWorkerMain, worker);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
+            if (in_front) {
+                shellJobControlRestoreForeground();
+            }
             shellThreadLinkDrop(&worker->link);
             shellFinalizeStageVproc(vp, 1);
             shellFreeCommand(cloned);
