@@ -1,0 +1,86 @@
+name: CI
+
+# This repository is a library, so what tests it is the front ends: each is built against this commit and runs its own
+# suite. It is taken from its branch of the same name, or from main where it has none, so a change that needs one there
+# too can be tried on branches. Once on main it fails until that one is pushed as well; run the job again then.
+# Every action is pinned by commit, with its release in the comment: a tag can be moved to other code.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  library:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        options:
+          - ""
+          - "-DPSCAL_CURL=ON -DPSCAL_SQLITE=ON -DPSCAL_OPENAI=ON"
+          - "-DPSCAL_ENABLE_EXT_PLUGINS=OFF"
+          - "-DCMAKE_BUILD_TYPE=Debug"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libsqlite3-dev
+      - name: Configure
+        run: cmake -S . -B build ${{ matrix.options }}
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Install
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/installed"
+          test -s "$RUNNER_TEMP/installed/lib/libpscal_core_static.a"
+          test -s "$RUNNER_TEMP/installed/include/pscal-core/vm/vm.h"
+
+  front-end:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        name: [pascal, clike, rea, aether, exsh]
+        # Most of the shell is in this repository. Signals, terminals and stdio are not the same on a Mac.
+        include:
+          - os: macos-latest
+            name: exsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pscal-core
+      # Aether is built on Rea, and takes it from there and not from the commit it has pinned.
+      - name: Get the front end
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          NAME: ${{ matrix.name }}
+        run: |
+          get() {
+            git clone --depth 1 --branch "$BRANCH" "https://github.com/emkey1/$1" "$2" ||
+              git clone --depth 1 "https://github.com/emkey1/$1" "$2"
+            echo "$1: $(git -C "$2" log -1 --format='%h %s')"
+          }
+          get "$NAME" front-end
+          [ "$NAME" != aether ] || get rea rea
+      - name: Install dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libsqlite3-dev
+      # The scripts are compared with a bash of today. A Mac comes with one of 2007.
+      - name: Install bash
+        if: runner.os == 'macOS'
+        run: brew install bash
+      - name: Configure
+        run: |
+          rea=""
+          [ ! -d rea ] || rea="-DFETCHCONTENT_SOURCE_DIR_REA=$GITHUB_WORKSPACE/rea"
+          cmake -S front-end -B build -DFETCHCONTENT_SOURCE_DIR_PSCAL_CORE="$GITHUB_WORKSPACE/pscal-core" $rea
+      - name: Build
+        run: cmake --build build --parallel "$(getconf _NPROCESSORS_ONLN)"
+      - name: Test
+        env:
+          EXSH_TEST_JOBS: 4   # exsh: scripts at a time
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^${{ matrix.name }}_tests$'
