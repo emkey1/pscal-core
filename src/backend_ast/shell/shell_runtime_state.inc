@@ -371,17 +371,28 @@ static FILE *shellVprocStreamOpen(int std_fd,
     return fp;
 }
 
+/* These three are what `stdout`, `stderr` and `stdin` stand for here, and a name leaves errno alone: what goes to
+ * stderr often ends in strerror(errno). */
 static FILE *shellVprocStdout(void) {
+    const int kept = errno;
     int buf_mode = pscalRuntimeStdoutIsInteractive() ? _IOLBF : _IOFBF;
-    return shellVprocStreamOpen(STDOUT_FILENO, &gShellVprocStdout, "w", buf_mode);
+    FILE *fp = shellVprocStreamOpen(STDOUT_FILENO, &gShellVprocStdout, "w", buf_mode);
+    errno = kept;
+    return fp;
 }
 
 static FILE *shellVprocStderr(void) {
-    return shellVprocStreamOpen(STDERR_FILENO, &gShellVprocStderr, "w", _IONBF);
+    const int kept = errno;
+    FILE *fp = shellVprocStreamOpen(STDERR_FILENO, &gShellVprocStderr, "w", _IONBF);
+    errno = kept;
+    return fp;
 }
 
 static FILE *shellVprocStdin(void) {
-    return shellVprocStreamOpen(STDIN_FILENO, &gShellVprocStdin, "r", _IOFBF);
+    const int kept = errno;
+    FILE *fp = shellVprocStreamOpen(STDIN_FILENO, &gShellVprocStdin, "r", _IOFBF);
+    errno = kept;
+    return fp;
 }
 
 static int shellVprocPuts(const char *text) {
@@ -684,7 +695,7 @@ typedef struct ShellJob {
      * no `&` started, which goes by command. */
     const char *text;
     pid_t first_pid;
-    /* `jobs` has shown it, for jobs -n. */
+    /* The user has been told how it stands, by `jobs` or at a prompt. */
     bool notified;
 } ShellJob;
 

@@ -2367,7 +2367,7 @@ static void shellPrintJobStarted(const ShellJob *job, pid_t pid) {
     }
     /* As under bash: a prompt announces its own jobs, on stderr, and a subshell, a substitution or
      * a sourced file or startup file announces none. */
-    if (!shellRuntimeIsInteractive() || gShellRuntime.in_subshell || gShellCommandSubFrame || gShellScriptName) {
+    if (!shellIsAtItsPrompt()) {
         return;
     }
     for (size_t i = 0; i < gShellCallStackCount; ++i) {
@@ -2384,51 +2384,6 @@ static void shellPrintJobStarted(const ShellJob *job, pid_t pid) {
     }
     shellFdPrintf(STDERR_FILENO, "[%zu] %d\n", job_id, (int)pid);
 }
-
-#if defined(PSCAL_TARGET_IOS)
-static const char *shellFormatCommandSummary(const ShellCommand *cmd, char *buf, size_t buf_len) {
-    if (!buf || buf_len == 0) {
-        return NULL;
-    }
-    buf[0] = '\0';
-    if (!cmd || cmd->argc <= 0 || !cmd->argv) {
-        return NULL;
-    }
-    size_t used = 0;
-    for (size_t i = 0; i < cmd->argc && used + 1 < buf_len; ++i) {
-        const char *part = cmd->argv[i] ? cmd->argv[i] : "";
-        size_t len = strlen(part);
-        if (used + len + 1 >= buf_len) {
-            len = buf_len - used - 1;
-        }
-        memcpy(buf + used, part, len);
-        used += len;
-        if (used + 1 < buf_len && i + 1 < cmd->argc) {
-            buf[used++] = ' ';
-        }
-    }
-    buf[used] = '\0';
-    return (buf[0] != '\0') ? buf : NULL;
-}
-
-static void shellPrintJobSuspended(const ShellJob *job, const ShellCommand *cmd) {
-    const char *command = (job && job->command) ? job->command : NULL;
-    char summary[128];
-    if (!command) {
-        command = shellFormatCommandSummary(cmd, summary, sizeof(summary));
-    }
-    if (!command) {
-        command = "unknown";
-    }
-#if defined(PSCAL_TARGET_IOS)
-    if (shellRuntimeIsInteractive()) {
-        shellFdPrintf(STDERR_FILENO, "^Z\n");
-    }
-#endif
-    shellFdPrintf(STDERR_FILENO, "exsh: suspended  %s\n", command);
-}
-
-#endif
 
 #if defined(PSCAL_TARGET_IOS)
 static bool shellCommandIsFrontendToolName(const char *name) {
@@ -3781,9 +3736,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                 if (job) {
                     shellJobMarkStopped(job, final_status);
                 }
-#if defined(PSCAL_TARGET_IOS)
-                shellPrintJobSuspended(job, tail_cmd);
-#endif
+                shellFrontJobHasStopped(job);
                 shellEndLoopsOfStoppedJob();
                 ctx->last_status = final_status;
                 shellCloseVprocStreams();
@@ -3910,9 +3863,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             if (job) {
                 shellJobMarkStopped(job, final_status);
             }
-#if defined(PSCAL_TARGET_IOS)
-            shellPrintJobSuspended(job, tail_cmd);
-#endif
+            shellFrontJobHasStopped(job);
             shellEndLoopsOfStoppedJob();
             ctx->last_status = final_status;
             shellCloseVprocStreams();
@@ -4015,9 +3966,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                 if (job) {
                     shellJobMarkStopped(job, final_status);
                 }
-#if defined(PSCAL_TARGET_IOS)
-            shellPrintJobSuspended(job, tail_cmd);
-#endif
+            shellFrontJobHasStopped(job);
             shellEndLoopsOfStoppedJob();
             ctx->last_status = final_status;
             shellResetPipeline();
@@ -7837,9 +7786,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                 if (job) {
                     shellJobMarkStopped(job, status);
                 }
-#if defined(PSCAL_TARGET_IOS)
-                shellPrintJobSuspended(job, cmd);
-#endif
+                shellFrontJobHasStopped(job);
                 shellEndLoopsOfStoppedJob();
                 shellUpdateStatus(status);
                 shellFreeCommand(cmd);

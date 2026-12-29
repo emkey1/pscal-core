@@ -3970,6 +3970,7 @@ static void shellJobMarkRunning(ShellJob *job) {
 }
 
 static void shellJobHasStopped(ShellJob *job, int signo) {
+    job->notified = job->notified && job->stopped;
     job->running = false;
     job->stopped = true;
     job->stop_signal = signo;
@@ -4196,8 +4197,7 @@ static int shellCollectJobs(void) {
                 shellJobHasStopped(job, WSTOPSIG(status));
                 job_active = true;
             } else if (WIFCONTINUED(status)) {
-                job->stopped = false;
-                job->running = true;
+                shellJobMarkRunning(job);
                 job_active = true;
             } else {
                 /* A job gives what its last command gave, whichever ended last. */
@@ -4424,8 +4424,45 @@ static ShellJobSpecResult shellJobSpecFind(const char *spec, ShellJobRow *out) {
     return result;
 }
 
-/* A prompt is about to print, and bash reports there what has ended. What `kill` just ended it has
- * not heard of yet, so that waits for the prompt after. */
+static char shellJobMark(const ShellJob *job) {
+    ShellJobRow *rows = NULL;
+    size_t count = shellJobRows(&rows, false);
+    size_t current = SIZE_MAX;
+    size_t previous = SIZE_MAX;
+    shellJobRowMarks(rows, count, &current, &previous);
+    char mark = ' ';
+    if (current < count && rows[current].job == job) {
+        mark = '+';
+    } else if (previous < count && rows[previous].job == job) {
+        mark = '-';
+    }
+    free(rows);
+    return mark;
+}
+
+/* The shell that is typed into, and none that it or a script made. */
+static bool shellIsAtItsPrompt(void) {
+    return shellRuntimeIsInteractive() && !gShellRuntime.in_subshell && !gShellCommandSubFrame && !gShellScriptName;
+}
+
+/* What was in front has stopped. bash says so at once, and in a script not at all. */
+static void shellFrontJobHasStopped(ShellJob *job) {
+    if (!job || !shellIsAtItsPrompt()) {
+        return;
+    }
+#if defined(PSCAL_TARGET_IOS)
+    /* The terminal does not show the key there. */
+    shellFdPrintf(STDERR_FILENO, "%s\n", job->stop_signal == SIGTSTP ? "^Z" : "");
+#else
+    shellFdPrintf(STDERR_FILENO, "\n");
+#endif
+    const ShellJobRow row = { .id = job->id, .job = job };
+    shellJobRowPrint(STDERR_FILENO, &row, shellJobMark(job), false);
+    job->notified = true;
+}
+
+/* A prompt is about to print, and bash reports there what has ended, or stopped in the background. What `kill` just
+ * ended it has not heard of yet, so that waits for the prompt after. */
 void shellRuntimeJobsBeforePrompt(void) {
     shellCollectJobs();
     ShellJobRow *rows = NULL;
@@ -4434,8 +4471,12 @@ void shellRuntimeJobsBeforePrompt(void) {
     size_t previous = SIZE_MAX;
     shellJobRowMarks(rows, count, &current, &previous);
     for (size_t i = 0; i < count; ++i) {
-        if (rows[i].ended && !rows[i].ended->killed_now) {
+        ShellJob *job = rows[i].job;
+        if (job ? job->stopped && !job->notified : !rows[i].ended->killed_now) {
             shellJobRowPrint(STDERR_FILENO, &rows[i], i == current ? '+' : (i == previous ? '-' : ' '), false);
+            if (job) {
+                job->notified = true;
+            }
         }
     }
     free(rows);

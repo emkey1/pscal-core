@@ -13899,6 +13899,7 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
             if (job_control) {
                 shellJobControlTerminalBack(SHELL_TERMINAL_PUT_BACK);
             }
+            shellFrontJobHasStopped(job);
             shellUpdateStatus(job->last_status);
             return makeVoid();
         }
@@ -13948,7 +13949,8 @@ Value vmBuiltinShellBg(VM *vm, int arg_count, Value *args) {
         shellUpdateStatus(0);
         return makeVoid();
     }
-    shellFdPrintf(STDOUT_FILENO, "[%zu]+ %s &\n", job->id, job->text ? job->text : (job->command ? job->command : ""));
+    shellFdPrintf(STDOUT_FILENO, "[%zu]%c %s &\n", job->id, shellJobMark(job),
+                  job->text ? job->text : (job->command ? job->command : ""));
     shellJobContinue(job, true);
     shellUpdateStatus(0);
     return makeVoid();

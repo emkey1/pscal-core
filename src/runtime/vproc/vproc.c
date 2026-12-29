@@ -4872,6 +4872,7 @@ static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
         vprocNotifyParentSigchldLocked(entry, VPROC_SIGCHLD_EVENT_CONT);
     } else if (sig > 0) {
         vprocSignalNewsLocked();
+        const bool was_stopped = entry->stopped;
         entry->status = entry->status & 0xff;
         entry->exit_signal = sig;
         entry->stopped = false;
@@ -4879,6 +4880,8 @@ static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
         entry->stop_signo = 0;
         if ((entry->tid || entry->thread_count > 0) &&
             (!vprocEntryIsCurrentThreadLocked(entry) || vprocCurrentIsEntryLocked(entry))) {
+            /* Its shell knows it as stopped, and `wait` would leave it for that. It goes on, if only to its end. */
+            entry->continued = was_stopped;
             /* Its thread is still running, this one too if the task has just ended itself, and holds
              * what the task holds until it has unwound. Whoever waits for the task finds out from
              * vprocMarkExit, once that is over. */

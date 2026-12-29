@@ -591,21 +591,31 @@ static FILE *vmVprocStreamAsBefore(VmVprocStream *cache) {
     return cache->fp;
 }
 
+/* These three are what `stdout`, `stderr` and `stdin` stand for here, and a name leaves errno alone: what goes to
+ * stderr often ends in strerror(errno). */
 static FILE *vmVprocStdout(void) {
     VmVprocThreadStreams *streams = vmVprocThreadStreams();
     FILE *fp = vmVprocStreamAsBefore(&streams->out);
     if (fp) {
         return fp;
     }
+    const int kept = errno;
     const unsigned news = vmVprocStdioNews();
     int buf_mode = pscalRuntimeStdoutIsInteractive() ? _IOLBF : _IOFBF;
-    return vmVprocStreamUnderLock(&streams->opening, news, false, &streams->out, "w", buf_mode);
+    fp = vmVprocStreamUnderLock(&streams->opening, news, false, &streams->out, "w", buf_mode);
+    errno = kept;
+    return fp;
 }
 
 static FILE *vmVprocStderr(void) {
     VmVprocThreadStreams *streams = vmVprocThreadStreams();
     FILE *fp = vmVprocStreamAsBefore(&streams->err);
-    return fp ? fp : vmVprocStreamUnderLock(&streams->opening, vmVprocStdioNews(), false, &streams->err, "w", _IONBF);
+    if (!fp) {
+        const int kept = errno;
+        fp = vmVprocStreamUnderLock(&streams->opening, vmVprocStdioNews(), false, &streams->err, "w", _IONBF);
+        errno = kept;
+    }
+    return fp;
 }
 
 static FILE *vmVprocStdin(void) {
@@ -614,12 +624,15 @@ static FILE *vmVprocStdin(void) {
     if (fp || (fp = vmVprocStreamAsBefore(&streams->in))) {
         return fp;
     }
+    const int kept = errno;
     const unsigned news = vmVprocStdioNews();
     /* Through the shim whatever fd 0 is: a FILE over a dup of it would stay open after
      * the thread ends, and would block where Ctrl-C cannot reach it. */
     const bool redirected = vprocStdinIsRedirected();
-    return vmVprocStreamUnderLock(&streams->opening, news, redirected,
-                                  redirected ? &streams->redirected_in : &streams->in, "r", _IOFBF);
+    fp = vmVprocStreamUnderLock(&streams->opening, news, redirected,
+                                redirected ? &streams->redirected_in : &streams->in, "r", _IOFBF);
+    errno = kept;
+    return fp;
 }
 
 /* What this thread's program wrote and has not flushed. Nothing else reaches it: see

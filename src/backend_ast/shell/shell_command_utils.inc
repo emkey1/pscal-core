@@ -4531,6 +4531,12 @@ static void shellDirectoryStackReportErrno(VM *vm, const char *builtin) {
     shellDirectoryStackReportError(vm, builtin, strerror(errno));
 }
 
+static void shellDirectoryStackReportPath(VM *vm, const char *builtin, const char *path, int err) {
+    char message[PATH_MAX + 128];
+    snprintf(message, sizeof(message), "%s: %s", path, strerror(err));
+    shellDirectoryStackReportError(vm, builtin, message);
+}
+
 static bool shellDirectoryStackUpdateEnvironment(const char *old_cwd, const char *new_cwd);
 
 static bool shellDirectoryStackEnsureCapacity(size_t needed) {
@@ -4778,12 +4784,13 @@ static bool shellDirectoryStackChdir(VM *vm,
     bool went_logical = false;
 #endif
     if (!went_logical && SHELL_CHDIR(target) != 0) {
+        const int err = errno;
 #if defined(PSCAL_TARGET_IOS)
         char logBuf[PATH_MAX + 64];
-        snprintf(logBuf, sizeof(logBuf), "[exsh] chdir failed target=%s errno=%d", target ? target : "(null)", errno);
+        snprintf(logBuf, sizeof(logBuf), "[exsh] chdir failed target=%s errno=%d", target, err);
         pscalRuntimeDebugLog(logBuf);
 #endif
-        shellDirectoryStackReportErrno(vm, builtin);
+        shellDirectoryStackReportPath(vm, builtin, target, err);
         shellUpdateStatus(1);
         return false;
     }
