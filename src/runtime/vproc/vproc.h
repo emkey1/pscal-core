@@ -38,6 +38,7 @@ typedef struct {
     int winsize_rows;
     int pid_hint;   // optional fixed synthetic pid; -1 for auto
     int job_id;     // optional job id to stamp on creation
+    bool has_place; /* pid_hint is from vprocReserveTask. If a signal has ended the task and it is off the table: ESRCH */
 } VProcOptions;
 
 typedef struct {
@@ -91,6 +92,10 @@ bool vprocRoomForTasks(size_t wanted);
 void vprocDestroy(VProc *vp);
 int vprocPid(VProc *vp);
 int vprocReservePid(void);
+/* A place in the task table for a task whose thread the caller is about to start, as a process has one from the fork
+ * on: a signal for it or for its group finds it there. vprocCreate takes the place up by pid_hint, with what has come by
+ * then. The group 0 is one of its own. */
+int vprocReserveTask(int parent_pid, int sid, int pgid);
 
 void vprocActivate(VProc *vp);
 void vprocDeactivate(void);
@@ -261,6 +266,8 @@ int vprocPthreadCreateLibrary(pthread_t *thread,
  * the kill itself: vprocCurrentDyingSignal. */
 int vprocKillsWait(void);
 void vprocKillsAct(int before);
+/* Cancels a thread that the caller has started and is to join. One already on its way out is let go. */
+void vprocCancelStarted(pthread_t tid);
 /* work(arg) on a thread that isn't the task's, for a library call that blocks and can't be told to
  * stop. True once it is through: what arg holds is the caller's. False if the task is to end first,
  * by a kill or Ctrl-C: drop(arg) then runs when the work is through. */
@@ -769,6 +776,8 @@ void vprocUnwindAsThreadDoes(int pid);
  * the prompt's own: for vprocDeliverTaskSignals, as does one from elsewhere when a thread that can't
  * be cancelled carries it. Otherwise that cancels the thread as usual. Returns what it was. */
 bool vprocSetShellTask(int pid, bool enabled);
+/* The tab's shell, or one that runs under a task of its own. */
+bool vprocIsShellTask(int pid);
 /* What this task does is the parent's own work, so no SIGCHLD for it. */
 void vprocSetSilentToParent(int pid, bool silent);
 /* A stage that only does the shell's own work, as `.`, `eval` and a builtin do: getppid in what it starts
@@ -881,7 +890,7 @@ typedef struct VProcSessionStdio {
 } VProcSessionStdio;
 /* Desktop stubs: map to host syscalls or no-ops so non-iOS builds compile. */
 static inline VProcOptions vprocDefaultOptions(void) {
-    VProcOptions o = {.stdin_fd = -1, .stdout_fd = -1, .stderr_fd = -1, .winsize_cols = 80, .winsize_rows = 24, .pid_hint = -1, .job_id = 0};
+    VProcOptions o = {.stdin_fd = -1, .stdout_fd = -1, .stderr_fd = -1, .winsize_cols = 80, .winsize_rows = 24, .pid_hint = -1, .job_id = 0, .has_place = false};
     return o;
 }
 static inline VProc *vprocCreate(const VProcOptions *opts) { (void)opts; return NULL; }
@@ -889,6 +898,7 @@ static inline bool vprocRoomForTasks(size_t wanted) { (void)wanted; return true;
 static inline void vprocDestroy(VProc *vp) { (void)vp; }
 static inline int vprocPid(VProc *vp) { (void)vp; return -1; }
 static inline int vprocReservePid(void) { return (int)getpid(); }
+static inline int vprocReserveTask(int parent_pid, int sid, int pgid) { (void)parent_pid; (void)sid; (void)pgid; return -1; }
 static inline void vprocActivate(VProc *vp) { (void)vp; }
 static inline void vprocDeactivate(void) {}
 static inline VProc *vprocCurrent(void) { return NULL; }
@@ -1337,6 +1347,7 @@ static inline int vprocTaskExitSignal(int pid) { (void)pid; return 0; }
 static inline bool vprocTaskHadSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
 static inline void vprocUnwindAsThreadDoes(int pid) { (void)pid; }
 static inline bool vprocSetShellTask(int pid, bool enabled) { (void)pid; (void)enabled; return false; }
+static inline bool vprocIsShellTask(int pid) { (void)pid; return false; }
 static inline void vprocSetSilentToParent(int pid, bool silent) { (void)pid; (void)silent; }
 static inline void vprocSetNotAProcess(int pid) { (void)pid; }
 static inline int vprocSignalTaskPid(int pid) { return pid; }

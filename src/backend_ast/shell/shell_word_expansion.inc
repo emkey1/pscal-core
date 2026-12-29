@@ -1260,8 +1260,8 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
 
     bool command_trap = (trap_action == SHELL_TRAP_ACTION_COMMAND);
 
-    /* A shell does not die of its own SIGQUIT, though what it runs may. */
-    if (signo == SIGQUIT && !command_trap && !from_status) {
+    /* A shell does not die of its own SIGQUIT, though what it runs may, and a subshell. */
+    if (signo == SIGQUIT && !command_trap && !from_status && !gShellRuntime.in_subshell) {
         return;
     }
 

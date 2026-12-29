@@ -6016,10 +6016,36 @@ void shellRuntimeContextInheritLocals(ShellRuntimeState *ctx, size_t skip_top) {
     }
 }
 
+#if defined(PSCAL_TARGET_IOS)
+/* The stages of a pipeline use its record as they start and as they end. A shell killed between two of them ends those
+ * that run and outlasts them, before the record is another pipeline's or gone. */
+static void shellPipelineEndStages(ShellPipelineContext *ctx) {
+    if (!ctx->active || !ctx->thread_started) {
+        return;
+    }
+    const int kills = vprocKillsWait();
+    for (size_t i = 0; i < ctx->stage_count; ++i) {
+        if (ctx->thread_started[i]) {
+            vprocCancelStarted(ctx->threads[i]);
+        }
+    }
+    for (size_t i = 0; i < ctx->stage_count; ++i) {
+        if (ctx->thread_started[i]) {
+            pthread_join(ctx->threads[i], NULL);
+            ctx->thread_started[i] = false;
+        }
+    }
+    vprocKillsAct(kills);
+}
+#endif
+
 void shellRuntimeDestroyContext(ShellRuntimeState *ctx) {
     if (!ctx || ctx == &gShellRuntimeDefault) {
         return;
     }
+#if defined(PSCAL_TARGET_IOS)
+    shellPipelineEndStages(&ctx->pipeline);
+#endif
     for (size_t d = 0; d < ctx->local_scope_depth; ++d) {
         shellLocalScopeFrameReset(&ctx->local_scope_stack[d]);
     }
@@ -6403,8 +6429,12 @@ static void shellSignalHandler(int signo) {
         return;
     }
 #if defined(PSCAL_TARGET_IOS)
-    /* A stage keeps these two from the shell, and what it holds ends with it. */
-    int task = (signo == SIGINT || signo == SIGQUIT) ? 0 : vprocHandlerTaskPid();
+    /* A command's own task has the shell's handler for these two, and what it holds ends with it. Another shell's comes
+     * here as well: a subshell that ends on this thread delivers what waits for its parent. */
+    int task = vprocHandlerTaskPid();
+    if ((signo == SIGINT || signo == SIGQUIT) && !vprocIsShellTask(task)) {
+        task = 0;
+    }
     vprocNoteCaughtSignal(task > 0 ? task : shellRuntimeOwnPid(), signo);
 #else
     if (signo == SIGINT) {
