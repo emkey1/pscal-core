@@ -12590,6 +12590,18 @@ static void vprocDieHere(bool now) {
      * another thread does here: a blocking call gives up, and its end comes from vprocMarkExit. */
 }
 
+/* A thread that was registered with another task in between has that one's name. */
+static void vprocTakeThreadNameBack(void) {
+    char name[16];
+    const VProc *vp = vprocCurrent();
+    pthread_mutex_lock(&gVProcTasks.mu);
+    const bool rename_thread = vp && vprocPrepareThreadNameLocked(vprocTaskFindLocked(vp->pid), name, sizeof(name));
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    if (rename_thread) {
+        vprocApplyThreadName(name);
+    }
+}
+
 pid_t vprocSpawnEntry(const char *label,
                       bool inherit_parent_pgid,
                       VProcExecEntryFn entry,
@@ -12617,8 +12629,11 @@ pid_t vprocSpawnEntry(const char *label,
      * thread may have finished and destroyed the vproc by the time the spawn returns. */
     int pid = scope.pid;
     VProc *vp = scope.vp;
+    /* A program of its own begins, so what the caller catches is not for it, SIGINT and SIGQUIT included. */
+    vprocSimExecResetCaughtSignals(pid);
     vprocUnregisterThreadByPid(pid, pthread_self());
     vprocDeactivate();
+    vprocTakeThreadNameBack();
     if (vprocSimSpawnChild(vp, entry, argv) != 0) {
         int saved_errno = (errno != 0) ? errno : EIO;
         vprocMarkExit(vp, 127);
