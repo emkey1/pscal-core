@@ -5921,44 +5921,20 @@ static size_t shellPrintfWriteEscape(const char *text, FILE *out, bool argument,
     return 2;
 }
 
+static bool shellValueHasControlChar(const char *value);
+static char *shellAnsiQuoteValue(const char *value);
+
 /* %q: reads back as one word. */
 static char *shellPrintfQuote(const char *text) {
     if (!*text) {
         return strdup("''");
     }
-    bool control = false;
-    for (const char *cursor = text; *cursor; ++cursor) {
-        if ((unsigned char)*cursor < 0x20 || *cursor == 0x7f) {
-            control = true;
-            break;
-        }
+    if (shellValueHasControlChar(text)) {
+        return shellAnsiQuoteValue(text);
     }
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
-    if (control) {
-        shellBufferAppendString(&out, &length, &capacity, "$'");
-        for (const char *cursor = text; *cursor; ++cursor) {
-            unsigned char c = (unsigned char)*cursor;
-            char buffer[8];
-            switch (c) {
-                case '\n': shellBufferAppendString(&out, &length, &capacity, "\\n"); continue;
-                case '\t': shellBufferAppendString(&out, &length, &capacity, "\\t"); continue;
-                case '\r': shellBufferAppendString(&out, &length, &capacity, "\\r"); continue;
-                case '\'': shellBufferAppendString(&out, &length, &capacity, "\\'"); continue;
-                case '\\': shellBufferAppendString(&out, &length, &capacity, "\\\\"); continue;
-                default: break;
-            }
-            if (c < 0x20 || c == 0x7f) {
-                snprintf(buffer, sizeof(buffer), "\\%03o", c);
-                shellBufferAppendString(&out, &length, &capacity, buffer);
-            } else {
-                shellBufferAppendChar(&out, &length, &capacity, (char)c);
-            }
-        }
-        shellBufferAppendChar(&out, &length, &capacity, '\'');
-        return out;
-    }
     for (const char *cursor = text; *cursor; ++cursor) {
         unsigned char c = (unsigned char)*cursor;
         if (c < 0x80 && !isalnum(c) && !strchr("_@%+=:,./-", c)) {
@@ -7849,14 +7825,14 @@ static char **shellVariableNamesSorted(size_t *out_count) {
     return names;
 }
 
-/* declare -p: all of them. With attribute letters, those that have any of them. */
-static void shellDeclarePrintAll(const char *wanted) {
+/* declare -p: all of them. With attribute letters, those that have any of them, and with a kind of array only those. */
+static void shellDeclarePrintAll(const char *wanted, char kind) {
     size_t count = 0;
     char **names = shellVariableNamesSorted(&count);
     for (size_t i = 0; i < count; ++i) {
         char flags[8];
         shellDeclareFlags(names[i], shellArrayRegistryFindConst(names[i]), flags);
-        if (!wanted || strpbrk(flags, wanted)) {
+        if ((!wanted || strpbrk(flags, wanted)) && (!kind || strchr(flags, kind))) {
             shellDeclarePrintVariable(names[i]);
         }
         free(names[i]);
@@ -7897,6 +7873,13 @@ static void shellDeclarePrintFunctions(void) {
         }
     }
     pthread_mutex_unlock(&gShellFunctionTableMutex);
+}
+
+/* A function can't give a read-only local of its own a value, nor make a local that hides a read-only global. A caller's
+ * local it may hide. */
+static bool shellLocalIsRefused(const char *name, bool has_value) {
+    const bool own = shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name) != NULL;
+    return (own ? has_value : !shellLocalScopeFind(name)) && shellReadonlyContains(name);
 }
 
 Value vmBuiltinShellDeclare(VM *vm, int arg_count, Value *args) {
@@ -8086,7 +8069,7 @@ Value vmBuiltinShellDeclare(VM *vm, int arg_count, Value *args) {
             if (functions_mode) {
                 shellDeclarePrintFunctions();
             } else {
-                shellDeclarePrintAll(wanted_flags[0] ? wanted_flags : NULL);
+                shellDeclarePrintAll(wanted_flags[0] ? wanted_flags : NULL, 0);
             }
         }
         fflush(stdout);
@@ -8114,6 +8097,12 @@ Value vmBuiltinShellDeclare(VM *vm, int arg_count, Value *args) {
         const char *eq = strchr(spec, '=');
         {
             char *attribute_name = strndup(spec, eq ? (size_t)(eq - spec) : strlen(spec));
+            if (attribute_name && use_local_scope && shellLocalIsRefused(attribute_name, eq != NULL)) {
+                runtimeError(vm, "%s: %s: readonly variable", builtin_name, attribute_name);
+                free(attribute_name);
+                exit_status = 1;
+                continue;
+            }
             if (attribute_name) {
                 unsigned attributes_on = set_attributes | (integer_attribute ? SHELL_VAR_ATTR_INTEGER : 0u);
                 if (use_local_scope && (attributes_on || clear_attributes)) {
@@ -8353,7 +8342,7 @@ Value vmBuiltinShellDeclare(VM *vm, int arg_count, Value *args) {
 }
 
 Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
-    bool print_list = (arg_count == 0);
+    char kind = 0;
     bool parsing_options = true;
     bool processed_assignment = false;
 
@@ -8370,14 +8359,18 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
                 parsing_options = false;
                 continue;
             }
-            if (strcmp(text, "-p") == 0) {
-                print_list = true;
-                continue;
-            }
             if (text[0] == '-' && text[1] != '\0') {
-                runtimeError(vm, "readonly: unsupported option '%s'", text);
-                shellUpdateStatus(1);
-                return makeVoid();
+                for (const char *opt = text + 1; *opt; ++opt) {
+                    if (*opt == 'a' || *opt == 'A') {
+                        kind = *opt;
+                    } else if (*opt != 'p') {
+                        runtimeError(vm, "readonly: -%c: invalid option", *opt);
+                        shellReportRecoverableError(vm, false, "readonly: usage: readonly [-aAf] [name[=value] ...] or readonly -p");
+                        shellUpdateStatus(2);
+                        return makeVoid();
+                    }
+                }
+                continue;
             }
             parsing_options = false;
         }
@@ -8407,6 +8400,9 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
             if (literal) {
                 value++;
             }
+            if (literal && kind == 'A' && !shellReadonlyContains(name) && !shellLocalScopeFind(name)) {
+                (void)shellArrayRegistryInitializeAssociative(name);
+            }
             if (!shellAssignVariable(name, value, literal)) {
                 const char *readonly = shellReadonlyGetErrorName();
                 if (errno == EPERM && readonly && *readonly) {
@@ -8434,7 +8430,7 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
             shellUpdateStatus(1);
             return makeVoid();
         }
-        if (!shellReadonlyContains(text)) {
+        if (!shellReadonlyContains(text) && !shellLocalScopeFind(text)) {
             const char *existing = shellSafeGetenv(text);
             if (!existing) {
                 if (!shellSetTrackedVariable(text, "", false)) {
@@ -8458,8 +8454,8 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
         }
     }
 
-    if (print_list || (!processed_assignment && arg_count == 0)) {
-        shellReadonlyPrintVariables();
+    if (!processed_assignment) {
+        shellDeclarePrintAll("r", kind);
     }
 
     shellUpdateStatus(0);
@@ -10483,7 +10479,7 @@ Value vmBuiltinShellUnset(VM *vm, int arg_count, Value *args) {
             continue;
         }
         if (shellReadonlyContains(name)) {
-            runtimeError(vm, "unset: %s: readonly variable", name);
+            runtimeError(vm, "unset: %s: cannot unset: readonly variable", name);
             ok = false;
             continue;
         }
@@ -11232,15 +11228,21 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
         if (literal) {
             value++;
         }
-        if (shellReadonlyContains(name) && !shellLocalScopeFind(name)) {
+        if (shellLocalIsRefused(name, eq != NULL)) {
             runtimeError(vm, "local: %s: readonly variable", name);
             free(name);
             refused = true;
             continue;
         }
-        /* One already in this function keeps its value. */
+        /* One already in this function keeps its value and its marks. */
         ShellLocalVariable *already = shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name);
+        const unsigned letter_case = (lower_attribute ? SHELL_VAR_ATTR_LOWER : 0u) | (upper_attribute ? SHELL_VAR_ATTR_UPPER : 0u);
+        unsigned attributes = letter_case | (integer_attribute ? SHELL_VAR_ATTR_INTEGER : 0u);
+        if (already) {
+            attributes |= already->attributes & (letter_case ? ~(SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_UPPER) : ~0u);
+        }
         if (!eq && already) {
+            already->attributes = attributes | (mark_readonly ? SHELL_VAR_ATTR_READONLY : 0u);
             if (mark_exported || mark_unexported) {
                 already->exported = mark_exported;
             }
@@ -11248,7 +11250,7 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
             continue;
         }
         char *coerced = NULL;
-        if (!literal && integer_attribute && eq) {
+        if (!literal && (attributes & SHELL_VAR_ATTR_INTEGER) && eq) {
             long long number = 0;
             if (!shellArithmeticEvaluateText(value, 0, &number, "local")) {
                 shellArithmeticExpansionFail();
@@ -11259,12 +11261,12 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
             char buffer[32];
             snprintf(buffer, sizeof(buffer), "%lld", number);
             coerced = strdup(buffer);
-        } else if (!literal && (lower_attribute || upper_attribute)) {
+        } else if (!literal && (attributes & (SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_UPPER))) {
             coerced = strdup(value);
             for (char *cursor = coerced; cursor && *cursor; ++cursor) {
                 unsigned char c = (unsigned char)*cursor;
                 if (c < 0x80) {
-                    *cursor = (char)(lower_attribute ? tolower(c) : toupper(c));
+                    *cursor = (char)(attributes & SHELL_VAR_ATTR_LOWER ? tolower(c) : toupper(c));
                 }
             }
         }
@@ -11277,14 +11279,9 @@ Value vmBuiltinShellLocal(VM *vm, int arg_count, Value *args) {
         }
         ShellLocalVariable *local = shellLocalScopeFind(name);
         local->no_value = !eq;
-        local->attributes = (integer_attribute ? SHELL_VAR_ATTR_INTEGER : 0u) |
-                            (lower_attribute ? SHELL_VAR_ATTR_LOWER : 0u) |
-                            (upper_attribute ? SHELL_VAR_ATTR_UPPER : 0u);
+        local->attributes = attributes | (mark_readonly ? SHELL_VAR_ATTR_READONLY : 0u);
         if (mark_exported || mark_unexported) {
             local->exported = mark_exported;
-        }
-        if (mark_readonly) {
-            (void)shellReadonlyAdd(name);
         }
         free(coerced);
         free(name);

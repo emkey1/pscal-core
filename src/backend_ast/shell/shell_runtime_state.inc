@@ -1169,7 +1169,6 @@ static bool shellReadonlyAdd(const char *name);
 static bool shellReadonlyContains(const char *name);
 static void shellReadonlySetErrorName(const char *name);
 static const char *shellReadonlyGetErrorName(void);
-static void shellReadonlyPrintVariables(void);
 
 static bool shellIsValidEnvName(const char *name);
 static void shellExportPrintEnvironment(void);
@@ -2577,7 +2576,7 @@ typedef struct {
     /* An array of that name is waiting behind it. */
     bool shadows_array;
     bool shadows_associative;
-    /* declare -i, -l and -u on it. */
+    /* declare -i, -l, -u and -r on it. */
     unsigned attributes;
 } ShellLocalVariable;
 
@@ -3359,10 +3358,12 @@ static bool shellVariableIsExported(const char *name) {
     return local ? local->exported : shellGlobalIsExported(name);
 }
 
-/* declare -i, -l and -u stay with the name. */
+/* declare -i, -l and -u stay with the name. Read-only is one of these for a local, whose marks end with it; a global that
+ * is read-only stands in gShellReadonlyVars. */
 #define SHELL_VAR_ATTR_INTEGER 1u
 #define SHELL_VAR_ATTR_LOWER 2u
 #define SHELL_VAR_ATTR_UPPER 4u
+#define SHELL_VAR_ATTR_READONLY 8u
 typedef struct ShellVariableAttribute {
     char *name;
     unsigned flags;

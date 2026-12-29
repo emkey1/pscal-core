@@ -4155,12 +4155,18 @@ static ShellReadonlyEntry *shellReadonlyFindMutable(const char *name) {
 }
 
 static bool shellReadonlyContains(const char *name) {
-    return shellReadonlyFindMutable(name) != NULL;
+    const ShellLocalVariable *local = shellLocalScopeFind(name);
+    return local ? (local->attributes & SHELL_VAR_ATTR_READONLY) != 0 : shellReadonlyFindMutable(name) != NULL;
 }
 
 static bool shellReadonlyAdd(const char *name) {
     if (!name || *name == '\0') {
         return false;
+    }
+    ShellLocalVariable *local = shellLocalScopeFind(name);
+    if (local) {
+        local->attributes |= SHELL_VAR_ATTR_READONLY;
+        return true;
     }
     if (shellReadonlyContains(name)) {
         return true;
@@ -4189,52 +4195,6 @@ static void shellReadonlySetErrorName(const char *name) {
 
 static const char *shellReadonlyGetErrorName(void) {
     return gShellReadonlyErrorName ? gShellReadonlyErrorName : "";
-}
-
-static int shellCompareStringPointers(const void *lhs, const void *rhs) {
-    const char *const *left = (const char *const *)lhs;
-    const char *const *right = (const char *const *)rhs;
-    const char *l = (left && *left) ? *left : "";
-    const char *r = (right && *right) ? *right : "";
-    return strcmp(l, r);
-}
-
-static void shellReadonlyPrintVariables(void) {
-    if (gShellReadonlyVarCount == 0) {
-        return;
-    }
-    char **names = (char **)malloc(gShellReadonlyVarCount * sizeof(char *));
-    if (names) {
-        for (size_t i = 0; i < gShellReadonlyVarCount; ++i) {
-            names[i] = gShellReadonlyVars[i].name;
-        }
-        qsort(names, gShellReadonlyVarCount, sizeof(char *), shellCompareStringPointers);
-    }
-
-    for (size_t i = 0; i < gShellReadonlyVarCount; ++i) {
-        const char *name = names ? names[i] : gShellReadonlyVars[i].name;
-        if (!name) {
-            continue;
-        }
-        const char *value = shellSafeGetenv(name);
-        if (!value) {
-            printf("readonly %s\n", name);
-            continue;
-        }
-        FILE *out = stdout;
-        fprintf(out, "readonly %s=\"", name);
-        for (const char *cursor = value; *cursor; ++cursor) {
-            if (*cursor == '"' || *cursor == '\\') {
-                fputc('\\', out);
-            }
-            fputc(*cursor, out);
-        }
-        fputs("\"\n", out);
-    }
-
-    if (names) {
-        free(names);
-    }
 }
 
 static bool shellArrayRegistrySetElement(const char *name,
