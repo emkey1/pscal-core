@@ -1022,6 +1022,9 @@ static char *shellRunCommandSubstitution(const char *command) {
         goto substitution_finish;
     }
 
+#if defined(PSCAL_TARGET_IOS)
+    const uint64_t write_end = vprocHostPipeEnd(pipes[1]);
+#endif
     vprocHostClose(pipes[1]);
     pipes[1] = -1;
 
@@ -1166,12 +1169,15 @@ static char *shellRunCommandSubstitution(const char *command) {
     reader->stop_on_sigint = shellRuntimeGetSignalTrapAction(SIGINT) != SHELL_TRAP_ACTION_COMMAND;
     reader->stop_on_sigquit = shellRuntimeGetSignalTrapAction(SIGQUIT) != SHELL_TRAP_ACTION_COMMAND;
 #else
-    __atomic_store_n(&reader->wait_for_eof, frame.job_pid_count > 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader->wait_for_eof, true, __ATOMIC_RELEASE);
 #endif
     __atomic_store_n(&reader->command_done, true, __ATOMIC_RELEASE);
 #if defined(PSCAL_TARGET_IOS)
+    /* The end of file comes when the last copy of the write end is closed. Whoever has one may still write: a job
+     * started in there, one that a subshell in there left behind, the command of a >(...). */
     if (reader_started) {
-        while (!__atomic_load_n(&reader->finished, __ATOMIC_ACQUIRE) && shellCommandSubJobsRunning(&frame) &&
+        while (!__atomic_load_n(&reader->finished, __ATOMIC_ACQUIRE) &&
+               (shellCommandSubJobsRunning(&frame) || vprocOthersHoldPipeEnd(write_end)) &&
                !shellCommandSubInterruptPending()) {
             usleep(2000);
         }

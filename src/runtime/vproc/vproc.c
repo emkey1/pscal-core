@@ -15997,6 +15997,62 @@ static ssize_t vprocSnapshotSlots(int pid, size_t first, size_t end, VProcFdSnap
     return count;
 }
 
+uint64_t vprocHostPipeEnd(int host_fd) {
+    struct stat st;
+    return vprocHostFstatRaw(host_fd, &st) == 0 && S_ISFIFO(st.st_mode) ? (uint64_t)st.st_ino : 0;
+}
+
+/* Everything a task has open is in its slots or among its resources. Caller holds vp->mu. */
+static bool vprocHoldsPipeEndLocked(const VProc *vp, uint64_t end) {
+    for (size_t i = 0; i < vp->capacity; ++i) {
+        if (vp->entries[i].kind == VPROC_FD_HOST && vprocHostPipeEnd(vp->entries[i].host_fd) == end) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < vp->resource_count; ++i) {
+        if (vprocHostPipeEnd(vp->resources[i].host_fd) == end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vprocOthersHoldPipeEnd(uint64_t end) {
+    if (end == 0) {
+        return false;
+    }
+    const VProc *own = vprocForThread();
+    int holders[32];
+    size_t count = 0;
+    /* A thread that a kill ended in here would keep the locks. */
+    int cancel_state = PTHREAD_CANCEL_ENABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&gVProcRegistryMu);
+    for (size_t i = 0; i < gVProcRegistryCount && count < sizeof(holders) / sizeof(holders[0]); ++i) {
+        VProc *vp = gVProcRegistry[i];
+        if (!vp || vp == own) {
+            continue;
+        }
+        pthread_mutex_lock(&vp->mu);
+        if (vprocHoldsPipeEndLocked(vp, end)) {
+            holders[count++] = vp->pid;
+        }
+        pthread_mutex_unlock(&vp->mu);
+    }
+    pthread_mutex_unlock(&gVProcRegistryMu);
+    bool held = false;
+    if (count > 0) {
+        pthread_mutex_lock(&gVProcTasks.mu);
+        for (size_t i = 0; i < count && !held; ++i) {
+            const VProcTaskEntry *entry = vprocTaskFindLocked(holders[i]);
+            held = entry && !entry->exited && !entry->stopped;
+        }
+        pthread_mutex_unlock(&gVProcTasks.mu);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    return held;
+}
+
 ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity) {
     if (pid <= 0 || (!out && capacity > 0) || (out && capacity == 0)) {
         errno = EINVAL;

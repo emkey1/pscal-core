@@ -6985,6 +6985,9 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         if (clear_env) {
             program.program_env = vprocEnvCaptureFiltered(shellEnvEntryNone, NULL);
         }
+        /* What its redirections replaced is closed: nothing comes back to it, and whoever reads the other end of a
+         * pipe gets the end of file now. */
+        shellFreeExecRedirBackups(backups, backup_count);
         /* As any stage, or a subshell's `cat < f` stops itself for reading in the background. */
         vprocSetPipelineStage(true);
         VProc *exec_vp = vprocCurrent();
@@ -6993,7 +6996,6 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         shellRunBuiltinInProcess(vm, &program, -1, -1, -1, false);
         vprocSetShellTask(exec_pid, ran_shell_code);
         vprocSetPipelineStage(false);
-        shellFreeExecRedirBackups(backups, backup_count);
         int status = gShellRuntime.last_status;
         shellRuntimeSetExitTrap(SHELL_TRAP_ACTION_DEFAULT, NULL);
         shellUpdateStatus(status);

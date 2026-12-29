@@ -117,6 +117,11 @@ size_t vprocSnapshot(VProcSnapshot *out, size_t capacity);
 ssize_t vprocSnapshotFds(int pid, VProcFdSnapshot *out, size_t capacity);
 /* The same for one slot: 1 if it is open, 0 if not, -1 if no vproc has the pid. */
 int vprocSnapshotFd(int pid, int fd, VProcFdSnapshot *out);
+/* A pipe's end by the number that every copy of it has and no other end; 0 if this is none. */
+uint64_t vprocHostPipeEnd(int host_fd);
+/* True while a task other than the caller's has a copy of that end: there may be more to come through
+ * the pipe. One that is stopped doesn't count, since nothing says it will go on. */
+bool vprocOthersHoldPipeEnd(uint64_t end);
 /* That vproc's directory, as a path in the app, and one of its limits. False if no vproc has the
  * pid. */
 bool vprocTaskCwd(int pid, char *out, size_t size);
