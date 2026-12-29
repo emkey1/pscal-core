@@ -789,7 +789,8 @@ bool vprocSetShellTask(int pid, bool enabled);
 /* What this task does is the parent's own work, so no SIGCHLD for it. */
 void vprocSetSilentToParent(int pid, bool silent);
 /* A stage that only does the shell's own work, as `.`, `eval` and a builtin do: getppid in what it starts
- * gives the shell, and signals for it are the shell's. The stage is still the parent that waits for them. */
+ * gives the shell, and signals for it are the shell's, also the SIGCHLD of a child of the stage. What it
+ * starts is its own child, and it can wait for the shell's other children as well. */
 void vprocSetNotAProcess(int pid);
 /* The task a signal for this one goes to: itself, or the shell whose work it does. */
 int vprocSignalTaskPid(int pid);

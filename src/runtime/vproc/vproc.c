@@ -6800,7 +6800,7 @@ static void vprocNotifyPidSigchldLocked(int target_pid, VProcSigchldEvent evt) {
     if (target_pid <= 0 || target_pid == vprocGetKernelPid()) {
         return;
     }
-    VProcTaskEntry *target_entry = vprocTaskFindLocked(target_pid);
+    VProcTaskEntry *target_entry = vprocSignalTargetLocked(vprocTaskFindLocked(target_pid));
     if (!target_entry) {
         return;
     }
@@ -11245,18 +11245,29 @@ size_t vprocSnapshot(VProcSnapshot *out, size_t capacity) {
     return (out && count > capacity) ? capacity : count;
 }
 
-static inline bool vprocWaitParentMatchesLocked(const VProcTaskEntry *entry,
-                                                int waiter_pid,
-                                                int kernel_pid) {
+/* `eval`, `.` and a builtin have a stage of their own but are the shell at work (vprocSetNotAProcess), so what waits there
+ * waits for the shell's children too, and for those of the stages in between, as when a script sources a file that waits. */
+static bool vprocWaitParentMatchesLocked(const VProcTaskEntry *entry,
+                                         int waiter_pid,
+                                         int kernel_pid) {
     if (!entry || entry->pid <= 0) {
         return false;
     }
-    if (entry->parent_pid == waiter_pid) {
-        return true;
+    for (size_t hops = 0; waiter_pid > 0 && hops < gVProcTasks.count; ++hops) {
+        if (entry->pid == waiter_pid) {
+            return false; /* the stage that waits, or one it stands on */
+        }
+        if (entry->parent_pid == waiter_pid ||
+            (kernel_pid > 0 && entry->parent_pid == kernel_pid && entry->sid == waiter_pid)) {
+            return true;
+        }
+        const VProcTaskEntry *waiter = vprocTaskFindLocked(waiter_pid);
+        if (!waiter || !waiter->not_a_process || waiter->adopted || waiter->parent_pid == kernel_pid) {
+            return false;
+        }
+        waiter_pid = waiter->parent_pid;
     }
-    return kernel_pid > 0 &&
-           entry->parent_pid == kernel_pid &&
-           entry->sid == waiter_pid;
+    return false;
 }
 
 static inline bool vprocWaitPidMatchesLocked(const VProcTaskEntry *entry,
@@ -11455,10 +11466,9 @@ pid_t vprocWaitPidShim(pid_t pid, int *status_out, int options) {
         if (ready) {
             int status = 0;
             int waited_pid = ready->pid;
-            VProcTaskEntry *waiter_entry = NULL;
-            if (waiter_pid > 0) {
-                waiter_entry = vprocTaskFindLocked(waiter_pid);
-            }
+            /* The one that was told of it: see vprocNotifyParentSigchldLocked. */
+            const int told_pid = kernel_pid > 0 && ready->parent_pid == kernel_pid ? ready->sid : ready->parent_pid;
+            VProcTaskEntry *waiter_entry = vprocSignalTargetLocked(vprocTaskFindLocked(told_pid));
 
             if (ready->exited) {
                 if (!ready->group_exit && ready->exit_signal > 0) {
