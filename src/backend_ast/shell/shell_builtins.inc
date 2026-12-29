@@ -10968,24 +10968,18 @@ static void shellTrapPrint(const char *only) {
         if (signo == 0) {
             shellTrapPrintEntry(&gShellExitTrap, "EXIT");
         } else {
-            for (size_t i = 0; i < sizeof(kShellSignalNames) / sizeof(kShellSignalNames[0]); ++i) {
-                if (kShellSignalNames[i].signo == signo) {
-                    char label[32];
-                    snprintf(label, sizeof(label), "SIG%s", kShellSignalNames[i].name);
-                    shellTrapPrintEntry(&gShellSignalTraps[signo], label);
-                    break;
-                }
+            char label[32];
+            if (shellRuntimeSignalName(signo, true, label, sizeof(label))) {
+                shellTrapPrintEntry(&gShellSignalTraps[signo], label);
             }
         }
         fflush(stdout);
         return;
     }
     shellTrapPrintEntry(&gShellExitTrap, "EXIT");
-    for (size_t i = 0; i < sizeof(kShellSignalNames) / sizeof(kShellSignalNames[0]); ++i) {
-        int signo = kShellSignalNames[i].signo;
-        if (signo > 0 && signo < NSIG) {
-            char label[32];
-            snprintf(label, sizeof(label), "SIG%s", kShellSignalNames[i].name);
+    for (int signo = 1; signo < NSIG; ++signo) {
+        char label[32];
+        if (shellRuntimeSignalName(signo, true, label, sizeof(label))) {
             shellTrapPrintEntry(&gShellSignalTraps[signo], label);
         }
     }
@@ -10995,11 +10989,20 @@ static void shellTrapPrint(const char *only) {
     fflush(stdout);
 }
 
-static void shellTrapListSignals(void) {
-    for (size_t i = 0; i < sizeof(kShellSignalNames) / sizeof(kShellSignalNames[0]); ++i) {
-        printf("%2d) SIG%s\n", kShellSignalNames[i].signo, kShellSignalNames[i].name);
+/* For `trap -l` and `kill -l`: five to a line, with tabs, as bash has them. */
+static void shellPrintSignalTable(void) {
+    FILE *out = stdout;
+    int count = 0;
+    for (int signo = 1; signo < NSIG; ++signo) {
+        char name[32];
+        if (shellRuntimeSignalName(signo, true, name, sizeof(name))) {
+            fprintf(out, "%2d) %s%s", signo, name, ++count % 5 != 0 ? "\t" : "\n");
+        }
     }
-    fflush(stdout);
+    if (count % 5 != 0) {
+        fputc('\n', out);
+    }
+    fflush(out);
 }
 
 Value vmBuiltinShellTrap(VM *vm, int arg_count, Value *args) {
@@ -11033,7 +11036,7 @@ Value vmBuiltinShellTrap(VM *vm, int arg_count, Value *args) {
         }
 
         if (strcmp(handler, "-l") == 0) {
-            shellTrapListSignals();
+            shellPrintSignalTable();
             shellUpdateStatus(0);
             return makeVoid();
         }
@@ -13310,27 +13313,6 @@ static bool shellKillParseSignal(Value value, bool numeric_only, int *out_signo)
     return false;
 }
 
-static void shellKillPrintSignalTable(void) {
-    int column = 0;
-    char name[32];
-    for (int signo = 1; signo < NSIG; ++signo) {
-        if (!shellRuntimeSignalName(signo, true, name, sizeof(name))) {
-            continue;
-        }
-        printf("%2d) %-12s", signo, name);
-        column++;
-        if (column == 5) {
-            printf("\n");
-            column = 0;
-        } else {
-            printf(" ");
-        }
-    }
-    if (column != 0) {
-        printf("\n");
-    }
-}
-
 /* The job that `kill PID` or `kill -- -GROUP` means, if one does. */
 static ShellJob *shellJobOfTarget(pid_t target) {
     size_t index = 0;
@@ -13558,14 +13540,17 @@ Value vmBuiltinShellKill(VM *vm, int arg_count, Value *args) {
     if (list_mode) {
         bool ok = true;
         if (list_start >= arg_count) {
-            shellKillPrintSignalTable();
+            shellPrintSignalTable();
         } else {
             for (int i = list_start; i < arg_count; ++i) {
                 Value value = args[i];
                 long numeric = 0;
                 if (shellKillParseLong(value, &numeric)) {
                     char name[32];
-                    if (!shellRuntimeSignalName((int)numeric, false, name, sizeof(name))) {
+                    /* The status of what a signal ended means that signal. */
+                    const long signal_number = numeric > 128 ? numeric - 128 : numeric;
+                    if (signal_number < 0 || signal_number >= NSIG ||
+                        !shellRuntimeSignalName((int)signal_number, false, name, sizeof(name))) {
                         fprintf(stderr, "kill: %ld: unknown signal\n", numeric);
                         ok = false;
                         continue;

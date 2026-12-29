@@ -3534,6 +3534,7 @@ typedef struct {
     uint32_t pending_signals;
     uint32_t ignored_signals;
     uint32_t ignored_for_itself; /* of those: see vprocIgnoreForItself */
+    uint32_t ignored_for_others; /* none of those: see vprocIgnoreForOthers */
     int pending_counts[32];
     int fg_override_pgid;
     struct sigaction actions[32];
@@ -4501,6 +4502,8 @@ static void vprocDefaultStopsLocked(VProcTaskEntry *entry, uint32_t own) {
     }
 }
 
+static VProcTaskEntry *vprocSignalTargetLocked(VProcTaskEntry *entry);
+
 static void vprocInitEntryDefaultsLocked(VProcTaskEntry *entry, int pid, const VProcTaskEntry *parent) {
     /* Whose it is, for kill's check, until a vproc says: the caller's, or the one real user's. */
     VProc *cred_source = vprocCurrent();
@@ -4552,16 +4555,18 @@ static void vprocInitEntryDefaultsLocked(VProcTaskEntry *entry, int pid, const V
         if (inherit_parent->sid > 0) entry->sid = inherit_parent->sid;
         if (inherit_parent->pgid > 0) entry->pgid = inherit_parent->pgid;
         if (inherit_parent->fg_pgid > 0) entry->fg_pgid = inherit_parent->fg_pgid;
-        entry->blocked_signals = inherit_parent->blocked_signals &
-                                 ~(vprocSigMask(SIGKILL) | vprocSigMask(SIGSTOP));
-        entry->ignored_signals = inherit_parent->ignored_signals & ~(vprocSigMask(SIGKILL) | vprocSigMask(SIGSTOP));
-        entry->sigchld_blocked = inherit_parent->sigchld_blocked;
         entry->gave_up_terminal = inherit_parent->gave_up_terminal;
-        memcpy(entry->actions, inherit_parent->actions, sizeof(entry->actions));
-        if ((shell_pid > 0 && inherit_parent->pid == shell_pid) || inherit_parent->ignored_for_itself != 0) {
-            vprocDefaultStopsLocked(entry, inherit_parent->ignored_for_itself);
+        /* A `trap ''` in an `eval`, a sourced file or a trap is the shell's. The task they have has no signals of its own. */
+        const VProcTaskEntry *shell = vprocSignalTargetLocked((VProcTaskEntry *)inherit_parent);
+        entry->blocked_signals = shell->blocked_signals & ~(vprocSigMask(SIGKILL) | vprocSigMask(SIGSTOP));
+        entry->ignored_signals = shell->ignored_signals & ~(vprocSigMask(SIGKILL) | vprocSigMask(SIGSTOP));
+        entry->ignored_for_others = shell->ignored_for_others;
+        entry->sigchld_blocked = shell->sigchld_blocked;
+        memcpy(entry->actions, shell->actions, sizeof(entry->actions));
+        if ((shell_pid > 0 && shell->pid == shell_pid) || shell->ignored_for_itself != 0) {
+            vprocDefaultStopsLocked(entry, shell->ignored_for_itself);
         }
-        if ((shell_pid > 0 && inherit_parent->pid == shell_pid) || inherit_parent->shell_task) {
+        if ((shell_pid > 0 && shell->pid == shell_pid) || shell->shell_task) {
             /* A shell, the tab's or one run as a command (`sh -c cat`), blocks SIGINT for its own
              * catcher and catches it; a command it starts has it unblocked and, caught, back at the
              * default, as across exec on Linux. Otherwise the terminal's Ctrl-C (L20) only waited,
@@ -11153,6 +11158,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     entry->caught_signals = 0;
     entry->ignored_signals = 0;
     entry->ignored_for_itself = 0;
+    entry->ignored_for_others = 0;
     for (int i = 0; i < 32; ++i) {
         entry->pending_counts[i] = 0;
     }
@@ -14699,6 +14705,7 @@ int vprocIgnoreSignal(int pid, int mask) {
         entry->ignored_signals &= ~unmaskable;
         entry->ignored_signals |= mask_bits;
         entry->ignored_for_itself &= ~mask_bits;
+        entry->ignored_for_others &= ~mask_bits;
         entry->pending_signals &= ~mask_bits;
         for (int sig = 1; sig < 32; ++sig) {
             uint32_t bit = vprocSigMask(sig);
@@ -14726,6 +14733,7 @@ int vprocDefaultSignal(int pid, int mask) {
         entry->ignored_signals &= ~unmaskable;
         entry->ignored_signals &= ~mask_bits;
         entry->ignored_for_itself &= ~mask_bits;
+        entry->ignored_for_others &= ~mask_bits;
         for (int sig = 1; sig < 32; ++sig) {
             uint32_t bit = vprocSigMask(sig);
             if (bit & mask_bits) {
@@ -14765,11 +14773,25 @@ int vprocIgnoreForItself(int pid, int mask) {
     return 0;
 }
 
+int vprocIgnoreForOthers(int pid, int mask) {
+    if (vprocDefaultSignal(pid, mask) != 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&gVProcTasks.mu);
+    VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    if (entry) {
+        entry->ignored_for_others |= (uint32_t)mask;
+    }
+    pthread_mutex_unlock(&gVProcTasks.mu);
+    return 0;
+}
+
 bool vprocHandsOnIgnored(int pid, int sig) {
     pthread_mutex_lock(&gVProcTasks.mu);
     const VProcTaskEntry *entry = vprocTaskFindLocked(pid);
     const bool ignored = entry && vprocSigIndexValid(sig) &&
-                         (entry->ignored_signals & ~entry->ignored_for_itself & vprocSigMask(sig)) != 0;
+                         (((entry->ignored_signals & ~entry->ignored_for_itself) | entry->ignored_for_others) &
+                          vprocSigMask(sig)) != 0;
     pthread_mutex_unlock(&gVProcTasks.mu);
     return ignored;
 }
@@ -14811,6 +14833,7 @@ int vprocSigaction(int pid, int sig, const struct sigaction *act, struct sigacti
         if (act) {
             entry->actions[sig] = *act;
             entry->ignored_for_itself &= ~mask;
+            entry->ignored_for_others &= ~mask;
             if (act->sa_handler == SIG_IGN) {
                 entry->ignored_signals |= mask;
                 entry->pending_signals &= ~mask;

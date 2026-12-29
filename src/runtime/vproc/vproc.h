@@ -356,7 +356,10 @@ int vprocIgnoreSignal(int pid, int mask);
 int vprocDefaultSignal(int pid, int mask);
 /* For what a shell turns away from itself for its job control, and not from what it starts. */
 int vprocIgnoreForItself(int pid, int mask);
-/* Is it ignored, and will be by what the task starts? */
+/* The other way round, for `trap '' CHLD`: what the shell starts finds it ignored (vprocHandsOnIgnored), and the shell
+ * doesn't ignore it, or it would get no child's status. */
+int vprocIgnoreForOthers(int pid, int mask);
+/* Will what the task starts find it ignored? */
 bool vprocHandsOnIgnored(int pid, int sig);
 /* For what a shell starts: SIGTSTP, SIGTTIN and SIGTTOU stop it, unless the shell was told to ignore them
  * (`trap '' TSTP`). */

@@ -523,17 +523,21 @@ static bool shellProgramDeniedByPolicy(VM *vm, const char *name) {
  * here: bash reads such a file itself, and so does shellTryRunScriptFallback. A name PATH has no
  * program for goes to execvp, for what it says about that. On return *found is what was tried. */
 static bool shellLookupForExec(const char *name, char **out_found, bool always_search);
+static void shellChildSignalAsTold(int signo);
 
 static int shellExecFound(const char *name, char **found, char *const *argv) {
     if (!*found && !strchr(name, '/')) {
         (void)shellLookupForExec(name, found, true);
     }
+    shellChildSignalAsTold(SIGCHLD); /* No shell ignores it, and what comes now is none. */
     if (*found || strchr(name, '/')) {
         execv(*found ? *found : name, argv);
     } else {
         execvp(name, argv);
     }
-    return errno;
+    const int err = errno;
+    signal(SIGCHLD, SIG_DFL); /* Or it is one after all, with a file to read. */
+    return err;
 }
 #endif
 
@@ -1671,8 +1675,9 @@ static void shellChildDefaultSignal(int signo) {
     }
 }
 
-/* For job control the shell ignores these itself. What it was told to ignore (`trap '' TSTP`) its programs do too. */
-static void shellChildDefaultStop(int signo) {
+/* For job control the shell ignores the stops itself, and SIGCHLD never. What it was told to ignore (`trap '' TSTP`)
+ * its programs do too. */
+static void shellChildSignalAsTold(int signo) {
     signal(signo, gShellSignalTraps[signo].action == SHELL_TRAP_ACTION_IGNORE ? SIG_IGN : SIG_DFL);
 }
 
@@ -1894,9 +1899,9 @@ static int shellSpawnProcess(VM *vm,
                 shellChildDefaultSignal(SIGINT);
                 shellChildDefaultSignal(SIGQUIT);
             }
-            shellChildDefaultStop(SIGTSTP);
-            shellChildDefaultStop(SIGTTIN);
-            shellChildDefaultStop(SIGTTOU);
+            shellChildSignalAsTold(SIGTSTP);
+            shellChildSignalAsTold(SIGTTIN);
+            shellChildSignalAsTold(SIGTTOU);
             signal(SIGCHLD, SIG_DFL);
 
             if (ctx->active && ctx->pipes) {

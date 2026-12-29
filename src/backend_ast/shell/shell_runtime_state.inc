@@ -4564,6 +4564,12 @@ static const ShellSignalNameEntry kShellSignalNames[] = {
 #ifdef SIGSYS
     {"SYS", SIGSYS},
 #endif
+#ifdef SIGEMT
+    {"EMT", SIGEMT},
+#endif
+#ifdef SIGINFO
+    {"INFO", SIGINFO},
+#endif
 };
 
 static bool shellRuntimeIsDigitString(const char *text) {
@@ -4612,6 +4618,24 @@ bool shellRuntimeParseSignal(const char *text, int *out_signo) {
             return true;
         }
     }
+#if defined(SIGRTMIN) && defined(SIGRTMAX)
+    /* RTMIN, RTMIN+3, RTMAX-2, RTMAX: see shellRuntimeSignalName. */
+    const bool from_min = strncasecmp(name, "RTMIN", 5) == 0;
+    if (from_min || strncasecmp(name, "RTMAX", 5) == 0) {
+        long signo = from_min ? SIGRTMIN : SIGRTMAX;
+        if (name[5] == (from_min ? '+' : '-') && isdigit((unsigned char)name[6])) {
+            char *end = NULL;
+            signo += strtol(name + 5, &end, 10);
+            name = end;
+        } else {
+            name += 5;
+        }
+        if (*name == '\0' && signo >= SIGRTMIN && signo <= SIGRTMAX) {
+            *out_signo = (int)signo;
+            return true;
+        }
+    }
+#endif
     return false;
 }
 
@@ -4691,6 +4715,13 @@ void shellRuntimeNoteIgnoredSignals(void) {
         if (ignored) {
             gShellSignalIgnoredOnEntry[signo] = true;
             gShellSignalTraps[signo].action = SHELL_TRAP_ACTION_IGNORE;
+            if (signo == SIGCHLD) { /* See shellRuntimeInstallSignalAction. */
+#if defined(PSCAL_TARGET_IOS)
+                (void)vprocIgnoreForOthers(task, 1 << signo);
+#else
+                signal(signo, SIG_DFL);
+#endif
+            }
         }
     }
 }
@@ -4757,9 +4788,11 @@ static int shellRuntimeInstallSignalAction(int signo, ShellTrapAction action) {
     if (action == SHELL_TRAP_ACTION_COMMAND) {
         sa.sa_handler = shellSignalHandler;
         sa.sa_flags |= SA_RESTART;
-    } else if (action == SHELL_TRAP_ACTION_IGNORE) {
+    } else if (action == SHELL_TRAP_ACTION_IGNORE && signo != SIGCHLD) {
         sa.sa_handler = SIG_IGN;
     } else {
+        /* SIGCHLD too when it's to be ignored: the system would keep no child's status, and every command would end in 0.
+         * Only what the shell starts finds it ignored (shellChildSignalAsTold, vprocIgnoreForOthers), as in bash. */
         bool shell_takes_it = signo == SIGINT || signo == SIGQUIT;
 #if defined(PSCAL_TARGET_IOS)
         /* See shellRuntimeInitSignals. */
@@ -4778,6 +4811,9 @@ static int shellRuntimeInstallSignalAction(int signo, ShellTrapAction action) {
     }
 
 #if defined(PSCAL_TARGET_IOS)
+    if (signo == SIGCHLD && action == SHELL_TRAP_ACTION_IGNORE) {
+        return vprocIgnoreForOthers(shellRuntimeOwnPid(), 1 << signo);
+    }
     return vprocSigaction(shellRuntimeOwnPid(), signo, &sa, NULL);
 #else
     return sigaction(signo, &sa, NULL);
