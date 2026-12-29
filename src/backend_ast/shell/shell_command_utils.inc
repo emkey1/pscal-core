@@ -4221,15 +4221,15 @@ static void shellReadonlyPrintVariables(void) {
             printf("readonly %s\n", name);
             continue;
         }
-        printf("readonly %s=\"", name);
+        FILE *out = stdout;
+        fprintf(out, "readonly %s=\"", name);
         for (const char *cursor = value; *cursor; ++cursor) {
-            unsigned char ch = (unsigned char)*cursor;
-            if (ch == '"' || ch == '\\') {
-                putchar('\\');
+            if (*cursor == '"' || *cursor == '\\') {
+                fputc('\\', out);
             }
-            putchar(ch);
+            fputc(*cursor, out);
         }
-        printf("\"\n");
+        fputs("\"\n", out);
     }
 
     if (names) {

@@ -4795,22 +4795,28 @@ static void shellEchoWriteString(const char *text,
     if (!text || !stop_output || !emit_newline) {
         return;
     }
+    /* Once: in the apps the name looks up what the task's slot is now, which cost more than the character. */
+    FILE *out = stdout;
+    if (!interpret) {
+        fputs(text, out);
+        return;
+    }
     const char *cursor = text;
     while (!*stop_output && cursor && *cursor) {
         char ch = *cursor++;
-        if (interpret && ch == '\\') {
+        if (ch == '\\') {
             char esc = *cursor;
             if (esc == '\0') {
-                fputc('\\', stdout);
+                fputc('\\', out);
                 break;
             }
             cursor++;
             switch (esc) {
                 case 'a':
-                    fputc('\a', stdout);
+                    fputc('\a', out);
                     break;
                 case 'b':
-                    fputc('\b', stdout);
+                    fputc('\b', out);
                     break;
                 case 'c':
                     *emit_newline = false;
@@ -4818,25 +4824,25 @@ static void shellEchoWriteString(const char *text,
                     return;
                 case 'e':
                 case 'E':
-                    fputc(27, stdout);
+                    fputc(27, out);
                     break;
                 case 'f':
-                    fputc('\f', stdout);
+                    fputc('\f', out);
                     break;
                 case 'n':
-                    fputc('\n', stdout);
+                    fputc('\n', out);
                     break;
                 case 'r':
-                    fputc('\r', stdout);
+                    fputc('\r', out);
                     break;
                 case 't':
-                    fputc('\t', stdout);
+                    fputc('\t', out);
                     break;
                 case 'v':
-                    fputc('\v', stdout);
+                    fputc('\v', out);
                     break;
                 case '\\':
-                    fputc('\\', stdout);
+                    fputc('\\', out);
                     break;
                 case '0': {
                     unsigned char value = 0;
@@ -4846,7 +4852,7 @@ static void shellEchoWriteString(const char *text,
                         cursor++;
                         digits++;
                     }
-                    fputc((char)value, stdout);
+                    fputc((char)value, out);
                     break;
                 }
                 case 'x': {
@@ -4862,19 +4868,19 @@ static void shellEchoWriteString(const char *text,
                         digits++;
                     }
                     if (digits == 0) {
-                        fputs("\\x", stdout);
+                        fputs("\\x", out);
                     } else {
-                        fputc((char)value, stdout);
+                        fputc((char)value, out);
                     }
                     break;
                 }
                 default:
-                    fputc('\\', stdout);
-                    fputc(esc, stdout);
+                    fputc('\\', out);
+                    fputc(esc, out);
                     break;
             }
         } else {
-            fputc(ch, stdout);
+            fputc(ch, out);
         }
     }
 }
@@ -7620,14 +7626,15 @@ Value vmBuiltinShellShopt(VM *vm, int arg_count, Value *args) {
 }
 
 static void shellDeclarePrintQuoted(const char *value) {
-    fputc('"', stdout);
+    FILE *out = stdout;
+    fputc('"', out);
     for (const char *cursor = value; *cursor; ++cursor) {
         if (strchr("\"\\$`", *cursor)) {
-            fputc('\\', stdout);
+            fputc('\\', out);
         }
-        fputc(*cursor, stdout);
+        fputc(*cursor, out);
     }
-    fputc('"', stdout);
+    fputc('"', out);
 }
 
 /* Control characters only: the rest of a value prints as it is. */
@@ -10931,16 +10938,17 @@ static void shellTrapPrintEntry(const ShellTrapEntry *entry, const char *label) 
     if (entry->action == SHELL_TRAP_ACTION_DEFAULT) {
         return;
     }
-    printf("trap -- '");
+    FILE *out = stdout;
+    fputs("trap -- '", out);
     const char *command = (entry->action == SHELL_TRAP_ACTION_COMMAND && entry->command) ? entry->command : "";
     for (const char *cursor = command; *cursor; ++cursor) {
         if (*cursor == '\'') {
-            fputs("'\\''", stdout);
+            fputs("'\\''", out);
         } else {
-            fputc(*cursor, stdout);
+            fputc(*cursor, out);
         }
     }
-    printf("' %s\n", label);
+    fprintf(out, "' %s\n", label);
 }
 
 /* NULL prints them all. */
