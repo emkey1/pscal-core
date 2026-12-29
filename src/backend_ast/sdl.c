@@ -188,6 +188,10 @@ void sdlFlushSpuriousQuitEvents(void) {
 }
 #else
 void sdlFlushSpuriousQuitEvents(void) { }
+
+/* SDL goes on waiting after a signal, and for Ctrl-C the front ends only leave a note, so a wait here has turns
+ * of this length and looks for that note between them. */
+#define SDL_WAIT_TURN_MS 50
 #endif
 
 /* On stderr, and the program goes on. */
@@ -2687,8 +2691,8 @@ Value vmBuiltinWaitkeyevent(struct VM_s* vm, int arg_count, Value* args) {
 
     SDL_Event event;
     int waiting = 1;
-    while (waiting) {
-        if (SDL_WaitEvent(&event)) {
+    while (waiting && !vmWaitMustUnwind(vm)) {
+        if (SDL_WaitEventTimeout(&event, SDL_WAIT_TURN_MS)) {
             sdlLogEvent("WaitKeyEvent", &event);
 #if PSCALI_HAS_SYSWM
             if (event.type == SDL_SYSWMEVENT) {
@@ -2714,7 +2718,7 @@ Value vmBuiltinWaitkeyevent(struct VM_s* vm, int arg_count, Value* args) {
                 sdlNoteTextInput(event.text.text);
                 waiting = 0;
             }
-        } else {
+        } else if (!SDL_WasInit(SDL_INIT_EVENTS)) {
             runtimeError(vm, "SDL_WaitEvent failed: %s", SDL_GetError());
             waiting = 0;
         }
@@ -2876,7 +2880,7 @@ Value vmBuiltinGraphloop(struct VM_s* vm, int arg_count, Value* args) {
                 }
             }
 
-            if (break_requested) {
+            if (break_requested || vmWaitMustUnwind(vm)) {
                 return makeVoid();
             }
 
@@ -2998,7 +3002,6 @@ bool sdlHasPendingKeycode(void) {
 }
 
 SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm) {
-    (void)vm;
     if (!sdlIsGraphicsActive()) {
         return SDLK_UNKNOWN;
     }
@@ -3017,17 +3020,17 @@ SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm) {
     }
 
     SDL_Event event;
-    for (;;) {
+    while (!vmWaitMustUnwind(vm)) {
         /* With a key held for its text event, wait only as long as that is given. */
-        if (gHeldPrintableKeycode != 0) {
-            if (!SDL_WaitEventTimeout(&event, (int)SDL_HELD_KEY_GRACE_MS)) {
-                if (dequeuePendingKeycode(&code)) {
-                    return code;
-                }
-                continue;
+        const int turn = gHeldPrintableKeycode != 0 ? (int)SDL_HELD_KEY_GRACE_MS : SDL_WAIT_TURN_MS;
+        if (!SDL_WaitEventTimeout(&event, turn)) {
+            if (dequeuePendingKeycode(&code)) {
+                return code;
             }
-        } else if (!SDL_WaitEvent(&event)) {
-            break;
+            if (!SDL_WasInit(SDL_INIT_EVENTS)) {
+                break;
+            }
+            continue;
         }
         if (event.type == SDL_SYSWMEVENT) {
             handleSysWmEvent(&event);
