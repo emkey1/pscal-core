@@ -732,6 +732,8 @@ static void *vprocOpenLibSystemHandle(void) {
         return handle;
     }
     tried = 1;
+    int kills;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &kills); /* see vprocDlopenShim */
     handle = dlopen("libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         handle = dlopen("libSystem.dylib", RTLD_NOW | RTLD_LOCAL);
@@ -751,6 +753,7 @@ static void *vprocOpenLibSystemHandle(void) {
     if (!handle) {
         handle = dlopen("/usr/lib/system/libsystem_pthread.dylib", RTLD_NOW | RTLD_LOCAL);
     }
+    pthread_setcancelstate(kills, NULL);
     return handle;
 }
 
@@ -9193,6 +9196,13 @@ void vprocKillsAct(int before) {
     if (before == PTHREAD_CANCEL_ENABLE) {
         pthread_testcancel();
     }
+}
+
+void *vprocDlopenShim(const char *path, int mode) {
+    int kills = vprocKillsWait();
+    void *handle = dlopen(path, mode);
+    vprocKillsAct(kills);
+    return handle;
 }
 
 /* What vprocRunApart and its thread share. The last of the two to go frees it. */

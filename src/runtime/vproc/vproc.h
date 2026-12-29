@@ -272,6 +272,9 @@ void vprocCancelStarted(pthread_t tid);
  * stop. True once it is through: what arg holds is the caller's. False if the task is to end first,
  * by a kill or Ctrl-C: drop(arg) then runs when the work is through. */
 bool vprocRunApart(void (*work)(void *), void (*drop)(void *), void *arg);
+/* dlopen. A kill that acts in there ends the process: the loader opens files with an open of its own, a cancellation
+ * point like libc's. Whatever may load a library, as the first digest of OpenSSL does, goes between the two above too. */
+void *vprocDlopenShim(const char *path, int mode);
 /* getnameinfo, whose question to a name server can take long. */
 int vprocGetnameinfoShim(const struct sockaddr *addr, socklen_t addr_len, char *host, socklen_t host_len,
                          char *service, socklen_t service_len, int flags);

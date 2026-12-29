@@ -5,6 +5,7 @@
 #endif
 
 #if defined(PSCAL_TARGET_IOS) && !defined(VPROC_SHIM_DISABLED)
+#include <dlfcn.h>
 #include <libgen.h>
 #include <locale.h>
 #include <netdb.h>
@@ -154,6 +155,7 @@
 #define pthread_create vprocPthreadCreateShim
 #endif
 #define getnameinfo vprocGetnameinfoShim
+#define dlopen(path, mode) vprocDlopenShim((path), (mode))
 #define sigaction(sig, act, oldact) vprocSigactionShim((sig), (act), (oldact))
 #define sigprocmask(how, set, oldset) vprocSigprocmaskShim((how), (set), (oldset))
 #define sigpending(set) vprocSigpendingShim((set))
