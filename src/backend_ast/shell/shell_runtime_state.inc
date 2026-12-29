@@ -3638,7 +3638,12 @@ static bool shellRuntimeBuiltinDisabled(const char *name) {
 }
 
 static void shellUpdateStatus(int status);
+#if defined(PSCAL_TARGET_IOS)
+/* In an app the signals of a task are kept in the table of tasks, with what its shell has noted. */
+#define shellSignalHandler vprocNoteSignal
+#else
 static void shellSignalHandler(int signo);
+#endif
 
 static void shellTrapClearEntry(ShellTrapEntry *entry) {
     if (!entry) {
@@ -6422,21 +6427,11 @@ static void shellStopOutput(void) {
     }
     errno = saved_errno;
 }
-#endif
 
 static void shellSignalHandler(int signo) {
     if (signo <= 0 || signo >= NSIG) {
         return;
     }
-#if defined(PSCAL_TARGET_IOS)
-    /* A command's own task has the shell's handler for these two, and what it holds ends with it. Another shell's comes
-     * here as well: a subshell that ends on this thread delivers what waits for its parent. */
-    int task = vprocHandlerTaskPid();
-    if ((signo == SIGINT || signo == SIGQUIT) && !vprocIsShellTask(task)) {
-        task = 0;
-    }
-    vprocNoteCaughtSignal(task > 0 ? task : shellRuntimeOwnPid(), signo);
-#else
     if (signo == SIGINT) {
         shellNoteEndedStages();
         if (gShellOutputMayStop & SHELL_OUTPUT_STOPS_FOR_KEY) {
@@ -6457,8 +6452,8 @@ static void shellSignalHandler(int signo) {
         }
     }
     gShellPendingSignals[signo] = 1;
-#endif
 }
+#endif
 
 static bool shellLoopSkipActive(void) {
     for (size_t i = gShellLoopStackSize; i > 0; --i) {

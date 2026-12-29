@@ -706,10 +706,10 @@ int vprocDeliverTaskSignals(int pid);
 /* The task ends with this signal, handed to it by the call above: its parent hears of that and not of an exit
  * status, if the task ends with 128 and the signal. */
 void vprocTaskDiesOf(int pid, int sig);
-/* For a handler that only notes its signal, as the shell's does: any of a task's threads may run
- * it, so it notes on vprocHandlerTaskPid(), and the note stays with the task until its main thread
- * takes it. Masks hold 1u << sig. */
-int vprocHandlerTaskPid(void);
+/* The shell's handler, which only notes its signal. Any of a task's threads may be the one that delivers it, and the
+ * note stays with the task until its main thread takes it. It is made with the table of tasks locked: whenever the shell
+ * looks, the signal is either still waiting for the task or noted on it. Masks hold 1u << sig. */
+void vprocNoteSignal(int sig);
 void vprocNoteCaughtSignal(int pid, int sig);
 uint32_t vprocCaughtSignals(int pid);
 bool vprocTakeCaughtSignal(int pid, int sig);
@@ -760,7 +760,6 @@ bool vprocTaskHadSignal(int pid, int sig);
 typedef struct VProcProgramFrame {
     jmp_buf env;
     int pid;
-    int handler_task;
     bool pushed;
     void *cleanup_stack;
     bool exec_ended;  /* the program exec'd another, which ended with exec_status */
@@ -776,8 +775,6 @@ void vprocUnwindAsThreadDoes(int pid);
  * the prompt's own: for vprocDeliverTaskSignals, as does one from elsewhere when a thread that can't
  * be cancelled carries it. Otherwise that cancels the thread as usual. Returns what it was. */
 bool vprocSetShellTask(int pid, bool enabled);
-/* The tab's shell, or one that runs under a task of its own. */
-bool vprocIsShellTask(int pid);
 /* What this task does is the parent's own work, so no SIGCHLD for it. */
 void vprocSetSilentToParent(int pid, bool silent);
 /* A stage that only does the shell's own work, as `.`, `eval` and a builtin do: getppid in what it starts
@@ -1327,7 +1324,7 @@ static inline pid_t vprocSpawnEntry(const char *label,
 static inline int vprocSetSigchldBlocked(int pid, bool block) { (void)pid; (void)block; return 0; }
 static inline void vprocClearSigchldPending(int pid) { (void)pid; }
 static inline int vprocDeliverTaskSignals(int pid) { (void)pid; return 0; }
-static inline int vprocHandlerTaskPid(void) { return 0; }
+static inline void vprocNoteSignal(int sig) { (void)sig; }
 static inline void vprocNoteCaughtSignal(int pid, int sig) { (void)pid; (void)sig; }
 static inline uint32_t vprocCaughtSignals(int pid) { (void)pid; return 0; }
 static inline bool vprocTakeCaughtSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
@@ -1347,7 +1344,6 @@ static inline int vprocTaskExitSignal(int pid) { (void)pid; return 0; }
 static inline bool vprocTaskHadSignal(int pid, int sig) { (void)pid; (void)sig; return false; }
 static inline void vprocUnwindAsThreadDoes(int pid) { (void)pid; }
 static inline bool vprocSetShellTask(int pid, bool enabled) { (void)pid; (void)enabled; return false; }
-static inline bool vprocIsShellTask(int pid) { (void)pid; return false; }
 static inline void vprocSetSilentToParent(int pid, bool silent) { (void)pid; (void)silent; }
 static inline void vprocSetNotAProcess(int pid) { (void)pid; }
 static inline int vprocSignalTaskPid(int pid) { return pid; }
