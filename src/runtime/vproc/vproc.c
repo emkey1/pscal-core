@@ -8897,6 +8897,19 @@ void vprocDiscard(int pid) {
     pthread_mutex_unlock(&gVProcTasks.mu);
 }
 
+static void (*gVProcTaskEnded)(int pid);
+
+void vprocOnTaskEnd(void (*ended)(int pid)) {
+    __atomic_store_n(&gVProcTaskEnded, ended, __ATOMIC_RELEASE);
+}
+
+static void vprocTellTaskEnd(int pid) {
+    void (*ended)(int) = __atomic_load_n(&gVProcTaskEnded, __ATOMIC_ACQUIRE);
+    if (ended) {
+        ended(pid);
+    }
+}
+
 void vprocTerminateSession(int sid) {
     if (sid <= 0) {
         return;
@@ -8904,6 +8917,7 @@ void vprocTerminateSession(int sid) {
     pthread_t self = pthread_self();
     size_t target_count = 0;
     size_t *target_indices = NULL;
+    int *ended = NULL;
     bool clear_direct = false;
 
     pthread_mutex_lock(&gVProcTasks.mu);
@@ -8922,6 +8936,7 @@ void vprocTerminateSession(int sid) {
             if (!target_indices) {
                 clear_direct = true;
             }
+            ended = (int *)calloc(target_count, sizeof(int));
         }
     }
     size_t target_index = 0;
@@ -8946,6 +8961,9 @@ void vprocTerminateSession(int sid) {
         }
         vprocNotifyParentSigchldLocked(entry, VPROC_SIGCHLD_EVENT_EXIT);
         if (target_indices && target_index < target_count) {
+            if (ended) {
+                ended[target_index] = entry->pid;
+            }
             target_indices[target_index++] = i;
         }
     }
@@ -8967,6 +8985,11 @@ void vprocTerminateSession(int sid) {
     pthread_cond_broadcast(&gVProcTasks.cv);
     pthread_mutex_unlock(&gVProcTasks.mu);
     free(target_indices);
+    /* The shell's own thread, if it was ended here, marks no exit. */
+    for (size_t i = 0; ended && i < target_index; ++i) {
+        vprocTellTaskEnd(ended[i]);
+    }
+    free(ended);
 }
 
 bool vprocTerminateSessionById(uint64_t session_id) {
@@ -10568,6 +10591,7 @@ void vprocMarkExit(VProc *vp, int status) {
     if (!vp || vp->pid <= 0) {
         return;
     }
+    vprocTellTaskEnd(vp->pid);
     int orphaned_groups[VPROC_EXIT_GROUPS_MAX];
     size_t orphaned_count = 0;
     int leader_sid = 0;

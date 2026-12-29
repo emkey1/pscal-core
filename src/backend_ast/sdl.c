@@ -13,7 +13,6 @@
 #if PSCALI_HAS_SYSWM
 #include PSCALI_SDL_SYSWM_HEADER
 #endif
-// Include audio.h directly (declares MAX_SOUNDS and gLoadedSounds)
 #include "audio.h"
 
 #include "core/utils.h"
@@ -24,6 +23,9 @@
 #include "vm/vm.h"
 #include "sdl_ios_dispatch.h"
 #include "backend_ast/builtin.h"
+#include "common/frontend_kind.h"
+#include "runtime/vproc/vproc.h"
+#include <stdarg.h>
 static void sdlLogEvent(const char *label, const SDL_Event *event);
 #if defined(PSCAL_TARGET_IOS)
 #include <dispatch/dispatch.h>
@@ -66,33 +68,100 @@ static inline void sdlNotifyUiSdlDidClose(void) {
     }
 }
 
-static inline void sdlRunOnMainThreadSync(void (^block)(void)) {
+int pscalSdlProgram(void) {
+    int shell = 0;
+    if (frontendIsShell()) {
+        shell = vprocSubshellPid();
+        if (shell <= 0) {
+            shell = vprocGetShellSelfPid();
+        }
+    }
+    return shell > 0 ? shell : (int)getpid();
+}
+
+PscalSdlCaller* gPscalSdlCaller = NULL;
+
+typedef struct {
+    void (*work)(void*);
+    void* arg;
+    PscalSdlCaller caller;
+} SdlHop;
+
+static void sdlHop(void* arg) {
+    SdlHop* hop = (SdlHop*)arg;
+    PscalSdlCaller* before = gPscalSdlCaller;
+    gPscalSdlCaller = &hop->caller;
+    hop->work(hop->arg);
+    gPscalSdlCaller = before;
+}
+
+void pscalSdlOnMain(struct VM_s* vm, void (*work)(void*), void* arg) {
     if (pthread_main_np() != 0) {
-        block();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), block);
+        work(arg);
+        return;
+    }
+    SdlHop hop;
+    hop.work = work;
+    hop.arg = arg;
+    hop.caller.task = pscalSdlProgram();
+    hop.caller.failed = false;
+    hop.caller.said[0] = '\0';
+    dispatch_sync_f(dispatch_get_main_queue(), &hop, sdlHop);
+    if (hop.caller.failed) {
+        runtimeError(vm, "%s", hop.caller.said);
+    } else if (hop.caller.said[0]) {
+        fputs(hop.caller.said, stderr);
     }
 }
 
-#if defined(PSCAL_MAC_APP)
-/* The Mac app runs AppKit's event loop, and SDL's Cocoa backend sees only the keys its own pump
- * takes off the queue. The app keeps the ones its loop took and hands them back here. */
-static int sdlMacPollEvent(SDL_Event *event) {
-    /* PollKeyAny comes here on the program's own thread, and AppKit ends the app for that. */
+bool pscalSdlKeep(bool failed, const char* format, va_list args) {
+    if (pthread_main_np() == 0 || !gPscalSdlCaller) {
+        return false;
+    }
+    PscalSdlCaller* caller = gPscalSdlCaller;
+    if (!caller->failed) { /* The first error is the one to tell. */
+        size_t used = strlen(caller->said);
+        vsnprintf(caller->said + used, sizeof(caller->said) - used, format, args);
+        caller->failed = failed;
+    }
+    return true;
+}
+
+static void sdlRunBlock(void* block) {
+    ((void (^)(void))block)();
+}
+
+static inline void sdlRunOnMainThreadSync(void (^block)(void)) {
+    pscalSdlOnMain(NULL, sdlRunBlock, (void*)block);
+}
+
+/* The program whose work this is, on whichever thread. */
+static int sdlCallingTask(void) {
+    return pthread_main_np() != 0 && gPscalSdlCaller ? gPscalSdlCaller->task : pscalSdlProgram();
+}
+
+/* PollKeyAny comes here on the program's own thread, and AppKit ends the app for that. The Mac app runs AppKit's event loop, and
+ * SDL's Cocoa backend sees only the keys its own pump takes off the queue: the app keeps the ones its loop took and hands them
+ * back here. */
+static int sdlPollEventOnMain(SDL_Event *event) {
     __block int got = 0;
     sdlRunOnMainThreadSync(^{
+#if defined(PSCAL_MAC_APP)
         pscalMacSdlWillPump();
+#endif
         got = SDL_PollEvent(event);
+#if defined(PSCAL_MAC_APP)
         pscalMacSdlDidPump();
+#endif
     });
     return got;
 }
-#define SDL_PollEvent sdlMacPollEvent
+#define SDL_PollEvent sdlPollEventOnMain
 
-/* The terminal and the menus live on the main thread too, so a wait only looks for events
- * there and sleeps on the program's own thread, where Ctrl-C reaches it. True when `step`,
+/* The terminals and the menus live on the main thread too, so a wait only looks for events
+ * there and sleeps on the program's own thread, where Ctrl-C and `kill` reach it. True when `step`,
  * run on the main thread, ends the wait. */
-static bool sdlMacWait(struct VM_s *vm, Uint64 deadline, bool (^step)(void)) {
+static bool sdlWaitFor(struct VM_s *vm, Uint64 deadline, bool (^step)(void)) {
     for (;;) {
         __block bool done = false;
         sdlRunOnMainThreadSync(^{ done = step(); });
@@ -110,7 +179,6 @@ static bool sdlMacWait(struct VM_s *vm, Uint64 deadline, bool (^step)(void)) {
         SDL_Delay((Uint32)(left < 5 ? left : 5));
     }
 }
-#endif
 
 void sdlFlushSpuriousQuitEvents(void) {
     SDL_FlushEvent(SDL_QUIT);
@@ -121,6 +189,19 @@ void sdlFlushSpuriousQuitEvents(void) {
 #else
 void sdlFlushSpuriousQuitEvents(void) { }
 #endif
+
+/* On stderr, and the program goes on. */
+static void sdlSay(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+#if defined(PSCAL_TARGET_IOS)
+    if (!pscalSdlKeep(false, format, args))
+#endif
+    {
+        vfprintf(stderr, format, args);
+    }
+    va_end(args);
+}
 
 #ifdef DEBUG
 static const char* sdlDescribeEventType(Uint32 type) {
@@ -910,79 +991,127 @@ int findFreeTextureID(void) {
     return -1; // No free slots
 }
 
-static void sdlCleanupAtExitInternal(void) {
-#ifdef DEBUG
-    SDL_DEBUG_LOG("Running sdlCleanupAtExit (Final Program Exit Cleanup)...\n");
+#if defined(PSCAL_TARGET_IOS)
+static void sdlTaskEnded(int task);
 #endif
 
-    // --- Clean up SDL_ttf resources ---
+bool sdlStart(Uint32 flags, char* why, size_t why_size) {
+#if defined(PSCAL_TARGET_IOS)
+    vprocOnTaskEnd(sdlTaskEnded);
+    __block bool started = false;
+    sdlRunOnMainThreadSync(^{
+#else
+    bool started = false;
+#endif
+        /* In the apps SDL would catch INT and TERM otherwise, only to note that the program is to quit: neither Ctrl-C
+         * nor `kill` ended one that doesn't look for that. On hosts the VM has handlers of its own by now. */
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+        started = PSCAL_SDL_INIT_SUBSYSTEM(flags) >= 0;
+        if (!started) {
+            snprintf(why, why_size, "%s", SDL_GetError());
+        }
+#if defined(PSCAL_TARGET_IOS)
+    });
+#endif
+    return started;
+}
+
+void sdlStop(Uint32 flags) {
+#if defined(PSCAL_TARGET_IOS)
+    dispatch_async(dispatch_get_main_queue(), ^{ PSCAL_SDL_QUIT_SUBSYSTEM(flags); });
+#else
+    PSCAL_SDL_QUIT_SUBSYSTEM(flags);
+#endif
+}
+
+static void sdlCloseFontAndImages(void) {
     if (gSdlFont) {
         TTF_CloseFont(gSdlFont);
         gSdlFont = NULL;
-        #ifdef DEBUG
-        SDL_DEBUG_LOG("sdlCleanupAtExit: TTF_CloseFont successful.\n");
-        #endif
     }
     if (gSdlTtfInitialized) {
         TTF_Quit();
         gSdlTtfInitialized = false;
-        #ifdef DEBUG
-        SDL_DEBUG_LOG("sdlCleanupAtExit: TTF_Quit successful.\n");
-        #endif
     }
-
-    // --- Clean up SDL_image resources --- // <<< NEW SECTION
     if (gSdlImageInitialized) {
         IMG_Quit();
         gSdlImageInitialized = false;
-        #ifdef DEBUG
-        SDL_DEBUG_LOG("sdlCleanupAtExit: IMG_Quit successful.\n");
-        #endif
     }
-    // --- END NEW SECTION ---
+}
 
+#if defined(PSCAL_TARGET_IOS)
+/* The app goes on when a program ends, which a process does not. So the graphics are those of the task that opened the last
+ * window: they close when that ends, however it does, and at no other program's end. Set on the main thread only. */
+static _Atomic int gSdlOwner = 0;
 
-    // --- Clean up SDL_mixer audio resources ---
-    for (int i = 0; i < MAX_SOUNDS; ++i) {
-        if (gLoadedSounds[i] != NULL) {
-            Mix_FreeChunk(gLoadedSounds[i]);
-            gLoadedSounds[i] = NULL;
-            DEBUG_PRINT("[DEBUG AUDIO] sdlCleanupAtExit: Auto-freed sound chunk at index %d.\n", i);
-        }
+static void sdlEndGraphicsOf(int task) {
+    if (task <= 0 || atomic_load(&gSdlOwner) != task) {
+        return;
     }
-    int open_freq, open_channels;
-    Uint16 open_format;
-    if (Mix_QuerySpec(&open_freq, &open_format, &open_channels) != 0) {
-        Mix_CloseAudio();
-        #ifdef DEBUG
-        fprintf(stderr, "[DEBUG AUDIO] sdlCleanupAtExit: Mix_CloseAudio successful.\n");
-        #endif
-    } else {
-        #ifdef DEBUG
-        fprintf(stderr, "[DEBUG AUDIO] sdlCleanupAtExit: Mix_CloseAudio skipped (audio not open or already closed by audioQuitSystem).\n");
-        #endif
-    }
-    Mix_Quit();
-    #ifdef DEBUG
-    fprintf(stderr, "[DEBUG AUDIO] sdlCleanupAtExit: Mix_Quit successful.\n");
-    #endif
-    gSoundSystemInitialized = false;
-
-
-    // --- Clean up core SDL video and timer resources ---
-    // Destroy textures first
-/*    for (int i = 0; i < MAX_SDL_TEXTURES; ++i) {
-        if (gSdlTextures[i] != NULL) {
-            SDL_DestroyTexture(gSdlTextures[i]);
-            gSdlTextures[i] = NULL;
-        }
-    }
- */
+    atomic_store(&gSdlOwner, 0);
+    sdlCloseFontAndImages();
     if (gSdlInputWatchInstalled) {
         SDL_DelEventWatch(sdlInputWatch, NULL);
         gSdlInputWatchInstalled = false;
     }
+    cleanupSdlWindowResources();
+    if (gSdlInitialized) {
+        PSCAL_SDL_QUIT_SUBSYSTEM(SDL_INIT_VIDEO | SDL_INIT_TIMER);
+        gSdlInitialized = false;
+    }
+}
 
+static void sdlTaskEnded(int task) {
+    audioTaskEnded(task);
+    if (atomic_load(&gSdlOwner) == task) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sdlEndGraphicsOf(task); });
+    }
+}
+
+void sdlTakeWindow(void) {
+    atomic_store(&gSdlOwner, sdlCallingTask());
+}
+
+static bool sdlOwnsWindow(void) {
+    return atomic_load(&gSdlOwner) == sdlCallingTask();
+}
+
+void sdlCloseWindow(void) {
+    if (sdlOwnsWindow()) {
+        cleanupSdlWindowResources();
+    }
+}
+
+void sdlCleanupAtExit(void) {
+    const int task = pscalSdlProgram();
+    audioTaskEnded(task);
+    if (atomic_load(&gSdlOwner) == task) {
+        sdlRunOnMainThreadSync(^{ sdlEndGraphicsOf(task); });
+    }
+}
+#else
+void sdlTakeWindow(void) {
+}
+
+static bool sdlOwnsWindow(void) {
+    return true;
+}
+
+void sdlCloseWindow(void) {
+    cleanupSdlWindowResources();
+}
+
+void sdlCleanupAtExit(void) {
+#ifdef DEBUG
+    SDL_DEBUG_LOG("Running sdlCleanupAtExit (Final Program Exit Cleanup)...\n");
+#endif
+
+    sdlCloseFontAndImages();
+    audioCleanupAtExit();
+    if (gSdlInputWatchInstalled) {
+        SDL_DelEventWatch(sdlInputWatch, NULL);
+        gSdlInputWatchInstalled = false;
+    }
     cleanupSdlWindowResourcesInternal();
     if (gSdlInitialized) {
         SDL_Quit();
@@ -991,21 +1120,8 @@ static void sdlCleanupAtExitInternal(void) {
         SDL_DEBUG_LOG("sdlCleanupAtExit: SDL_Quit successful.\n");
         #endif
     }
-
-#ifdef DEBUG
-    SDL_DEBUG_LOG("sdlCleanupAtExit finished.\n");
-#endif
 }
-
-void sdlCleanupAtExit(void) {
-#if defined(PSCAL_TARGET_IOS)
-    sdlRunOnMainThreadSync(^{
-        sdlCleanupAtExitInternal();
-    });
-#else
-    sdlCleanupAtExitInternal();
 #endif
-}
 
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
@@ -1015,32 +1131,9 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
     }
 
     if (!gSdlInitialized) {
-#if defined(PSCAL_TARGET_IOS)
-        __block struct {
-            bool failed;
-            char msg[256];
-        } initState = { false, {0} };
-        sdlRunOnMainThreadSync(^{
-            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) {
-                snprintf(initState.msg, sizeof(initState.msg), "%s", SDL_GetError());
-                initState.failed = true;
-                return;
-            }
-            gSdlInitialized = true;
-#ifdef SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH
-            SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
-#endif
-#if PSCALI_HAS_SYSWM
-            SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
-#endif
-        });
-        if (initState.failed) {
-            runtimeError(vm, "Runtime error: SDL_Init failed in InitGraph: %s", initState.msg[0] ? initState.msg : "unknown");
-            return makeVoid();
-        }
-#else
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) {
-            runtimeError(vm, "Runtime error: SDL_Init failed in InitGraph: %s", SDL_GetError());
+        char why[256];
+        if (!sdlStart(SDL_INIT_VIDEO | SDL_INIT_TIMER, why, sizeof(why))) {
+            runtimeError(vm, "Runtime error: SDL_Init failed in InitGraph: %s", why);
             return makeVoid();
         }
         gSdlInitialized = true;
@@ -1049,7 +1142,6 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
 #endif
 #if PSCALI_HAS_SYSWM
         SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
-#endif
 #endif
     }
 
@@ -1201,6 +1293,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
     if (!sdlTextInputActive()) {
         sdlStartTextInput();
     }
+    sdlTakeWindow();
 #if defined(PSCAL_TARGET_IOS)
     sdlNotifyUiSdlDidOpen();
 #endif
@@ -1210,7 +1303,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinClosegraph) {
     if (arg_count != 0) runtimeError(vm, "CloseGraph expects 0 arguments.");
-    cleanupSdlWindowResources();
+    sdlCloseWindow();
     return makeVoid();
 }
 
@@ -1386,8 +1479,9 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGetscreensize) {
         bool initialized_video = false;
         Uint32 was_init = PSCAL_SDL_WAS_INIT(SDL_INIT_VIDEO);
         if ((was_init & SDL_INIT_VIDEO) == 0) {
-            if (PSCAL_SDL_INIT_SUBSYSTEM(SDL_INIT_VIDEO) != 0) {
-                runtimeError(vm, "Unable to initialize SDL video subsystem for GetScreenSize: %s", SDL_GetError());
+            char why[256];
+            if (!sdlStart(SDL_INIT_VIDEO, why, sizeof(why))) {
+                runtimeError(vm, "Unable to initialize SDL video subsystem for GetScreenSize: %s", why);
                 return makeBoolean(false);
             }
             initialized_video = true;
@@ -1668,21 +1762,21 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinDestroytexture) {
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopyrect) {
     if (arg_count != 5) {
-        fprintf(stderr, "Runtime error: RenderCopyRect expects 5 arguments.\n");
+        sdlSay("Runtime error: RenderCopyRect expects 5 arguments.\n");
         return makeVoid();
     }
     if (!gSdlInitialized || !gSdlRenderer) {
-        fprintf(stderr, "Runtime error: Graphics not initialized before RenderCopyRect.\n");
+        sdlSay("Runtime error: Graphics not initialized before RenderCopyRect.\n");
         return makeVoid();
     }
     if (!IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !IS_INTLIKE(args[2]) ||
         !IS_INTLIKE(args[3]) || !IS_INTLIKE(args[4])) {
-        fprintf(stderr, "Runtime error: RenderCopyRect expects integer arguments (TextureID, DestX, DestY, DestW, DestH).\n");
+        sdlSay("Runtime error: RenderCopyRect expects integer arguments (TextureID, DestX, DestY, DestW, DestH).\n");
         return makeVoid();
     }
     int textureID = (int)AS_INTEGER(args[0]);
     if (textureID < 0 || textureID >= MAX_SDL_TEXTURES || !gSdlTextures[textureID]) {
-        fprintf(stderr, "Runtime error: RenderCopyRect called with invalid TextureID.\n");
+        sdlSay("Runtime error: RenderCopyRect called with invalid TextureID.\n");
         return makeVoid();
     }
     SDL_Rect dstRect = { (int)AS_INTEGER(args[1]), (int)AS_INTEGER(args[2]), (int)AS_INTEGER(args[3]), (int)AS_INTEGER(args[4]) };
@@ -2330,17 +2424,17 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinOuttextxy) {
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopy) {
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
-        fprintf(stderr, "Runtime error: RenderCopy expects 1 argument (TextureID: Integer).\n");
+        sdlSay("Runtime error: RenderCopy expects 1 argument (TextureID: Integer).\n");
         return makeVoid();
     }
     if (!gSdlInitialized || !gSdlRenderer) {
-        fprintf(stderr, "Runtime error: Graphics not initialized before RenderCopy.\n");
+        sdlSay("Runtime error: Graphics not initialized before RenderCopy.\n");
         return makeVoid();
     }
 
     int textureID = (int)AS_INTEGER(args[0]);
     if (textureID < 0 || textureID >= MAX_SDL_TEXTURES || gSdlTextures[textureID] == NULL) {
-        fprintf(stderr, "Runtime error: RenderCopy called with invalid TextureID.\n");
+        sdlSay("Runtime error: RenderCopy called with invalid TextureID.\n");
         return makeVoid();
     }
 
@@ -2350,11 +2444,11 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopy) {
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopyex) {
     if (arg_count != 13) {
-        fprintf(stderr, "Runtime error: RenderCopyEx expects 13 arguments.\n");
+        sdlSay("Runtime error: RenderCopyEx expects 13 arguments.\n");
         return makeVoid();
     }
     if (!gSdlInitialized || !gSdlRenderer) {
-        fprintf(stderr, "Runtime error: Graphics mode not initialized before RenderCopyEx.\n");
+        sdlSay("Runtime error: Graphics mode not initialized before RenderCopyEx.\n");
         return makeVoid();
     }
 
@@ -2363,13 +2457,13 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinRendercopyex) {
         !IS_INTLIKE(args[6]) || !IS_INTLIKE(args[7]) || !IS_INTLIKE(args[8]) ||
         !isRealType(VALUE_TYPE(args[9])) || !IS_INTLIKE(args[10]) || !IS_INTLIKE(args[11]) ||
         !IS_INTLIKE(args[12])) {
-        fprintf(stderr, "Runtime error: RenderCopyEx argument type mismatch. Expected (Int,Int,Int,Int,Int,Int,Int,Int,Int,Real,Int,Int,Int).\n");
+        sdlSay("Runtime error: RenderCopyEx argument type mismatch. Expected (Int,Int,Int,Int,Int,Int,Int,Int,Int,Real,Int,Int,Int).\n");
         return makeVoid();
     }
 
     int textureID = (int)AS_INTEGER(args[0]);
     if (textureID < 0 || textureID >= MAX_SDL_TEXTURES || gSdlTextures[textureID] == NULL) {
-        fprintf(stderr, "Runtime error: RenderCopyEx called with invalid or unloaded TextureID.\n");
+        sdlSay("Runtime error: RenderCopyEx called with invalid or unloaded TextureID.\n");
         return makeVoid();
     }
     SDL_Texture* texture = gSdlTextures[textureID];
@@ -2568,21 +2662,22 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinPollkey) {
     return makeInt(0);
 }
 
-#if defined(PSCAL_MAC_APP)
+#if defined(PSCAL_TARGET_IOS)
 static void pumpKeyEvents(void);
 
 Value vmBuiltinWaitkeyevent(struct VM_s* vm, int arg_count, Value* args) {
     (void)args;
     if (arg_count != 0) { runtimeError(vm, "WaitKeyEvent expects 0 arguments."); return makeVoid(); }
     if (!gSdlInitialized || !gSdlWindow) { runtimeError(vm, "Graphics mode not initialized before WaitKeyEvent."); return makeVoid(); }
-    sdlMacWait(vm, UINT64_MAX, ^bool {
+    sdlWaitFor(vm, UINT64_MAX, ^bool {
         pumpKeyEvents();
-        return hasPendingKeycode() || atomic_load(&break_requested);
+        return hasPendingKeycode() || atomic_load(&break_requested) || !sdlIsGraphicsActive();
     });
     return makeVoid();
 }
 #else
-PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinWaitkeyevent) {
+Value vmBuiltinWaitkeyevent(struct VM_s* vm, int arg_count, Value* args) {
+    (void)args;
     if (arg_count != 0) { runtimeError(vm, "WaitKeyEvent expects 0 arguments."); return makeVoid(); }
     if (!gSdlInitialized || !gSdlWindow) { runtimeError(vm, "Graphics mode not initialized before WaitKeyEvent."); return makeVoid(); }
 
@@ -2602,15 +2697,15 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinWaitkeyevent) {
             }
 #endif
 
-#if defined(PSCAL_TARGET_IOS)
             if (event.type == SDL_QUIT) {
-                continue;
+                SDL_DEBUG_SET_BREAK_REQUESTED(1, "WaitKey SDL_QUIT");
+                waiting = 0;
             } else if (isWindowCloseEvent(&event)) {
                 continue;
             } else if (event.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = event.key.keysym.sym;
                 if (sym == SDLK_q) {
-                    SDL_DEBUG_SET_BREAK_REQUESTED(1, "WaitKey(iOS) SDL_KEYDOWN q");
+                    SDL_DEBUG_SET_BREAK_REQUESTED(1, "WaitKey SDL_KEYDOWN q");
                 }
 
                 sdlNoteKeyDown(sym);
@@ -2619,25 +2714,6 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinWaitkeyevent) {
                 sdlNoteTextInput(event.text.text);
                 waiting = 0;
             }
-#else
-        if (event.type == SDL_QUIT) {
-            SDL_DEBUG_SET_BREAK_REQUESTED(1, "WaitKey SDL_QUIT");
-            waiting = 0;
-        } else if (isWindowCloseEvent(&event)) {
-            continue;
-        } else if (event.type == SDL_KEYDOWN) {
-            SDL_Keycode sym = event.key.keysym.sym;
-            if (sym == SDLK_q) {
-                SDL_DEBUG_SET_BREAK_REQUESTED(1, "WaitKey SDL_KEYDOWN q");
-            }
-
-            sdlNoteKeyDown(sym);
-            waiting = 0;
-            } else if (event.type == SDL_TEXTINPUT) {
-                sdlNoteTextInput(event.text.text);
-                waiting = 0;
-            }
-#endif
         } else {
             runtimeError(vm, "SDL_WaitEvent failed: %s", SDL_GetError());
             waiting = 0;
@@ -2721,12 +2797,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinFillcircle) {
     return makeVoid();
 }
 
-#if defined(PSCAL_MAC_APP)
-static void pumpKeyEvents(void);
 Value vmBuiltinGraphloop(struct VM_s* vm, int arg_count, Value* args) {
-#else
-PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGraphloop) {
-#endif
     if (arg_count != 1) {
         runtimeError(vm, "GraphLoop expects 1 argument (milliseconds).");
         return makeVoid();
@@ -2755,13 +2826,12 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGraphloop) {
     if (gSdlInitialized && gSdlWindow && gSdlRenderer) {
         Uint64 startTime = PSCAL_SDL_GET_TICKS();
         Uint64 targetTime = startTime + (Uint64)ms;
-#if defined(PSCAL_MAC_APP)
-        sdlMacWait(vm, targetTime, ^bool {
+#if defined(PSCAL_TARGET_IOS)
+        sdlWaitFor(vm, targetTime, ^bool {
             pumpKeyEvents();
             return atomic_load(&break_requested);
         });
-        return makeVoid();
-#endif
+#else
         SDL_Event event;
 
         /*
@@ -2824,6 +2894,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGraphloop) {
                 SDL_Delay((Uint32)remaining);
             }
         }
+#endif
     }
     return makeVoid();
 }
@@ -2855,8 +2926,9 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinPutpixel) {
     return makeVoid();
 }
 
+/* Whether the program has a window. Another's is none of its business: its keys come from the terminal. */
 bool sdlIsGraphicsActive(void) {
-    if (!gSdlInitialized || gSdlWindow == NULL) {
+    if (!gSdlInitialized || gSdlWindow == NULL || !sdlOwnsWindow()) {
         return false;
     }
 
@@ -2917,7 +2989,7 @@ bool sdlHasPendingKeycode(void) {
         return true;
     }
 
-#if defined(PSCAL_MAC_APP)
+#if defined(PSCAL_TARGET_IOS)
     sdlRunOnMainThreadSync(^{ pumpKeyEvents(); });
 #else
     pumpKeyEvents();
@@ -2931,15 +3003,15 @@ SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm) {
         return SDLK_UNKNOWN;
     }
 
-    SDL_Keycode code;
-#if defined(PSCAL_MAC_APP)
+#if defined(PSCAL_TARGET_IOS)
     __block SDL_Keycode key = SDLK_UNKNOWN;
-    sdlMacWait(vm, UINT64_MAX, ^bool {
+    sdlWaitFor(vm, UINT64_MAX, ^bool {
         pumpKeyEvents();
-        return dequeuePendingKeycode((SDL_Keycode *)&key) || atomic_load(&break_requested);
+        return dequeuePendingKeycode((SDL_Keycode *)&key) || atomic_load(&break_requested) || !sdlIsGraphicsActive();
     });
     return key;
-#endif
+#else
+    SDL_Keycode code;
     if (dequeuePendingKeycode(&code)) {
         return code;
     }
@@ -2995,5 +3067,6 @@ SDL_Keycode sdlWaitNextKeycode(struct VM_s *vm) {
     }
 
     return SDLK_UNKNOWN;
+#endif
 }
 #endif

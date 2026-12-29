@@ -134,8 +134,9 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph3d) {
     }
 
     if (!gSdlInitialized) {
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) {
-            runtimeError(vm, "Runtime error: SDL_Init failed in InitGraph3D: %s", SDL_GetError());
+        char why[256];
+        if (!sdlStart(SDL_INIT_VIDEO | SDL_INIT_TIMER, why, sizeof(why))) {
+            runtimeError(vm, "Runtime error: SDL_Init failed in InitGraph3D: %s", why);
             return makeVoid();
         }
         gSdlInitialized = true;
@@ -253,6 +254,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph3d) {
     if (!sdlTextInputActive()) {
         sdlStartTextInput();
     }
+    sdlTakeWindow();
 #if defined(PSCAL_TARGET_IOS)
     sdlNotifyUiSdlDidOpen();
 #endif
@@ -262,7 +264,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph3d) {
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinClosegraph3d) {
     if (arg_count != 0) runtimeError(vm, "CloseGraph3D expects 0 arguments.");
-    cleanupSdlWindowResources();
+    sdlCloseWindow();
     return makeVoid();
 }
 

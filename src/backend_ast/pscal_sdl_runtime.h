@@ -51,6 +51,13 @@ void sdlDiscardStaleKeyInput(void);
 void initializeSdlSystems(void);
 void initializeTextureSystem(void);
 void cleanupSdlWindowResources(void);
+/* Starts parts of SDL: false, with the reason, if it can't. In the apps on the main thread, as SDL's counts of who uses what
+ * have no lock; the end of a part is only asked for there, so any thread may. */
+bool sdlStart(Uint32 flags, char* why, size_t why_size);
+void sdlStop(Uint32 flags);
+/* On the main thread: the window that has just been opened is the calling program's, and only that one closes it. */
+void sdlTakeWindow(void);
+void sdlCloseWindow(void);
 void sdlCleanupAtExit(void);
 
 // AST-based built-in handlers

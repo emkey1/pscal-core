@@ -318,6 +318,11 @@ cores.
 These built-ins are available when Pscal is built with SDL support and can be
 imported from each front end (Pascal, CLike, and Rea).
 
+A window, its textures and fonts, and sounds belong to the program that opened them, and
+are closed when it ends or is killed. Ctrl-C, `INT` and `TERM` end such a program like any
+other. In the iOS and Mac apps all programs share one window: the one that called
+`InitGraph` last has it, and the keys typed in it are that program's.
+
 | Name | Parameters | Returns | Description |
 | ---- | ---------- | ------- | ----------- |
 | initgraph | (width: Integer, height: Integer) | void | Initialize graphics. |

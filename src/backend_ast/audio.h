@@ -19,16 +19,16 @@ struct VM_s;
 
 #define MAX_SOUNDS 32
 
-extern Mix_Chunk* gLoadedSounds[MAX_SOUNDS];
-extern bool gSoundSystemInitialized;
-
-void initializeSoundArray(void);
 void audioInitSystem(void);
 int audioLoadSound(const char* filename);
 void audioPlaySound(int soundID);
 void audioFreeSound(int soundID);
 void audioStopAllSounds(void);
 void audioQuitSystem(void);
+/* The task has ended, in the apps: its sounds go, and the device with the last program that has one. */
+void audioTaskEnded(int task);
+/* The process ends. */
+void audioCleanupAtExit(void);
 
 // AST-based built-ins
 

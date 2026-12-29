@@ -311,6 +311,9 @@ void vprocUnpin(VProc *vp);
 /* Before vprocMarkExit: whoever waits for the task may go on to use the pipes it held. */
 void vprocCloseDescriptors(VProc *vp);
 void vprocMarkExit(VProc *vp, int status);
+/* `ended` hears of each task that ends, however it does, before its parent does: what the app holds for a program, as
+ * its window or its sound, goes with the program. It runs on any thread, with no lock held. There is one such listener. */
+void vprocOnTaskEnd(void (*ended)(int pid));
 /* For a thread being unwound: ends the vprocs it made for itself that are active above keep, or
  * all of them with NULL, and leaves keep current. */
 void vprocEndAbandoned(VProc *keep);
@@ -986,6 +989,7 @@ static inline VProc *vprocPinCurrent(void) { return NULL; }
 static inline void vprocUnpin(VProc *vp) { (void)vp; }
 static inline void vprocCloseDescriptors(VProc *vp) { (void)vp; }
 static inline void vprocMarkExit(VProc *vp, int status) { (void)vp; (void)status; }
+static inline void vprocOnTaskEnd(void (*ended)(int pid)) { (void)ended; }
 static inline void vprocSetParent(int pid, int parent_pid) { (void)pid; (void)parent_pid; }
 static inline void vprocPassChildrenToParent(int pid) { (void)pid; }
 static inline int vprocSetPgid(int pid, int pgid) { (void)pid; (void)pgid; return 0; }

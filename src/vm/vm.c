@@ -47,6 +47,7 @@
 #include "vm/vm_fx_policy.h"
 #ifdef SDL
 #include "backend_ast/pscal_sdl_runtime.h"
+#include "backend_ast/sdl_ios_dispatch.h"
 #endif
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -8451,6 +8452,15 @@ void runtimeError(VM* vm, const char* format, ...) {
         // too, and those unwind a single frame and carry on.
         vm->runtime_error_raised = true;
     }
+#if defined(SDL) && defined(PSCAL_TARGET_IOS)
+    va_list kept;
+    va_start(kept, format);
+    const bool later = pscalSdlKeep(true, format, kept);
+    va_end(kept);
+    if (later) {
+        return;
+    }
+#endif
 #ifdef SUPPRESS_EXIT
     if (pscalRunStopped(vm)) {
         return;
@@ -8466,7 +8476,8 @@ void runtimeError(VM* vm, const char* format, ...) {
      * aborts the process (InteractiveMandelbrot_native with an index past its
      * thread arrays, 2026-12-14); the main thread may also be drawing to it.
      * The window goes when the program ends, on the main thread. iOS hops
-     * to the main queue inside cleanupSdlWindowResources. */
+     * to the main queue inside cleanupSdlWindowResources, and another
+     * program's window doesn't count as active there. */
     bool sdlCleanupHere = true;
 #if defined(__APPLE__) && !defined(PSCAL_TARGET_IOS)
     sdlCleanupHere = (pthread_main_np() != 0);
