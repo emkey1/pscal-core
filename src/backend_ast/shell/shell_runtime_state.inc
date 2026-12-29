@@ -7100,6 +7100,11 @@ void shellRuntimeContextIsSubstitution(ShellRuntimeState *ctx) {
     ctx->exit_trap_inherited = true;
 }
 
+/* A shell that a tool starts, as `timeout` and `xargs` do for a script: another program than the shell above. */
+void shellRuntimeContextStartedAsCommand(ShellRuntimeState *ctx) {
+    ctx->started_as_command = true;
+}
+
 typedef enum {
     SHELL_META_SUBSTITUTION_DOLLAR,
     SHELL_META_SUBSTITUTION_BACKTICK

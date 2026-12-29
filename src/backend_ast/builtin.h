@@ -594,6 +594,7 @@ void shellRuntimeContextInheritLocals(ShellRuntimeState *ctx, size_t skip_top);
 void shellRuntimeContextResetReturnScope(ShellRuntimeState *ctx);
 void shellRuntimeContextSetTextDepth(ShellRuntimeState *ctx, int depth);
 void shellRuntimeContextIsSubstitution(ShellRuntimeState *ctx);
+void shellRuntimeContextStartedAsCommand(ShellRuntimeState *ctx);
 ShellRuntimeState *shellRuntimeCurrentContext(void);
 ShellRuntimeState *shellRuntimeActivateContext(ShellRuntimeState *ctx);
 bool shellRuntimeCurrentBuiltinBackground(void);
