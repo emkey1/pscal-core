@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -488,6 +489,9 @@ static const PathTruncateFrontendAlias kPathTruncateFrontendAliases[] = {
 #endif
     {"exsh", "/bin/exsh"},
     {"sh", "/bin/exsh"},
+#if defined(PSCAL_TARGET_IOS)
+    {"bash", "/bin/exsh"},
+#endif
     {"smallclue", "/bin/exsh"},
 };
 
@@ -4806,10 +4810,20 @@ static bool pathTruncateIsSystemPath(const char *path) {
     return false;
 }
 
-#if defined(PSCAL_MAC_APP)
 const char *pathTruncateLinkTarget(const char *target, const char *host_link, char *buf, size_t buf_size) {
     if (!target || target[0] == '\0' || !host_link || !pathTruncateEnabled()) {
         return target;
+    }
+    if (pathTruncateIsProcRequestPath(target)) {
+        /* `/proc/self` is whoever follows the link, not the one that makes it. */
+        const char *prefix = NULL;
+        size_t length = 0;
+        pathTruncateLock();
+        const bool fits = pathTruncateFetchPrefix(&prefix, &length) &&
+                          !pathTruncatePrefixMatch(target, prefix, length) &&
+                          (size_t)snprintf(buf, buf_size, "%s%s", prefix, target) < buf_size;
+        pathTruncateUnlock();
+        return fits ? buf : target;
     }
     if (target[0] == '/') {
         return pathTruncateExpand(target, buf, buf_size) ? buf : target;
@@ -4854,7 +4868,97 @@ const char *pathTruncateLinkTarget(const char *target, const char *host_link, ch
     }
     return pathTruncateExpand(absolute, buf, buf_size) ? buf : target;
 }
+
+/* The app's own number in the path of its folder: 36 characters between two slashes, as
+ * /var/mobile/Containers/Data/Application/0F2C.../Documents. NULL when there is none. */
+static const char *pathTruncateContainerId(const char *path) {
+    for (const char *p = path; (p = strchr(p, '/')) != NULL;) {
+        p++;
+        size_t length = strcspn(p, "/");
+        if (length == 36 && strspn(p, "0123456789abcdefABCDEF-") >= length && p[8] == '-' && p[13] == '-') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/* Where a link of the app's tree should lead by now: into the tree at `prefix`, when it was stored for
+ * the place that tree had before. */
+static const char *pathTruncateLinkTargetNow(const char *prefix, const char *stored, const char *link, char *buf, size_t size) {
+    static const char kPrivate[] = "/private";
+    const char *here = strncmp(prefix, kPrivate, sizeof(kPrivate) - 1) == 0 ? prefix + sizeof(kPrivate) - 1 : prefix;
+    const char *there = strncmp(stored, kPrivate, sizeof(kPrivate) - 1) == 0 ? stored + sizeof(kPrivate) - 1 : stored;
+    const char *id = pathTruncateContainerId(here);
+    if (id && strncmp(here, there, (size_t)(id - here)) == 0 && pathTruncateContainerId(there) == there + (id - here)) {
+        const char *rest = there + (id - here) + 36;
+        const char *inside = id + 36; /* "/Documents" */
+        size_t inside_length = strlen(inside);
+        if (strncmp(rest, inside, inside_length) == 0 && (rest[inside_length] == '\0' || rest[inside_length] == '/')) {
+            return (size_t)snprintf(buf, size, "%s%s", prefix, rest + inside_length) < size ? buf : stored;
+        }
+    }
+    return pathTruncateLinkTarget(stored, link, buf, size);
+}
+
+#ifndef FTS_NOSTAT_TYPE
+#define FTS_NOSTAT_TYPE 0
 #endif
+
+size_t pathTruncateRenewLinks(void) {
+    char prefix[PATH_MAX];
+    const char *found = NULL;
+    size_t length = 0;
+    pathTruncateLock();
+    const bool known = pathTruncateFetchPrefix(&found, &length) && length < sizeof(prefix);
+    if (known) {
+        memcpy(prefix, found, length + 1);
+    }
+    pathTruncateUnlock();
+    if (!known || pathTruncatePrefixIsRoot(prefix)) {
+        return 0;
+    }
+    char *roots[] = { prefix, NULL };
+    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_NOSTAT_TYPE | FTS_XDEV, NULL);
+    if (!tree) {
+        return 0;
+    }
+    size_t renewed = 0;
+    for (FTSENT *entry; (entry = fts_read(tree)) != NULL;) {
+        if (entry->fts_info == FTS_D && entry->fts_level == 1 &&
+            (strcmp(entry->fts_name, "proc") == 0 || strcmp(entry->fts_name, "dev") == 0)) {
+            fts_set(tree, entry, FTS_SKIP); /* Made anew by whatever asks for them. */
+            continue;
+        }
+        if (entry->fts_info != FTS_SL && entry->fts_info != FTS_SLNONE) {
+            continue;
+        }
+        char stored[PATH_MAX];
+        ssize_t n = readlink(entry->fts_path, stored, sizeof(stored) - 1);
+        if (n <= 0 || stored[0] != '/') {
+            continue;
+        }
+        stored[n] = '\0';
+        if (strncmp(entry->fts_path + length, "/usr/bin/", 9) == 0 && strncmp(stored, "/bin/", 5) == 0) {
+            continue; /* The commands' own (pathTruncateProvisionUsrBin). */
+        }
+        char buf[PATH_MAX];
+        const char *now = pathTruncateLinkTargetNow(prefix, stored, entry->fts_path, buf, sizeof(buf));
+        char beside[PATH_MAX];
+        if (strcmp(now, stored) == 0 ||
+            (size_t)snprintf(beside, sizeof(beside), "%s.%d~", entry->fts_path, (int)getpid()) >= sizeof(beside)) {
+            continue;
+        }
+        if (symlink(now, beside) == 0) {
+            if (rename(beside, entry->fts_path) == 0) {
+                renewed++;
+            } else {
+                (void)unlink(beside);
+            }
+        }
+    }
+    fts_close(tree);
+    return renewed;
+}
 
 bool pathTruncateExpand(const char *input_path, char *out, size_t out_size) {
     pathTruncateLock();

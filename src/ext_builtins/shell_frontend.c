@@ -14,7 +14,7 @@ static const char *const kShellProcBuiltins[] = {
     "kill", "fg", "bg", "wait", "disown", "WaitForThread", "ThreadSpawnBuiltin",
     "ThreadGetResult", "ThreadGetStatus", "ps-threads", "ps", "lps",
     "pascal", "dascal", "clike", "rea", "aether", "exsh", "pscalvm", "pscaljson2bc",
-    "pscald", "pscalasm", "sh",
+    "pscald", "pscalasm", "sh", "bash",
 };
 
 static void registerShellBuiltin(const char *category, const char *group,
@@ -157,6 +157,7 @@ void registerShellFrontendBuiltins(void) {
     registerShellBuiltin(category, command_group, "ps", vmBuiltinShellPs);
     registerShellBuiltin(category, command_group, "lps", vmBuiltinShellPs);
     registerShellBuiltin(category, command_group, "sh", vmBuiltinShellExshTool);
+    registerShellBuiltin(category, command_group, "bash", vmBuiltinShellExshTool);
 #endif
 #if defined(PSCAL_TAB_TITLE_SUPPORT)
     registerShellBuiltin(category, command_group, "tabname", vmBuiltinShellTabName);

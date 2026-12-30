@@ -106,6 +106,9 @@ void debugAST(AST *node, int indent);
 void setTypeAST(AST *node, VarType type);
 void becomeExtended(AST *node);
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode);
+/* Pascal: the type of a row, an array indexed with fewer indexes than it has dimensions. */
+AST *pascalRowType(AST *array, int used);
+void pascalGiveArrayType(AST* node, AST* type);
 AST *copyAST(AST *node);
 bool verifyASTLinks(AST *node, AST *expectedParent);
 void freeTypeTableASTNodes(void);

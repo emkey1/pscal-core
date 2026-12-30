@@ -749,7 +749,7 @@ bool pscalNativeSetLocalRecord(VM* vm, uint8_t slot) {
 // PUSH_TYPE_DEFAULT: a copy of the type's one prototype. False for anything
 // the VM reports.
 bool pscalNativeTypeDefault(VM* vm, uint8_t type, uint16_t type_name_idx) {
-    if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER) return false;
+    if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER && type != TYPE_ARRAY) return false;
     const Value* prototype = vmTypeDefaultPrototype(vm, (VarType)type, type_name_idx);
     if (!prototype) return false;
     push(vm, copyValueForStack(prototype));

@@ -32,6 +32,7 @@ typedef struct {
     int gWindowTop;
     int gWindowRight;
     int gWindowBottom;
+    struct CrtScreen *gCrtScreen;
     int last_io_error;
     int typeWarn;
     int gSuppressWriteSpacing;

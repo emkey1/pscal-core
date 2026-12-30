@@ -329,6 +329,8 @@ typedef struct ArrayObj {
     // releases view_of and frees only the view struct itself instead of
     // running the normal full teardown.
     struct ArrayObj *view_of;
+    // The view is what an address leads to (pscalKeepRow): its reference on view_of is a pin.
+    bool view_pins;
     // References that keep this array alive without sharing its value:
     // addresses into it (PointerObj.retained_array), and a reader on one
     // thread copying the elements while VM threads run (vm.c's
@@ -1287,7 +1289,8 @@ typedef enum {
     AST_LABEL_DECL,
     AST_LABEL,
     AST_GOTO,
-    AST_FOR_IN   /* Pascal `for x in c do`: child 0 the variable, left the collection, extra the body; the front end lowers it */
+    AST_FOR_IN   /* Pascal `for x in c do`: child 0 the variable, left the collection, extra the body; the front end lowers it */,
+    AST_SEQUENCE /* C's comma: the children are statements, and left is the value afterwards */
 } ASTNodeType;
 
 // Define the function pointer type for built-in handlers

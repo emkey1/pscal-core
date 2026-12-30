@@ -530,6 +530,12 @@ char *vprocGetenvShim(const char *name);
 int vprocSetenvShim(const char *name, const char *value, int overwrite);
 int vprocUnsetenvShim(const char *name);
 char ***vprocEnvironShim(void);
+/* In the zone that the task's own TZ names. */
+struct tm *vprocLocaltimeShim(const time_t *when);
+struct tm *vprocLocaltimeRShim(const time_t *when, struct tm *out);
+time_t vprocMktimeShim(struct tm *when);
+size_t vprocStrftimeShim(char *out, size_t size, const char *format, const struct tm *when);
+void vprocTzsetShim(void);
 int vprocSubshellPid(void);
 void vprocSetSubshellPid(int pid);
 /* True once since the last call if a write on this thread found its reader gone. */

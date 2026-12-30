@@ -30,6 +30,15 @@ extern void pscalRuntimeDebugLog(const char *message);
 #define perror(label) shellVprocPerror((label))
 #endif
 
+/* Here, where `stdout` is the task's own in the apps too. */
+static void shellTextPrint(ShellText *text) {
+    if (text->text) {
+        fwrite(text->text, 1, text->length, stdout);
+    }
+    free(text->text);
+    memset(text, 0, sizeof(*text));
+}
+
 #if defined(PSCAL_TARGET_IOS)
 #define SHELL_GETCWD(buf, len) vprocShellGetcwdShim((buf), (len))
 #define SHELL_CHDIR(path) vprocShellChdirShim((path))
@@ -1125,7 +1134,9 @@ static char *shellRunCommandSubstitution(const char *command) {
         size_t saved_loops_around = gShellRuntime.loops_around;
         gShellRuntime.loops_around += gShellLoopStackSize - gShellCallersLoops;
         gShellRuntime.trace_level++;
+        const int subshell_level = gShellRuntime.subshell_level++;
         status = shellRunSource(source, "<command-substitution>", &opts, &exit_requested);
+        gShellRuntime.subshell_level = subshell_level;
         gShellRuntime.trace_level--;
         gShellRuntime.loops_around = saved_loops_around;
         shellSubstitutionSignalsLeave(&saved_signals);
@@ -1372,16 +1383,6 @@ static bool shellFunctionIsTraced(const char *name) {
     return traced;
 }
 
-static bool shellFunctionSetTraced(const char *name, bool traced) {
-    pthread_mutex_lock(&gShellFunctionTableMutex);
-    ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
-    if (entry) {
-        entry->traced = traced;
-    }
-    pthread_mutex_unlock(&gShellFunctionTableMutex);
-    return entry != NULL;
-}
-
 /* A copy: the table can change on another thread. */
 static char *shellFunctionSourceCopy(const char *name) {
     char *source = NULL;
@@ -1405,23 +1406,94 @@ static ShellCompiledFunction *shellFindCompiledFunction(const char *name) {
     return compiled;
 }
 
+typedef struct {
+    bool known;
+    bool traced;
+    bool exported;
+    bool readonly;
+    int line;
+    char *source; /* these two are the caller's to free */
+    char *text;
+} ShellFunctionLook;
+
+/* A copy, as another thread may take the function away. */
+static ShellFunctionLook shellFunctionLookUp(const char *name) {
+    ShellFunctionLook look = {0};
+    pthread_mutex_lock(&gShellFunctionTableMutex);
+    const ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
+    if (entry) {
+        look = (ShellFunctionLook){true, entry->traced, entry->exported, entry->readonly, entry->line,
+                                   entry->source ? strdup(entry->source) : NULL, entry->text ? strdup(entry->text) : NULL};
+    }
+    pthread_mutex_unlock(&gShellFunctionTableMutex);
+    return look;
+}
+
+static void shellFunctionLookFree(ShellFunctionLook *look) {
+    free(look->source);
+    free(look->text);
+    memset(look, 0, sizeof(*look));
+}
+
+static int shellFunctionLine(const char *name) {
+    pthread_mutex_lock(&gShellFunctionTableMutex);
+    const ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
+    const int line = entry ? entry->line : 0;
+    pthread_mutex_unlock(&gShellFunctionTableMutex);
+    return line;
+}
+
+static bool shellFunctionIsReadonly(const char *name) {
+    pthread_mutex_lock(&gShellFunctionTableMutex);
+    const ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
+    const bool is_readonly = entry && entry->readonly;
+    pthread_mutex_unlock(&gShellFunctionTableMutex);
+    return is_readonly;
+}
+
+/* An exported function is passed on as the variable BASH_FUNC_name%%, whose text defines it. */
+static char *shellFunctionEnvironmentName(const char *name) {
+    char *variable = NULL;
+    return asprintf(&variable, "BASH_FUNC_%s%%%%", name) < 0 ? NULL : variable;
+}
+
+static void shellFunctionPutInEnvironment(const char *name) {
+    ShellFunctionLook look = shellFunctionLookUp(name);
+    char *variable = shellFunctionEnvironmentName(name);
+    char *value = NULL;
+    if (variable && look.exported && look.text && asprintf(&value, "() %s", look.text) >= 0) {
+        setenv(variable, value, 1);
+        free(value);
+    } else if (variable) {
+        unsetenv(variable);
+    }
+    free(variable);
+    shellFunctionLookFree(&look);
+}
+
 /* The body stays allocated: another shell session may still be running it. */
 static void shellRemoveFunction(const char *name) {
     pthread_mutex_lock(&gShellFunctionTableMutex);
     ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
+    const bool exported = entry && entry->exported;
     if (entry) {
         free(entry->name);
         free(entry->parameter_metadata);
         free(entry->source);
+        free(entry->text);
         size_t index = (size_t)(entry - gShellFunctions);
         memmove(entry, entry + 1, (gShellFunctionCount - index - 1) * sizeof(ShellFunctionEntry));
         gShellFunctionCount--;
         gShellFunctionChanges++;
     }
     pthread_mutex_unlock(&gShellFunctionTableMutex);
+    if (exported) {
+        shellFunctionPutInEnvironment(name);
+    }
 }
 
-static bool shellStoreFunction(const char *name, const char *param_meta, ShellCompiledFunction *compiled) {
+static bool shellStoreFunction(const char *name, const char *param_meta, ShellCompiledFunction *compiled, const char *text,
+                               int line) {
     if (!name || !compiled) {
         return false;
     }
@@ -1439,6 +1511,8 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
     }
     /* Where the definition ran, not where the name is first called from. */
     char *source_copy = strdup(shellRuntimeCurrentSourceName());
+    char *text_copy = strdup(text);
+    shellNoteCommandTextUse(text);
     pthread_mutex_lock(&gShellFunctionTableMutex);
     ShellFunctionEntry *existing = shellFindFunctionEntryUnlocked(name);
     if (existing) {
@@ -1450,8 +1524,15 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
         existing->parameter_metadata = meta_copy;
         existing->compiled = compiled;
         existing->source = source_copy;
+        existing->line = line;
+        free(existing->text);
+        existing->text = text_copy;
+        const bool exported = existing->exported;
         gShellFunctionChanges++;
         pthread_mutex_unlock(&gShellFunctionTableMutex);
+        if (exported) {
+            shellFunctionPutInEnvironment(name);
+        }
         return true;
     }
     ShellFunctionEntry *entries = realloc(gShellFunctions, sizeof(ShellFunctionEntry) * (gShellFunctionCount + 1));
@@ -1460,15 +1541,18 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
         free(name_copy);
         free(meta_copy);
         free(source_copy);
+        free(text_copy);
         return false;
     }
     gShellFunctions = entries;
     ShellFunctionEntry *entry = &gShellFunctions[gShellFunctionCount++];
+    memset(entry, 0, sizeof(*entry));
     entry->name = name_copy;
     entry->parameter_metadata = meta_copy;
     entry->compiled = compiled;
-    entry->traced = false;
     entry->source = source_copy;
+    entry->line = line;
+    entry->text = text_copy;
     gShellFunctionChanges++;
     pthread_mutex_unlock(&gShellFunctionTableMutex);
     return true;
@@ -1537,6 +1621,7 @@ static bool shellCommandAppendAssignmentOwned(ShellCommand *cmd, char *value, bo
     cmd->assignments[cmd->assignment_count].text = value;
     cmd->assignments[cmd->assignment_count].is_array_literal = is_array_literal;
     cmd->assignments[cmd->assignment_count].is_element = false;
+    cmd->assignments[cmd->assignment_count].adds_elements = false;
     cmd->assignments[cmd->assignment_count].key_len = 0;
     cmd->assignments[cmd->assignment_count].shown = NULL;
     cmd->assignment_count++;
@@ -1659,7 +1744,7 @@ static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
             free(name);
             return false;
         }
-        if (!key && shellHandleSpecialAssignment(name, value)) {
+        if (!key && !entry->is_array_literal && shellHandleSpecialAssignment(name, value)) {
             free(name);
             continue;
         }
@@ -1672,8 +1757,9 @@ static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
             return true;
         }
         const char *assigned = attributed ? attributed : value;
-        bool set_ok = key ? shellArrayRegistrySetElement(name, key, assigned)
-                          : shellAssignVariable(name, assigned, entry->is_array_literal);
+        bool set_ok = key                    ? shellArrayRegistrySetElement(name, key, assigned)
+                      : entry->adds_elements ? shellArrayAddElements(name, assigned)
+                                             : shellAssignVariable(name, assigned, entry->is_array_literal);
         free(attributed);
         free(key);
         if (!set_ok) {
@@ -1697,7 +1783,9 @@ static void shellRestoreAssignments(ShellAssignmentBackup *backups, size_t count
         if (!backup->name) {
             continue;
         }
-        if (backup->had_previous) {
+        if (backup->is_seconds) {
+            (void)shellHandleSpecialAssignment(backup->name, backup->previous_value);
+        } else if (backup->had_previous) {
             if (backup->previous_was_keyed && !shellArrayIsKeyed(shellArrayRegistryFindConst(backup->name))) {
                 /* m=x cmd, with m a map. */
                 ShellLocalVariable *local = shellLocalScopeFind(backup->name);
@@ -1786,12 +1874,33 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
             shellRestoreAssignments(backups, i);
             return false;
         }
-        if (!key && shellHandleSpecialAssignment(name, value)) {
-            free(name);
+        char *seconds = strcmp(name, "SECONDS") == 0 ? shellLookupParameterValue(name, strlen(name)) : NULL;
+        if (!key && !entry->is_array_literal && shellHandleSpecialAssignment(name, value)) {
+            if (seconds) {
+                backups[i].name = name;
+                backups[i].previous_value = seconds;
+                backups[i].is_seconds = true;
+            } else {
+                free(name);
+            }
             continue;
+        }
+        free(seconds);
+        char *target = shellNameRefTarget(name);
+        if (target && *target) {
+            /* r=5 cmd: the command gets the variable that r stands for. */
+            char *subscript = shellNameRefCutSubscript(target);
+            free(name);
+            name = target;
+            if (subscript && !key) {
+                (void)shellParamSubscriptKeyChecked(target, strlen(target), subscript, strlen(subscript), &key);
+            }
+        } else {
+            free(target);
         }
 
         backups[i].name = name;
+        shellArrayFlushText(name);
         backups[i].previous_was_keyed = shellArrayIsKeyed(shellArrayRegistryFindConst(name));
         backups[i].was_declared = shellVariableHasAttribute(name, SHELL_VAR_ATTR_DECLARED);
         ShellLocalVariable *local_entry = shellLocalScopeFind(backups[i].name);
@@ -1830,8 +1939,9 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
                                : shellApplyVariableAttributes(backups[i].name, value);
         const char *assigned = attributed ? attributed : value;
         const bool is_element = key != NULL;
-        bool set_ok = is_element ? shellArrayRegistrySetElement(backups[i].name, key, assigned)
-                                 : shellSetTrackedVariable(backups[i].name, assigned, entry->is_array_literal);
+        bool set_ok = is_element             ? shellArrayRegistrySetElement(backups[i].name, key, assigned)
+                      : entry->adds_elements ? shellArrayAddElements(backups[i].name, assigned)
+                                             : shellSetTrackedVariable(backups[i].name, assigned, entry->is_array_literal);
         free(attributed);
         free(key);
         if (!set_ok && *shellReadonlyGetErrorName()) {
@@ -3092,6 +3202,12 @@ static char *shellDefaultVariableValue(const char *name) {
     if (strcmp(name, "PS4") == 0) {
         return strdup("+ ");
     }
+    if (strcmp(name, "TERM") == 0) {
+        return strdup("dumb");
+    }
+    if (strcmp(name, "COMP_WORDBREAKS") == 0) {
+        return strdup(" \t\n\"'@><=;|&(:");
+    }
     if ((strcmp(name, "OSTYPE") == 0 || strcmp(name, "HOSTTYPE") == 0 || strcmp(name, "MACHTYPE") == 0) &&
         uname(&info) == 0) {
         char system[80];
@@ -3121,6 +3237,9 @@ static char *shellDefaultVariableValue(const char *name) {
 }
 
 static void shellRefreshSpecialArray(const char *name, size_t len);
+static char *shellOwnVariableValue(int own);
+static bool shellOwnVariableSetElement(const char *name, const char *key, const char *value);
+static bool shellOwnVariableSetList(const char *name, const char *literal);
 
 static char *shellLookupParameterValueInternal(const char *name,
                                                size_t len,
@@ -3194,65 +3313,13 @@ static char *shellLookupParameterValueInternal(const char *name,
     }
 
     /* The variables the shell itself keeps up to date. */
-    {
-        long long computed = 0;
-        bool have_computed = false;
-        if (len == 6 && strncmp(name, "LINENO", 6) == 0) {
-            computed = gShellCurrentCommandLine;
-            have_computed = true;
-        } else if (len == 7 && strncmp(name, "SECONDS", 7) == 0 && !shellLocalScopeFind("SECONDS")) {
-            if (gShellSecondsBase == 0) {
-                gShellSecondsBase = time(NULL);
-            }
-            computed = (long long)(time(NULL) - gShellSecondsBase);
-            have_computed = true;
-        } else if (len == 12 && strncmp(name, "EPOCHSECONDS", 12) == 0) {
-            computed = (long long)time(NULL);
-            have_computed = true;
-        } else if (len == 13 && strncmp(name, "EPOCHREALTIME", 13) == 0) {
-            struct timeval now;
-            char buffer[48];
-            gettimeofday(&now, NULL);
-            snprintf(buffer, sizeof(buffer), "%lld.%06ld", (long long)now.tv_sec, (long)now.tv_usec);
-            if (out_is_set) {
-                *out_is_set = true;
-            }
-            return strdup(buffer);
-        } else if (len == 4 && strncmp(name, "PPID", 4) == 0) {
-            computed = (long long)getppid();
-            have_computed = true;
-        } else if (len == 3 && strncmp(name, "UID", 3) == 0) {
-            computed = (long long)getuid();
-            have_computed = true;
-        } else if (len == 4 && strncmp(name, "EUID", 4) == 0) {
-            computed = (long long)geteuid();
-            have_computed = true;
-        } else if (len == 7 && strncmp(name, "BASHPID", 7) == 0) {
-#if defined(PSCAL_TARGET_IOS)
-            computed = (long long)shellRuntimeOwnPid();
-#else
-            computed = (long long)getpid();
-#endif
-            have_computed = true;
-        }
-        if (have_computed) {
-            char buffer[32];
-            snprintf(buffer, sizeof(buffer), "%lld", computed);
-            if (out_is_set) {
-                *out_is_set = true;
-            }
-            return strdup(buffer);
-        }
-    }
-
-    if (len == 6 && strncmp(name, "RANDOM", 6) == 0 && !shellLocalScopeFind("RANDOM")) {
-        unsigned int value = shellRandomNextValue();
-        char buffer[16];
-        snprintf(buffer, sizeof(buffer), "%u", value);
+    const int own = shellOwnVariableFind(name, len);
+    char *own_value = own >= 0 ? shellOwnVariableValue(own) : NULL;
+    if (own_value) {
         if (out_is_set) {
             *out_is_set = true;
         }
-        return strdup(buffer);
+        return own_value;
     }
 
     bool numeric = true;
@@ -3285,16 +3352,36 @@ static char *shellLookupParameterValueInternal(const char *name,
     }
     memcpy(key, name, len);
     key[len] = '\0';
-    if (key[0] == 'F' || key[0] == 'B' || key[0] == 'P') {
+    if (own >= 0) {
         shellRefreshSpecialArray(key, len);
+    }
+    char *target = shellNameRefFollow(key, true);
+    if (target) {
+        free(key);
+        char *value = NULL;
+        char *subscript = shellNameRefCutSubscript(target);
+        if (subscript) {
+            ShellParamSubject subject;
+            if (shellParamLoadSubject(target, strlen(target), subscript, strlen(subscript), &subject) && subject.is_list) {
+                value = shellJoinArrayValuesWithSeparator(subject.items, subject.count, ' ');
+            } else {
+                value = subject.value;
+                subject.value = NULL;
+            }
+            if (out_is_set) {
+                *out_is_set = subject.is_set;
+            }
+            shellParamSubjectFree(&subject);
+        } else if (*target) {
+            value = shellLookupParameterValueInternal(target, strlen(target), out_is_set);
+        }
+        free(target);
+        return value ? value : strdup("");
     }
     const ShellArrayVariable *array_var = shellArrayRegistryFindConst(key);
     if (array_var) {
         /* $x is ${x[0]}. */
-        size_t at = 0;
-        while (array_var->keys && at < array_var->count && strcmp(array_var->keys[at], "0") != 0) {
-            at++;
-        }
+        const size_t at = shellArrayPlace(array_var, "0");
         const char *zero = at < array_var->count && array_var->values ? array_var->values[at] : NULL;
         if (out_is_set) {
             *out_is_set = at < array_var->count;
@@ -3945,7 +4032,7 @@ static void shellArrayRegistryAssignFromText(const char *name, const char *value
 
 /* From a plain list to keys, for an array whose indices are about to have gaps. */
 static bool shellArrayMakeSparse(ShellArrayVariable *var) {
-    char **keys = (char **)calloc(var->count ? var->count : 1, sizeof(char *));
+    char **keys = (char **)calloc(var->capacity ? var->capacity : 1, sizeof(char *));
     if (!keys) {
         return false;
     }
@@ -3987,21 +4074,59 @@ static void shellArrayKeepText(const char *name, const ShellArrayVariable *var) 
     free(literal);
 }
 
+/* An element has been set or has gone. Writing the array's text for each one would take longer and longer as it grows,
+ * and only a local that hides it, a value in front of a command and the like ask for it: see shellArrayFlushText. */
+static void shellArrayChanged(const char *name, ShellArrayVariable *var) {
+    if (var->text_is_old) {
+        return;
+    }
+    const ShellLocalVariable *local = shellLocalScopeFind(name);
+    const bool is_there = local ? local->is_array_literal && !local->no_value && !shellVariableAllExportEnabled()
+                                : shellSafeGetenv(name) != NULL;
+    if (!is_there) {
+        shellArrayKeepText(name, var);
+        return;
+    }
+    if (!local && gShellVariableAttributeCount > 0) {
+        shellVariableSetAttribute(name, 0, SHELL_VAR_ATTR_DECLARED);
+    }
+    var->text_is_old = true;
+}
+
+static void shellArrayFlushText(const char *name) {
+    ShellArrayVariable *var = shellArrayRegistryFindMutable(name);
+    if (var && var->text_is_old) {
+        shellArrayKeepText(var->name, var);
+        var->text_is_old = false;
+    }
+}
+
+typedef struct {
+    unsigned long long index;
+    char *key;
+    char *value;
+} ShellSparseElement;
+
+static int shellCompareSparseElements(const void *lhs, const void *rhs) {
+    const unsigned long long a = ((const ShellSparseElement *)lhs)->index;
+    const unsigned long long b = ((const ShellSparseElement *)rhs)->index;
+    return (a > b) - (a < b);
+}
+
 /* Index order, as ${a[@]} gives them. */
 static void shellArraySortSparse(ShellArrayVariable *var) {
-    for (size_t i = 1; i < var->count; ++i) {
-        char *key = var->keys[i];
-        char *value = var->values[i];
-        unsigned long long index = strtoull(key, NULL, 10);
-        size_t j = i;
-        while (j > 0 && strtoull(var->keys[j - 1], NULL, 10) > index) {
-            var->keys[j] = var->keys[j - 1];
-            var->values[j] = var->values[j - 1];
-            j--;
-        }
-        var->keys[j] = key;
-        var->values[j] = value;
+    ShellSparseElement *sorted = (ShellSparseElement *)malloc((var->count ? var->count : 1) * sizeof(*sorted));
+    for (size_t i = 0; sorted && i < var->count; ++i) {
+        sorted[i] = (ShellSparseElement){strtoull(var->keys[i], NULL, 10), var->keys[i], var->values[i]};
     }
+    if (sorted) {
+        qsort(sorted, var->count, sizeof(*sorted), shellCompareSparseElements);
+    }
+    for (size_t i = 0; sorted && i < var->count; ++i) {
+        var->keys[i] = sorted[i].key;
+        var->values[i] = sorted[i].value;
+    }
+    free(sorted);
 }
 
 /* unset 'a[1]': the other elements keep their indices, so the array turns keyed. */
@@ -4010,17 +4135,7 @@ static void shellArrayRegistryUnsetElement(const char *name, const char *subscri
     if (!var) {
         return;
     }
-    size_t victim = var->count;
-    if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && var->keys) {
-        for (size_t i = 0; i < var->count; ++i) {
-            if (var->keys[i] && strcmp(var->keys[i], subscript) == 0) {
-                victim = i;
-                break;
-            }
-        }
-    } else {
-        victim = (size_t)strtoull(subscript, NULL, 10);
-    }
+    const size_t victim = shellArrayPlace(var, subscript);
     if (victim >= var->count) {
         return;
     }
@@ -4029,12 +4144,12 @@ static void shellArrayRegistryUnsetElement(const char *name, const char *subscri
     }
     free(var->values[victim]);
     free(var->keys[victim]);
-    for (size_t i = victim + 1; i < var->count; ++i) {
-        var->values[i - 1] = var->values[i];
-        var->keys[i - 1] = var->keys[i];
-    }
+    const size_t behind = var->count - victim - 1;
+    memmove(var->values + victim, var->values + victim + 1, behind * sizeof(char *));
+    memmove(var->keys + victim, var->keys + victim + 1, behind * sizeof(char *));
+    shellKeyIndexTakeOut(&var->index, victim);
     var->count--;
-    shellArrayKeepText(name, var);
+    shellArrayChanged(name, var);
 }
 
 static bool shellArrayRegistryInitializeAssociative(const char *name) {
@@ -4047,25 +4162,14 @@ static bool shellArrayRegistryInitializeAssociative(const char *name) {
     }
     ShellArrayVariable *var = shellArrayRegistryFindMutable(name);
     if (!var) {
-        if (!shellArrayRegistryEnsureCapacity(gShellArrayVarCount + 1)) {
+        var = shellArrayNewSlot(name);
+        if (!var) {
             return false;
         }
-        var = &gShellArrayVars[gShellArrayVarCount++];
-        var->name = strdup(name);
-        if (!var->name) {
-            gShellArrayVarCount--;
-            return false;
-        }
-        var->values = NULL;
-        var->keys = NULL;
-        var->count = 0;
-        var->sparse = false;
     } else {
         shellArrayVariableClear(var);
     }
     var->kind = SHELL_ARRAY_KIND_ASSOCIATIVE;
-    /* A new slot holds whatever was there, and a set one here would make it indexed. */
-    var->sparse = false;
     return true;
 }
 
@@ -4107,13 +4211,26 @@ static ShellReadonlyEntry *shellReadonlyFindMutable(const char *name) {
 }
 
 static bool shellReadonlyContains(const char *name) {
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        const bool contains = shellReadonlyContains(target);
+        free(target);
+        return contains;
+    }
     const ShellLocalVariable *local = shellLocalScopeFind(name);
-    return local ? (local->attributes & SHELL_VAR_ATTR_READONLY) != 0 : shellReadonlyFindMutable(name) != NULL;
+    return local ? (local->attributes & SHELL_VAR_ATTR_READONLY) != 0
+                 : (shellOwnVariableAttributes(name) & SHELL_VAR_ATTR_READONLY) || shellReadonlyFindMutable(name) != NULL;
 }
 
 static bool shellReadonlyAdd(const char *name) {
     if (!name || *name == '\0') {
         return false;
+    }
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        const bool added = shellReadonlyAdd(target);
+        free(target);
+        return added;
     }
     ShellLocalVariable *local = shellLocalScopeFind(name);
     if (local) {
@@ -4149,12 +4266,40 @@ static const char *shellReadonlyGetErrorName(void) {
     return gShellReadonlyErrorName ? gShellReadonlyErrorName : "";
 }
 
+/* Whether a reference can take this. A circle, an element that would get a list or a subscript of its own, and a value
+ * that names no variable are said, and the rest of the line goes. `target` is NULL for a reference that gets its
+ * target now, from `value`. */
+static bool shellNameRefTakes(const char *name, const char *target, const char *value, bool whole) {
+    if (!target) {
+        size_t name_len = 0, subscript_len = 0, end = 0;
+        const char *subscript = NULL;
+        if (shellParamParseName(value, strlen(value), &name_len, &subscript, &subscript_len, &end) && !value[end] &&
+            !isdigit((unsigned char)value[0])) {
+            return true;
+        }
+        shellReportRecoverableError(gShellCurrentVm, true, "`%s': not a valid identifier", value);
+    } else if (*target && !(whole && strchr(target, '['))) {
+        return true;
+    } else if (*target) {
+        shellReportRecoverableError(gShellCurrentVm, true, "%s: not a valid identifier", target);
+    }
+    (void)name;
+    shellArithmeticExpansionFail();
+    return false;
+}
+
 /* The key is worked out by now: an index in digits, or an associative array's key as it is. */
 static bool shellArrayRegistrySetElement(const char *name,
                                          const char *subscript,
                                          const char *value) {
     if (!name || !subscript) {
         return false;
+    }
+    char *target = shellNameRefTarget(name);
+    if (target) {
+        const bool stored = shellNameRefTakes(name, target, NULL, true) && shellArrayRegistrySetElement(target, subscript, value);
+        free(target);
+        return stored || gShellExpansionFailed;
     }
     shellReadonlySetErrorName(NULL);
     if (shellReadonlyContains(name)) {
@@ -4163,171 +4308,145 @@ static bool shellArrayRegistrySetElement(const char *name,
         return false;
     }
     const char *text_value = value ? value : "";
-    char *sub_copy = strdup(subscript);
-    if (!sub_copy) {
-        return false;
+    if (shellOwnVariableSetElement(name, subscript, text_value)) {
+        return true;
     }
     ShellArrayVariable *var = shellArrayRegistryFindMutable(name);
     const bool is_new = !var;
     const bool was_exported = is_new && shellGlobalIsExported(name);
-    ShellArrayKind target_kind;
-    if (var) {
-        target_kind = var->kind;
-    } else {
-        target_kind = SHELL_ARRAY_KIND_INDEXED;
+    if (is_new) {
         /* v=1; v[3]=x: what it held is element 0. */
         bool is_set = false;
         char *held = shellLookupParameterValueInternal(name, strlen(name), &is_set);
-        char **held_values = held && is_set ? (char **)malloc(sizeof(char *)) : NULL;
-        if (!held_values) {
-            free(held);
+        var = shellArrayNewSlot(name);
+        if (var && held && is_set && shellArrayMakeRoom(var)) {
+            var->values[var->count++] = held;
             held = NULL;
         }
-        if (!shellArrayRegistryEnsureCapacity(gShellArrayVarCount + 1)) {
-            free(held_values);
-            free(held);
-            free(sub_copy);
-            return false;
-        }
-        var = &gShellArrayVars[gShellArrayVarCount++];
-        var->name = strdup(name);
-        if (!var->name) {
-            gShellArrayVarCount--;
-            free(held_values);
-            free(held);
-            free(sub_copy);
-            return false;
-        }
-        if (held_values) {
-            held_values[0] = held;
-        }
-        var->values = held_values;
-        var->keys = NULL;
-        var->count = held_values ? 1 : 0;
-        var->kind = target_kind;
-        var->sparse = false;
-    }
-
-    if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && target_kind != SHELL_ARRAY_KIND_ASSOCIATIVE) {
-        free(sub_copy);
-        return false;
-    }
-    if (var->kind == SHELL_ARRAY_KIND_INDEXED && target_kind != SHELL_ARRAY_KIND_INDEXED) {
-        free(sub_copy);
-        return false;
-    }
-    /* a[5]=x past the end leaves a gap. */
-    if (var->kind == SHELL_ARRAY_KIND_INDEXED && strtoull(sub_copy, NULL, 10) > var->count) {
-        if (!shellArrayMakeSparse(var)) {
-            free(sub_copy);
+        free(held);
+        if (!var) {
             return false;
         }
     }
-
-    bool ok = true;
-    if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE) {
-        if (!shellAssociativeArraysSupported()) {
-            free(sub_copy);
-            errno = EINVAL;
+    char *end = NULL;
+    const unsigned long long index = strtoull(subscript, &end, 10);
+    if (var->kind == SHELL_ARRAY_KIND_INDEXED) {
+        if (end == subscript || *end != '\0' || *subscript == '-') {
             return false;
         }
-        char *decoded_key = sub_copy;
-        size_t index = SIZE_MAX;
-        for (size_t i = 0; i < var->count; ++i) {
-            const char *existing = (var->keys && var->keys[i]) ? var->keys[i] : "";
-            if (strcmp(existing, decoded_key) == 0) {
-                index = i;
-                break;
-            }
-        }
-        char *dup_value = strdup(text_value);
-        if (!dup_value) {
-            free(decoded_key);
+        /* a[5]=x past the end leaves a gap. */
+        if (index > var->count && !shellArrayMakeSparse(var)) {
             return false;
         }
-        if (index == SIZE_MAX) {
-            char **new_values = (char **)realloc(var->values, (var->count + 1) * sizeof(char *));
-            if (!new_values) {
-                free(decoded_key);
-                free(dup_value);
-                return false;
-            }
-            var->values = new_values;
-            char **new_keys = (char **)realloc(var->keys, (var->count + 1) * sizeof(char *));
-            if (!new_keys) {
-                free(decoded_key);
-                free(dup_value);
-                return false;
-            }
-            var->keys = new_keys;
-            var->values[var->count] = dup_value;
-            var->keys[var->count] = decoded_key;
-            var->count++;
-        } else {
-            free(var->values[index]);
-            var->values[index] = dup_value;
-            free(decoded_key);
+    }
+    const bool has_keys = var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE;
+    size_t at = shellArrayPlace(var, subscript);
+    char *copy = strdup(text_value);
+    if (at < var->count) {
+        if (!copy) {
+            return false;
         }
-        if (var->sparse) {
-            shellArraySortSparse(var);
-        }
+        free(var->values[at]);
+        var->values[at] = copy;
     } else {
-        char *endptr = NULL;
-        long parsed = strtol(sub_copy, &endptr, 10);
-        bool valid = endptr && *endptr == '\0' && parsed >= 0;
-        free(sub_copy);
-        if (!valid) {
+        char *key = has_keys ? strdup(subscript) : NULL;
+        if (!copy || (has_keys && !key) || !shellArrayMakeRoom(var)) {
+            free(copy);
+            free(key);
             return false;
         }
-        size_t index = (size_t)parsed;
-        if (index >= var->count) {
-            size_t old_count = var->count;
-            char **resized = (char **)realloc(var->values, (index + 1) * sizeof(char *));
-            if (!resized) {
-                return false;
-            }
-            var->values = resized;
-            for (size_t i = old_count; i <= index; ++i) {
-                var->values[i] = NULL;
-            }
-            for (size_t i = old_count; i <= index; ++i) {
-                var->values[i] = strdup("");
-                if (!var->values[i]) {
-                    for (size_t j = old_count; j < i; ++j) {
-                        free(var->values[j]);
-                        var->values[j] = NULL;
-                    }
-                    var->values = (char **)realloc(var->values, old_count * sizeof(char *));
-                    var->count = old_count;
-                    return false;
-                }
-            }
-            var->count = index + 1;
+        at = var->sparse ? shellArraySparsePlace(var, index) : var->count;
+        const size_t behind = var->count - at;
+        memmove(var->values + at + 1, var->values + at, behind * sizeof(char *));
+        var->values[at] = copy;
+        if (has_keys) {
+            memmove(var->keys + at + 1, var->keys + at, behind * sizeof(char *));
+            var->keys[at] = key;
         }
-        char *dup_value = strdup(text_value);
-        if (!dup_value) {
-            return false;
+        var->count++;
+        if (has_keys && !var->sparse) {
+            shellKeyIndexAdd(&var->index, var->keys, var->count);
         }
-        free(var->values[index]);
-        var->values[index] = dup_value;
     }
 
-    shellArrayKeepText(name, var);
+    shellArrayChanged(name, var);
     if (is_new && !shellLocalScopeFind(name)) {
         shellExportKeepArray(name, was_exported);
     }
+    return true;
+}
+
+/* The elements of LITERAL, each with its subscript, go into the array that is there: a+=(x). */
+static bool shellArrayAddElements(const char *name, const char *literal) {
+    char **items = NULL;
+    char **keys = NULL;
+    size_t count = 0;
+    ShellArrayKind kind = SHELL_ARRAY_KIND_INDEXED;
+    if (!shellParseArrayLiteral(literal, &items, &keys, &count, &kind)) {
+        return false;
+    }
+    bool ok = keys != NULL || count == 0;
+    shellReadonlySetErrorName(NULL);
+    if (shellReadonlyContains(name)) {
+        errno = EPERM;
+        shellReadonlySetErrorName(name);
+        ok = false;
+    }
+    for (size_t i = 0; ok && i < count; ++i) {
+        ok = shellArrayRegistrySetElement(name, keys[i], items[i]);
+    }
+    shellFreeArrayValues(items, count);
+    shellFreeArrayValues(keys, count);
     return ok;
+}
+
+static bool shellAssignVariable(const char *name, const char *value, bool is_array_literal);
+
+/* A value for a reference goes where that leads: to a variable, or to an element of one. */
+static bool shellNameRefStore(const char *name, char *target, const char *value, bool is_array_literal) {
+    if (!shellNameRefTakes(name, target, NULL, is_array_literal)) {
+        return true;
+    }
+    char *subscript = shellNameRefCutSubscript(target);
+    if (!subscript) {
+        return shellAssignVariable(target, value, is_array_literal);
+    }
+    char *key = NULL;
+    if (!shellParamSubscriptKeyChecked(target, strlen(target), subscript, strlen(subscript), &key)) {
+        return true;
+    }
+    if (!key) {
+        shellReportRecoverableError(gShellCurrentVm, true, "%s[%s]: bad array subscript", target, subscript);
+        shellArithmeticExpansionFail();
+        return true;
+    }
+    const bool stored = shellArrayRegistrySetElement(target, key, value);
+    free(key);
+    return stored;
 }
 
 static bool shellSetTrackedVariable(const char *name, const char *value, bool is_array_literal) {
     if (!name) {
         return false;
     }
+    char *target = shellNameRefFollow(name, true);
+    if (target) {
+        const bool stored = shellNameRefStore(name, target, value, is_array_literal);
+        free(target);
+        return stored;
+    }
+    if (gShellNameRefSelfDepth == 0 && shellIsNameRef(name) && !shellNameRefTakes(name, NULL, value ? value : "", false)) {
+        return true;
+    }
     shellReadonlySetErrorName(NULL);
     if (shellReadonlyContains(name)) {
         errno = EPERM;
         shellReadonlySetErrorName(name);
         return false;
+    }
+    if (is_array_literal ? shellOwnVariableSetList(name, value ? value : "")
+                         : shellOwnVariableIs(name, SHELL_OWN_IS_ARRAY) && shellOwnVariableSetElement(name, "0", value ? value : "")) {
+        return true;
     }
     ShellLocalVariable *local_entry = shellLocalScopeFind(name);
     if (!local_entry &&
@@ -4388,7 +4507,7 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
 /* declare -i a=(1+1 2): the literal with each element as the variable's attributes have it, or NULL if they
  * change nothing. */
 static char *shellLiteralWithAttributes(const char *name, const char *literal, const char *builtin_name) {
-    if (!shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER | SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_UPPER)) {
+    if (!shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER | SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_UPPER | SHELL_VAR_ATTR_CAPITAL)) {
         return NULL;
     }
     ShellArrayVariable var;
@@ -4421,14 +4540,31 @@ static bool shellAssignVariable(const char *name, const char *value, bool is_arr
     return shellSetTrackedVariable(name, value, is_array_literal);
 }
 
+static void shellNoteGlobIgnore(const char *value);
+static void shellNoteTraceFile(const char *text);
+
 static void shellUnsetTrackedVariable(const char *name) {
     if (!name) {
+        return;
+    }
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        if (*target) {
+            shellUnsetTrackedVariable(target);
+        }
+        free(target);
         return;
     }
     if (shellLocalScopeUnset(name)) {
         return;
     }
     unsetenv(name);
+    if (strcmp(name, "GLOBIGNORE") == 0) {
+        shellNoteGlobIgnore(NULL);
+    } else if (strcmp(name, "BASH_XTRACEFD") == 0) {
+        shellNoteTraceFile(NULL);
+    }
+    shellOwnVariableForget(name);
     shellDebugSwitchesNoteName(name);
     if (strcmp(name, "IFS") == 0) {
         gShellIfsUnset = true;
@@ -4829,16 +4965,6 @@ static char *shellElementValue(const char *name, size_t name_len, const char *ke
         free(value);
         return NULL;
     }
-    size_t at = var->count;
-    if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE) {
-        for (at = 0; at < var->count; ++at) {
-            if (var->keys && var->keys[at] && strcmp(var->keys[at], key) == 0) {
-                break;
-            }
-        }
-    } else {
-        unsigned long long index = strtoull(key, NULL, 10);
-        at = index < var->count ? (size_t)index : var->count;
-    }
+    const size_t at = shellArrayPlace(var, key);
     return at < var->count ? strdup(var->values && var->values[at] ? var->values[at] : "") : NULL;
 }

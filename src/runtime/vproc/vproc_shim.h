@@ -76,6 +76,11 @@
 #undef setenv
 #undef unsetenv
 #undef environ
+#undef localtime
+#undef localtime_r
+#undef mktime
+#undef strftime
+#undef tzset
 #undef basename
 #undef dirname
 #undef setlocale
@@ -86,6 +91,12 @@
 #define unsetenv vprocUnsetenvShim
 /* `extern char **environ;` after this declares vprocEnvironShim again, compatibly. */
 #define environ (*vprocEnvironShim())
+/* libc's look for TZ in the host's environment, and each task has its own. */
+#define localtime vprocLocaltimeShim
+#define localtime_r vprocLocaltimeRShim
+#define mktime vprocMktimeShim
+#define strftime vprocStrftimeShim
+#define tzset vprocTzsetShim
 /* libc answers these in one buffer for the whole process. */
 #define basename(path) vprocBasenameShim((path))
 #define dirname(path) vprocDirnameShim((path))

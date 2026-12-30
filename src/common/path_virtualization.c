@@ -350,6 +350,11 @@ int pscalPathVirtualized_lstat(const char *path, struct stat *buf) {
     int rc = lstat(target ? target : path, buf);
     if (rc == 0) {
         vprocHostPathOwner(target ? target : path, buf);
+        char text[PATH_MAX];
+        ssize_t length = S_ISLNK(buf->st_mode) ? pscalPathVirtualized_readlink(path, text, sizeof(text)) : -1;
+        if (length >= 0) {
+            buf->st_size = length; /* What readlink gives, and not what the link is stored with. */
+        }
     }
     return rc;
 }
@@ -637,11 +642,9 @@ int pscalPathVirtualized_symlink(const char *target, const char *linkpath) {
     if (vprocHostPathPermit(link_target ? link_target : linkpath, VPROC_PERM_ENTRY) != 0) {
         return -1;
     }
-#if defined(PSCAL_MAC_APP)
     char expanded_target[PATH_MAX];
     target = pathTruncateLinkTarget(target, link_target ? link_target : linkpath,
                                     expanded_target, sizeof(expanded_target));
-#endif
     return symlink(target, link_target ? link_target : linkpath);
 }
 

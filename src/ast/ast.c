@@ -1149,6 +1149,8 @@ bool procPtrTypesHaveSameShape(AST* a, AST* b) {
 static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
     if (!n || astNoRoomFor(n) || !name || depth > 64) return NULL;
     if (n->type == AST_PROCEDURE_DECL || n->type == AST_FUNCTION_DECL) return NULL;
+    if (n->type == AST_TYPE_DECL || n->type == AST_RECORD_TYPE) return NULL;   /* a record's fields are no variables */
+    if (n->type == AST_CONST_DECL) return n->token && n->token->value && strcasecmp(n->token->value, name) == 0 ? n : NULL;
     if (n->type == AST_VAR_DECL) {
         for (int i = 0; i < n->child_count; i++) {
             AST* v = n->children[i];
@@ -1156,6 +1158,8 @@ static AST* pascalFindProgramVarDecl(AST* n, const char* name, int depth) {
         }
         return NULL;
     }
+    /* The names of variables and constants stand among declarations only. */
+    if (n->type != AST_COMPOUND && n->type != AST_UNIT && n->type != AST_PROGRAM && n->type != AST_BLOCK) return NULL;
     AST* r = pascalFindProgramVarDecl(astOwnLeft(n), name, depth + 1);
     if (!r) r = pascalFindProgramVarDecl(n->right, name, depth + 1);
     for (int i = 0; !r && i < n->child_count; i++) r = pascalFindProgramVarDecl(n->children[i], name, depth + 1);
@@ -2371,6 +2375,161 @@ static void numbersBecomeExtended(AST *node, AST *scope, AST *program) {
     }
 }
 
+/* The type of a row, b[2] of array[1..2, 1..3] of T: an array of the dimensions behind the first `used`. It is made
+ * once and belongs to the array's type, as its `extra` (whose own `extra` is the row with one dimension less). */
+AST* pascalRowType(AST* array, int used) {
+    AST* row = array;
+    for (int i = 0; i < used && row; i++) {
+        if (!row->extra) {
+            AST* next = newASTNode(AST_ARRAY_TYPE, NULL);
+            next->var_type = TYPE_ARRAY;
+            for (int k = 1; k < row->child_count; k++) addChild(next, copyAST(row->children[k]));
+            setRight(next, copyAST(row->right));
+            setExtra(row, next);
+        }
+        row = row->extra;
+    }
+    return row;
+}
+
+/* The type of a dynamic array (or an open one), `type` itself resolved; NULL for any other type. */
+static AST* pascalDynamicArrayType(AST* type) {
+    AST* t = resolveTypeAlias(type);
+    for (int hops = 0; t && t->type == AST_TYPE_REFERENCE && t->right && t->right != t && hops < 16; hops++) {
+        t = resolveTypeAlias(t->right);
+    }
+    /* `set of T` shares the ARRAY_TYPE node, marked TYPE_SET. */
+    return (t && t->type == AST_ARRAY_TYPE && t->child_count == 0 && t->var_type != TYPE_SET) ? t : NULL;
+}
+
+static int pascalDynamicArrayDepth(AST* type) {
+    int depth = 0;
+    for (AST* t = pascalDynamicArrayType(type); t && depth < 64; t = pascalDynamicArrayType(t->right)) depth++;
+    return depth;
+}
+
+static void pascalRenameCall(AST* node, const char* name) {
+    int line = node->token ? node->token->line : phLine(node);
+    if (node->token) freeToken(node->token);
+    node->token = newToken(TOKEN_IDENTIFIER, name, line, 0);
+    node->type = AST_PROCEDURE_CALL;
+}
+
+static bool pascalIsCallTo(const AST* node, const char* name) {
+    return node && node->type == AST_PROCEDURE_CALL && !node->left && node->token && node->token->value &&
+           strcasecmp(node->token->value, name) == 0;
+}
+
+/* a + b on dynamic arrays is Concat(a, b). */
+static void pascalMakeConcat(AST* node, AST* type) {
+    AST* a = node->left;
+    AST* b = node->right;
+    node->left = node->right = NULL;
+    addChild(node, a);
+    addChild(node, b);
+    pascalRenameCall(node, "concat");
+    node->var_type = TYPE_ARRAY;
+    node->type_def = type;
+}
+
+/* `node` stands where a dynamic array of `type` is wanted: a [a, b, c] there, or in a + or a Concat there, is an
+ * array of that type, and so are those among its elements when the elements are arrays. It becomes the call
+ * __pas_array(a, b, c), whose type_def is the array's type. */
+void pascalGiveArrayType(AST* node, AST* type) {
+    AST* array = pascalDynamicArrayType(type);
+    if (!array || !node || astNoRoomFor(node)) return;
+    if (node->type == AST_SET) {
+        for (int i = 0; i < node->child_count; i++) {
+            if (node->children[i] && node->children[i]->type == AST_SUBRANGE) return;
+        }
+        int line = node->child_count > 0 ? phLine(node->children[0]) : phLine(node->parent);
+        pascalRenameCall(node, "__pas_array");
+        node->token->line = line;
+        node->var_type = TYPE_ARRAY;
+        node->type_def = array;
+        for (int i = 0; i < node->child_count; i++) pascalGiveArrayType(node->children[i], array->right);
+    } else if (node->type == AST_BINARY_OP && node->token && node->token->type == TOKEN_PLUS && node->left && node->right) {
+        pascalGiveArrayType(node->left, type);
+        pascalGiveArrayType(node->right, type);
+        if (node->left->var_type == TYPE_ARRAY && node->right->var_type == TYPE_ARRAY) pascalMakeConcat(node, array);
+    } else if (pascalIsCallTo(node, "concat") && node->var_type != TYPE_ARRAY && node->child_count > 0) {
+        for (int i = 0; i < node->child_count; i++) pascalGiveArrayType(node->children[i], type);
+        if (node->children[0]->var_type == TYPE_ARRAY) {
+            node->var_type = TYPE_ARRAY;
+            node->type_def = array;
+        }
+    }
+}
+
+/* T.Create(a, b, c) with T a dynamic array type is that array, as [a, b, c] is. */
+static void pascalArrayCreate(AST* node) {
+    if ((node->type != AST_PROCEDURE_CALL && node->type != AST_FIELD_ACCESS) || !node->left ||
+        node->left->type != AST_VARIABLE || !node->left->token || !node->left->token->value || !node->token ||
+        !node->token->value || strcasecmp(node->token->value, "create") != 0) return;
+    AST* named = lookupType(node->left->token->value);
+    AST* type = named ? pascalDynamicArrayType(named) : NULL;
+    if (!type) return;
+    freeAST(node->left);
+    node->left = NULL;
+    pascalRenameCall(node, "__pas_array");
+    node->var_type = TYPE_ARRAY;
+    node->type_def = type;
+}
+
+/* The calls whose arguments or result are arrays: Concat, and Insert(x, a, i), whose x is one element or an array. */
+static void pascalArrayCall(AST* node) {
+    if (pascalIsCallTo(node, "concat")) {
+        for (int i = 0; i < node->child_count; i++) {
+            AST* arg = node->children[i];
+            AST* type = arg && arg->var_type == TYPE_ARRAY ? pascalDynamicArrayType(arg->type_def) : NULL;
+            if (!type) continue;
+            for (int k = 0; k < node->child_count; k++) pascalGiveArrayType(node->children[k], type);
+            node->var_type = TYPE_ARRAY;
+            node->type_def = type;
+            return;
+        }
+    } else if (pascalIsCallTo(node, "insert") && node->child_count == 3 && node->children[0] && node->children[1]) {
+        AST* what = node->children[0];
+        AST* type = node->children[1]->var_type == TYPE_ARRAY ? pascalDynamicArrayType(node->children[1]->type_def) : NULL;
+        if (!type) return;
+        AST* element = resolveTypeAlias(type->right);
+        bool list = what->type == AST_SET || pascalIsCallTo(what, "__pas_array");
+        if (what->type == AST_SET && element && (element->var_type == TYPE_SET || pascalDynamicArrayType(element))) {
+            /* [a, b] into an array of sets or of arrays is one of those, [[a], [b]] two of them. */
+            list = what->child_count > 0;
+            for (int i = 0; i < what->child_count; i++) {
+                VarType t = what->children[i] ? what->children[i]->var_type : TYPE_VOID;
+                if (t != TYPE_SET && t != TYPE_ARRAY) list = false;
+            }
+        }
+        pascalGiveArrayType(what, list ? type : NULL);
+        if (!list && what->type == AST_BINARY_OP) pascalGiveArrayType(what, type);
+        if (what->var_type == TYPE_ARRAY &&
+            (list || (!what->type_def && !pascalDynamicArrayType(type->right)) ||
+             pascalDynamicArrayDepth(what->type_def) == pascalDynamicArrayDepth(type))) return;
+        AST* one = newASTNode(AST_PROCEDURE_CALL, NULL);
+        one->parent = node;
+        node->children[0] = one;
+        addChild(one, what);
+        pascalRenameCall(one, "__pas_array");
+        one->token->line = phLine(what);
+        one->var_type = TYPE_ARRAY;
+        one->type_def = type;
+        pascalGiveArrayType(what, type->right);
+    }
+}
+
+/* What an array of Pascal counts its elements by when that isn't a number: Char, Boolean or an enumeration. */
+static AST* pascalOrdinalIndexType(AST* array) {
+    AST* index = frontendIsPascal() && array->child_count > 0 ? array->children[0] : NULL;
+    for (int hops = 0; index && hops < 16; hops++) {
+        AST* next = index->type == AST_SUBRANGE ? index->left : resolveTypeAlias(index);
+        if (!next || next == index) break;
+        index = next;
+    }
+    return index && (index->var_type == TYPE_CHAR || index->var_type == TYPE_BOOLEAN || index->var_type == TYPE_ENUM) ? index : NULL;
+}
+
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     /* Nor a tree with a part left out: that compile has failed. */
     if (!node || gTooDeepLine || astNoRoomFor(node)) return;
@@ -2379,6 +2538,8 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
     if (node->type == AST_PROCEDURE_DECL || node->type == AST_FUNCTION_DECL) {
         childScopeNode = node;
     }
+
+    if (node->left && frontendIsPascal()) pascalArrayCreate(node);
 
     if (node->type == AST_BLOCK) {
         // Preserve is_global_scope as set during parsing; do not override here.
@@ -2722,6 +2883,9 @@ resolved_field: ;
                         if (d && d->type == AST_VAR_DECL) {
                             node->var_type = d->var_type;
                             node->type_def = d->right;
+                        } else if (d) {   /* a constant of the unit's */
+                            node->var_type = d->var_type != TYPE_VOID || !d->left ? d->var_type : d->left->var_type;
+                            if (!node->type_def) node->type_def = d->right;
                         }
                         break;
                     }
@@ -2758,6 +2922,13 @@ resolved_field: ;
                 VarType rightType = node->right ? node->right->var_type : TYPE_VOID;
                 TokenType op = node->token ? node->token->type : TOKEN_UNKNOWN;
 
+                if (op == TOKEN_PLUS && frontendIsPascal() && (leftType == TYPE_ARRAY || rightType == TYPE_ARRAY)) {
+                    AST* side = leftType == TYPE_ARRAY ? node->left : node->right;
+                    if (pascalDynamicArrayType(side->type_def)) {
+                        pascalGiveArrayType(node, side->type_def);
+                        if (node->type == AST_PROCEDURE_CALL) break;
+                    }
+                }
                 if (op == TOKEN_EQUAL || op == TOKEN_NOT_EQUAL || op == TOKEN_LESS ||
                     op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL ||
                     op == TOKEN_IN) {
@@ -2843,6 +3014,12 @@ resolved_field: ;
                 }
                 break;
             }
+            case AST_SEQUENCE:
+                if (node->left) {
+                    node->var_type = node->left->var_type;
+                    if (!node->type_def) node->type_def = node->left->type_def;
+                }
+                break;
             case AST_TERNARY: {
                 VarType thenType = node->right ? node->right->var_type : TYPE_UNKNOWN;
                 VarType elseType = node->extra ? node->extra->var_type : TYPE_UNKNOWN;
@@ -2920,7 +3097,20 @@ resolved_field: ;
                 }
                 break;
             case AST_PROCEDURE_CALL: {
-                 if (frontendIsPascal()) pascalApplyProcTypeDefaults(node, childScopeNode, globalProgramNode);
+                 if (frontendIsPascal()) {
+                     if (pascalIsCallTo(node, "__pas_array")) break;   /* has its type */
+                     if (node->child_count == 1 && childScopeNode && childScopeNode->type == AST_FUNCTION_DECL &&
+                         pascalIsCallTo(node, "exit")) {
+                         pascalGiveArrayType(node->children[0], childScopeNode->right);
+                     }
+                     if (node->right && pascalIsCallTo(node, "default")) {
+                         AST* of = resolveTypeAlias(node->right);
+                         node->type_def = node->right;
+                         node->var_type = of ? of->var_type : node->right->var_type;
+                         break;
+                     }
+                     pascalApplyProcTypeDefaults(node, childScopeNode, globalProgramNode);
+                 }
                  Symbol *procSymbol = node->token ? resolveProcedureSymbolInScope(node->token->value, node, globalProgramNode) : NULL;
                 AST *calleeType = (!node->token && node->left && node->left->type_def)
                                       ? resolveTypeAlias(node->left->type_def) : NULL;
@@ -2972,7 +3162,8 @@ resolved_field: ;
                     node->var_type = procSymbol->type;
                     /* A pointer result keeps its type, so F(x)^.Field resolves. */
                     if (frontendIsPascal() && !node->type_def &&
-                        (procSymbol->type == TYPE_POINTER || procSymbol->type == TYPE_RECORD) &&
+                        (procSymbol->type == TYPE_POINTER || procSymbol->type == TYPE_RECORD ||
+                         procSymbol->type == TYPE_ARRAY) &&
                         procSymbol->type_def && procSymbol->type_def->type == AST_FUNCTION_DECL &&
                         procSymbol->type_def->right) {
                         node->type_def = procSymbol->type_def->right;
@@ -3015,6 +3206,7 @@ resolved_field: ;
                              strcasecmp(node->token->value, "upcase") == 0) {
                              node->var_type = TYPE_STRING;
                          }
+                         if (frontendIsPascal() && !procSymbol) pascalArrayCall(node);
                          /* Copy of a dynamic array is an array of its type. */
                          if (frontendIsPascal() && node->child_count >= 1 && node->children[0] &&
                              node->children[0]->var_type == TYPE_ARRAY &&
@@ -3043,6 +3235,9 @@ resolved_field: ;
                      for (int i = 0; i < expected && i < given; ++i) {
                          AST *formal = decl->children[i];
                          AST *actual = node->children[i];
+                         if (frontendIsPascal() && formal && formal->type == AST_VAR_DECL && !formal->by_ref) {
+                             pascalGiveArrayType(actual, formal->right);
+                         }
                          if (formal && actual && actual->type == AST_RECORD_LITERAL) {
                              AST *formalType = formal->right ? resolveTypeAlias(formal->right) : NULL;
                              if (formalType && formalType->type == AST_RECORD_TYPE) {
@@ -3164,6 +3359,11 @@ resolved_field: ;
                              (resolved && resolved->type == AST_ARRAY_TYPE))) {
                             node->var_type = TYPE_INTEGER;
                             node->type_def = lookupType("integer");
+                            AST* index = resolved && resolved->type == AST_ARRAY_TYPE ? pascalOrdinalIndexType(resolved) : NULL;
+                            if (index) {
+                                node->var_type = index->var_type;
+                                node->type_def = index;
+                            }
                         } else if (resolved) {
                             node->var_type = resolved->var_type;
                             node->type_def = resolved;
@@ -3208,6 +3408,17 @@ resolved_field: ;
                         else
                             node->var_type = TYPE_INT32;
                         node->type_def = NULL;
+                    } else if (frontendIsPascal() && node->var_type == TYPE_REAL &&
+                               (strcasecmp(builtin_name, "max") == 0 || strcasecmp(builtin_name, "min") == 0 ||
+                                strcasecmp(builtin_name, "clamp") == 0)) {
+                        /* Whole numbers only: a whole number. */
+                        bool whole = true, wide = false;
+                        for (int i = 0; whole && i < node->child_count; i++) {
+                            VarType t = node->children[i] ? node->children[i]->var_type : TYPE_VOID;
+                            whole = isIntegerFamilyType(t);
+                            wide = wide || t == TYPE_INT64 || t == TYPE_UINT64 || t == TYPE_UINT32;
+                        }
+                        if (whole) node->var_type = wide ? TYPE_INT64 : TYPE_INTEGER;
                     } else if (strcasecmp(builtin_name, "abs") == 0) {
                         AST* arg = node->children[0];
                         node->var_type = arg->var_type;
@@ -3406,6 +3617,10 @@ resolved_field: ;
                                 break;
                             }
                         }
+                        if (remaining < 0 && frontendIsPascal() && levelType->type == AST_ARRAY_TYPE &&
+                            levelType->var_type != TYPE_SET) {
+                            elemType = pascalRowType(levelType, levelType->child_count + remaining);
+                        }
                         if (elemType) {
                             node->type_def = elemType;
                             if (elemType->type == AST_POINTER_TYPE) {
@@ -3481,6 +3696,7 @@ resolved_field: ;
                     if (rhs->type == AST_RECORD_LITERAL && lhsType && lhsType->type == AST_RECORD_TYPE) {
                         applyRecordLiteralType(rhs, lhs->type_def ? lhs->type_def : lhsType);
                     }
+                    if (frontendIsPascal()) pascalGiveArrayType(rhs, lhs->type_def);
                     node->var_type = lhs->var_type;
                     node->type_def = lhs->type_def;
 
@@ -3667,6 +3883,10 @@ VarType getBuiltinReturnType(const char* name) {
      * the common built-ins so their return types can be inferred.
      */
 
+    /* What the units SysUtils and Dos call */
+    if (strcasecmp(name, "__pas_find_names") == 0) return TYPE_STRING;
+    if (strcasecmp(name, "__pas_file_info") == 0 || strcasecmp(name, "__pas_local_seconds") == 0) return TYPE_INT64;
+
     /* Character and ordinal helpers */
     if (strcasecmp(name, "chr")  == 0) return TYPE_CHAR;
     if (strcasecmp(name, "ord")  == 0) return TYPE_INTEGER;
@@ -3748,6 +3968,29 @@ VarType getBuiltinReturnType(const char* name) {
         {"__pas_to_pointer", TYPE_POINTER},
         {"__pas_pointer_value", TYPE_UINT64},
         /* Free Pascal's PChar routines (Strings, SysUtils) */
+        {"__cl_alloc", TYPE_POINTER},
+        {"__cl_typed", TYPE_POINTER},
+        {"__cl_realloc", TYPE_POINTER},
+        {"__cl_memcpy", TYPE_POINTER},
+        {"__cl_memset", TYPE_POINTER},
+        {"__cl_element", TYPE_POINTER},
+        {"__cl_memcmp", TYPE_INT32},
+        {"__cl_sprintf", TYPE_INT32},
+        {"__cl_scan", TYPE_INT32},
+        {"__rea_caught", TYPE_BOOLEAN},
+        {"__rea_index_first", TYPE_INT64},
+        {"__rea_index_last", TYPE_INT64},
+        {"__cl_errno", TYPE_INT32},
+        {"__cl_file", TYPE_INT32},
+        {"__cl_text", TYPE_INT64},
+        {"__cl_fgets", TYPE_INT64},
+        {"__cl_fread", TYPE_INT64},
+        {"__cl_fwrite", TYPE_INT64},
+        {"__cl_number", TYPE_INT64},
+        {"__cl_clock", TYPE_INT64},
+        {"__cl_real", TYPE_DOUBLE},
+        {"__cl_math", TYPE_DOUBLE},
+        {"__cl_fopen", TYPE_FILE},
         {"__pas_to_pchar", TYPE_POINTER},   {"__pas_pchar_to_string", TYPE_STRING},
         {"strpas", TYPE_STRING},            {"strlen", TYPE_INT64},
         {"comparetext", TYPE_INTEGER},      {"comparestr", TYPE_INTEGER},
@@ -3802,6 +4045,10 @@ VarType getBuiltinReturnType(const char* name) {
         {"sarlongint", TYPE_INT32},
         {"sarint64", TYPE_INT64},
         {"popcnt", TYPE_INTEGER},
+        {"indexbyte", TYPE_INT64}, {"indexchar", TYPE_INT64}, {"indexchar0", TYPE_INT64},
+        {"indexword", TYPE_INT64}, {"indexdword", TYPE_INT64}, {"indexqword", TYPE_INT64},
+        {"comparebyte", TYPE_INT64}, {"comparechar", TYPE_INT64}, {"comparechar0", TYPE_INT64},
+        {"compareword", TYPE_INT64}, {"comparedword", TYPE_INT64},
     };
     for (size_t i = 0; i < sizeof(kBitRoutines) / sizeof(kBitRoutines[0]); i++) {
         if (strcasecmp(name, kBitRoutines[i].name) == 0) return kBitRoutines[i].type;

@@ -203,14 +203,16 @@ static char *shellExpandHereDocument(const char *body, bool quoted) {
  * of its own, and the pipe is an in-process one in slots of the two tasks. */
 typedef struct {
     int fd;
-    pid_t pid;
     VM *owner;
 } ShellProcSub;
 
 static PSCAL_THREAD_LOCAL ShellProcSub *gShellProcSubs = NULL;
 static PSCAL_THREAD_LOCAL size_t gShellProcSubCount = 0;
-/* The next job started on this thread is such a command: no number, no $!, and nobody to wait. */
+/* The next job started on this thread is such a command, and gets no number. */
 static PSCAL_THREAD_LOCAL bool gShellProcSubStarting = false;
+#if defined(PSCAL_TARGET_IOS)
+static PSCAL_THREAD_LOCAL pid_t gShellProcSubStarted = -1;
+#endif
 
 static bool shellProcSubRemember(ShellProcSub entry) {
     ShellProcSub *grown = (ShellProcSub *)realloc(gShellProcSubs, (gShellProcSubCount + 1) * sizeof(ShellProcSub));
@@ -220,6 +222,64 @@ static bool shellProcSubRemember(ShellProcSub entry) {
     gShellProcSubs = grown;
     gShellProcSubs[gShellProcSubCount++] = entry;
     return true;
+}
+
+/* The commands that were started for `<(…)`. They are no jobs, but `$!` is the last of them and `wait $!` gives its
+ * status, and until they have been waited for they stay in the process table. */
+typedef struct {
+    pid_t pid;
+    int status;
+    bool over;
+} ShellProcSubChild;
+
+enum { SHELL_PROC_SUB_CHILDREN = 64 };
+static PSCAL_THREAD_LOCAL ShellProcSubChild *gShellProcSubChildren = NULL;
+static PSCAL_THREAD_LOCAL size_t gShellProcSubChildCount = 0;
+
+static void shellProcSubChildStarted(pid_t pid) {
+    gShellRuntime.last_bg_pid = pid;
+    if (!gShellProcSubChildren) {
+        gShellProcSubChildren = (ShellProcSubChild *)calloc(SHELL_PROC_SUB_CHILDREN, sizeof(ShellProcSubChild));
+    }
+    if (!gShellProcSubChildren) {
+        return;
+    }
+    if (gShellProcSubChildCount == SHELL_PROC_SUB_CHILDREN) {
+        /* The oldest that is over goes, else the oldest. */
+        size_t gone = 0;
+        while (gone < gShellProcSubChildCount && !gShellProcSubChildren[gone].over) {
+            gone++;
+        }
+        gone = gone < gShellProcSubChildCount ? gone : 0;
+        gShellProcSubChildCount--;
+        memmove(&gShellProcSubChildren[gone], &gShellProcSubChildren[gone + 1],
+                (gShellProcSubChildCount - gone) * sizeof(ShellProcSubChild));
+    }
+    gShellProcSubChildren[gShellProcSubChildCount++] = (ShellProcSubChild){.pid = pid};
+}
+
+static ShellProcSubChild *shellProcSubChildFind(pid_t pid) {
+    for (size_t i = gShellProcSubChildCount; i > 0; --i) {
+        if (gShellProcSubChildren[i - 1].pid == pid) {
+            return &gShellProcSubChildren[i - 1];
+        }
+    }
+    return NULL;
+}
+
+static void shellProcSubChildEnded(ShellProcSubChild *child, int raw_status) {
+    child->status = WIFSIGNALED(raw_status) ? 128 + WTERMSIG(raw_status) : WEXITSTATUS(raw_status);
+    child->over = true;
+}
+
+static void shellProcSubCollect(void) {
+    for (size_t i = 0; i < gShellProcSubChildCount; ++i) {
+        ShellProcSubChild *child = &gShellProcSubChildren[i];
+        int status = 0;
+        if (!child->over && vprocWaitPidShim(child->pid, &status, WNOHANG) == child->pid) {
+            shellProcSubChildEnded(child, status);
+        }
+    }
 }
 
 static int shellProcSubRun(const char *source, const char *label) {
@@ -299,13 +359,17 @@ static char *shellProcessSubstitution(char direction, const char *command) {
     snprintf(script + used, size - used, " &");
     int saved_status = gShellRuntime.last_status;
     gShellProcSubStarting = true;
+    gShellProcSubStarted = -1;
     shellProcSubRun(script, "<process-substitution>");
     gShellProcSubStarting = false;
+    if (gShellProcSubStarted > 0) {
+        shellProcSubChildStarted(gShellProcSubStarted);
+    }
     shellUpdateStatus(saved_status);
     free(script);
     /* The job took its copy when it started. */
     vprocClose(vp, give);
-    ShellProcSub entry = {.fd = keep, .pid = -1, .owner = gShellCurrentVm};
+    ShellProcSub entry = {.fd = keep, .owner = gShellCurrentVm};
     shellProcSubRemember(entry);
     char path[64];
     snprintf(path, sizeof(path), "/dev/fd/%d", keep);
@@ -344,6 +408,7 @@ static char *shellProcessSubstitution(char direction, const char *command) {
             }
         }
         gShellProcSubCount = 0;
+        gShellProcSubChildCount = 0;
         dup2(direction == '<' ? fds[1] : fds[0], direction == '<' ? STDOUT_FILENO : STDIN_FILENO);
         close(fds[0]);
         close(fds[1]);
@@ -369,8 +434,9 @@ static char *shellProcessSubstitution(char direction, const char *command) {
     }
     int keep = direction == '<' ? fds[0] : fds[1];
     close(direction == '<' ? fds[1] : fds[0]);
-    ShellProcSub entry = {.fd = keep, .pid = pid, .owner = gShellCurrentVm};
+    ShellProcSub entry = {.fd = keep, .owner = gShellCurrentVm};
     shellProcSubRemember(entry);
+    shellProcSubChildStarted(pid);
     char path[64];
     snprintf(path, sizeof(path), "/dev/fd/%d", keep);
     return strdup(path);
@@ -395,12 +461,9 @@ static void shellProcessSubstitutionsFinish(VM *vm) {
         if (entry->fd >= 0) {
             close(entry->fd);
         }
-        if (entry->pid > 0) {
-            int status = 0;
-            (void)waitpid(entry->pid, &status, WNOHANG);
-        }
     }
     gShellProcSubCount = kept;
+    shellProcSubCollect();
 }
 
 static char *shellExpandParameterEx(const char *input,
@@ -1760,6 +1823,9 @@ void shellRuntimeInitSignals(void) {
 #endif
 }
 
+static void shellHistoryTrimMemoryLimit(void);
+static void shellHistoryDeleteAt(size_t index);
+
 static bool shellHistoryEnsureCapacity(size_t needed) {
     if (gShellHistory.capacity >= needed) {
         return true;
@@ -1768,16 +1834,114 @@ static bool shellHistoryEnsureCapacity(size_t needed) {
     if (new_capacity < needed) {
         new_capacity = needed;
     }
-    if (new_capacity > SIZE_MAX / sizeof(char *)) {
-        return false;
-    }
     char **entries = realloc(gShellHistory.entries, new_capacity * sizeof(char *));
-    if (!entries) {
+    if (entries) {
+        gShellHistory.entries = entries;
+    }
+    time_t *times = entries ? realloc(gShellHistory.times, new_capacity * sizeof(time_t)) : NULL;
+    if (!times) {
         return false;
     }
-    gShellHistory.entries = entries;
+    gShellHistory.times = times;
     gShellHistory.capacity = new_capacity;
     return true;
+}
+
+/* Takes TEXT over. */
+static bool shellHistoryPush(char *text, time_t when) {
+    if (!text || !shellHistoryEnsureCapacity(gShellHistory.count + 1)) {
+        free(text);
+        return false;
+    }
+    gShellHistory.times[gShellHistory.count] = when;
+    gShellHistory.entries[gShellHistory.count++] = text;
+    return true;
+}
+
+/* `#1700000000`, which bash writes above a line while HISTTIMEFORMAT is set. */
+static bool shellHistoryLineIsTime(const char *line, time_t *when) {
+    if (line[0] != '#' || !isdigit((unsigned char)line[1])) {
+        return false;
+    }
+    char *end = NULL;
+    const long long seconds = strtoll(line + 1, &end, 10);
+    if (*end != '\0' && *end != '\n' && *end != '\r') {
+        return false;
+    }
+    *when = (time_t)seconds;
+    return true;
+}
+
+static bool shellHistoryKeepsTimes(void) {
+    char *format = shellSetVariableValue("HISTTIMEFORMAT");
+    free(format);
+    return format != NULL;
+}
+
+/* Reads the lines after the first SKIP. In a file that begins with a time, the lines up to the next time are one entry. */
+static bool shellHistoryReadFrom(const char *path, size_t skip, size_t *out_total) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        return false;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    size_t total = 0;
+    ssize_t length;
+    bool has_times = false;
+    bool goes_on = false;
+    time_t when = 0;
+    while ((length = getline(&line, &capacity, file)) != -1) {
+        while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
+            line[--length] = '\0';
+        }
+        const bool is_time = shellHistoryLineIsTime(line, &when);
+        has_times = has_times || (is_time && total == 0);
+        if (total++ < skip) {
+            continue;
+        }
+        if (is_time) {
+            goes_on = false;
+            continue;
+        }
+        if (goes_on && gShellHistory.count > 0) {
+            char **last = &gShellHistory.entries[gShellHistory.count - 1];
+            const size_t had = strlen(*last);
+            char *longer = (char *)realloc(*last, had + (size_t)length + 2);
+            if (longer) {
+                longer[had] = '\n';
+                memcpy(longer + had + 1, line, (size_t)length + 1);
+                *last = longer;
+            }
+            continue;
+        }
+        if (length > 0 && shellHistoryPush(strdup(line), when)) {
+            goes_on = has_times;
+            gShellHistory.newest_is_prompt_line = false;
+            shellHistoryTrimMemoryLimit();
+        }
+        when = 0;
+    }
+    free(line);
+    fclose(file);
+    *out_total = total;
+    return true;
+}
+
+/* How many lines an entry takes in a file. */
+static size_t shellHistoryFileLines(const char *entry, bool with_time) {
+    size_t lines = with_time ? 2 : 1;
+    for (const char *at = entry; (at = strchr(at, '\n')); ++at) {
+        lines++;
+    }
+    return lines;
+}
+
+static void shellHistoryPutEntry(FILE *file, size_t index, bool with_time) {
+    if (with_time) {
+        fprintf(file, "#%lld\n", (long long)gShellHistory.times[index]);
+    }
+    fprintf(file, "%s\n", gShellHistory.entries[index]);
 }
 
 static bool shellHistoryPersistenceEnabled(void) {
@@ -1787,9 +1951,6 @@ static bool shellHistoryPersistenceEnabled(void) {
 }
 
 static void shellHistoryTrimMemoryLimit(void) {
-    if (gShellRuntime.history_size_limit == 0) {
-        return;
-    }
     if (gShellHistory.count <= gShellRuntime.history_size_limit) {
         return;
     }
@@ -1801,6 +1962,7 @@ static void shellHistoryTrimMemoryLimit(void) {
     memmove(gShellHistory.entries,
             gShellHistory.entries + excess,
             (gShellHistory.count - excess) * sizeof(char *));
+    memmove(gShellHistory.times, gShellHistory.times + excess, (gShellHistory.count - excess) * sizeof(time_t));
     gShellHistory.count -= excess;
     gShellHistory.dropped += excess;
     if (gShellHistory.session_lines > gShellHistory.count) {
@@ -1808,69 +1970,86 @@ static void shellHistoryTrimMemoryLimit(void) {
     }
 }
 
-static void shellHistoryRewriteFileTail(size_t keep) {
-    if (!shellHistoryPersistenceEnabled() || keep == 0) {
+/* HISTFILESIZE: the file keeps its last KEEP lines, and a time above one isn't counted. */
+static void shellHistoryTruncateFile(size_t keep) {
+    if (!shellHistoryPersistenceEnabled()) {
         return;
     }
     const char *path = gShellRuntime.history_path;
-    if (!path) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
         return;
+    }
+    char *text = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    char block[8192];
+    for (size_t got; (got = fread(block, 1, sizeof(block), file)) > 0;) {
+        shellBufferAppendSlice(&text, &length, &capacity, block, got);
+    }
+    const bool whole = ferror(file) == 0;
+    fclose(file);
+    size_t from = length;
+    size_t kept = 0;
+    size_t lines = 0;
+    time_t when;
+    for (size_t end = length; whole && end > 0;) {
+        size_t start = end - 1;
+        while (start > 0 && text[start - 1] != '\n') {
+            start--;
+        }
+        if (!shellHistoryLineIsTime(text + start, &when) && kept++ == keep) {
+            break;
+        }
+        from = start;
+        lines++;
+        end = start;
     }
     char tmp_path[PATH_MAX];
-    int written = snprintf(tmp_path, sizeof(tmp_path), "%s.tmpXXXXXX", path);
-    if (written < 0 || (size_t)written >= sizeof(tmp_path)) {
-        return;
-    }
+    const int written = snprintf(tmp_path, sizeof(tmp_path), "%s.tmpXXXXXX", path);
     /* mkstemp gives a host descriptor, not a slot. */
-    int tmp_fd = mkstemp(tmp_path);
-    if (tmp_fd < 0) {
-        return;
-    }
-    size_t start = 0;
-    if (gShellHistory.count > keep) {
-        start = gShellHistory.count - keep;
-    }
-    for (size_t i = start; i < gShellHistory.count; ++i) {
-        const char *entry = gShellHistory.entries[i];
-        if (!entry) {
-            continue;
+    const int tmp_fd = whole && from > 0 && written > 0 && (size_t)written < sizeof(tmp_path) ? mkstemp(tmp_path) : -1;
+    if (tmp_fd >= 0) {
+        const bool put = length == from ||
+                         vprocHostWrite(tmp_fd, text + from, length - from) == (ssize_t)(length - from);
+        vprocHostFsync(tmp_fd);
+        vprocHostClose(tmp_fd);
+        if (!put || rename(tmp_path, path) != 0) {
+            unlink(tmp_path);
+        } else {
+            gShellHistory.lines_in_file = lines;
         }
-        (void)vprocHostWrite(tmp_fd, entry, strlen(entry));
-        (void)vprocHostWrite(tmp_fd, "\n", 1);
     }
-    vprocHostFsync(tmp_fd);
-    vprocHostClose(tmp_fd);
-    if (rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-    } else {
-        shellHistoryTrimMemoryLimit();
-    }
+    free(text);
 }
 
-static void shellHistoryAppendToFile(const char *line) {
-    if (!shellHistoryPersistenceEnabled() || !line || gShellRuntime.history_loading) {
-        return;
-    }
-    int fd = open(gShellRuntime.history_path,
-                  O_WRONLY | O_CREAT | O_APPEND
-#ifdef O_CLOEXEC
-                  | O_CLOEXEC
-#endif
-                  ,
-                  0600);
+/* The newest entry goes behind the file's last line. */
+static void shellHistoryAppendToFile(void) {
+    const int fd = open(gShellRuntime.history_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) {
         return;
     }
-    size_t len = strlen(line);
-    if (len > 0) {
-        (void)write(fd, line, len);
+    /* In the apps `fd` is the task's slot: write() takes it, but no stream over it would. */
+    const size_t newest = gShellHistory.count - 1;
+    const bool with_time = shellHistoryKeepsTimes();
+    char *text = NULL;
+    if (asprintf(&text, "#%lld\n%s\n", (long long)gShellHistory.times[newest], gShellHistory.entries[newest]) >= 0) {
+        const char *from = with_time ? text : strchr(text, '\n') + 1;
+        for (size_t left = strlen(from); left > 0;) {
+            const ssize_t put = write(fd, from, left);
+            if (put <= 0) {
+                break;
+            }
+            from += put;
+            left -= (size_t)put;
+        }
+        free(text);
     }
-    (void)write(fd, "\n", 1);
     fsync(fd);
     close(fd);
-    if (gShellRuntime.history_file_size_limit > 0 &&
-        gShellHistory.count > gShellRuntime.history_file_size_limit) {
-        shellHistoryRewriteFileTail(gShellRuntime.history_file_size_limit);
+    gShellHistory.lines_in_file += shellHistoryFileLines(gShellHistory.entries[newest], with_time);
+    if (gShellHistory.lines_in_file > gShellRuntime.history_file_size_limit) {
+        shellHistoryTruncateFile(gShellRuntime.history_file_size_limit);
     }
 }
 
@@ -1910,124 +2089,146 @@ static char *shellHistoryResolvePath(const char *raw_path) {
     return strdup(source);
 }
 
-static size_t shellHistoryParseSizeEnv(const char *name, size_t fallback) {
-    if (!name) {
-        return fallback;
-    }
-    const char *value = shellSafeGetenv(name);
-    if (!value || !*value) {
-        return fallback;
+/* HISTSIZE and HISTFILESIZE: 0 keeps nothing, and less than that, or no number, everything. */
+static size_t shellHistorySize(const char *name, size_t without) {
+    char *value = shellSetVariableValue(name);
+    if (!value) {
+        return without;
     }
     char *end = NULL;
-    long parsed = strtol(value, &end, 10);
-    if (end == value || parsed <= 0) {
-        return fallback;
-    }
-    return (size_t)parsed;
+    errno = 0;
+    const long long size = strtoll(value, &end, 10);
+    const bool is_size = end != value && *end == '\0' && errno == 0 && size >= 0;
+    free(value);
+    return is_size ? (size_t)size : SIZE_MAX;
+}
+
+/* What the variables say now: a script or a prompt can change them at any time. */
+void shellHistoryConfigurePersistenceFromEnv(void) {
+    gShellRuntime.history_size_limit = shellHistorySize("HISTSIZE", 1000);
+    gShellRuntime.history_file_size_limit = shellHistorySize("HISTFILESIZE", gShellRuntime.history_size_limit);
+    char *named = shellSetVariableValue("HISTFILE");
+    char *path = named && *named ? shellHistoryResolvePath(named) : NULL;
+    free(named);
+    free(gShellRuntime.history_path);
+    gShellRuntime.history_path = path;
+    gShellRuntime.history_persist_enabled = path != NULL;
 }
 
 void shellHistoryLoadFromFile(void) {
     if (!shellHistoryPersistenceEnabled() || gShellRuntime.history_loaded_from_file) {
         return;
     }
-    const char *path = gShellRuntime.history_path;
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
+    size_t lines = 0;
+    if (!shellHistoryReadFrom(gShellRuntime.history_path, 0, &lines)) {
         return;
     }
-    gShellRuntime.history_loading = true;
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread = 0;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[nread - 1] = '\0';
-        }
-        shellRuntimeRecordHistory(line);
-        shellHistoryTrimMemoryLimit();
-        gShellHistory.lines_in_file++;
-    }
-    free(line);
-    fclose(fp);
-    gShellRuntime.history_loading = false;
+    gShellHistory.lines_in_file = lines;
     gShellRuntime.history_loaded_from_file = true;
+    if (lines > gShellRuntime.history_file_size_limit) {
+        shellHistoryTruncateFile(gShellRuntime.history_file_size_limit);
+    }
 }
 
-void shellHistoryConfigurePersistenceFromEnv(void) {
-    const char *histfile = shellSafeGetenv("HISTFILE");
-    if (!histfile || !*histfile) {
-        gShellRuntime.history_persist_enabled = false;
-        return;
+/* HISTCONTROL is a list with colons. */
+static bool shellHistoryControls(const char *control, const char *word) {
+    const size_t length = strlen(word);
+    for (const char *at = control; at && *at;) {
+        const size_t part = strcspn(at, ":");
+        if ((part == length && strncmp(at, word, length) == 0) ||
+            (part == strlen("ignoreboth") && strncmp(at, "ignoreboth", part) == 0 && strncmp(word, "ignore", 6) == 0)) {
+            return true;
+        }
+        at += part + (at[part] == ':');
     }
-    char *resolved = shellHistoryResolvePath(histfile);
-    if (!resolved) {
-        gShellRuntime.history_persist_enabled = false;
-        return;
+    return false;
+}
+
+/* HISTIGNORE: patterns for whole lines, in which & is the line before. */
+static bool shellHistoryIgnores(const char *line, const char *previous) {
+    char *list = shellSetVariableValue("HISTIGNORE");
+    bool ignored = false;
+    for (char *at = list; at && *at && !ignored;) {
+        char *next = shellPatternListNext(at);
+        char *pattern = NULL;
+        size_t length = 0;
+        size_t capacity = 0;
+        for (const char *from = at; *from; ++from) {
+            if (*from == '\\' && from[1] == '&') {
+                shellBufferAppendChar(&pattern, &length, &capacity, *++from);
+            } else if (*from != '&') {
+                shellBufferAppendChar(&pattern, &length, &capacity, *from);
+            } else {
+                for (const char *letter = previous ? previous : ""; *letter; ++letter) {
+                    if (strchr("\\*?[]()|!@+", *letter)) {
+                        shellBufferAppendChar(&pattern, &length, &capacity, '\\');
+                    }
+                    shellBufferAppendChar(&pattern, &length, &capacity, *letter);
+                }
+            }
+        }
+        ignored = pattern && shellPatternMatch(pattern, line) == 0;
+        free(pattern);
+        at = next;
     }
-    free(gShellRuntime.history_path);
-    gShellRuntime.history_path = resolved;
-    gShellRuntime.history_persist_enabled = true;
-    gShellRuntime.history_append_mode = true;
-    gShellRuntime.history_size_limit = shellHistoryParseSizeEnv("HISTSIZE", 1000);
-    gShellRuntime.history_file_size_limit =
-        shellHistoryParseSizeEnv("HISTFILESIZE",
-                                 gShellRuntime.history_size_limit ? gShellRuntime.history_size_limit : 0);
+    free(list);
+    return ignored;
+}
+
+static bool shellHistoryTakes(const char *line) {
+    const char *previous = gShellHistory.count > 0 ? gShellHistory.entries[gShellHistory.count - 1] : NULL;
+    char *control = shellSetVariableValue("HISTCONTROL");
+    const bool taken = !(line[0] == ' ' && shellHistoryControls(control, "ignorespace")) &&
+                       !(previous && strcmp(previous, line) == 0 && shellHistoryControls(control, "ignoredups")) &&
+                       !shellHistoryIgnores(line, previous);
+    if (taken && shellHistoryControls(control, "erasedups")) {
+        for (size_t i = gShellHistory.count; i > 0; --i) {
+            if (strcmp(gShellHistory.entries[i - 1], line) == 0) {
+                shellHistoryDeleteAt(i - 1);
+            }
+        }
+    }
+    free(control);
+    return taken;
 }
 
 void shellRuntimeRecordHistory(const char *line) {
-    if (!line) {
-        return;
-    }
-    size_t len = strlen(line);
+    size_t len = line ? strlen(line) : 0;
     while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
         --len;
     }
-    if (len == 0) {
+    if (strspn(line ? line : "", " \t") >= len || !shellSetOptionIsOn("history")) {
+        gShellHistory.newest_is_prompt_line = false;
         return;
     }
-    bool has_content = false;
-    for (size_t i = 0; i < len; ++i) {
-        if (line[i] != ' ' && line[i] != '\t') {
-            has_content = true;
-            break;
-        }
-    }
-    if (!has_content) {
+    gShellHistory.newest_is_prompt_line = false;
+    shellHistoryConfigurePersistenceFromEnv();
+    char *copy = strndup(line, len);
+    if (!copy || !shellHistoryTakes(copy)) {
+        free(copy);
         return;
     }
-    if (!shellHistoryEnsureCapacity(gShellHistory.count + 1)) {
+    if (!shellHistoryPush(copy, time(NULL))) {
         return;
     }
-    char *copy = (char *)malloc(len + 1);
-    if (!copy) {
-        return;
-    }
-    memcpy(copy, line, len);
-    copy[len] = '\0';
-    gShellHistory.entries[gShellHistory.count++] = copy;
-    gShellHistory.newest_is_prompt_line = !gShellRuntime.history_loading;
-    if (!gShellRuntime.history_loading) {
-        gShellHistory.session_lines++;
+    gShellHistory.newest_is_prompt_line = true;
+    gShellHistory.session_lines++;
+    if (shellRuntimeIsInteractive() && shellHistoryPersistenceEnabled()) {
+        /* Written as it is entered, so `history -a` has nothing more to add for it. */
+        shellHistoryAppendToFile();
+        gShellHistory.session_lines = 0;
     }
     shellHistoryTrimMemoryLimit();
-    if (shellRuntimeIsInteractive() && shellHistoryPersistenceEnabled() && !gShellRuntime.history_loading) {
-        /* Written as it is entered, so `history -a` has nothing more to add for it. */
-        shellHistoryAppendToFile(copy);
-        gShellHistory.session_lines = 0;
-        gShellHistory.lines_in_file++;
+    if (gShellHistory.count == 0) {
+        gShellHistory.newest_is_prompt_line = false; /* HISTSIZE=0 */
     }
 }
 
 /* What `history -s` adds: one entry, with no file write of its own. */
 static void shellHistoryAddEntry(const char *line) {
-    if (!line || !shellHistoryEnsureCapacity(gShellHistory.count + 1)) {
+    if (!line || !shellHistoryPush(strdup(line), time(NULL))) {
         return;
     }
-    char *copy = strdup(line);
-    if (!copy) {
-        return;
-    }
-    gShellHistory.entries[gShellHistory.count++] = copy;
     gShellHistory.session_lines++;
     gShellHistory.newest_is_prompt_line = false;
     shellHistoryTrimMemoryLimit();
@@ -2046,6 +2247,8 @@ static void shellHistoryDeleteAt(size_t index) {
     free(gShellHistory.entries[index]);
     memmove(gShellHistory.entries + index, gShellHistory.entries + index + 1,
             (gShellHistory.count - index - 1) * sizeof(char *));
+    memmove(gShellHistory.times + index, gShellHistory.times + index + 1,
+            (gShellHistory.count - index - 1) * sizeof(time_t));
     gShellHistory.count--;
 }
 
@@ -2458,7 +2661,7 @@ static VmBuiltinFn shellIOSFrontendHandler(const char *name) {
         return vmBuiltinShellPscalVm;
     } else if (strcasecmp(name, "pscaljson2bc") == 0) {
         return vmBuiltinShellPscalJson2bc;
-    } else if (strcasecmp(name, "exsh") == 0 || strcasecmp(name, "sh") == 0) {
+    } else if (shellNameIsOwnShell(name)) {
         return vmBuiltinShellExshTool;
     }
     return NULL;
@@ -2518,7 +2721,7 @@ static bool shellIsRuntimeBuiltin(const char *name) {
         strcasecmp(name, "rea") == 0 ||
         strcasecmp(name, "pscalvm") == 0 ||
         strcasecmp(name, "pscaljson2bc") == 0 ||
-        strcasecmp(name, "exsh") == 0 || strcasecmp(name, "sh") == 0) {
+        shellNameIsOwnShell(name)) {
         return true;
     }
 #endif
@@ -2664,10 +2867,28 @@ static bool shellInvokeFunction(VM *vm, ShellCommand *cmd) {
         goto invoke_cleanup;
     }
     frame_pushed = true;
+    if (gShellCallStackCount == 1) {
+        gShellOutermostArguments = saved_params;
+        gShellOutermostArgumentCount = saved_count > 0 ? (size_t)saved_count : 0;
+    }
+    if (shellShoptOptionEnabled("extdebug")) {
+        ShellCallFrame *frame = &gShellCallStack[gShellCallStackCount - 1];
+        frame->arguments = shellParamCopyItems(gParamValues, (size_t)gParamCount);
+        frame->argument_count = frame->arguments ? (size_t)gParamCount : 0;
+        frame->arguments_kept = true;
+    }
 
     gShellReturnScopeDepth++;
-    result = interpretBytecode(invoke_vm, &compiled->chunk,
-                               globalSymbols, constGlobalSymbols, procedure_table, 0);
+    /* Under set -T a DEBUG trap also runs as the function begins, at the line of its definition. */
+    if (shellTrapIsLive(&gShellDebugTrap)) {
+        const int line_here = gShellCurrentCommandLine;
+        gShellCurrentCommandLine = shellFunctionLine(name);
+        shellRuntimeRunDebugTrap();
+        gShellCurrentCommandLine = line_here;
+    }
+    result = gShellExitRequested ? INTERPRET_OK
+                                 : interpretBytecode(invoke_vm, &compiled->chunk,
+                                                     globalSymbols, constGlobalSymbols, procedure_table, 0);
     shellRuntimeFinishChunk(invoke_vm);
     gShellCurrentCommandLine = cmd->line;
     bool returned = gShellReturnPending;
@@ -2750,6 +2971,7 @@ static void shellSubshellResetState(pid_t dollar_pid) {
     gShellJobs = NULL;
     gShellJobCount = 0;
     gShellRuntime.finished_job_count = 0;
+    gShellProcSubChildCount = 0;
     gShellRuntime.job_control_enabled = false;
     gShellRuntime.job_control_initialized = true;
     gShellRuntime.job_control_gone = true;
@@ -2794,6 +3016,7 @@ static void shellSubshellResetState(pid_t dollar_pid) {
 #if !defined(PSCAL_TARGET_IOS)
     shellCommandSubForgetFrames();
 #endif
+    gShellRuntime.subshell_level++;
 }
 
 /* `jobs | wc -l`: the same, but it still sees the jobs, to list and not to wait for or take. */
@@ -2946,6 +3169,7 @@ static void shellBodyStateFree(ShellBodyState *state) {
     shellVariableAttributesFree(state->attributes, state->attribute_count);
     free(state->err_trap);
     free(state->return_trap);
+    free(state->debug_trap);
     shellCallStackFree(&state->calls);
     free(state);
 }
@@ -2998,6 +3222,10 @@ static ShellBodyState *shellBodyStateCapture(void) {
     if (gShellReturnTrap.command) {
         state->return_trap = strdup(gShellReturnTrap.command);
         state->traps_dormant_return = gShellReturnTrap.dormant;
+    }
+    if (gShellDebugTrap.command) {
+        state->debug_trap = strdup(gShellDebugTrap.command);
+        state->traps_dormant_debug = gShellDebugTrap.dormant;
     }
     shellCallStackCapture(&state->calls);
     state->in_loop = gShellLoopStackSize > gShellCallersLoops || gShellRuntime.loops_around > 0;
@@ -3052,6 +3280,12 @@ static void shellBodyScopeEnter(ShellBodyState *state, ShellBodyScope *scope) {
         gShellReturnTrap.command = state->return_trap;
         gShellReturnTrap.dormant = state->traps_dormant_return;
         state->return_trap = NULL;
+    }
+    if (state->debug_trap) {
+        gShellDebugTrap.action = SHELL_TRAP_ACTION_COMMAND;
+        gShellDebugTrap.command = state->debug_trap;
+        gShellDebugTrap.dormant = state->traps_dormant_debug;
+        state->debug_trap = NULL;
     }
     if (state->lists_jobs) {
         shellSubshellResetStateListingJobs(state->dollar_pid);
@@ -3403,7 +3637,7 @@ static bool shellInvokeBuiltin(VM *vm, ShellCommand *cmd) {
             handler = vmBuiltinShellPscalVm;
         } else if (strcasecmp(canonical, "pscaljson2bc") == 0) {
             handler = vmBuiltinShellPscalJson2bc;
-        } else if (strcasecmp(canonical, "exsh") == 0 || strcasecmp(canonical, "sh") == 0) {
+        } else if (shellNameIsOwnShell(canonical)) {
             handler = vmBuiltinShellExshTool;
         }
     }
@@ -4745,6 +4979,8 @@ static void shellParseMetadata(const char *meta, ShellCommand *cmd) {
             cmd->column = shellMetaInt(&field);
         } else if (shellMetaKeyIs(&field, "simple")) {
             shellMetaBool(&field, &cmd->body_is_job);
+        } else if (shellMetaKeyIs(&field, "sub")) {
+            shellMetaBool(&field, &cmd->is_subshell);
         } else if (shellMetaKeyIs(&field, "job")) {
             shellMetaBool(&field, &cmd->job_tail);
         } else if (shellMetaKeyIs(&field, "jobnull")) {
@@ -4972,6 +5208,87 @@ static char *shellWordAsWritten(const char *text, size_t len) {
     return out;
 }
 
+static char *decodeHexString(const char *hex, size_t *out_len);
+
+/* A word of a command as it was typed, but for the quotes that didn't need to be there. */
+static void shellTextAddTypedWord(ShellText *out, const char *spec) {
+    const char *text = spec;
+    (void)shellDecodeWordSpec(spec, &text, NULL, NULL, NULL);
+    bool in_double = false;
+    bool escapes = false; /* single quotes in double ones stand for backslashes */
+    for (const char *at = text; *at; ++at) {
+        if (*at == SHELL_QUOTE_MARK_SINGLE && in_double) {
+            escapes = !escapes;
+        } else if (*at == SHELL_QUOTE_MARK_SINGLE) {
+            shellTextAdd(out, "'");
+        } else if (*at == SHELL_QUOTE_MARK_DOUBLE) {
+            shellTextAdd(out, "\"");
+            in_double = !in_double;
+        } else {
+            if (*at == SHELL_QUOTE_MARK_BYTE && at[1]) {
+                at++;
+                shellTextAdd(out, !in_double || (!escapes && strchr("$`\"\\", *at)) ? "\\" : "");
+            }
+            shellTextAdd(out, escapes ? "\\" : "");
+            shellTextAddSlice(out, at, 1);
+        }
+    }
+}
+
+/* `2> file`, from what the compiler made of it. */
+static void shellTextAddTypedRedirection(ShellText *out, const char *spec) {
+    char *copy = strdup(spec + strlen("redir:"));
+    const char *fd = "";
+    const char *type = "";
+    const char *word = "";
+    const char *body = "";
+    char *save = NULL;
+    for (char *field = copy ? strtok_r(copy, ";", &save) : NULL; field; field = strtok_r(NULL, ";", &save)) {
+        char *value = strchr(field, '=');
+        if (!value) {
+            continue;
+        }
+        *value++ = '\0';
+        fd = strcmp(field, "fd") == 0 ? value : fd;
+        type = strcmp(field, "type") == 0 ? value : type;
+        word = strcmp(field, "word") == 0 ? value : word;
+        body = strcmp(field, "here") == 0 ? value : body;
+    }
+    const bool duplicates = strcmp(type, ">&") == 0 || strcmp(type, "<&") == 0;
+    const bool here_document = strcmp(type, "<<") == 0;
+    shellTextAdd(out, *fd ? fd : !duplicates ? "" : *type == '>' ? "1" : "0");
+    shellTextAdd(out, type);
+    shellTextAdd(out, duplicates || here_document ? "" : " ");
+    char *target = decodeHexString(word, NULL);
+    shellTextAddTypedWord(out, target ? target : "");
+    if (here_document) {
+        char *text = decodeHexString(body, NULL);
+        shellTextAdd(out, "\n");
+        shellTextAdd(out, text ? text : "");
+        shellTextAddTypedWord(out, target ? target : "");
+        shellTextAdd(out, "\n");
+        free(text);
+    }
+    free(target);
+    free(copy);
+}
+
+/* A simple command from the arguments of its call, of which the first says where it stands. */
+static char *shellCommandTextOf(const Value *args, int count) {
+    ShellText out = {0};
+    shellTextAdd(&out, "");
+    for (int i = 1; i < count; ++i) {
+        const char *spec = VALUE_TYPE(args[i]) == TYPE_STRING && AS_STRING(args[i]) ? AS_STRING(args[i]) : "";
+        shellTextAdd(&out, i > 1 ? " " : "");
+        if (strncmp(spec, "redir:", 6) == 0) {
+            shellTextAddTypedRedirection(&out, spec);
+        } else {
+            shellTextAddTypedWord(&out, spec);
+        }
+    }
+    return out.text;
+}
+
 /* What += makes of a value: the sum for declare -i, else the one text behind the other. */
 static char *shellAppendedValue(const char *name, const char *old_value, const char *value, const char *builtin_name) {
     char *out = NULL;
@@ -5107,6 +5424,7 @@ typedef struct {
     char **values;
     size_t count;
     size_t capacity;
+    ShellKeyIndex index;
 } ShellLiteralArray;
 
 static void shellLiteralFree(ShellLiteralArray *array) {
@@ -5114,18 +5432,17 @@ static void shellLiteralFree(ShellLiteralArray *array) {
         free(array->keys[i]);
         free(array->values[i]);
     }
+    shellKeyIndexDrop(&array->index);
     free(array->keys);
     free(array->indices);
     free(array->values);
 }
 
 /* Where a key or an index is, or where it would go. */
-static size_t shellLiteralFind(const ShellLiteralArray *array, const char *key, long long index, bool *found) {
+static size_t shellLiteralFind(ShellLiteralArray *array, const char *key, long long index, bool *found) {
     size_t at = 0;
     if (array->keyed) {
-        while (at < array->count && strcmp(array->keys[at], key) != 0) {
-            at++;
-        }
+        at = shellKeyFind(&array->index, array->keys, array->count, key);
         *found = at < array->count;
         return at;
     }
@@ -5172,15 +5489,19 @@ static bool shellLiteralPut(ShellLiteralArray *array, char *key, long long index
     array->indices[at] = index;
     array->values[at] = value;
     array->count++;
+    if (array->keyed) {
+        shellKeyIndexAdd(&array->index, array->keys, array->count);
+    }
     return true;
 }
 
-/* The literal the array parser reads. Indices 0, 1, 2... are a plain list, and anything else keeps its keys. */
-static char *shellLiteralText(const char *name, const ShellLiteralArray *array, bool declaration) {
+/* The literal the array parser reads. Indices 0, 1, 2... are a plain list unless every one is asked for, and anything
+ * else keeps its keys. */
+static char *shellLiteralText(const char *name, const ShellLiteralArray *array, bool declaration, bool all_indices) {
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
-    bool dense = !array->keyed && (array->count == 0 || array->indices[array->count - 1] == (long long)array->count - 1);
+    bool dense = !array->keyed && !all_indices && (array->count == 0 || array->indices[array->count - 1] == (long long)array->count - 1);
     shellBufferAppendString(&out, &length, &capacity, name);
     shellBufferAppendChar(&out, &length, &capacity, '=');
     if (declaration) {
@@ -5316,7 +5637,7 @@ static bool shellDeclarationIsLocal(const ShellCommand *cmd) {
 /* NAME=(...) and NAME+=(...) as the literal the array parser reads, or NULL if an expansion has failed or there is no
  * memory. Bash's arrays keep each element's quoting, a=("b c" d) has two, so the words are split off here. All of them
  * are expanded, and then they go in one by one, each subscript worked out when its turn comes. */
-static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const char *text, bool declaration) {
+static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const char *text, bool declaration, bool *out_adds) {
     const char *eq = strchr(text, '=');
     const char *open = eq ? strchr(eq, '(') : NULL;
     const char *close = open ? strrchr(open, ')') : NULL;
@@ -5335,7 +5656,11 @@ static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const ch
     ShellLiteralArray array = (ShellLiteralArray){0};
     array.keyed = shellArrayIsKeyed(existing) || (declaration && shellDeclarationHasOption(cmd, 'A'));
     bool ok = true;
-    for (size_t i = 0; append && existing && i < existing->count && ok; ++i) {
+    /* Only what is new is put together, if nothing before it on the line can change the array: filling one by a+=(x)
+     * would copy the whole of it each time. */
+    const bool adds = append && existing && !declaration && cmd->assignment_count == 0;
+    *out_adds = adds;
+    for (size_t i = 0; append && existing && !adds && i < existing->count && ok; ++i) {
         char index[32];
         snprintf(index, sizeof(index), "%zu", i);
         const char *key = existing->keys && existing->keys[i] ? existing->keys[i] : index;
@@ -5354,7 +5679,8 @@ static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const ch
 
     ShellLiteralWords words = (ShellLiteralWords){0};
     bool expanded = ok && shellExpandLiteralWords(name, open + 1, (size_t)(close - open - 1), array.keyed, &words);
-    long long next = array.count > 0 && !array.keyed ? array.indices[array.count - 1] + 1 : 0;
+    const long long old_end = adds && !array.keyed ? shellArrayEnd(existing) : 0;
+    long long next = array.count > 0 && !array.keyed ? array.indices[array.count - 1] + 1 : old_end;
     for (size_t i = 0; expanded && ok && i < words.count; ++i) {
         ShellLiteralWord *word = &words.items[i];
         char *key = word->subscript;
@@ -5377,7 +5703,8 @@ static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const ch
                 free(key);
                 break;
             }
-            index += index < 0 && array.count > 0 ? array.indices[array.count - 1] + 1 : 0;
+            const long long own_end = array.count > 0 ? array.indices[array.count - 1] + 1 : 0;
+            index += index < 0 ? (own_end > old_end ? own_end : old_end) : 0;
             refused = refused || index < 0;
         }
         if (refused) {
@@ -5391,7 +5718,11 @@ static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const ch
         if (value && word->append) {
             bool found = false;
             size_t at = shellLiteralFind(&array, key, index, &found);
-            char *joined = shellAppendedValue(name, found ? array.values[at] : "", value, "");
+            char place[32];
+            snprintf(place, sizeof(place), "%lld", index);
+            char *held = adds && !found ? shellElementValue(name, strlen(name), array.keyed ? key : place) : NULL;
+            char *joined = shellAppendedValue(name, found ? array.values[at] : held ? held : "", value, "");
+            free(held);
             free(value);
             value = joined;
         }
@@ -5414,10 +5745,12 @@ static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const ch
         ok = shellLiteralPut(&array, key, index, value);
         next = index + 1;
     }
-    char *literal = expanded && ok ? shellLiteralText(name, &array, declaration) : NULL;
+    char *literal = expanded && ok ? shellLiteralText(name, &array, declaration, adds) : NULL;
     if (literal && gShellExpansionFailed) {
         /* A wrong subscript or number: what came before it is assigned, as under bash. */
-        if (!declaration) {
+        if (adds) {
+            shellArrayAddElements(name, literal + strlen(name) + 1);
+        } else if (!declaration) {
             shellAssignVariable(name, literal + strlen(name) + 1, true);
         }
         free(literal);
@@ -5541,7 +5874,8 @@ static bool shellAddArg(ShellCommand *cmd, const char *arg, bool *saw_command_wo
         return shellAddElementAssignment(cmd, text, name_len, &element);
     }
     if ((at_assignment || declaration) && shellAssignmentIsArrayLiteral(text, flags)) {
-        char *assignment = shellExpandArrayLiteralAssignment(cmd, text, declaration);
+        bool adds = false;
+        char *assignment = shellExpandArrayLiteralAssignment(cmd, text, declaration, &adds);
         if (!assignment) {
             return gShellExpansionFailed;
         }
@@ -5551,6 +5885,7 @@ static bool shellAddArg(ShellCommand *cmd, const char *arg, bool *saw_command_wo
         if (!shellCommandAppendAssignmentOwned(cmd, assignment, true)) {
             return false;
         }
+        cmd->assignments[cmd->assignment_count - 1].adds_elements = adds;
         if (gShellRuntime.xtrace_enabled) {
             cmd->assignments[cmd->assignment_count - 1].shown = shellWordAsWritten(text, strlen(text));
         }

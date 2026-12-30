@@ -778,6 +778,7 @@ const char *astTypeToString(ASTNodeType type) {
         case AST_BINARY_OP:      return "BINARY_OP";
         case AST_UNARY_OP:       return "UNARY_OP";
         case AST_TERNARY:        return "TERNARY";
+        case AST_SEQUENCE:       return "SEQUENCE";
         case AST_NUMBER:         return "NUMBER";
         case AST_STRING:         return "STRING";
         case AST_VARIABLE:       return "VARIABLE";
@@ -2866,7 +2867,8 @@ static void arrayObjDestroy(ObjHeader *header) {
         // pointers (they alias view_of's own buffers) -- releasing
         // view_of is what actually tears storage down, once every alias
         // of it (view or otherwise) has let go.
-        pscalObjRelease(&a->view_of->header);
+        if (a->view_pins) pscalStorageUnpin(&a->view_of->header);
+        else pscalObjRelease(&a->view_of->header);
         free(a);
         return;
     }
@@ -3538,6 +3540,8 @@ static bool pascalVarTypeSize(VarType type, long long *out_bytes) {
             *out_bytes = 2;
             return true;
         case TYPE_WIDECHAR:
+            *out_bytes = 2;
+            return true;
         case TYPE_INT32:
         case TYPE_UINT32:
             *out_bytes = 4;
@@ -5198,6 +5202,36 @@ void pscalPointerRetainArray(ArrayObj* owner) {
     if (lock) pthread_mutex_lock(&dynamic_array_refcount_mutex);
     pscalStoragePin(&owner->header);
     if (lock) pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+}
+
+/* The address of a row (b[2] of array[1..2, 1..3]) is that of a view made for it, which goes with the first use.
+ * This gives the view a place that the pointer and its copies keep, for a VAR parameter or a pointer variable, and
+ * makes it a pin on the array: it is an address into it, and no second holder of its value. */
+bool pscalKeepRow(Value* pointer) {
+    PointerObj* po = pointer->type == TYPE_POINTER ? PSCAL_VALUE_PTR(*pointer, PointerObj) : NULL;
+    if (!po || po->base_type_node != OWNED_POINTER_SENTINEL || !po->address || po->address->type != TYPE_ARRAY) return true;
+    ArrayObj* view = PSCAL_VALUE_PTR(*po->address, ArrayObj);
+    if (!view || !view->view_of || view->view_pins) return true;
+    int zero = 0;
+    Value place = makeArrayND(1, &zero, &zero, TYPE_INT32, NULL);
+    ArrayObj* holder = place.type == TYPE_ARRAY ? PSCAL_VALUE_PTR(place, ArrayObj) : NULL;
+    if (!holder || !holder->elements) {
+        freeValue(&place);
+        return false;
+    }
+    pscalStorageCountAsPin(&view->view_of->header);
+    view->view_pins = true;
+    freeValue(&holder->elements[0]);
+    holder->elements[0] = *po->address;
+    holder->element_type = TYPE_ARRAY;
+    free(po->address);
+    po->address = holder->elements;
+    po->base_type_node = NULL;
+    po->inside_element = true;
+    pscalPointerRetainArray(holder);
+    po->retained_array = holder;
+    freeValue(&place);
+    return true;
 }
 
 void pscalPointerReleaseArray(ArrayObj* owner) {

@@ -17384,7 +17384,15 @@ int vprocStatShim(const char *path, struct stat *st) {
 }
 
 int vprocLstatShim(const char *path, struct stat *st) {
-    return vprocStatShimInternal(path, st, false);
+    const int rc = vprocStatShimInternal(path, st, false);
+    if (rc == 0 && S_ISLNK(st->st_mode) && vprocForThread() && pathTruncateEnabled()) {
+        char text[PATH_MAX];
+        ssize_t length = vprocReadlinkShim(path, text, sizeof(text));
+        if (length >= 0) {
+            st->st_size = length; /* What readlink gives, and not what the link is stored with. */
+        }
+    }
+    return rc;
 }
 
 static VProc *vprocResolvePathOpsVproc(bool prefer_shell) {
@@ -17821,6 +17829,89 @@ char *vprocGetenvShim(const char *name) {
     }
     pthread_mutex_unlock(&env->mu);
     return value;
+}
+
+/* A task's TZ is in its own environment, where libc doesn't look. So the host's has it for the length of a call, one
+ * task at a time, and nothing changes for a task that has the host's zone. */
+typedef struct {
+    bool switched;
+    char *host;
+    int cancel_state;
+} VProcZone;
+
+static pthread_mutex_t gVprocZoneMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void vprocZoneSet(const char *zone) {
+    pthread_mutex_lock(&gVprocHostEnvMu);
+    if (zone) {
+        setenv("TZ", zone, 1);
+    } else {
+        unsetenv("TZ");
+    }
+    pthread_mutex_unlock(&gVprocHostEnvMu);
+    tzset();
+}
+
+static VProcZone vprocZoneEnter(void) {
+    VProcZone zone = {0};
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &zone.cancel_state);
+    pthread_mutex_lock(&gVprocZoneMu);
+    if (gVprocEnvTls) {
+        const char *own = vprocGetenvShim("TZ");
+        const char *host = getenv("TZ");
+        if (own && host ? strcmp(own, host) != 0 : own != host) {
+            char *copy = own ? strdup(own) : NULL;
+            zone.switched = true;
+            zone.host = host ? strdup(host) : NULL;
+            vprocZoneSet(copy);
+            free(copy);
+        }
+    }
+    return zone;
+}
+
+static void vprocZoneLeave(VProcZone *zone) {
+    const int saved_errno = errno;
+    if (zone->switched) {
+        vprocZoneSet(zone->host);
+        free(zone->host);
+    }
+    pthread_mutex_unlock(&gVprocZoneMu);
+    pthread_setcancelstate(zone->cancel_state, NULL);
+    errno = saved_errno;
+}
+
+struct tm *vprocLocaltimeRShim(const time_t *when, struct tm *out) {
+    VProcZone zone = vprocZoneEnter();
+    struct tm *result = localtime_r(when, out);
+    vprocZoneLeave(&zone);
+    return result;
+}
+
+struct tm *vprocLocaltimeShim(const time_t *when) {
+    static __thread struct tm result;
+    return vprocLocaltimeRShim(when, &result);
+}
+
+time_t vprocMktimeShim(struct tm *when) {
+    VProcZone zone = vprocZoneEnter();
+    time_t result = mktime(when);
+    vprocZoneLeave(&zone);
+    return result;
+}
+
+/* %Z is a name that libc keeps for the zone it has loaded, and %s a calculation in it. */
+size_t vprocStrftimeShim(char *out, size_t size, const char *format, const struct tm *when) {
+    VProcZone zone = vprocZoneEnter();
+    size_t length = strftime(out, size, format, when);
+    vprocZoneLeave(&zone);
+    return length;
+}
+
+void vprocTzsetShim(void) {
+    if (!gVprocEnvTls) {
+        tzset();
+    }
 }
 
 int vprocSetenvShim(const char *name, const char *value, int overwrite) {
@@ -18868,11 +18959,9 @@ int vprocSymlinkShim(const char *target, const char *linkpath) {
     }
     char expanded_link[PATH_MAX];
     const char *link_target = vprocPathExpandForShim(linkpath, expanded_link, sizeof(expanded_link));
-#if defined(PSCAL_MAC_APP)
     char expanded_target[PATH_MAX];
     target = pathTruncateLinkTarget(target, link_target ? link_target : linkpath,
                                     expanded_target, sizeof(expanded_target));
-#endif
     return vprocHostSymlinkRaw(target, link_target ? link_target : linkpath);
 }
 

@@ -100,6 +100,9 @@ extern PSCAL_THREAD_LOCAL int gWindowLeft;
 extern PSCAL_THREAD_LOCAL int gWindowTop;
 extern PSCAL_THREAD_LOCAL int gWindowRight;
 extern PSCAL_THREAD_LOCAL int gWindowBottom;
+typedef struct CrtScreen CrtScreen;
+extern PSCAL_THREAD_LOCAL CrtScreen *gCrtScreen;    // backend_ast/crt_screen.inc; NULL: no window so far
+void crtScreenFree(CrtScreen *screen);
 
 // The state above, for a thread that starts under another's: a VM worker
 // begins with what its spawner had, and from then on each has its own.
@@ -117,6 +120,7 @@ typedef struct CrtAttributes {
     int windowTop;
     int windowRight;
     int windowBottom;
+    CrtScreen *screen;
 } CrtAttributes;
 void crtAttributesCapture(CrtAttributes *out);
 void crtAttributesApply(const CrtAttributes *in);

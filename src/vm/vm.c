@@ -5938,7 +5938,7 @@ bool vmHaltRun(VM* vm, int status) {
         return true;
     }
 #if !defined(PSCAL_TARGET_IOS)
-    if (vm == root) {
+    if (vm == root && !vm->has_exit_code) {
         // glibc's exit() waits for a stream that another thread is reading.
         (void)vmRunLockRelease(vm);
         (void)vmStopWorkers(vm, VM_HALT_WAIT_MS);
@@ -7576,6 +7576,11 @@ uint32_t vmFindAddressesInto(VM* vm, const ArrayObj* a, PointerObj** found, uint
     return count;
 }
 
+static void vmReportNoProcedure(VM* vm, unsigned address) {
+    if (address == 0 && frontendIsClike()) runtimeError(vm, "Runtime Error: a call through a pointer to a function that is NULL.");
+    else runtimeError(vm, "VM Error: No procedure found at address %04u for indirect call.", address);
+}
+
 static void computeRuntimeLocation(VM* vm, size_t* offset_out, int* line_out) {
     size_t instruction_offset = 0;
     int source_line = 0;
@@ -7584,6 +7589,13 @@ static void computeRuntimeLocation(VM* vm, size_t* offset_out, int* line_out) {
         if (vm->lastInstruction >= vm->chunk->code) {
             instruction_offset = (size_t)(vm->lastInstruction - vm->chunk->code);
             if (instruction_offset < (size_t)vm->chunk->count) {
+                source_line = vm->chunk->lines[instruction_offset];
+            }
+            /* CLike's own library functions have no lines: the error is where the program called them. */
+            for (int i = vm->frameCount - 1; source_line <= 0 && frontendIsClike() && i >= 0; i--) {
+                const uint8_t* back = vm->frames[i].return_address;
+                if (!back || back <= vm->chunk->code || back > vm->chunk->code + vm->chunk->count) break;
+                instruction_offset = (size_t)(back - vm->chunk->code) - 1;
                 source_line = vm->chunk->lines[instruction_offset];
             }
         }
@@ -10417,7 +10429,7 @@ typedef struct VmBuiltinPointerBase {
 static VmBuiltinPointerBase* gVmBuiltinPointerBases = NULL;
 static pthread_mutex_t gVmBuiltinPointerBasesMutex = PTHREAD_MUTEX_INITIALIZER;
 
-static AST* vmBuiltinPointerBaseNode(const char* tn) {
+AST* vmBuiltinPointerBaseNode(const char* tn) {
     pthread_mutex_lock(&gVmBuiltinPointerBasesMutex);
     for (VmBuiltinPointerBase* entry = gVmBuiltinPointerBases; entry; entry = entry->next) {
         if (strcmp(entry->name, tn) == 0) {
@@ -11089,6 +11101,8 @@ void vmResetExecutionState(VM* vm) {
     vm->threadMyself = makeNil();
     vmPasExcReset(vm);
     vm->pas_try_depth = 0;
+    vm->exit_code_count = 0;
+    vm->has_exit_code = false;
     atomic_store(&vm->ended_by_call, 0);
     atomic_store(&vm->uses_screen, 0);
     vm->run_lock_depth = 0;
@@ -11404,6 +11418,9 @@ void freeVM(VM* vm) {
     vm->pas_try_depth = 0;
     free(vm->pas_try_stack);
     vm->pas_try_stack = NULL;
+    free(vm->exit_code);
+    vm->exit_code = NULL;
+    vm->exit_code_count = vm->exit_code_capacity = 0;
     vm->pas_try_capacity = 0;
     // The VM holds references to global symbol tables that are owned and
     // managed by the caller (e.g. vm_main.c). Freeing them here would lead to
@@ -11770,6 +11787,29 @@ bool vmPascalTryEnter(VM* vm) {
     return true;
 }
 
+bool vmPascalAtExit(VM* vm) {
+    VM* root = vmThreadPool(vm);
+    if (vm != root) return false;
+    if (vm->exit_code_count >= vm->exit_code_capacity) {
+        int cap = vm->exit_code_capacity ? vm->exit_code_capacity * 2 : 4;
+        uint32_t* grown = realloc(vm->exit_code, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            runtimeError(vm, "VM Error: out of memory for the finalization of a unit.");
+            return false;
+        }
+        vm->exit_code = grown;
+        vm->exit_code_capacity = cap;
+    }
+    vm->has_exit_code = true;
+    vm->exit_code[vm->exit_code_count++] = (uint32_t)(vm->ip - vm->chunk->code);
+    return false;
+}
+
+void vmPascalExitCodeDone(VM* vm) {
+    vm->exit_code_done = true;
+    (void)vmEndRun(vm, 1);
+}
+
 void vmPascalTryLeave(VM* vm) {
     if (vm && vm->pas_try_depth > 0) vm->pas_try_depth--;
 }
@@ -11826,6 +11866,29 @@ bool vmPascalUnwindToTry(VM* vm) {
     }
     push(vm, makeBoolean(false));
     vm->ip = rec.ip;
+    return true;
+}
+
+/* Rea's exceptions use the same try records. What is thrown is kept in vm->pasExc: the place of the throw in the
+ * first cell, the value in the second and what it is in the third, for `catch` to compare with. */
+void vmReaThrow(VM* vm, Value value, const char* kind) {
+    size_t offset = 0;
+    int line = 0;
+    computeRuntimeLocation(vm, &offset, &line);
+    const char* path = bytecodeFileAt(vm->chunk, offset);
+    char place[600];
+    snprintf(place, sizeof(place), "%s:%d", path ? path : "", line);
+    Value thrown = makeCopyOfValue(&value);
+    for (int k = 0; k < 3; k++) freeValue(&vm->pasExc[k]);
+    vm->pasExc[0] = makeString(place);
+    vm->pasExc[1] = thrown;
+    vm->pasExc[2] = makeString(kind);
+}
+
+/* Goes to the innermost open try, once the built-in routine at hand is done; false if none is open. */
+bool vmReaUnwind(VM* vm) {
+    if (vmPascalOpenTryCount(vm) <= 0) return false;
+    vm->pas_unwind_after_builtin = true;
     return true;
 }
 
@@ -12043,6 +12106,7 @@ static bool vmSizeForVarType(VarType type, long long* out_bytes) {
             return true;
         case TYPE_INT16:
         case TYPE_UINT16:
+        case TYPE_WIDECHAR:
         case TYPE_WORD:
             *out_bytes = 2;
             return true;
@@ -12523,7 +12587,7 @@ static bool builtinUsesGlobalStructures(const char* name) {
         "biclrscr",       "bilowvideo",    "binormvideo",   "biunderlinetext",
         "biwherex",       "biwherey",      "blinktext",     "boldtext",
         "close",          "clreol",        "clrscr",        "cursoroff",
-        "cursoron",       "deline",        "dispose",       "eof",
+        "cursoron",       "deline",        "delline",       "dispose",       "eof",
         "erase",          "freemem",       "gotoxy",        "hidecursor",
         "highvideo",      "ioresult",      "insline",       "invertcolors",
         "lowvideo",       "normvideo",     "normalcolors",  "paramcount",
@@ -12841,6 +12905,14 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
 static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
                                   Value* value_to_set) {
     return vmStoreThroughAddressImpl(vm, target_lvalue_ptr, declaredTypeNode, false, NULL, value_to_set);
+}
+
+bool vmStoreElement(VM* vm, ArrayObj* array, size_t index, const Value* value) {
+    if (array->is_packed) return vmStoreByteThroughAddress(vm, &array->raw[index], value);
+    Value given = makeCopyOfValue(value);   /* the store may keep a string it is given */
+    const bool stored = vmStoreThroughAddress(vm, &array->elements[index], array->element_type_def, &given);
+    freeValue(&given);
+    return stored;
 }
 
 // Puts a letter into a char: a char itself, a text of one letter, a number. An
@@ -15523,6 +15595,32 @@ void vmForgetInterrupt(void) {
 #endif
 }
 
+/* The finalization sections of a Pascal program's units, the last one first, whatever ended the program but Ctrl-C and
+ * a --deny refusal. The exit status is the program's unless a section ends otherwise than by getting to its end. */
+static InterpretResult vmRunExitCode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
+                                     HashTable* procedures, InterpretResult result) {
+    int status = vmRunExitStatus(vm, result);
+    while (vm->exit_code_count > 0 && !vmRunWasInterrupted(vm) && !vmRunWasDenied(vm)) {
+        const uint32_t entry = vm->exit_code[--vm->exit_code_count];
+        vmReleaseExecutionResources(vm);
+        vmPasExcReset(vm);
+        vm->pas_try_depth = 0;
+        vm->pas_exit_status = 0;
+        vm->pas_unwind_after_builtin = false;
+        vm->pas_unwound = false;
+        vm->exit_requested = false;
+        vm->exit_code_done = false;
+        atomic_store(&vm->ended_by_call, 0);
+        last_io_error = 0;
+        push(vm, makeBoolean(true));
+        result = vmEndProgram(vm, vmInterpretProgram(vm, chunk, globals, const_globals, procedures, entry));
+        if (!vm->exit_code_done) status = vmRunExitStatus(vm, result);
+    }
+    if (vmRunWasInterrupted(vm) || vmRunWasDenied(vm)) return result;
+    atomic_store(&vm->ended_by_call, 1 + (status & 0xFF));
+    return INTERPRET_OK;
+}
+
 InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globals, HashTable* const_globals,
                                   HashTable* procedures, uint32_t entry) {
 #ifdef SUPPRESS_EXIT
@@ -15531,6 +15629,9 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
     InterpretResult result = vmInterpretProgram(vm, chunk, globals, const_globals, procedures, entry);
     if (vm && vmIsRootExecutor(vm) && !frontendIsShell()) {
         result = vmEndProgram(vm, result);
+        if (vm->exit_code_count > 0) {
+            result = vmRunExitCode(vm, chunk, globals, const_globals, procedures, result);
+        }
     }
 #ifdef SUPPRESS_EXIT
     pscalRunOnVm(previous);
@@ -20022,7 +20123,7 @@ comparison_error_label:
                 uint16_t type_name_idx = READ_SHORT(vm);
                 // As the verifier requires: the one prototype is shared by
                 // every push, which only these types' defaults tolerate.
-                if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER) {
+                if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER && type != TYPE_ARRAY) {
                     runtimeError(vm, "VM Error: PUSH_TYPE_DEFAULT of type %s.", varTypeToString(type));
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -20280,7 +20381,7 @@ comparison_error_label:
                     if (captured_env) {
                         releaseClosureEnv(captured_env);
                     }
-                    runtimeError(vm, "VM Error: No procedure found at address %04u for indirect call.", target_address);
+                    vmReportNoProcedure(vm, target_address);
                     vm->frameCount--;
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -20525,7 +20626,7 @@ comparison_error_label:
                     if (captured_env) {
                         releaseClosureEnv(captured_env);
                     }
-                    runtimeError(vm, "VM Error: No procedure found at address %04u for indirect call.", target_address);
+                    vmReportNoProcedure(vm, target_address);
                     vm->frameCount--;
                     return INTERPRET_RUNTIME_ERROR;
                 }

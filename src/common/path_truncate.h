@@ -44,7 +44,6 @@ bool pathTruncateStrip(const char *absolute_path, char *out, size_t out_size);
  */
 bool pathTruncateExpand(const char *input_path, char *out, size_t out_size);
 
-#if defined(PSCAL_MAC_APP)
 /*
  * What to store in a symlink at `host_link` for a program that asked for `target`. The kernel
  * follows a link by itself, from the disk's root, so without a sandbox `ln -s /Applications x` led
@@ -53,7 +52,12 @@ bool pathTruncateExpand(const char *input_path, char *out, size_t out_size);
  * or out of the mounted folder it is in.
  */
 const char *pathTruncateLinkTarget(const char *target, const char *host_link, char *buf, size_t buf_size);
-#endif
+
+/*
+ * iOS moves the app's folder with every update, which leaves the links stored so behind. Puts all of the
+ * tree's right, and those of the versions that stored an absolute target as it was given. How many it was.
+ */
+size_t pathTruncateRenewLinks(void);
 
 typedef struct PathTruncateMountEntry {
     char source[PATH_MAX];

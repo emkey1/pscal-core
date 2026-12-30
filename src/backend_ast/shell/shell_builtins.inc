@@ -47,6 +47,8 @@ static bool shellToolTcgetattr(int fd, struct termios *termios) {
     return tcgetattr(fd, termios) == 0;
 }
 
+static void shellNoteLastWord(const char *word);
+
 /* Not a flush: a line typed while a tool ran is still waiting in the terminal, on its way
  * to the next prompt. */
 #define SHELL_TOOL_RESTORE_ACTION TCSADRAIN
@@ -275,7 +277,8 @@ static bool shellMetadataRunsApart(Value meta) {
         return false;
     }
     return strncmp(AS_STRING(meta), "bg=1;", 5) == 0 ||
-           (gShellRuntime.pipeline.active && gShellRuntime.pipeline.stage_count > 1);
+           (gShellRuntime.pipeline.active && gShellRuntime.pipeline.stage_count > 1 &&
+            !shellStageRunsHere(strstr(AS_STRING(meta), ";tail=1") && !strstr(AS_STRING(meta), ";sub=1")));
 }
 
 /* How many words went before this call, or -1 for one with all of its own. */
@@ -361,6 +364,8 @@ static bool shellDebugTrapLetsRun(const Value *metadata) {
 
 static Value shellExecCall(VM *vm, int arg_count, Value *args) {
     VM *previous_vm = shellSwapCurrentVm(vm);
+    const Value *outer_args = gShellCommandArgs;
+    const int outer_arg_count = gShellCommandArgCount;
     Value result = makeVoid();
     /* After break or continue the rest of the body goes by without running, its words
      * included: `x=$(cmd)` must not run cmd. */
@@ -368,15 +373,27 @@ static Value shellExecCall(VM *vm, int arg_count, Value *args) {
         goto cleanup;
     }
     shellCollectJobs();
+    if (shellCommandTextIsWanted()) {
+        shellKeepCommandText(shellCommandTextOf(args, arg_count));
+    }
     if (arg_count > 0 && !shellDebugTrapLetsRun(&args[0])) {
         goto cleanup;
+    }
+    if (gShellRuntime.traps_running == 0) {
+        gShellCommandArgs = args;
+        gShellCommandArgCount = arg_count;
     }
     ShellCommand cmd;
     /* A job's or stage's words failing is its own failure: under bash it has forked by then, so it
      * reports, ends with status 1 and the shell goes on. The rest of the pipeline runs, and the
      * shell waits for it: ended here, it would pull the pipeline from under the stages started. */
     gShellExpandingJobWords = arg_count > 0 && shellMetadataRunsApart(args[0]);
+    const int subshell_level = gShellRuntime.subshell_level;
+    if (gShellExpandingJobWords && !gShellRuntime.pipeline.active) {
+        gShellRuntime.subshell_level++; /* echo $BASH_SUBSHELL & */
+    }
     bool built = shellBuildCommand(vm, arg_count, args, &cmd);
+    gShellRuntime.subshell_level = subshell_level;
     bool job_failed = !built && gShellExpandingJobWords && gShellExpansionFailed;
     gShellExpandingJobWords = false;
     if (job_failed) {
@@ -387,7 +404,8 @@ static Value shellExecCall(VM *vm, int arg_count, Value *args) {
         goto cleanup;
     }
     /* What runs apart has its arguments to itself, and `$_` stays as it was. */
-    bool runs_apart = cmd.background || (gShellRuntime.pipeline.active && gShellRuntime.pipeline.stage_count > 1);
+    bool runs_apart = cmd.background || (gShellRuntime.pipeline.active && gShellRuntime.pipeline.stage_count > 1 &&
+                                         !shellStageRunsHere(cmd.is_pipeline_tail && !cmd.is_subshell));
     char *last_word = (!runs_apart && cmd.argc > 0 && cmd.argv && cmd.argv[cmd.argc - 1] &&
                        strcmp(cmd.argv[0], "__shell_double_bracket") != 0)
                           ? strdup(cmd.argv[cmd.argc - 1])
@@ -398,10 +416,13 @@ static Value shellExecCall(VM *vm, int arg_count, Value *args) {
     bool runs_as_program = !shellStageRunsShellCode(&cmd) && cmd.argc > 0 && cmd.argv && cmd.argv[0] &&
                            (!shellNameRunsInShell(cmd.argv[0]) || shellCommandBuiltinRunsProgram(&cmd));
 #endif
+    const bool no_words = cmd.argc == 0;
     result = shellExecuteCommand(vm, &cmd);
     if (last_word) {
         free(gShellLastWord);
         gShellLastWord = last_word;
+    } else if (!runs_apart && no_words) {
+        shellNoteLastWord(""); /* x=5: no word at all */
     }
     shellNotePipeStatus();
     shellProcessSubstitutionsFinish(vm);
@@ -447,6 +468,8 @@ static Value shellExecCall(VM *vm, int arg_count, Value *args) {
     }
 
 cleanup:
+    gShellCommandArgs = outer_args;
+    gShellCommandArgCount = outer_arg_count;
     shellRestoreCurrentVm(previous_vm);
     return result;
 }
@@ -471,6 +494,9 @@ Value vmBuiltinShellExecBody(VM *vm, int arg_count, Value *args) {
     /* A simple job's words as written name it, and it is a simple command for a DEBUG trap too. A
      * compound one has none of its own. */
     bool has_label = arg_count == 3 && VALUE_TYPE(args[2]) == TYPE_STRING && AS_STRING(args[2]);
+    if (has_label && shellCommandTextIsWanted()) {
+        shellKeepCommandText(strdup(AS_STRING(args[2])));
+    }
     if (has_label && !shellDebugTrapLetsRun(&args[0])) {
         goto cleanup;
     }
@@ -488,8 +514,9 @@ Value vmBuiltinShellExecBody(VM *vm, int arg_count, Value *args) {
     }
     cmd.body = (ShellCompiledFunction *)AS_POINTER(args[0]);
 #if defined(PSCAL_TARGET_IOS)
-    cmd.body_state = shellBodyStateCapture();
-    if (!cmd.body_state) {
+    const bool runs_here = shellStageRunsHere(cmd.is_pipeline_tail && !cmd.is_subshell);
+    cmd.body_state = runs_here ? NULL : shellBodyStateCapture();
+    if (!cmd.body_state && !runs_here) {
         runtimeError(vm, "shell exec: out of memory");
         shellUpdateStatus(1);
         shellFreeCommand(&cmd);
@@ -666,6 +693,10 @@ static Value shellArithmeticCall(VM *vm, int arg_count, Value *args) {
             }
         }
 
+        char *command_text = NULL;
+        if (shellCommandTextIsWanted() && asprintf(&command_text, "((%s))", expression) >= 0) {
+            shellKeepCommandText(command_text);
+        }
         if (!shellDebugTrapLetsRun(&args[0])) {
             goto dispatch_cleanup;
         }
@@ -903,11 +934,12 @@ static bool shellLoopCommandTake(ShellLoopCommand *command, const Value *words, 
 }
 
 /* `for x in a "b c"`, for set -x. */
-static char *shellLoopHeaderAsWritten(const char *name, const Value *words, size_t count) {
+static char *shellLoopHeaderAsWritten(const char *word, const char *name, const Value *words, size_t count) {
     char *header = NULL;
     size_t length = 0;
     size_t capacity = 0;
-    shellBufferAppendString(&header, &length, &capacity, "for ");
+    shellBufferAppendString(&header, &length, &capacity, word);
+    shellBufferAppendChar(&header, &length, &capacity, ' ');
     shellBufferAppendString(&header, &length, &capacity, name);
     shellBufferAppendString(&header, &length, &capacity, " in");
     for (size_t i = 0; i < count; ++i) {
@@ -921,6 +953,123 @@ static char *shellLoopHeaderAsWritten(const char *name, const Value *words, size
     return header;
 }
 
+/* Before each value: `set -x` shows it, and it is a command for a DEBUG trap. */
+static void shellLoopTellHeader(const ShellLoopFrame *frame) {
+    const char *header = frame->trace_header ? frame->trace_header : "for";
+    if (gShellRuntime.xtrace_enabled) {
+        shellTraceLine("%s", header);
+    }
+    if (shellCompoundIsWatched()) {
+        shellCompoundStarts("", header, "");
+    }
+}
+
+/* How wide a menu may be: what COLUMNS says, else the window, else 80. */
+static int shellMenuWidth(void) {
+    const char *columns = shellSafeGetenv("COLUMNS");
+    const long asked = columns ? strtol(columns, NULL, 10) : 0;
+    if (asked > 0 && asked <= INT_MAX) {
+        return (int)asked;
+    }
+    struct winsize size;
+#if defined(PSCAL_TARGET_IOS)
+    const bool known = vprocIoctlShim(STDERR_FILENO, TIOCGWINSZ, &size) == 0;
+#else
+    const bool known = ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0;
+#endif
+    return known && size.ws_col > 0 ? size.ws_col : 80;
+}
+
+static int shellTextWidth(const char *text) {
+    const size_t len = strlen(text);
+    int width = 0;
+    for (size_t at = 0; at < len;) {
+        size_t bytes = 1;
+        width += shellGlyphWidth(text + at, len - at, &bytes);
+        at += bytes;
+    }
+    return width;
+}
+
+/* What `select` offers, on standard error: down the columns, as many as fit, with tabs between them. One line alone
+ * would hide that they are to pick from, so then each has a line of its own. */
+static void shellSelectShowMenu(const ShellLoopFrame *frame) {
+    const int count = (int)frame->for_count;
+    int widest = 0;
+    for (int i = 0; i < count; ++i) {
+        const int width = shellTextWidth(frame->for_values[i]);
+        widest = width > widest ? width : widest;
+    }
+    const int number = snprintf(NULL, 0, "%d", count);
+    const int column = widest + number + 4;
+    int columns = shellMenuWidth() / column;
+    columns = columns > 0 ? columns : 1;
+    int rows = (count + columns - 1) / columns;
+    rows = rows == 1 ? count : rows;
+    const int first_number = snprintf(NULL, 0, "%d", rows);
+    char *menu = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    for (int row = 0; row < rows; ++row) {
+        int start = 0;
+        for (int i = row; i < count; i += rows, start += column) {
+            char head[32];
+            const int digits = i == row ? first_number : number;
+            snprintf(head, sizeof(head), "%*d) ", digits, i + 1);
+            shellBufferAppendString(&menu, &length, &capacity, head);
+            shellBufferAppendString(&menu, &length, &capacity, frame->for_values[i]);
+            int at = start + digits + 2 + shellTextWidth(frame->for_values[i]);
+            const int next = start + column;
+            while (i + rows < count && at < next) {
+                const bool tab = next / 8 > at / 8;
+                shellBufferAppendChar(&menu, &length, &capacity, tab ? '\t' : ' ');
+                at += tab ? 8 - at % 8 : 1;
+            }
+        }
+        shellBufferAppendChar(&menu, &length, &capacity, '\n');
+    }
+    shellFdPrintf(STDERR_FILENO, "%s", menu ? menu : "");
+    free(menu);
+}
+
+/* Asks until an answer comes that isn't empty, and gives the variable what it picks: nothing for an answer that is no
+ * number of the menu. False at the end of the input, and the loop is over with status 1. */
+static bool shellSelectNext(VM *vm, ShellLoopFrame *frame) {
+    bool picked = false;
+    shellRuntimeEnterCondition();
+    while (!picked) {
+        if (frame->shows_menu) {
+            shellSelectShowMenu(frame);
+        }
+        frame->shows_menu = false;
+        const char *prompt = shellSafeGetenv("PS3");
+        fflush(stdout);
+        shellFdPrintf(STDERR_FILENO, "%s", prompt ? prompt : "#? ");
+        (void)vmBuiltinShellRead(vm, 0, NULL);
+        const char *reply = shellSafeGetenv("REPLY");
+        if (gShellRuntime.last_status != 0 || !reply) {
+            putchar('\n');
+            fflush(stdout);
+            break;
+        }
+        frame->shows_menu = *reply == '\0';
+        if (*reply) {
+            char *end = NULL;
+            errno = 0;
+            const long long number = strtoll(reply, &end, 10);
+            const bool is_number = end != reply && errno == 0 && end[strspn(end, " \t\n")] == '\0';
+            const bool known = is_number && number >= 1 && (unsigned long long)number <= frame->for_count;
+            picked = shellAssignLoopVariable(vm, frame->for_variable, known ? frame->for_values[number - 1] : "");
+            break;
+        }
+    }
+    shellUpdateStatus(picked ? 0 : 1);
+    shellRuntimeLeaveCondition();
+    frame->for_active = picked;
+    frame->status = picked ? frame->status : 1;
+    return picked;
+}
+
 static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
     shellNoteChunkLine(vm);
     VM *previous_vm = shellSwapCurrentVm(vm);
@@ -932,6 +1081,7 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
 
     ShellLoopKind kind = SHELL_LOOP_KIND_WHILE;
     bool until_flag = false;
+    bool is_select = false;
     size_t redir_count = 0;
     ShellLoopCommand condition = {0};
     ShellLoopCommand body = {0};
@@ -951,6 +1101,9 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
                     if (strcmp(key, "mode") == 0) {
                         if (strcasecmp(value, "for") == 0) {
                             kind = SHELL_LOOP_KIND_FOR;
+                        } else if (strcasecmp(value, "select") == 0) {
+                            kind = SHELL_LOOP_KIND_FOR;
+                            is_select = true;
                         } else if (strcasecmp(value, "cfor") == 0) {
                             kind = SHELL_LOOP_KIND_CFOR;
                         } else if (strcasecmp(value, "until") == 0) {
@@ -997,6 +1150,8 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
         return result;
     }
 
+    frame->is_select = is_select;
+    frame->shows_menu = is_select;
     frame->scope_depth = gShellSubshellStackSize;
     frame->skip_body = parent_skip;
     frame->keep_status = parent_skip;
@@ -1008,6 +1163,7 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
     size_t redir_backup_count = 0;
 
     bool ok = true;
+    bool asks = false;
 
     int payload_total = (arg_count > 0) ? arg_count - 1 : 0;
     size_t meta_payload = condition_words + body_words;
@@ -1114,11 +1270,14 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
             frame->skip_body = true;
             frame->for_active = false;
         } else {
-            if (gShellRuntime.xtrace_enabled) {
-                frame->trace_header = shellLoopHeaderAsWritten(frame->for_variable, &args[value_start_index], value_count);
-                shellTraceLine("%s", frame->trace_header ? frame->trace_header : "for");
+            if (gShellRuntime.xtrace_enabled || shellCompoundIsWatched()) {
+                frame->trace_header = shellLoopHeaderAsWritten(is_select ? "select" : "for", frame->for_variable,
+                                                                &args[value_start_index], value_count);
+                shellLoopTellHeader(frame);
             }
-            if (!shellAssignLoopVariable(vm, frame->for_variable, frame->for_values[0])) {
+            if (is_select) {
+                asks = true; /* once the loop's input is the one its redirections give */
+            } else if (!shellAssignLoopVariable(vm, frame->for_variable, frame->for_values[0])) {
                 frame->skip_body = true;
                 frame->break_pending = true;
                 ok = false;
@@ -1204,6 +1363,10 @@ static Value shellLoopCall(VM *vm, int arg_count, Value *args) {
                 redir_cmd.redir_count = 0;
             }
         }
+    }
+
+    if (ok && asks && !shellSelectNext(vm, frame)) {
+        frame->skip_body = true;
     }
 
     if (!ok) {
@@ -1333,10 +1496,17 @@ Value vmBuiltinShellCase(VM *vm, int arg_count, Value *args) {
         subject_text = subject_spec ? subject_spec : "";
         subject_flags = 0;
     }
-    if (gShellRuntime.xtrace_enabled) {
+    if (gShellRuntime.xtrace_enabled || shellCompoundIsWatched()) {
         char *written = shellWordAsWritten(subject_text, strlen(subject_text));
-        shellTraceLine("case %s in", written ? written : "");
+        if (gShellRuntime.xtrace_enabled) {
+            shellTraceLine("case %s in", written ? written : "");
+        }
+        shellCompoundStarts("case ", written ? written : "", " in ");
         free(written);
+        if (gShellExitRequested) {
+            (void)shellCaseStackPush("");
+            goto cleanup;
+        }
     }
     char *expanded_subject = shellExpandWhole(subject_text, subject_flags, subject_meta, subject_meta_len, NULL, NULL);
     if (!expanded_subject) {
@@ -1499,7 +1669,6 @@ static bool shellEvaluateFileBinary(const char *left,
                                     const char *op,
                                     const char *right,
                                     bool *out_result);
-static bool shellSetOptionIsOn(const char *name);
 static bool shellParseLong(const char *text, long *out_value);
 static const char *shellHelpUsageOf(const char *command);
 static bool shellMakeArray(const char *name, bool keyed);
@@ -1602,7 +1771,7 @@ static bool shellTestIsUnaryOperator(const char *token) {
     }
     static const char *const kUnaryOps[] = {
         "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-o", "-p", "-r", "-s", "-t",
-        "-u", "-v", "-w", "-x", "-L", "-S", "-O", "-G", "-N", "-n", "-z"
+        "-u", "-v", "-R", "-w", "-x", "-L", "-S", "-O", "-G", "-N", "-n", "-z"
     };
     for (size_t i = 0; i < sizeof(kUnaryOps) / sizeof(kUnaryOps[0]); ++i) {
         if (strcmp(token, kUnaryOps[i]) == 0) {
@@ -1699,6 +1868,14 @@ static bool shellTestVariableIsSet(const char *name) {
     return is_set;
 }
 
+/* -R: a reference that has its target. */
+static bool shellTestIsNameRef(const char *name) {
+    char *target = shellIsNameRef(name) ? shellNameRefTarget(name) : NULL;
+    const bool is = target != NULL;
+    free(target);
+    return is;
+}
+
 static bool shellTestApplyUnary(const char *op, const char *operand, bool *out_result) {
     if (!op || !out_result) {
         return false;
@@ -1719,6 +1896,10 @@ static bool shellTestApplyUnary(const char *op, const char *operand, bool *out_r
     bool result = false;
     if (strcmp(op, "-v") == 0) {
         *out_result = shellTestVariableIsSet(value);
+        return true;
+    }
+    if (strcmp(op, "-R") == 0) {
+        *out_result = shellTestIsNameRef(value);
         return true;
     }
     if (shellTestIsUnaryOperator(op) && shellEvaluateFileUnary(op, value, &result)) {
@@ -2139,8 +2320,8 @@ Value vmBuiltinShellDefineFunction(VM *vm, int arg_count, Value *args) {
     if (shellLoopSkipActive()) {
         goto cleanup;
     }
-    if (arg_count != 3) {
-        runtimeError(vm, "shell define function: expected name, parameters, and body");
+    if (arg_count != 4 || VALUE_TYPE(args[3]) != TYPE_STRING) {
+        runtimeError(vm, "shell define function: expected name, parameters, body and text");
         shellUpdateStatus(1);
         goto cleanup;
     }
@@ -2165,7 +2346,17 @@ Value vmBuiltinShellDefineFunction(VM *vm, int arg_count, Value *args) {
         param_meta = AS_STRING(args[1]);
     }
     ShellCompiledFunction *compiled = (ShellCompiledFunction *)AS_POINTER(args[2]);
-    if (!shellStoreFunction(name, param_meta, compiled)) {
+    if (shellFunctionIsReadonly(name)) {
+        /* The body stays, for a loop comes here with it again. */
+        shellReportRecoverableError(vm, true, "%s: readonly function", name);
+        AS_POINTER(args[2]) = NULL;
+        shellUpdateStatus(1);
+        goto cleanup;
+    }
+    const int line = vm && vm->chunk && vm->chunk->lines && vm->lastInstruction
+                         ? vm->chunk->lines[vm->lastInstruction - vm->chunk->code]
+                         : 0;
+    if (!shellStoreFunction(name, param_meta, compiled, AS_STRING(args[3]) ? AS_STRING(args[3]) : "", line)) {
         shellDisposeCompiledFunction(compiled);
         runtimeError(vm, "shell define function: failed to store '%s'", name);
         shellUpdateStatus(1);
@@ -2697,6 +2888,8 @@ static bool shellCondEvaluateUnary(ShellCondParser *parser, const char *op, cons
         result = text[0] == '\0';
     } else if (op[1] == 'n') {
         result = text[0] != '\0';
+    } else if (op[1] == 'R') {
+        result = shellTestIsNameRef(text);
     } else if (op[1] == 'o') {
         result = shellSetOptionIsOn(text);
     } else if (!shellEvaluateFileUnary(op, text, &result)) {
@@ -2816,114 +3009,6 @@ Value vmBuiltinShellDoubleBracket(VM *vm, int arg_count, Value *args) {
         parser.error = true;
     }
     shellUpdateStatus(parser.error ? 2 : (result ? 0 : 1));
-    return makeVoid();
-}
-
-/* Goes there. With -P, or after `set -P`, by the path without its links. */
-static bool shellDirectoryStackGo(VM *vm, const char *name, bool physical, const char *path, char **new_cwd, char **old_cwd) {
-    gShellCdPhysical = physical;
-    const bool changed = shellDirectoryStackChdir(vm, name, path, new_cwd, old_cwd);
-    gShellCdPhysical = false;
-    return changed;
-}
-
-Value vmBuiltinShellCd(VM *vm, int arg_count, Value *args) {
-    const char *path = NULL;
-    bool physical = shellSetOptionIsOn("physical");
-    ShellOptions options = {.vm = vm, .name = "cd", .letters = "LPe", .arg_count = arg_count, .args = args};
-    int letter;
-    while ((letter = shellOptionsNext(&options)) > 0) {
-        physical = letter == 'e' ? physical : letter == 'P';
-    }
-    if (letter < 0) {
-        return makeVoid();
-    }
-    const int arg_index = options.index;
-    bool print_new_directory = false;
-    if (arg_index < arg_count && VALUE_TYPE(args[arg_index]) == TYPE_STRING && AS_STRING(args[arg_index]) &&
-        strcmp(AS_STRING(args[arg_index]), "-") == 0) {
-        path = shellSafeGetenv("OLDPWD");
-        if (!path) {
-            shellReportRecoverableError(vm, true, "cd: OLDPWD not set");
-            shellUpdateStatus(1);
-            return makeVoid();
-        }
-        print_new_directory = true;
-    }
-
-    int remaining = arg_count - arg_index;
-    if (print_new_directory) {
-        /* cd -: the path is set above. */
-    } else if (remaining <= 0) {
-        /* $HOME, as bash: `HOME=/x cd` goes to /x. In the app it is the app's name (/home). */
-        path = shellSafeGetenv("HOME");
-        if (!path) {
-            runtimeError(vm, "cd: HOME not set");
-            shellUpdateStatus(1);
-            return makeVoid();
-        }
-    } else if (VALUE_TYPE(args[arg_index]) == TYPE_STRING && AS_STRING(args[arg_index])) {
-        if (remaining > 1) {
-            runtimeError(vm, "cd: too many arguments");
-            shellUpdateStatus(1);
-            return makeVoid();
-        }
-        path = AS_STRING(args[arg_index]);
-    } else {
-        runtimeError(vm, "cd: expected directory path");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-    if (!shellDirectoryStackEnsureInitialised(vm, "cd")) {
-        return makeVoid();
-    }
-
-    char *new_cwd = NULL;
-    char *old_cwd = NULL;
-    if (!shellDirectoryStackGo(vm, "cd", physical, path, &new_cwd, &old_cwd)) {
-        return makeVoid();
-    }
-    if (print_new_directory && new_cwd) {
-        printf("%s\n", new_cwd);
-        fflush(stdout);
-    }
-
-    if (!shellDirectoryStackAssignTopOwned(new_cwd)) {
-        shellDirectoryStackReportError(vm, "cd", "out of memory");
-        shellUpdateStatus(1);
-        if (old_cwd) {
-            (void)SHELL_CHDIR(old_cwd);
-            shellDirectoryStackEnsureInitialised(vm, "cd");
-            (void)shellDirectoryStackUpdateEnvironment(NULL, old_cwd);
-        }
-        free(old_cwd);
-        return makeVoid();
-    }
-
-    if (!shellDirectoryStackUpdateEnvironment(old_cwd, gShellRuntime.dir_stack[0])) {
-        const char *readonly = shellReadonlyGetErrorName();
-        if (old_cwd) {
-            (void)SHELL_CHDIR(old_cwd);
-            if (!shellDirectoryStackAssignTopOwned(old_cwd)) {
-                free(old_cwd);
-            }
-            old_cwd = NULL;
-        } else {
-            (void)shellDirectoryStackAssignTopOwned(NULL);
-        }
-        if (errno == EPERM && readonly && *readonly) {
-            runtimeError(vm, "cd: %s: readonly variable", readonly);
-        } else if (errno != 0) {
-            runtimeError(vm, "cd: %s", strerror(errno));
-        } else {
-            runtimeError(vm, "cd: failed to update environment");
-        }
-        shellUpdateStatus(1);
-        free(old_cwd);
-        return makeVoid();
-    }
-    free(old_cwd);
-    shellUpdateStatus(0);
     return makeVoid();
 }
 
@@ -4672,132 +4757,6 @@ Value vmBuiltinShellPscalasm(VM *vm, int arg_count, Value *args) {
 
 static int shellFlushBuiltinOutput(VM *vm, const char *name);
 
-/* pushd and popd have moved by now: bash reports a failed write and still succeeds. */
-static void shellDirectoryStackReport(VM *vm, const char *name) {
-    shellDirectoryStackPrint();
-    (void)shellFlushBuiltinOutput(vm, name);
-}
-
-Value vmBuiltinShellDirs(VM *vm, int arg_count, Value *args) {
-    (void)args;
-    if (arg_count > 0) {
-        runtimeError(vm, "dirs: unexpected arguments");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-    if (!shellDirectoryStackEnsureInitialised(vm, "dirs")) {
-        return makeVoid();
-    }
-    shellDirectoryStackPrint();
-    shellUpdateStatus(0);
-    return makeVoid();
-}
-
-Value vmBuiltinShellPushd(VM *vm, int arg_count, Value *args) {
-    if (!shellDirectoryStackEnsureInitialised(vm, "pushd")) {
-        return makeVoid();
-    }
-
-    if (arg_count > 1) {
-        runtimeError(vm, "pushd: too many arguments");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-
-    if (arg_count == 0) {
-        if (gShellRuntime.dir_stack_count < 2) {
-            runtimeError(vm, "pushd: no other directory");
-            shellUpdateStatus(1);
-            return makeVoid();
-        }
-        char *new_cwd = NULL;
-        char *old_cwd = NULL;
-        if (!shellDirectoryStackGo(vm, "pushd", shellSetOptionIsOn("physical"), gShellRuntime.dir_stack[1], &new_cwd, &old_cwd)) {
-            return makeVoid();
-        }
-        char *old_top = gShellRuntime.dir_stack[0];
-        char *second = gShellRuntime.dir_stack[1];
-        gShellRuntime.dir_stack[0] = new_cwd;
-        gShellRuntime.dir_stack[1] = old_top;
-        free(second);
-        gShellRuntime.dir_stack_initialised = true;
-        shellDirectoryStackUpdateEnvironment(old_cwd, gShellRuntime.dir_stack[0]);
-        free(old_cwd);
-        shellDirectoryStackReport(vm, "pushd");
-        shellUpdateStatus(0);
-        return makeVoid();
-    }
-
-    if (VALUE_TYPE(args[0]) != TYPE_STRING || !AS_STRING(args[0])) {
-        runtimeError(vm, "pushd: expected directory path");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-
-    size_t needed = gShellRuntime.dir_stack_count + 1;
-    if (!shellDirectoryStackEnsureCapacity(needed)) {
-        runtimeError(vm, "pushd: out of memory");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-
-    char *new_cwd = NULL;
-    char *old_cwd = NULL;
-    if (!shellDirectoryStackGo(vm, "pushd", shellSetOptionIsOn("physical"), AS_STRING(args[0]), &new_cwd, &old_cwd)) {
-        return makeVoid();
-    }
-
-    size_t count = gShellRuntime.dir_stack_count;
-    memmove(&gShellRuntime.dir_stack[1], &gShellRuntime.dir_stack[0], count * sizeof(char *));
-    gShellRuntime.dir_stack[0] = new_cwd;
-    gShellRuntime.dir_stack_count = count + 1;
-    gShellRuntime.dir_stack_initialised = true;
-    shellDirectoryStackUpdateEnvironment(old_cwd, gShellRuntime.dir_stack[0]);
-    free(old_cwd);
-    shellDirectoryStackReport(vm, "pushd");
-    shellUpdateStatus(0);
-    return makeVoid();
-}
-
-Value vmBuiltinShellPopd(VM *vm, int arg_count, Value *args) {
-    (void)args;
-    if (!shellDirectoryStackEnsureInitialised(vm, "popd")) {
-        return makeVoid();
-    }
-    if (arg_count > 0) {
-        runtimeError(vm, "popd: unexpected arguments");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-    if (gShellRuntime.dir_stack_count <= 1) {
-        runtimeError(vm, "popd: directory stack empty");
-        shellUpdateStatus(1);
-        return makeVoid();
-    }
-
-    char *new_cwd = NULL;
-    char *old_cwd = NULL;
-    if (!shellDirectoryStackGo(vm, "popd", shellSetOptionIsOn("physical"), gShellRuntime.dir_stack[1], &new_cwd, &old_cwd)) {
-        return makeVoid();
-    }
-
-    size_t count = gShellRuntime.dir_stack_count;
-    char *removed = gShellRuntime.dir_stack[0];
-    char *target_entry = gShellRuntime.dir_stack[1];
-    free(removed);
-    memmove(&gShellRuntime.dir_stack[0], &gShellRuntime.dir_stack[1], (count - 1) * sizeof(char *));
-    gShellRuntime.dir_stack_count = count - 1;
-    gShellRuntime.dir_stack[gShellRuntime.dir_stack_count] = NULL;
-    free(target_entry);
-    gShellRuntime.dir_stack[0] = new_cwd;
-    gShellRuntime.dir_stack_initialised = true;
-    shellDirectoryStackUpdateEnvironment(old_cwd, gShellRuntime.dir_stack[0]);
-    free(old_cwd);
-    shellDirectoryStackReport(vm, "popd");
-    shellUpdateStatus(0);
-    return makeVoid();
-}
-
 Value vmBuiltinShellFinger(VM *vm, int arg_count, Value *args) {
     const char *target_user = NULL;
     if (arg_count > 1) {
@@ -6018,6 +5977,7 @@ typedef struct {
     int width;     /* below 0, the blanks come behind */
     int precision; /* -1 without one */
     char letter;
+    char *time_format; /* between the brackets of %(...)T */
 } ShellPrintfSpec;
 
 static void shellPrintfSend(ShellPrintf *p, size_t count) {
@@ -6148,6 +6108,21 @@ static const char *shellPrintfReadSpec(ShellPrintf *p, const char *cursor, Shell
         cursor = shellPrintfReadCount(p, cursor + 1, &spec->precision);
     }
     cursor += strspn(cursor, "hjlLtz");
+    if (*cursor == '(') {
+        const char *end = cursor + 1;
+        for (int open = 1; *end && (open += *end == '(' ? 1 : *end == ')' ? -1 : 0) > 0;) {
+            end++;
+        }
+        if (*end && end[1] == 'T') {
+            spec->time_format = strndup(cursor + 1, (size_t)(end - cursor - 1));
+            cursor = end + 1;
+        } else {
+            const char wrong[2] = {*end ? end[1] : '\0', '\0'};
+            shellPrintfFails(p);
+            shellReportRecoverableError(p->vm, true, "printf: warning: `%s': invalid time format specification", wrong);
+            return NULL;
+        }
+    }
     spec->letter = *cursor;
     return cursor;
 }
@@ -6227,6 +6202,17 @@ static void shellPrintfQuoted(ShellPrintf *p, ShellPrintfSpec *spec, const char 
     free(cut);
 }
 
+/* %(...)T: a time in seconds, as strftime writes it. -1 is now, as is no argument, and -2 when this shell began. */
+static void shellPrintfTime(ShellPrintf *p, const ShellPrintfSpec *spec) {
+    const long long given = p->index < p->arg_count ? shellPrintfSigned(p) : -1;
+    const time_t seconds = given == -1 ? time(NULL) : given == -2 ? shellStartTime() : (time_t)given;
+    char *text = shellTimeText(spec->time_format && *spec->time_format ? spec->time_format : "%X", seconds);
+    if (text) {
+        shellPrintfText(p, spec, text, strlen(text));
+    }
+    free(text);
+}
+
 /* One conversion. False if printf ends there. */
 static bool shellPrintfConvert(ShellPrintf *p, ShellPrintfSpec *spec, size_t pass_start) {
     char fixed[32];
@@ -6268,6 +6254,12 @@ static bool shellPrintfConvert(ShellPrintf *p, ShellPrintfSpec *spec, size_t pas
             shellPrintfText(p, spec, text, strlen(text));
             return true;
         }
+        case 'T':
+            if (spec->time_format) {
+                shellPrintfTime(p, spec);
+                return true;
+            }
+            break;
         case 'b':
             return shellPrintfWithEscapes(p, spec, shellPrintfNextArgument(p));
         case 'q':
@@ -6293,10 +6285,11 @@ static bool shellPrintfConvert(ShellPrintf *p, ShellPrintfSpec *spec, size_t pas
             return !gShellExpansionFailed;
         }
         default:
-            shellPrintfFails(p);
-            shellReportRecoverableError(p->vm, true, "printf: `%c': invalid format character", spec->letter);
-            return false;
+            break;
     }
+    shellPrintfFails(p);
+    shellReportRecoverableError(p->vm, true, "printf: `%c': invalid format character", spec->letter);
+    return false;
 }
 
 /* Once over the format. False if printf ends there, whatever arguments are left. */
@@ -6323,12 +6316,19 @@ static bool shellPrintfPass(ShellPrintf *p, const char *format) {
         }
         ShellPrintfSpec spec;
         const char *letter = shellPrintfReadSpec(p, cursor + 1, &spec);
+        if (!letter) {
+            /* A time format that isn't one: the % is itself, and what follows is read again. */
+            shellPrintfAdd(p, cursor++, 1);
+            continue;
+        }
         if (!*letter) {
             shellPrintfFails(p);
             shellReportRecoverableError(p->vm, true, "printf: `%s': missing format character", cursor);
             return false;
         }
-        if (!shellPrintfConvert(p, &spec, pass_start)) {
+        const bool goes_on = shellPrintfConvert(p, &spec, pass_start);
+        free(spec.time_format);
+        if (!goes_on) {
             return false;
         }
         cursor = letter + 1;
@@ -6464,7 +6464,7 @@ static bool shellTargetTakesList(VM *vm, const char *builtin_name, const char *n
 
 /* All of the array at once: each element that is stored alone writes the whole of it again. */
 static bool shellTargetStoreList(const char *name, const ShellLiteralArray *list) {
-    char *text = shellLiteralText(name, list, false);
+    char *text = shellLiteralText(name, list, false, false);
     const bool ok = text && shellAssignVariable(name, text + strlen(name) + 1, true);
     free(text);
     return ok;
@@ -7154,16 +7154,15 @@ Value vmBuiltinShellBind(VM *vm, int arg_count, Value *args) {
     return makeVoid();
 }
 
-static void shellDeclarePrintQuoted(const char *value) {
-    FILE *out = stdout;
-    fputc('"', out);
+static void shellTextAddQuoted(ShellText *out, const char *value) {
+    shellTextAdd(out, "\"");
     for (const char *cursor = value; *cursor; ++cursor) {
         if (strchr("\"\\$`", *cursor)) {
-            fputc('\\', out);
+            shellTextAdd(out, "\\");
         }
-        fputc(*cursor, out);
+        shellTextAddSlice(out, cursor, 1);
     }
-    fputc('"', out);
+    shellTextAdd(out, "\"");
 }
 
 /* Control characters only: the rest of a value prints as it is. */
@@ -7259,36 +7258,50 @@ static char *shellSetQuoteValue(const char *value) {
     return quoted;
 }
 
-static void shellDeclarePrintElementText(const char *text) {
+static void shellTextAddElement(ShellText *out, const char *text) {
     char *quoted = shellValueHasControlChar(text) ? shellAnsiQuoteValue(text) : NULL;
     if (quoted) {
-        fputs(quoted, stdout);
+        shellTextAdd(out, quoted);
         free(quoted);
     } else {
-        shellDeclarePrintQuoted(text);
+        shellTextAddQuoted(out, text);
     }
 }
 
-static void shellDeclarePrintArrayValues(const ShellArrayVariable *array_var) {
+static void shellDeclarePrintElementText(const char *text) {
+    ShellText out = {0};
+    shellTextAddElement(&out, text);
+    shellTextPrint(&out);
+}
+
+/* ([0]="x" [1]="y"), or as ${a[@]@K} has it: 0 "x" 1 "y". */
+static void shellTextAddArray(ShellText *out, const ShellArrayVariable *array_var, bool declared) {
     const bool keyed = shellArrayIsKeyed(array_var);
-    fputc('(', stdout);
+    shellTextAdd(out, declared ? "(" : "");
     for (size_t i = 0; i < array_var->count; ++i) {
         const char *key = array_var->keys ? array_var->keys[i] : NULL;
-        if (i > 0) {
-            fputc(' ', stdout);
-        }
+        char number[24];
         if (!key) {
-            printf("[%zu]=", i);
-        } else if (keyed && (shellValueHasControlChar(key) || shellValueHasMetas(key) || strcmp(key, "@") == 0)) {
-            fputc('[', stdout);
-            shellDeclarePrintElementText(key);
-            fputs("]=", stdout);
-        } else {
-            printf("[%s]=", key);
+            snprintf(number, sizeof(number), "%zu", i);
         }
-        shellDeclarePrintElementText(array_var->values[i] ? array_var->values[i] : "");
+        shellTextAdd(out, i > 0 ? " " : "");
+        shellTextAdd(out, declared ? "[" : "");
+        if (key && keyed && (shellValueHasControlChar(key) || shellValueHasMetas(key) || strcmp(key, "@") == 0)) {
+            shellTextAddElement(out, key);
+        } else {
+            shellTextAdd(out, key ? key : number);
+        }
+        shellTextAdd(out, declared ? "]=" : " ");
+        shellTextAddElement(out, array_var->values[i] ? array_var->values[i] : "");
     }
-    fputs(keyed && array_var->count > 0 ? " )" : ")", stdout);
+    shellTextAdd(out, keyed && array_var->count > 0 ? " " : "");
+    shellTextAdd(out, declared ? ")" : "");
+}
+
+static void shellDeclarePrintArrayValues(const ShellArrayVariable *array_var) {
+    ShellText out = {0};
+    shellTextAddArray(&out, array_var, true);
+    shellTextPrint(&out);
 }
 
 /* The attributes declare -p shows for a name, and declare's listings choose by. */
@@ -7300,11 +7313,17 @@ static size_t shellDeclareFlags(const char *name, const ShellArrayVariable *arra
     if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER)) {
         flags[count++] = 'i';
     }
+    if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_NAMEREF)) {
+        flags[count++] = 'n';
+    }
     if (shellReadonlyContains(name)) {
         flags[count++] = 'r';
     }
     if (shellVariableIsExported(name)) {
         flags[count++] = 'x';
+    }
+    if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_CAPITAL)) {
+        flags[count++] = 'c';
     }
     if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_LOWER)) {
         flags[count++] = 'l';
@@ -7319,11 +7338,20 @@ static size_t shellDeclareFlags(const char *name, const ShellArrayVariable *arra
 /* Declared, and given no value since. */
 static bool shellVariableHasNoValue(const char *name) {
     const ShellLocalVariable *local = shellLocalScopeFind(name);
+    if (!local && shellOwnVariableIs(name, SHELL_OWN_IS_ARRAY)) {
+        return !shellArrayRegistryFindConst(name) && strcmp(name, "PIPESTATUS") != 0;
+    }
     return local ? local->no_value : shellVariableHasAttribute(name, SHELL_VAR_ATTR_DECLARED) || shellExportIsPending(name);
 }
 
 /* declare -p: a line that sets it back. False if it is not there. */
 static bool shellDeclarePrintVariable(const char *name) {
+    if (gShellNameRefSelfDepth == 0) {
+        shellNameRefSelf(true);
+        const bool printed = shellDeclarePrintVariable(name);
+        shellNameRefSelf(false);
+        return printed;
+    }
     bool is_set = false;
     char *value = shellLookupParameterValueInternal(name, strlen(name), &is_set);
     const ShellArrayVariable *array_var = shellArrayRegistryFindConst(name);
@@ -7334,13 +7362,17 @@ static bool shellDeclarePrintVariable(const char *name) {
     }
     char flags[8];
     size_t count = shellDeclareFlags(name, array_var, flags);
+    if (!array_var && shellOwnVariableIs(name, SHELL_OWN_IS_ARRAY)) {
+        flags[count++] = 'a'; /* FUNCNAME, outside of any function */
+        flags[count] = '\0';
+    }
     printf("declare -%s %s", count ? flags : "-", name);
     if (array_var && !no_value) {
         fputc('=', stdout);
         shellDeclarePrintArrayValues(array_var);
     } else if (is_set && !array_var) {
         fputc('=', stdout);
-        shellDeclarePrintQuoted(value);
+        shellDeclarePrintElementText(value);
     }
     fputc('\n', stdout);
     free(value);
@@ -7349,12 +7381,11 @@ static bool shellDeclarePrintVariable(const char *name) {
 
 static void shellExportListAdd(char ***names, size_t *count, size_t *capacity, const char *name, size_t len);
 
-/* Bash's byte order. A name it has set by the time a script starts counts if it has a value
- * here, though nothing in the environment holds it. */
-static char **shellVariableNamesSorted(size_t *out_count) {
-    static const char *const kShellOwnVariables[] = {
-        "BASH", "BASH_VERSINFO", "BASH_VERSION", "EUID", "HOSTNAME", "HOSTTYPE", "IFS", "MACHTYPE", "OPTERR", "OPTIND",
-        "OSTYPE", "PPID", "PS4", "PWD", "UID", "_"
+/* Bash's byte order. A name it has set by the time a script starts counts if it has a value here, though nothing in the
+ * environment holds it. `all` adds the shell's own that `set` doesn't show. */
+static char **shellVariableNamesSorted(size_t *out_count, bool all) {
+    static const char *const kSetAtTheStart[] = {
+        "BASH", "BASH_VERSION", "HOSTNAME", "HOSTTYPE", "IFS", "MACHTYPE", "OPTERR", "OSTYPE", "PS4", "PWD", "TERM", "_"
     };
     char **names = NULL;
     size_t count = 0;
@@ -7382,8 +7413,16 @@ static char **shellVariableNamesSorted(size_t *out_count) {
             }
         }
     }
-    for (size_t i = 0; i < sizeof(kShellOwnVariables) / sizeof(kShellOwnVariables[0]); ++i) {
-        const char *name = kShellOwnVariables[i];
+    for (int own = 0; own < SHELL_OWN_COUNT; ++own) {
+        const char *name = kShellOwnVariables[own].name;
+        if ((all || (kShellOwnVariables[own].ways & SHELL_OWN_LISTED)) && own != SHELL_OWN_EXSH_VERSINFO &&
+            shellOwnVariableFind(name, strlen(name)) == own) {
+            shellRefreshSpecialArray(name, strlen(name));
+            shellExportListAdd(&names, &count, &capacity, name, strlen(name));
+        }
+    }
+    for (size_t i = 0; i < sizeof(kSetAtTheStart) / sizeof(kSetAtTheStart[0]); ++i) {
+        const char *name = kSetAtTheStart[i];
         bool is_set = false;
         free(shellLookupParameterValueInternal(name, strlen(name), &is_set));
         if (is_set) {
@@ -7411,7 +7450,8 @@ static char **shellVariableNamesSorted(size_t *out_count) {
 /* declare -p: all of them. With attribute letters, those that have any of them, and with a kind of array only those. */
 static void shellDeclarePrintAll(const char *wanted, char kind) {
     size_t count = 0;
-    char **names = shellVariableNamesSorted(&count);
+    shellNameRefSelf(true);
+    char **names = shellVariableNamesSorted(&count, true);
     for (size_t i = 0; i < count; ++i) {
         char flags[8];
         shellDeclareFlags(names[i], shellArrayRegistryFindConst(names[i]), flags);
@@ -7421,12 +7461,16 @@ static void shellDeclarePrintAll(const char *wanted, char kind) {
         free(names[i]);
     }
     free(names);
+    shellNameRefSelf(false);
 }
 
-/* `set` and `declare` alone, one line each that sets it back. What has no value stays out. */
+static void shellDeclarePrintFunctions(unsigned wanted, bool names_only, bool with_attributes);
+
+/* `set` and `declare` alone, one line each that sets it back, then the functions. What has no value stays out. */
 static void shellSetPrintAll(void) {
     size_t count = 0;
-    char **names = shellVariableNamesSorted(&count);
+    shellNameRefSelf(true);
+    char **names = shellVariableNamesSorted(&count, false);
     for (size_t i = 0; i < count; ++i) {
         const char *name = names[i];
         bool is_set = false;
@@ -7445,27 +7489,103 @@ static void shellSetPrintAll(void) {
         free(names[i]);
     }
     free(names);
+    shellNameRefSelf(false);
+    if (!shellRuntimePosixMode()) {
+        shellDeclarePrintFunctions(0, false, false);
+    }
     fflush(stdout);
 }
 
-static void shellDeclarePrintFunctions(void) {
-    pthread_mutex_lock(&gShellFunctionTableMutex);
-    for (size_t i = 0; i < gShellFunctionCount; ++i) {
-        if (gShellFunctions[i].name) {
-            printf("declare -f %s\n", gShellFunctions[i].name);
-        }
+static int shellCompareEnvStrings(const void *lhs, const void *rhs) {
+    const char *const *a = (const char *const *)lhs;
+    const char *const *b = (const char *const *)rhs;
+    if (!a || !b) {
+        return 0;
     }
-    pthread_mutex_unlock(&gShellFunctionTableMutex);
+    if (!*a) {
+        return *b ? -1 : 0;
+    }
+    if (!*b) {
+        return 1;
+    }
+    return strcmp(*a, *b);
 }
 
-/* NAME, NAME=VALUE, NAME+=VALUE, or one of these for NAME[SUBSCRIPT]: a word of a declaration. */
-typedef struct {
-    char *name;
-    const char *subscript; /* NULL without one */
-    size_t subscript_len;
-    const char *value; /* NULL without one */
-    bool append;
-} ShellDeclareWord;
+enum { SHELL_FUNCTION_TRACED = 1, SHELL_FUNCTION_EXPORTED = 2, SHELL_FUNCTION_READONLY = 4 };
+
+/* NAME () and the body, as a definition. */
+static void shellPrintFunction(const char *name, const ShellFunctionLook *look) {
+    printf("%s () \n%s\n", name, look->text ? look->text : "{ \n    :\n}");
+}
+
+static void shellPrintFunctionAttributes(const char *name, const ShellFunctionLook *look) {
+    printf("declare -f%s%s%s %s\n", look->readonly ? "r" : "", look->traced ? "t" : "", look->exported ? "x" : "", name);
+}
+
+static unsigned shellFunctionAttributes(const ShellFunctionLook *look) {
+    return (look->traced ? SHELL_FUNCTION_TRACED : 0u) | (look->exported ? SHELL_FUNCTION_EXPORTED : 0u) |
+           (look->readonly ? SHELL_FUNCTION_READONLY : 0u);
+}
+
+/* All those with one of the attributes asked for, or without any wish all of them, by name. */
+static void shellDeclarePrintFunctions(unsigned wanted, bool names_only, bool with_attributes) {
+    pthread_mutex_lock(&gShellFunctionTableMutex);
+    size_t count = 0;
+    char **names = (char **)calloc(gShellFunctionCount + 1, sizeof(char *));
+    for (size_t i = 0; names && i < gShellFunctionCount; ++i) {
+        names[count] = strdup(gShellFunctions[i].name);
+        count += names[count] != NULL;
+    }
+    pthread_mutex_unlock(&gShellFunctionTableMutex);
+    if (count > 1) {
+        qsort(names, count, sizeof(char *), shellCompareEnvStrings);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        ShellFunctionLook look = shellFunctionLookUp(names[i]);
+        const unsigned has = shellFunctionAttributes(&look);
+        if (look.known && (!wanted || (has & wanted))) {
+            if (!names_only) {
+                shellPrintFunction(names[i], &look);
+            }
+            if (names_only || (has && with_attributes)) {
+                shellPrintFunctionAttributes(names[i], &look);
+            }
+        }
+        shellFunctionLookFree(&look);
+        free(names[i]);
+    }
+    free(names);
+}
+
+/* declare -f NAME, export -f and readonly -f with attributes to give or to take. Only the last two tell of a name
+ * that is no function. */
+static int shellFunctionsSetAttributes(VM *vm, const char *builtin_name, unsigned set, unsigned clear, int arg_count,
+                                       Value *args, int index) {
+    int status = 0;
+    for (; index < arg_count; ++index) {
+        const char *name = shellWordAt(arg_count, args, index);
+        pthread_mutex_lock(&gShellFunctionTableMutex);
+        ShellFunctionEntry *entry = shellFindFunctionEntryUnlocked(name);
+        const bool known = entry != NULL;
+        const bool refused = entry && entry->readonly && (clear & SHELL_FUNCTION_READONLY);
+        if (entry && !refused) {
+            entry->traced = (entry->traced || (set & SHELL_FUNCTION_TRACED)) && !(clear & SHELL_FUNCTION_TRACED);
+            entry->exported = (entry->exported || (set & SHELL_FUNCTION_EXPORTED)) && !(clear & SHELL_FUNCTION_EXPORTED);
+            entry->readonly = entry->readonly || (set & SHELL_FUNCTION_READONLY);
+        }
+        pthread_mutex_unlock(&gShellFunctionTableMutex);
+        if (known && !refused && ((set | clear) & SHELL_FUNCTION_EXPORTED)) {
+            shellFunctionPutInEnvironment(name);
+        }
+        if (refused) {
+            shellReportRecoverableError(vm, true, "%s: %s: readonly function", builtin_name, name);
+        } else if (!known && (strcmp(builtin_name, "export") == 0 || strcmp(builtin_name, "readonly") == 0)) {
+            shellReportRecoverableError(vm, true, "%s: %s: not a function", builtin_name, name);
+        }
+        status = known && !refused ? status : 1;
+    }
+    return status;
+}
 
 /* False if it is none of them. The name is the caller's to free either way. */
 static bool shellSplitDeclareWord(const char *text, ShellDeclareWord *word) {
@@ -7492,6 +7612,7 @@ typedef struct {
     unsigned set_attributes;
     unsigned clear_attributes;
     int exported; /* 1 for -x, -1 for +x */
+    bool inherits; /* local -I: it begins as the one outside is */
 } ShellDeclaration;
 
 /* A function can't give a read-only local of its own a value, nor make a local that hides a read-only global. A caller's
@@ -7509,6 +7630,12 @@ static bool shellVariableIsSet(const char *name) {
 
 /* declare -a, declare -A, or a subscript on a name that is no array yet. A value it has is its element 0 from then on. */
 static bool shellMakeArray(const char *name, bool keyed) {
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        const bool made = *target && shellMakeArray(target, keyed);
+        free(target);
+        return made;
+    }
     if (shellArrayRegistryFindConst(name)) {
         return true;
     }
@@ -7634,8 +7761,118 @@ static bool shellTargetStore(VM *vm, const char *builtin_name, const char *targe
     return ok;
 }
 
+static bool shellDeclareName(VM *vm, const ShellDeclaration *how, const ShellDeclareWord *word);
+
+/* declare -n: what it is to stand for has to be a name, and not its own. A local may name the variable that it would hide:
+ * then there is no local, and the name means the outer one. */
+static bool shellDeclareNameRef(VM *vm, const ShellDeclaration *how, const ShellDeclareWord *word) {
+    const char *name = word->name;
+    char *held = word->value ? strdup(word->value) : shellIsNameRef(name) ? NULL : shellLookupParameterValue(name, strlen(name));
+    bool is_new_local = how->local && !shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name);
+    if (is_new_local && !word->value) {
+        free(held);
+        held = NULL;
+    }
+    bool ok = true;
+    if (word->subscript || how->kind || (!is_new_local && shellArrayRegistryFindConst(name) && !shellIsNameRef(name))) {
+        ok = !word->value && !word->subscript && how->kind && !shellArrayRegistryFindConst(name);
+        if (!ok) {
+            shellReportRecoverableError(vm, true, "%s: %s: reference variable cannot be an array", how->builtin_name, name);
+        }
+    } else if (word->value && !*word->value) {
+        shellReportRecoverableError(vm, true, "%s: `': not a valid identifier", how->builtin_name);
+        ok = false;
+    } else if (held && *held) {
+        ShellDeclareWord target;
+        if (!shellSplitDeclareWord(held, &target) || target.value) {
+            shellReportRecoverableError(vm, true, "%s: `%s': invalid variable name for name reference", how->builtin_name, held);
+            ok = false;
+        } else if (strcmp(target.name, name) == 0) {
+            if (how->local) {
+                shellReportRecoverableError(vm, true, "%s: warning: %s: circular name reference", how->builtin_name, name);
+                free(target.name);
+                free(held);
+                return true;
+            }
+            shellReportRecoverableError(vm, true, "%s: %s: nameref variable self references not allowed", how->builtin_name, name);
+            ok = false;
+        }
+        free(target.name);
+    }
+    free(held);
+    if (!ok) {
+        return false;
+    }
+    atomic_store_explicit(&gShellNameRefsMade, true, memory_order_relaxed);
+    ShellDeclaration plain = *how;
+    plain.kind = 0;
+    shellNameRefSelf(true);
+    ok = shellDeclareName(vm, &plain, word);
+    shellNameRefSelf(false);
+    return ok;
+}
+
+/* declare r=5, with r a reference: said of what it stands for. A local of its own is a new variable. */
+static bool shellDeclareThroughNameRef(VM *vm, const ShellDeclaration *how, const ShellDeclareWord *word, char *target) {
+    ShellDeclareWord there = *word;
+    char *subscript = shellNameRefCutSubscript(target);
+    there.name = target;
+    if (subscript && !word->subscript) {
+        there.subscript = subscript;
+        there.subscript_len = strlen(subscript);
+    }
+    ShellDeclaration plain = *how;
+    plain.local = how->local && shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], target) != NULL;
+    return *target && shellDeclareName(vm, &plain, &there);
+}
+
+/* A local that begins with the value and the marks of the one that it hides: `local -I`, or localvar_inherit. */
+static bool shellLocalInherit(ShellLocalScopeFrame *frame, const char *name) {
+    static const unsigned kMarks[] = {SHELL_VAR_ATTR_INTEGER, SHELL_VAR_ATTR_LOWER, SHELL_VAR_ATTR_UPPER, SHELL_VAR_ATTR_CAPITAL};
+    const ShellArrayVariable *outer = shellArrayRegistryFindConst(name);
+    const bool keyed = shellArrayIsKeyed(outer);
+    char *text = outer                       ? shellBuildArrayLiteral(outer)
+                 : shellVariableIsSet(name) ? shellLookupParameterValue(name, strlen(name))
+                                            : NULL;
+    unsigned marks = 0;
+    for (size_t i = 0; i < sizeof(kMarks) / sizeof(kMarks[0]); ++i) {
+        marks |= shellVariableHasAttribute(name, kMarks[i]) ? kMarks[i] : 0u;
+    }
+    bool ok = shellLocalScopeSetOnCurrentFrame(name, outer || !text ? "" : text, false);
+    ShellLocalVariable *local = ok ? shellLocalScopeFrameFind(frame, name) : NULL;
+    if (local) {
+        local->no_value = text == NULL;
+        local->attributes = marks;
+    }
+    if (local && outer) {
+        ok = shellMakeArray(name, keyed) && shellSetTrackedVariable(name, text ? text : "()", true);
+    }
+    free(text);
+    return ok;
+}
+
 static bool shellDeclareName(VM *vm, const ShellDeclaration *how, const ShellDeclareWord *word) {
     const char *name = word->name;
+    if (gShellNameRefSelfDepth == 0) {
+        if (how->set_attributes & SHELL_VAR_ATTR_NAMEREF) {
+            return shellDeclareNameRef(vm, how, word);
+        }
+        const bool fresh = how->local &&
+                           !shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name);
+        const bool itself = fresh || (how->clear_attributes & SHELL_VAR_ATTR_NAMEREF);
+        char *target = itself ? NULL : shellNameRefTarget(name);
+        if (target) {
+            const bool ok = shellDeclareThroughNameRef(vm, how, word, target);
+            free(target);
+            return ok;
+        }
+        if (itself && shellIsNameRef(name)) {
+            shellNameRefSelf(true);
+            const bool ok = shellDeclareName(vm, how, word);
+            shellNameRefSelf(false);
+            return ok;
+        }
+    }
     const bool changes = word->value || (how->clear_attributes & SHELL_VAR_ATTR_READONLY);
     if (how->local ? shellLocalIsRefused(name, changes) : changes && shellReadonlyContains(name)) {
         shellReportRecoverableError(vm, true, "%s%s%s: readonly variable", how->assigns ? "" : how->builtin_name,
@@ -7646,12 +7883,18 @@ static bool shellDeclareName(VM *vm, const ShellDeclaration *how, const ShellDec
         shellReportRecoverableError(vm, true, "%s[]: bad array subscript", name);
         return false;
     }
+    if (how->local && word->value && shellOwnVariableIs(name, SHELL_OWN_NOT_LOCAL)) {
+        shellReportRecoverableError(vm, true, "%s: %s: variable may not be assigned value", how->builtin_name, name);
+        return false;
+    }
     ShellLocalVariable *local = shellLocalScopeFind(name);
     if (how->local) {
         /* One already in this function keeps its value and its marks. */
         ShellLocalScopeFrame *frame = &gShellLocalScopeStack[gShellLocalScopeDepth - 1];
         local = shellLocalScopeFrameFind(frame, name);
-        if (!local && shellLocalScopeSetOnCurrentFrame(name, "", false)) {
+        if (!local && (how->inherits || shellShoptOptionEnabled("localvar_inherit"))) {
+            local = shellLocalInherit(frame, name) ? shellLocalScopeFrameFind(frame, name) : NULL;
+        } else if (!local && shellLocalScopeSetOnCurrentFrame(name, "", false)) {
             local = shellLocalScopeFrameFind(frame, name);
             local->no_value = true;
         }
@@ -7765,13 +8008,37 @@ static void shellLocalPrintAll(void) {
     free(names);
 }
 
-/* `declare -p NAME...` and `declare -f NAME...`, or all of them. */
-static int shellDeclarePrintNames(VM *vm, const char *builtin_name, const char *wanted, bool functions, int arg_count,
-                                  Value *args, int index) {
+/* `declare -f NAME...` and `declare -F NAME...`, or `-p` with either. */
+static int shellDeclarePrintFunctionNames(bool names_only, bool attributes, int arg_count, Value *args, int index) {
     int status = 0;
-    if (index >= arg_count && functions) {
-        shellDeclarePrintFunctions();
-    } else if (index >= arg_count) {
+    for (; index < arg_count; ++index) {
+        const char *name = shellWordAt(arg_count, args, index);
+        ShellFunctionLook look = shellFunctionLookUp(name);
+        if (!look.known) {
+            status = 1;
+            continue;
+        }
+        if (!names_only) {
+            shellPrintFunction(name, &look);
+        }
+        if (attributes && (names_only || shellFunctionAttributes(&look))) {
+            shellPrintFunctionAttributes(name, &look);
+        } else if (names_only) {
+            if (shellShoptOptionEnabled("extdebug")) {
+                printf("%s %d %s\n", name, look.line, look.source ? look.source : "");
+            } else {
+                printf("%s\n", name);
+            }
+        }
+        shellFunctionLookFree(&look);
+    }
+    return status;
+}
+
+/* `declare -p NAME...`, or all of them. */
+static int shellDeclarePrintNames(VM *vm, const char *builtin_name, const char *wanted, int arg_count, Value *args, int index) {
+    int status = 0;
+    if (index >= arg_count) {
         shellDeclarePrintAll(*wanted ? wanted : NULL, 0);
     }
     for (; index < arg_count; ++index) {
@@ -7779,11 +8046,7 @@ static int shellDeclarePrintNames(VM *vm, const char *builtin_name, const char *
         if (!name) {
             continue;
         }
-        if (functions && shellFunctionIsDefined(name)) {
-            printf("%s\n", name);
-        } else if (functions) {
-            status = 1;
-        } else if (!shellDeclarePrintVariable(name)) {
+        if (!shellDeclarePrintVariable(name)) {
             shellReportRecoverableError(vm, true, "%s: %s: not found", builtin_name, name);
             status = 1;
         }
@@ -7799,6 +8062,7 @@ static int shellDeclareBuiltin(VM *vm, const char *builtin_name, int arg_count, 
     const bool is_local = strcmp(builtin_name, "local") == 0;
     bool print_mode = false;
     bool functions_mode = false;
+    bool names_only = false;
     int trace_attribute = 0;
     int index = 0;
     for (; index < arg_count; ++index) {
@@ -7816,15 +8080,20 @@ static int shellDeclareBuiltin(VM *vm, const char *builtin_name, int arg_count, 
                                        : *opt == 'l' ? SHELL_VAR_ATTR_LOWER
                                        : *opt == 'u' ? SHELL_VAR_ATTR_UPPER
                                        : *opt == 'r' ? SHELL_VAR_ATTR_READONLY
+                                       : *opt == 'n' ? SHELL_VAR_ATTR_NAMEREF
+                                       : *opt == 'c' ? SHELL_VAR_ATTR_CAPITAL
                                                      : 0u;
             if (attribute && on) {
                 how.set_attributes |= attribute;
                 /* -l takes -u away, and -lu gives neither. */
-                how.clear_attributes |= *opt == 'l' ? SHELL_VAR_ATTR_UPPER : *opt == 'u' ? SHELL_VAR_ATTR_LOWER : 0u;
+                const unsigned cases = SHELL_VAR_ATTR_UPPER | SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_CAPITAL;
+                how.clear_attributes |= (attribute & cases) ? cases & ~attribute : 0u;
             } else if (attribute) {
                 how.clear_attributes |= attribute;
             } else if (*opt == 'a' || (*opt == 'A' && shellAssociativeArraysSupported())) {
                 how.kind = on ? *opt : 0;
+            } else if (*opt == 'I') {
+                how.inherits = on;
             } else if (*opt == 'g') {
                 how.global = on;
             } else if (*opt == 'x') {
@@ -7839,10 +8108,11 @@ static int shellDeclareBuiltin(VM *vm, const char *builtin_name, int arg_count, 
                 }
             } else if (*opt == 'F' && on) {
                 functions_mode = true;
+                names_only = true;
             } else if (*opt == 't') {
                 /* On a function: it sees the caller's RETURN trap. */
                 trace_attribute = on ? 1 : -1;
-            } else if (*opt != 'n') { /* that one is taken, and does nothing here */
+            } else {
                 shellReportRecoverableError(vm, true, "%s: %c%c: invalid option", builtin_name, token[0], *opt);
                 shellUsage(vm, builtin_name);
                 return 2;
@@ -7862,10 +8132,11 @@ static int shellDeclareBuiltin(VM *vm, const char *builtin_name, int arg_count, 
         if (how.kind) {
             wanted[count++] = how.kind;
         }
-        const unsigned masks[] = {SHELL_VAR_ATTR_INTEGER, SHELL_VAR_ATTR_LOWER, SHELL_VAR_ATTR_READONLY, SHELL_VAR_ATTR_UPPER};
+        const unsigned masks[] = {SHELL_VAR_ATTR_INTEGER, SHELL_VAR_ATTR_LOWER, SHELL_VAR_ATTR_READONLY, SHELL_VAR_ATTR_UPPER,
+                                  SHELL_VAR_ATTR_NAMEREF, SHELL_VAR_ATTR_CAPITAL};
         for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
             if (how.set_attributes & masks[i]) {
-                wanted[count++] = "ilru"[i];
+                wanted[count++] = "ilrunc"[i];
             }
         }
         if (how.exported > 0) {
@@ -7879,18 +8150,24 @@ static int shellDeclareBuiltin(VM *vm, const char *builtin_name, int arg_count, 
             return 0;
         }
     }
-    if (functions_mode && !print_mode && trace_attribute != 0 && index < arg_count) {
-        int status = 0;
-        for (; index < arg_count; ++index) {
-            const char *name = VALUE_TYPE(args[index]) == TYPE_STRING ? AS_STRING(args[index]) : NULL;
-            if (!name || !shellFunctionSetTraced(name, trace_attribute > 0)) {
-                status = 1;
-            }
+    if (functions_mode) {
+        const unsigned set = (trace_attribute > 0 ? SHELL_FUNCTION_TRACED : 0u) |
+                             (how.exported > 0 ? SHELL_FUNCTION_EXPORTED : 0u) |
+                             ((how.set_attributes & SHELL_VAR_ATTR_READONLY) ? SHELL_FUNCTION_READONLY : 0u);
+        const unsigned clear = (trace_attribute < 0 ? SHELL_FUNCTION_TRACED : 0u) |
+                               (how.exported < 0 ? SHELL_FUNCTION_EXPORTED : 0u) |
+                               ((how.clear_attributes & SHELL_VAR_ATTR_READONLY) ? SHELL_FUNCTION_READONLY : 0u);
+        if (index >= arg_count) {
+            shellDeclarePrintFunctions(set, names_only, true);
+            return 0;
         }
-        return status;
+        if (print_mode || !(set | clear)) {
+            return shellDeclarePrintFunctionNames(names_only, print_mode, arg_count, args, index);
+        }
+        return shellFunctionsSetAttributes(vm, builtin_name, set, clear, arg_count, args, index);
     }
-    if (print_mode || functions_mode) {
-        return shellDeclarePrintNames(vm, builtin_name, wanted, functions_mode, arg_count, args, index);
+    if (print_mode) {
+        return shellDeclarePrintNames(vm, builtin_name, wanted, arg_count, args, index);
     }
     how.local = shellLocalScopeDepth() > 0 && !how.global;
     return shellDeclareWords(vm, &how, arg_count, args, index);
@@ -7911,16 +8188,23 @@ Value vmBuiltinShellReadonly(VM *vm, int arg_count, Value *args) {
     how.builtin_name = "readonly";
     how.assigns = true;
     how.set_attributes = SHELL_VAR_ATTR_READONLY;
-    ShellOptions options = {.vm = vm, .name = "readonly", .letters = "aAp", .arg_count = arg_count, .args = args};
+    ShellOptions options = {.vm = vm, .name = "readonly", .letters = "aAfp", .arg_count = arg_count, .args = args};
     int letter;
+    bool functions = false;
     while ((letter = shellOptionsNext(&options)) > 0) {
-        how.kind = letter == 'p' ? how.kind : (char)letter;
+        functions = functions || letter == 'f';
+        how.kind = letter == 'p' || letter == 'f' ? how.kind : (char)letter;
     }
     if (letter < 0) {
         return makeVoid();
     }
     int status = 0;
-    if (options.index >= arg_count) {
+    if (functions && options.index >= arg_count) {
+        shellDeclarePrintFunctions(SHELL_FUNCTION_READONLY, false, true);
+        fflush(stdout);
+    } else if (functions) {
+        status = shellFunctionsSetAttributes(vm, "readonly", SHELL_FUNCTION_READONLY, 0u, arg_count, args, options.index);
+    } else if (options.index >= arg_count) {
         shellDeclarePrintAll("r", how.kind);
     } else {
         status = shellDeclareWords(vm, &how, arg_count, args, options.index);
@@ -8300,6 +8584,9 @@ static void shellCommandPrintVerbose(const char *name, const ShellCommandResult 
             break;
         case SHELL_COMMAND_RESULT_FUNCTION:
             printf("%s is a function\n", name);
+            ShellFunctionLook look = shellFunctionLookUp(name);
+            shellPrintFunction(name, &look);
+            shellFunctionLookFree(&look);
             break;
         case SHELL_COMMAND_RESULT_BUILTIN:
             printf("%s is a shell builtin\n", name);
@@ -8483,6 +8770,7 @@ static bool shellHashAddName(const char *name) {
                 entry->path = path_copy;
                 entry->hits = 0;
             }
+            entry->given = false; // PATH's own again, also after a hash -p
             hashed = true;
             break;
         }
@@ -8495,6 +8783,36 @@ static bool shellHashAddName(const char *name) {
         return true;
     }
     return false;
+}
+
+static bool shellHashSetPath(const char *name, const char *path) {
+    ShellHashEntry *entry = shellHashFindEntry(name);
+    if (!entry) {
+        if (!shellHashEnsureCapacity(gShellRuntime.hash_count + 1)) {
+            return false;
+        }
+        entry = &gShellRuntime.hash_entries[gShellRuntime.hash_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->name = strdup(name);
+    }
+    free(entry->path);
+    entry->path = strdup(path);
+    entry->hits = 0;
+    entry->given = true;
+    return entry->name && entry->path;
+}
+
+static bool shellHashForget(const char *name) {
+    ShellHashEntry *entry = shellHashFindEntry(name);
+    if (!entry) {
+        return false;
+    }
+    free(entry->name);
+    free(entry->path);
+    ShellHashEntry *last = &gShellRuntime.hash_entries[--gShellRuntime.hash_count];
+    memmove(entry, entry + 1, (size_t)(last - entry) * sizeof(*entry));
+    memset(last, 0, sizeof(*last));
+    return true;
 }
 
 static void shellHashPrintTable(void) {
@@ -8551,6 +8869,7 @@ static void shellHashRecordExecution(const char *name) {
     slot->name = name_copy;
     slot->path = resolved;
     slot->hits = 1;
+    slot->given = false;
     gShellRuntime.hash_count++;
 }
 
@@ -8573,10 +8892,16 @@ Value vmBuiltinShellExport(VM *vm, int arg_count, Value *args) {
         return makeVoid();
     }
     int status = 0;
-    if (print_env || arg_count == 0) {
-        shellExportPrintEnvironment();
-    }
-    if (!functions_only) {
+    if (functions_only && options.index >= arg_count) {
+        shellDeclarePrintFunctions(SHELL_FUNCTION_EXPORTED, false, true);
+        fflush(stdout);
+    } else if (functions_only) {
+        status = shellFunctionsSetAttributes(vm, "export", how.exported > 0 ? SHELL_FUNCTION_EXPORTED : 0u,
+                                             how.exported > 0 ? 0u : SHELL_FUNCTION_EXPORTED, arg_count, args, options.index);
+    } else {
+        if (print_env || arg_count == 0) {
+            shellExportPrintEnvironment();
+        }
         status = shellDeclareWords(vm, &how, arg_count, args, options.index);
     }
     shellUpdateStatus(status);
@@ -9418,10 +9743,17 @@ Value vmBuiltinShellWhich(VM *vm, int arg_count, Value *args) {
 Value vmBuiltinShellHash(VM *vm, int arg_count, Value *args) {
     bool reset_table = false;
     bool print_paths = false;
-    ShellOptions options = {.vm = vm, .name = "hash", .letters = "rt", .arg_count = arg_count, .args = args};
+    bool forget = false;
+    bool as_commands = false;
+    const char *given = NULL;
+    ShellOptions options = {.vm = vm, .name = "hash", .letters = "rtdlp:", .arg_count = arg_count, .args = args};
     int letter;
     while ((letter = shellOptionsNext(&options)) > 0) {
-        *(letter == 'r' ? &reset_table : &print_paths) = true;
+        if (letter == 'p') {
+            given = options.value;
+        } else {
+            *(letter == 'r' ? &reset_table : letter == 't' ? &print_paths : letter == 'd' ? &forget : &as_commands) = true;
+        }
     }
     if (letter < 0) {
         return makeVoid();
@@ -9433,12 +9765,15 @@ Value vmBuiltinShellHash(VM *vm, int arg_count, Value *args) {
     }
 
     if (first_name == arg_count) {
-        if (print_paths) {
-            runtimeError(vm, "hash: -t: option requires an argument");
+        if (print_paths || forget) {
+            runtimeError(vm, "hash: -%c: option requires an argument", print_paths ? 't' : 'd');
             shellUpdateStatus(1);
             return makeVoid();
         }
-        if (!reset_table) {
+        for (size_t i = 0; as_commands && i < gShellRuntime.hash_count; ++i) {
+            printf("builtin hash -p %s %s\n", gShellRuntime.hash_entries[i].path, gShellRuntime.hash_entries[i].name);
+        }
+        if (!reset_table && !as_commands) {
             shellHashPrintTable();
         }
         shellUpdateStatus(0);
@@ -9455,7 +9790,27 @@ Value vmBuiltinShellHash(VM *vm, int arg_count, Value *args) {
                 overall_ok = false;
                 continue;
             }
-            printf("%s\n", entry->path);
+            if (as_commands) {
+                printf("builtin hash -p %s %s\n", entry->path, name);
+            } else if (arg_count - first_name > 1) {
+                printf("%s\t%s\n", name, entry->path);
+            } else {
+                printf("%s\n", entry->path);
+            }
+            continue;
+        }
+        if (given || forget) {
+            struct stat info;
+            const bool folder = given && stat(given, &info) == 0 && S_ISDIR(info.st_mode);
+            if (folder) {
+                runtimeError(vm, "hash: %s: %s", given, strerror(EISDIR));
+                overall_ok = false;
+            } else if (given) {
+                overall_ok = shellHashSetPath(name, given) && overall_ok;
+            } else if (gShellRuntime.hash_count > 0 && !shellHashForget(name)) {
+                runtimeError(vm, "hash: %s: not found", name);
+                overall_ok = false;
+            }
             continue;
         }
         if (strchr(name, '/') || shellIsBuiltinName(name) || shellFunctionIsDefined(name)) {
@@ -9478,7 +9833,22 @@ static bool shellBuiltinIsInternal(const char *name) {
 typedef struct {
     bool list_all;
     bool list_disabled_only;
+    bool special_only;
+    const char *names[256];
+    size_t count;
 } ShellEnableListContext;
+
+/* POSIX's special builtins. */
+static bool shellBuiltinIsSpecial(const char *name) {
+    static const char *const kSpecial[] = {".",      ":",      "break", "continue", "eval",  "exec", "exit",  "export",
+                                           "readonly", "return", "set",   "shift",    "source", "times", "trap", "unset"};
+    for (size_t i = 0; i < sizeof(kSpecial) / sizeof(kSpecial[0]); ++i) {
+        if (strcmp(name, kSpecial[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static void shellEnableListVisitor(const char *name,
                                    const char *canonical,
@@ -9501,7 +9871,10 @@ static void shellEnableListVisitor(const char *name,
     if (shellBuiltinIsInternal(canonical)) {
         return;
     }
-    if (strcasecmp(name, canonical) != 0) {
+    if (strcasecmp(name, canonical) != 0 && strcmp(name, ".") != 0 && strcmp(name, "[") != 0) {
+        return;
+    }
+    if (ctx->special_only && !shellBuiltinIsSpecial(name)) {
         return;
     }
     bool disabled = shellRuntimeBuiltinDisabled(canonical);
@@ -9514,16 +9887,20 @@ static void shellEnableListVisitor(const char *name,
             return;
         }
     }
-    printf("enable %s%s\n", disabled ? "-n " : "", canonical);
+    if (ctx->count < sizeof(ctx->names) / sizeof(ctx->names[0])) {
+        ctx->names[ctx->count++] = name;
+    }
 }
 
 Value vmBuiltinShellEnable(VM *vm, int arg_count, Value *args) {
     bool disable_mode = false;
     bool list_all = false;
-    ShellOptions options = {.vm = vm, .name = "enable", .letters = "anp", .arg_count = arg_count, .args = args};
+    ShellOptions options = {.vm = vm, .name = "enable", .letters = "anps", .arg_count = arg_count, .args = args};
     int letter;
+    bool special_only = false;
     while ((letter = shellOptionsNext(&options)) > 0) {
         /* -p is what it does anyway. */
+        special_only = special_only || letter == 's';
         disable_mode = disable_mode || letter == 'n';
         list_all = list_all || letter == 'a';
     }
@@ -9532,8 +9909,13 @@ Value vmBuiltinShellEnable(VM *vm, int arg_count, Value *args) {
     }
     const int operand_start = options.index;
     if (operand_start >= arg_count) {
-        ShellEnableListContext ctx = {.list_all = list_all, .list_disabled_only = disable_mode && !list_all};
+        ShellEnableListContext ctx = {.list_all = list_all, .list_disabled_only = disable_mode && !list_all,
+                                     .special_only = special_only};
         shellVisitBuiltins(shellEnableListVisitor, &ctx);
+        qsort(ctx.names, ctx.count, sizeof(ctx.names[0]), shellCompareEnvStrings);
+        for (size_t i = 0; i < ctx.count; ++i) {
+            printf("enable %s%s\n", shellRuntimeBuiltinDisabled(shellBuiltinCanonicalName(ctx.names[i])) ? "-n " : "", ctx.names[i]);
+        }
         shellUpdateStatus(0);
         return makeVoid();
     }
@@ -9686,6 +10068,14 @@ Value vmBuiltinShellType(VM *vm, int arg_count, Value *args) {
 
 /* A global's attributes go with it. In front of a command it only steps aside (shellUnsetTrackedVariable). */
 static void shellUnsetVariable(const char *name) {
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        if (*target) {
+            shellUnsetVariable(target);
+        }
+        free(target);
+        return;
+    }
     if (!shellLocalScopeFind(name)) {
         shellVariableSetAttribute(name, 0, ~0u);
     }
@@ -9729,11 +10119,13 @@ Value vmBuiltinShellUnset(VM *vm, int arg_count, Value *args) {
     bool ok = true;
     bool functions = false;
     bool variables = false;
+    bool itself = false;
     ShellOptions options = {.vm = vm, .name = "unset", .letters = "fvn", .arg_count = arg_count, .args = args};
     int letter;
     while ((letter = shellOptionsNext(&options)) > 0) {
         functions = functions || letter == 'f';
         variables = variables || letter == 'v';
+        itself = itself || letter == 'n';
     }
     if (letter < 0) {
         return makeVoid();
@@ -9746,17 +10138,42 @@ Value vmBuiltinShellUnset(VM *vm, int arg_count, Value *args) {
     for (int index = options.index; index < arg_count && !gShellExpansionFailed; ++index) {
         const char *text = VALUE_TYPE(args[index]) == TYPE_STRING ? AS_STRING(args[index]) : NULL;
         text = text ? text : "";
-        if (functions) {
-            shellRemoveFunction(text);
+        if (functions || (!variables && shellFunctionIsReadonly(text) && !shellSafeGetenv(text) &&
+                          !shellLocalScopeFind(text) && !shellArrayRegistryFindConst(text))) {
+            if (shellFunctionIsReadonly(text)) {
+                shellReportRecoverableError(vm, true, "unset: %s: cannot unset: readonly function", text);
+                ok = false;
+            } else {
+                shellRemoveFunction(text);
+            }
             continue;
         }
         ShellDeclareWord word;
         const bool named = shellSplitDeclareWord(text, &word) && !word.value;
-        if (!named && variables) {
+        char *target = named && !itself ? shellNameRefTarget(word.name) : NULL;
+        if (itself) {
+            shellNameRefSelf(true);
+        }
+        if (target) {
+            char *subscript = shellNameRefCutSubscript(target);
+            free(word.name);
+            word.name = target;
+            text = word.subscript ? text : target;
+            if (subscript && !word.subscript) {
+                word.subscript = subscript;
+                word.subscript_len = strlen(subscript);
+            }
+        }
+        if (target && !*target) {
+            ok = false; /* a circle, which is reported */
+        } else if (!named && variables) {
             shellReportRecoverableError(vm, true, "unset: `%s': not a valid identifier", text);
             ok = false;
         } else if (named && shellReadonlyContains(word.name)) {
             shellReportRecoverableError(vm, true, "unset: %s: cannot unset: readonly variable", word.name);
+            ok = false;
+        } else if (named && shellOwnVariableIs(word.name, SHELL_OWN_STAYS)) {
+            shellReportRecoverableError(vm, true, "unset: %s: cannot unset", word.name);
             ok = false;
         } else if (named && word.subscript) {
             ok = shellUnsetElement(vm, &word) && ok;
@@ -9766,6 +10183,9 @@ Value vmBuiltinShellUnset(VM *vm, int arg_count, Value *args) {
             shellRemoveFunction(text);
         } else if (named) {
             shellUnsetVariable(text);
+        }
+        if (itself) {
+            shellNameRefSelf(false);
         }
         free(word.name);
     }
@@ -9806,30 +10226,6 @@ static bool shellIsValidEnvName(const char *name) {
     return consumeShellIdentifier(name, len, &consumed, false) && consumed == len;
 }
 
-static int shellCompareEnvStrings(const void *lhs, const void *rhs) {
-    const char *const *a = (const char *const *)lhs;
-    const char *const *b = (const char *const *)rhs;
-    if (!a || !b) {
-        return 0;
-    }
-    if (!*a) {
-        return *b ? -1 : 0;
-    }
-    if (!*b) {
-        return 1;
-    }
-    return strcmp(*a, *b);
-}
-
-static void shellPrintExportEntry(const char *name, const char *value) {
-    printf("declare -x %s", name);
-    if (value) {
-        fputc('=', stdout);
-        shellDeclarePrintQuoted(value);
-    }
-    fputc('\n', stdout);
-}
-
 static void shellExportListAdd(char ***names, size_t *count, size_t *capacity, const char *name, size_t len) {
     for (size_t i = 0; i < *count; ++i) {
         if (strlen((*names)[i]) == len && strncmp((*names)[i], name, len) == 0) {
@@ -9845,9 +10241,12 @@ static void shellExportListAdd(char ***names, size_t *count, size_t *capacity, c
         *names = resized;
         *capacity = grown;
     }
+    /* The environment can hold more than variables: BASH_FUNC_name%% is a function. */
     char *copy = strndup(name, len);
-    if (copy) {
+    if (copy && shellIsValidEnvName(copy)) {
         (*names)[(*count)++] = copy;
+    } else {
+        free(copy);
     }
 }
 
@@ -9889,10 +10288,8 @@ static void shellExportPrintEnvironment(void) {
             }
         } else if (strcmp(name, "EXSH_LAST_STATUS") != 0) {
             ShellLocalVariable *local = shellLocalScopeFind(name);
-            if (local && local->exported) {
-                shellPrintExportEntry(name, local->no_value ? NULL : local->value);
-            } else if (shellGlobalIsExported(name)) {
-                shellPrintExportEntry(name, shellSafeGetenv(name));
+            if (local ? local->exported : shellGlobalIsExported(name)) {
+                shellDeclarePrintVariable(name);
             }
         }
         free(names[i]);
@@ -9967,7 +10364,8 @@ static size_t shellSetOptionTable(ShellSetOption *out) {
 
 /* How an option without a flag is until a script changes it. What is remembered is that it did. */
 static bool shellSetOptionUsual(const ShellSetOption *option) {
-    return option->inverted || (strcmp(option->name, "histexpand") == 0 && shellRuntimeIsInteractive());
+    return option->inverted || (shellRuntimeIsInteractive() && (strcmp(option->name, "histexpand") == 0 ||
+                                                                strcmp(option->name, "history") == 0));
 }
 
 static bool shellSetOptionByName(const char *name, bool enable) {
@@ -9979,6 +10377,15 @@ static bool shellSetOptionByName(const char *name, bool enable) {
         }
         if (strcmp(table[i].name, "posix") == 0) {
             shellRuntimeSetPosixMode(enable);
+            return true;
+        }
+        if (strcmp(table[i].name, "ignoreeof") == 0) {
+            /* The option is the variable. */
+            if (enable) {
+                shellRuntimeSetVariable("IGNOREEOF", "10");
+            } else {
+                shellUnsetVariable("IGNOREEOF");
+            }
             return true;
         }
         if (strcmp(table[i].name, "monitor") == 0) {
@@ -10019,6 +10426,9 @@ static bool shellSetOptionEntryIsOn(const ShellSetOption *table, size_t i) {
     }
     if (strcmp(table[i].name, "posix") == 0) {
         return shellRuntimePosixMode();
+    }
+    if (strcmp(table[i].name, "ignoreeof") == 0) {
+        return shellVariableIsSet("IGNOREEOF");
     }
     return gShellRuntime.set_remembered[i] != shellSetOptionUsual(&table[i]);
 }
@@ -10102,7 +10512,7 @@ static bool shellSetLetterIsOn(char letter) {
 }
 
 bool shellRuntimeOptionIsOn(const char *name) {
-    return shellSetOptionIsOn(name);
+    return shellSetOptionIsOn(name) || shellShoptOptionEnabled(name);
 }
 
 /* The shell's own command line, as in `exsh -eu script`: false when there is no such option. */
@@ -10848,10 +11258,14 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "Words are not split and not matched against files, so variables need no quotes.\n"
      "== and != compare with a pattern, =~ with a regular expression, whose groups\n"
      "BASH_REMATCH then holds. && || ! and ( ) join conditions."},
+    {"((", NULL, "Calculate.", "(( expression ))",
+     "Succeeds when the result is not 0. `let` does the same with a word."},
+    {"{", NULL, "Group commands.", "{ COMMANDS ; }",
+     "They run in the shell itself, and a redirection behind the } is for all of them."},
     {"alias", NULL, "Give a command another name, or print these names.", "alias [-p] [name[=value] ... ]",
      "NAME=VALUE defines one and NAME alone prints it. With -p, or without a name, all\n"
      "are printed in a form that the shell can read again."},
-    {"bg", NULL, "Let a stopped job go on in the background.", "bg [job_spec]",
+    {"bg", NULL, "Let a stopped job go on in the background.", "bg [job_spec ...]",
      "JOB_SPEC is %N, %NAME for how its command begins, %?TEXT for what is in it, %+ for\n"
      "the current job or %- for the one before. Without one it is the current job."},
     {"bind", NULL, "Remember readline settings.", "bind [-p] ['set name value' ...]",
@@ -10865,31 +11279,40 @@ static const ShellHelpTopic kShellHelpTopics[] = {
     {"caller", NULL, "Show where the running function was called.", "caller [expr]",
      "Prints the line and the file. With a number, prints the line, the function and the\n"
      "file of the call that many levels further out, and fails when there is none."},
+    {"case", NULL, "Choose commands by patterns.", "case WORD in [PATTERN [| PATTERN]...) COMMANDS ;;]... esac",
+     "The first PATTERN that WORD matches decides. ;& goes on with the commands of the next one,\n"
+     "and ;;& looks at the patterns behind it as well."},
     {"cd", NULL, "Change the current directory.", "cd [-L|[-P [-e]]] [dir]",
      "Without DIR goes to $HOME, and `cd -` goes back to $OLDPWD. -P takes the path without\n"
-     "its symbolic links, which `set -P` makes the rule."},
+     "its symbolic links, which `set -P` makes the rule. A DIR that doesn't begin with / or .\n"
+     "is looked for in the folders of $CDPATH too."},
     {"command", NULL, "Run what a function hides, or say what a name is.", "command [-pVv] command [arg ...]",
      "-v prints what would run, -V says it in words, and -p looks in the standard\n"
      "directories instead of PATH. exsh also has -a: everything of that name."},
     {"continue", NULL, "Go on with a loop's next round.", "continue [n]", "With N, of the loop that many levels out."},
     {"declare", "typeset", "Declare variables, or print them.",
-     "declare [-aAfFgilnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]",
+     "declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]",
      "-a is an array, -A one whose keys are texts, -i calculates each value, -l and -u\n"
      "change letters to small and to capital ones, -r protects, -x exports; + instead of -\n"
      "takes that back. Inside a function the variable is the function's own, unless -g is\n"
-     "given. -p prints declarations that the shell can read again, -f and -F the names of\n"
-     "functions. -n, a reference to another variable, is taken and has no effect."},
-    {"dirs", NULL, "Print the directory stack, the newest entry first.", "dirs",
-     "pushd adds to it and popd takes from it."},
+     "given, and -I has it begin with the value that it hides. -n makes NAME another name for\n"
+     "the variable that its value names. -p prints declarations that the shell can read again,\n"
+     "-f functions and -F only their names."},
+    {"dirs", NULL, "Print the directory stack, the newest entry first.", 
+     "dirs [-clpv] [+N] [-N]",
+     "pushd adds to it and popd takes from it. -p prints one a line, -v with its number, -l\n"
+     "with the whole of what ~ stands for, and -c empties the stack. +N is the entry N from\n"
+     "the left, which is 0, and -N from the right."},
     {"disown", NULL, "Forget jobs.", "disown [-h] [-ar] [jobspec ... | pid ...]",
      "jobs, fg, bg and wait then don't know them. -a means all, -r those that run, and -h\n"
      "leaves them in the list. Without any of these it is the current job."},
     {"echo", NULL, "Print arguments.", "echo [-neE] [arg ...]",
      "-n leaves out the newline. -e reads escapes such as \\n, \\t, \\0101 and \\u00e9; -E\n"
      "doesn't, which is the rule unless `shopt -s xpg_echo` is on."},
-    {"enable", NULL, "Switch commands of the shell on and off, or list them.", "enable [-a] [-np] [name ...]",
+    {"enable", NULL, "Switch commands of the shell on and off, or list them.", "enable [-a] [-nps] [name ...]",
      "-n switches NAME off, so that the program of that name in PATH runs. Without a name,\n"
-     "prints the commands that are on, with -n those that are off, with -a both."},
+     "prints the commands that are on, with -n those that are off, with -a both, and with -s\n"
+     "only those that POSIX calls special."},
     {"eval", NULL, "Run arguments as a command.", "eval [arg ...]",
      "They are joined with blanks and read as a line of the script, with all expansions."},
     {"exec", NULL, "Replace the shell by a command, or redirect the shell.",
@@ -10901,7 +11324,8 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "The status is N, or that of the last command. A trap on EXIT runs first."},
     {"export", NULL, "Pass variables on to commands, or list those.",
      "export [-fn] [name[=value] ...] or export -p",
-     "-n takes that back. Arrays stay in the shell, and -f is taken without effect."},
+     "-n takes that back. -f means functions, for a script that exsh or bash runs. Arrays stay\n"
+     "in the shell."},
     {"false", NULL, "Fail.", "false", "The status is 1."},
     {"fg", NULL, "Bring a job to the front.", "fg [job_spec]",
      "JOB_SPEC is %N, %NAME for how its command begins, %?TEXT for what is in it, %+ for\n"
@@ -10913,10 +11337,16 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "letter goes into NAME and its argument into OPTARG; at the end the status is 1 and\n"
      "OPTIND the number of the first word that is no option. With a colon in front of\n"
      "OPTSTRING mistakes are the script's to report: NAME is ? or : and OPTARG the letter."},
-    {"hash", NULL, "Show or forget where commands were found.", "hash [-r] [-t] [name ...]",
-     "NAME is looked up and remembered. -t prints its place, -r forgets them all."},
-    {"help", NULL, "Describe the shell's commands.", "help [-dls] [name ...]",
-     "-l lists them all. -d prints one line about NAME, -s how it is called."},
+    {"for", NULL, "Run commands for each word.",
+     "for NAME [in WORDS ... ] ; do COMMANDS; done",
+     "Without `in` the words are $1, $2 and so on. for (( START; TEST; STEP )) counts as C does."},
+    {"hash", NULL, "Show or forget where commands were found.", 
+     "hash [-lr] [-p pathname] [-dt] [name ...]",
+     "NAME is looked up and remembered. -p says where it is, -t prints its place, -d forgets\n"
+     "it and -r all of them. -l prints them in a form that the shell can read again."},
+    {"help", NULL, "Describe the shell's commands.", "help [-dlms] [pattern ...]",
+     "PATTERN is a name, the beginning of one, or a pattern such as 'sh*'. -l lists them all.\n"
+     "-d prints one line about each, -s how it is called, and -m lays it out as a manual page."},
     {"history", NULL, "Print or change the history.",
      "history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
      "With N, prints the last N entries. -c forgets all of them, -d the one of that number\n"
@@ -10924,6 +11354,8 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "file, -a adds this session's new entries to it, -r reads all of it and -n what is new\n"
      "in it; the file is $HISTFILE unless you name one. -s stores the arguments as one\n"
      "entry, -p prints what history expansion makes of them."},
+    {"if", NULL, "Run commands if others succeed.",
+     "if COMMANDS; then COMMANDS; [ elif COMMANDS; then COMMANDS; ]... [ else COMMANDS; ] fi", NULL},
     {"jobs", NULL, "List the jobs.", "jobs [-lnprs] [jobspec ...] or jobs -x command [args]",
      "-l adds their process numbers and -p prints nothing else, -r shows those that run, -s\n"
      "those that are stopped, -n what has changed since the last list. -x runs a command\n"
@@ -10946,14 +11378,18 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "another character, -s skips lines, -n takes only so many, -O starts at that index and\n"
      "keeps what the array has, -u reads a descriptor. -C runs a command with an index and a\n"
      "line, once for every 5000 lines or for as many as -c says."},
-    {"popd", NULL, "Go back to the directory that pushd left.", "popd",
-     "Takes the newest entry off the directory stack and prints the others."},
+    {"popd", NULL, "Go back to the directory that pushd left.", "popd [-n] [+N | -N]",
+     "Takes the newest entry off the directory stack, or the one of that number, and prints the\n"
+     "others. -n stays where the shell is."},
     {"printf", NULL, "Print by a format.", "printf [-v var] format [arguments]",
      "The format is that of C and is used again while there are arguments. %b reads the\n"
      "escapes in its argument, %q quotes it for the shell, and 'a as a number is the code of\n"
-     "that character. -v puts the text into VAR."},
-    {"pushd", NULL, "Go to a directory and remember this one.", "pushd [dir]",
-     "Without DIR, swaps the two newest entries of the directory stack. popd goes back."},
+     "that character. %(FORMAT)T prints a time given in seconds as date does; -1 is now. -v puts\n"
+     "the text into VAR."},
+    {"pushd", NULL, "Go to a directory and remember this one.", 
+     "pushd [-n] [+N | -N | dir]",
+     "Without DIR, swaps the two newest entries of the directory stack. +N and -N turn it until\n"
+     "that entry is the first. -n stays where the shell is. popd goes back."},
     {"pwd", NULL, "Print the current directory.", "pwd [-LP]",
      "-P prints it without symbolic links, which `set -P` makes the rule."},
     {"read", NULL, "Read a line into variables.",
@@ -10964,9 +11400,13 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "doesn't show what is typed, -t gives up after so many seconds, with a status above\n"
      "128, -u reads a descriptor. -e and -i are taken without effect."},
     {"readonly", NULL, "Protect variables, or print those that are.",
-     "readonly [-aA] [name[=value] ...] or readonly -p", "Nothing changes or removes them as long as the shell runs."},
+     "readonly [-aAf] [name[=value] ...] or readonly -p",
+     "Nothing changes or removes them as long as the shell runs. -f means functions."},
     {"return", NULL, "Leave a function, or a file that source runs.", "return [n]",
      "The status is N, or that of the last command."},
+    {"select", NULL, "Let the user choose from a menu.", "select NAME [in WORDS ... ;] do COMMANDS; done",
+     "Prints the words with numbers and the prompt $PS3, and reads a line into REPLY. NAME is the\n"
+     "word of that number, or empty. It goes on until `break` or the end of the input."},
     {"set", NULL, "Set the shell's options and the positional parameters.",
      "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]",
      "-e ends the script when a command fails, -u when a variable has no value, -x prints\n"
@@ -11013,6 +11453,7 @@ static const ShellHelpTopic kShellHelpTopics[] = {
     {"umask", NULL, "Show or set what new files don't allow.", "umask [-p] [-S] [mode]",
      "MODE is a number such as 022, or says what is allowed: u=rwx,go=rx. -S prints it that\n"
      "way, -p as a command."},
+    {"until", NULL, "Repeat commands until others succeed.", "until COMMANDS; do COMMANDS-2; done", NULL},
     {"unalias", NULL, "Remove aliases.", "unalias [-a] name [name ...]", "-a removes them all."},
     {"unset", NULL, "Remove variables, elements and functions.", "unset [-f] [-v] [-n] [name ...]",
      "NAME is a variable or else a function; -v and -f say which. 'NAME[KEY]' is an element."},
@@ -11021,6 +11462,7 @@ static const ShellHelpTopic kShellHelpTopics[] = {
      "ID is a process number or a job; without one it is all of them. The status is that of\n"
      "the last ID. -n waits for the next one that ends and -p puts its number into VAR. -f\n"
      "goes on waiting when a job only stops."},
+    {"while", NULL, "Repeat commands as long as others succeed.", "while COMMANDS; do COMMANDS-2; done", NULL},
     {"WaitForThread", NULL, "Wait for a thread.", "WaitForThread thread",
      "The status is 0 if the routine that ran there succeeded."},
 #if defined(PSCAL_TARGET_IOS)
@@ -11056,6 +11498,8 @@ static const ShellHelpTopic kShellHelpPrograms[] = {
     SHELL_HELP_PROGRAM("clike", NULL, "Compile a CLike program and run it.", "clike [options] program.cl [arguments...]"),
     SHELL_HELP_PROGRAM("exsh", "sh", "Run a script, or the commands given, in a shell of its own.",
                        "exsh [options] [script [arguments...] | -c 'commands' [name [arguments...]]]"),
+    SHELL_HELP_PROGRAM("bash", NULL, "Run a script, or the commands given, in a shell of its own: this shell, which runs bash's scripts.",
+                       "bash [options] [script [arguments...] | -c 'commands' [name [arguments...]]]"),
     SHELL_HELP_PROGRAM("pascal", NULL, "Compile a Pascal program and run it.",
                        "pascal [options] program.pas [arguments...]"),
     SHELL_HELP_PROGRAM("rea", NULL, "Compile a program in Rea and run it.", "rea [options] program.rea [arguments...]"),
@@ -11088,6 +11532,8 @@ static const char *shellHelpUsageOf(const char *command) {
 }
 
 /* As wide as the window, and at most 79 columns: a phone has far fewer. */
+static void shellHelpPrintText(const char *text);
+
 static int shellHelpWidth(void) {
     struct winsize size;
 #if defined(PSCAL_TARGET_IOS)
@@ -11099,14 +11545,15 @@ static int shellHelpWidth(void) {
 }
 
 /* Fills the lines anew. An empty line in the text stays, and so does a line that begins with a blank. */
-static void shellHelpPrintText(const char *text) {
-    const int width = shellHelpWidth();
+static void shellHelpPrintIndented(const char *text, int indent) {
+    const int width = shellHelpWidth() - indent;
     int column = 0;
     bool stays = false;
+    printf("%*s", indent, "");
     while (*text) {
         if (*text == '\n') {
             if (stays || text[1] == '\n' || text[1] == ' ') {
-                fputs(text[1] == '\n' ? "\n\n" : "\n", stdout);
+                printf("%s%*s", text[1] == '\n' ? "\n\n" : "\n", indent, "");
                 column = 0;
                 stays = false;
             }
@@ -11121,7 +11568,7 @@ static void shellHelpPrintText(const char *text) {
             continue;
         }
         if (column > (int)blanks && column + 1 + (int)length > width) {
-            putchar('\n');
+            printf("\n%*s", indent, "");
             column = 0;
         } else if (column > (int)blanks) {
             putchar(' ');
@@ -11159,6 +11606,10 @@ static void shellHelpPrintOverview(void) {
 }
 
 /* NAME, or NAME (OTHER NAME); gives its length. */
+static void shellHelpPrintText(const char *text) {
+    shellHelpPrintIndented(text, 0);
+}
+
 static int shellHelpTitle(const ShellHelpTopic *topic, char title[64]) {
     return topic->other_name ? snprintf(title, 64, "%s (%s)", topic->name, topic->other_name)
                              : snprintf(title, 64, "%s", topic->name);
@@ -11182,6 +11633,18 @@ static void shellHelpPrintCatalog(void) {
 static void shellHelpPrintTopic(const ShellHelpTopic *topic, int form) {
     char title[64];
     (void)shellHelpTitle(topic, title);
+    if (form == 'm') {
+        printf("NAME\n    %s - %s\n\nSYNOPSIS\n", title, topic->summary);
+        shellHelpPrintIndented(topic->usage, 4);
+        printf("\nDESCRIPTION\n");
+        shellHelpPrintIndented(topic->summary, 4);
+        if (topic->detail) {
+            putchar('\n');
+            shellHelpPrintIndented(topic->detail, 4);
+        }
+        printf("\nSEE ALSO\n    exsh(1)\n");
+        return;
+    }
     if (form != 's') {
         printf("%s - %s\n", title, topic->summary);
     }
@@ -11196,6 +11659,24 @@ static void shellHelpPrintTopic(const ShellHelpTopic *topic, int form) {
         putchar('\n');
         shellHelpPrintText(topic->detail);
     }
+}
+
+/* Those that a pattern matches, or that begin with a word that isn't one. */
+static bool shellHelpPrintMatches(const char *wanted, int form) {
+    const bool is_pattern = strpbrk(wanted, "*?[") != NULL;
+    size_t found = 0;
+    for (size_t i = 0; *wanted && i < sizeof(kShellHelpTopics) / sizeof(kShellHelpTopics[0]); ++i) {
+        const ShellHelpTopic *topic = &kShellHelpTopics[i];
+        if (is_pattern ? shellPatternMatch(wanted, topic->name) != 0
+                       : strncmp(wanted, topic->name, strlen(wanted)) != 0) {
+            continue;
+        }
+        if (found++ > 0 && !form) {
+            putchar('\n');
+        }
+        shellHelpPrintTopic(topic, form);
+    }
+    return found > 0;
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -11216,7 +11697,7 @@ static void shellHelpPrintSmallclueAppletTopic(const SmallclueApplet *applet) {
 #endif
 
 Value vmBuiltinShellHelp(VM *vm, int arg_count, Value *args) {
-    ShellOptions options = {.vm = vm, .name = "help", .letters = "dls", .arg_count = arg_count, .args = args};
+    ShellOptions options = {.vm = vm, .name = "help", .letters = "dlms", .arg_count = arg_count, .args = args};
     int form = 0;
     int letter;
     while ((letter = shellOptionsNext(&options)) > 0) {
@@ -11253,6 +11734,9 @@ Value vmBuiltinShellHelp(VM *vm, int arg_count, Value *args) {
             continue;
         }
 #endif
+        if (shellHelpPrintMatches(name, form)) {
+            continue;
+        }
         shellReportRecoverableError(vm, true, "help: no help topics match `%s'; `help -l' lists them", name);
         ok = false;
     }
@@ -11546,51 +12030,23 @@ static char *shellHistoryFileFor(VM *vm, const char *arg) {
 }
 
 /* The file's lines from `skip` on, as history entries. Returns how many lines it has. */
-static bool shellHistoryReadFile(const char *path, size_t skip, size_t *out_total) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
-        return false;
-    }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread = 0;
-    size_t total = 0;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[--nread] = '\0';
-        }
-        if (total++ < skip || nread == 0) {
-            continue;
-        }
-        if (shellHistoryEnsureCapacity(gShellHistory.count + 1)) {
-            char *copy = strdup(line);
-            if (copy) {
-                gShellHistory.entries[gShellHistory.count++] = copy;
-                gShellHistory.newest_is_prompt_line = false;
-                shellHistoryTrimMemoryLimit();
-            }
-        }
-    }
-    free(line);
-    fclose(fp);
-    *out_total = total;
-    return true;
-}
-
 static bool shellHistoryWriteFile(const char *path, size_t from, bool append) {
     FILE *fp = fopen(path, append ? "a" : "w");
     if (!fp) {
         return false;
     }
+    const bool with_time = shellHistoryKeepsTimes();
     for (size_t i = from; i < gShellHistory.count; ++i) {
-        if (gShellHistory.entries[i]) {
-            fputs(gShellHistory.entries[i], fp);
-            fputc('\n', fp);
-        }
+        shellHistoryPutEntry(fp, i, with_time);
     }
     bool ok = fflush(fp) == 0;
     ok = fclose(fp) == 0 && ok;
     return ok;
+}
+
+/* `history` with HISTTIMEFORMAT: what stands before each line. */
+static char *shellHistoryTimeText(const char *format, time_t when) {
+    return when != 0 ? shellTimeText(format, when) : strdup("??");
 }
 
 /* bash's history builtin: list (all or the last n), -c, -d, -anrw [file], -s and -p. */
@@ -11717,10 +12173,13 @@ Value vmBuiltinShellHistory(VM *vm, int arg_count, Value *args) {
                 start = gShellHistory.count - (size_t)limit;
             }
         }
+        char *format = shellSetVariableValue("HISTTIMEFORMAT");
         for (size_t i = start; i < gShellHistory.count; ++i) {
-            printf("%5zu  %s\n", i + 1 + gShellHistory.dropped,
-                   gShellHistory.entries[i] ? gShellHistory.entries[i] : "");
+            char *when = format && *format ? shellHistoryTimeText(format, gShellHistory.times[i]) : NULL;
+            printf("%5zu  %s%s\n", i + 1 + gShellHistory.dropped, when ? when : "", gShellHistory.entries[i]);
+            free(when);
         }
+        free(format);
         fflush(stdout);
         shellUpdateStatus(0);
         return makeVoid();
@@ -11755,7 +12214,7 @@ Value vmBuiltinShellHistory(VM *vm, int arg_count, Value *args) {
          * session's, so -a writes it back, as bash does. */
         size_t total = 0;
         size_t before = gShellHistory.lines_in_file;
-        if (!shellHistoryReadFile(path, opt_n ? before : 0, &total)) {
+        if (!shellHistoryReadFrom(path, opt_n ? before : 0, &total)) {
             status = 1;
             gShellHistory.lines_in_file = 0;
         } else {
@@ -12674,16 +13133,10 @@ Value vmBuiltinShellFg(VM *vm, int arg_count, Value *args) {
     return makeVoid();
 }
 
-Value vmBuiltinShellBg(VM *vm, int arg_count, Value *args) {
-    if (!shellJobControlBuiltinAllowed(vm, "bg")) {
-        return makeVoid();
-    }
-    shellCollectJobs();
-    shellEnsureJobControl();
+static bool shellBgJob(VM *vm, int arg_count, Value *args) {
     size_t index = 0;
     if (!shellResolveJobIndex(vm, "bg", arg_count, args, &index)) {
-        shellUpdateStatus(1);
-        return makeVoid();
+        return false;
     }
     ShellJob *job = &gShellJobs[index];
     if (shellJobIsVirtualStoppedWithoutThread(job)) {
@@ -12692,18 +13145,29 @@ Value vmBuiltinShellBg(VM *vm, int arg_count, Value *args) {
                       "exsh: bg: cannot resume '%s' (VM restore for stopped local vprocs not available yet)\n",
                       name);
         shellJobMarkStopped(job, job->last_status ? job->last_status : (128 + SIGTSTP));
-        shellUpdateStatus(1);
-        return makeVoid();
+        return false;
     }
     if (!job->stopped) {
         runtimeError(vm, "bg: job %zu already in background", job->id);
-        shellUpdateStatus(0);
-        return makeVoid();
+        return true;
     }
     shellFdPrintf(STDOUT_FILENO, "[%zu]%c %s &\n", job->id, shellJobMark(job),
                   job->text ? job->text : (job->command ? job->command : ""));
     shellJobContinue(job, true);
-    shellUpdateStatus(0);
+    return true;
+}
+
+Value vmBuiltinShellBg(VM *vm, int arg_count, Value *args) {
+    if (!shellJobControlBuiltinAllowed(vm, "bg")) {
+        return makeVoid();
+    }
+    shellCollectJobs();
+    shellEnsureJobControl();
+    bool ok = arg_count > 0 || shellBgJob(vm, 0, args);
+    for (int i = 0; i < arg_count; ++i) {
+        ok = shellBgJob(vm, 1, &args[i]) && ok;
+    }
+    shellUpdateStatus(ok ? 0 : 1);
     return makeVoid();
 }
 
@@ -12935,6 +13399,19 @@ static void shellWaitTellsOfStop(VM *vm, ShellJob *job) {
 }
 
 /* One operand, which may have ended long ago. */
+static int shellWaitForProcSub(ShellProcSubChild *child, int *signo_out) {
+    if (!child->over) {
+        ShellWaitResult result;
+        const int error = shellWaitPidForBuiltin(child->pid, false, &result, signo_out);
+        if (*signo_out > 0) {
+            return 0;
+        }
+        child->status = error == 0 ? result.status_mapped : 127;
+        child->over = true;
+    }
+    return child->status;
+}
+
 static int shellWaitForOperand(VM *vm, Value spec, bool to_its_end, int *signo_out, pid_t *pid_out) {
     ShellWaitOperand operand;
     bool parsed = shellWaitParseOperand(spec, &operand);
@@ -12975,6 +13452,11 @@ static int shellWaitForOperand(VM *vm, Value spec, bool to_its_end, int *signo_o
         return status;
     }
 
+    ShellProcSubChild *child = by_id ? NULL : shellProcSubChildFind((pid_t)target);
+    if (child) {
+        *pid_out = child->pid;
+        return shellWaitForProcSub(child, signo_out);
+    }
     ShellFinishedJob *entry = by_id ? shellFindFinishedJobById((size_t)target)
                                     : shellFindFinishedJobByPid((pid_t)target);
     if (entry) {
@@ -13100,6 +13582,16 @@ Value vmBuiltinShellWait(VM *vm, int arg_count, Value *args) {
                 shellRemoveJobAt(index);
             }
             shellCollectJobs();
+        }
+        /* The command of `<(…)` counts if `$!` is it. */
+        ShellProcSubChild *last_child = shellProcSubChildFind(gShellRuntime.last_bg_pid);
+        if (last_child) {
+            int signo = 0;
+            (void)shellWaitForProcSub(last_child, &signo);
+            if (signo > 0) {
+                shellWaitInterrupted(signo);
+                return makeVoid();
+            }
         }
         gShellRuntime.finished_job_count = 0;
         if (keep_last) {
@@ -13630,7 +14122,7 @@ static const char *shellLoopCommandName(const ShellLoopCommand *command) {
 /* Whether it has to run as any other command does: `set -x` shows it, a DEBUG trap runs before it,
  * and the script may have a function or an alias of its name. */
 static bool shellLoopCommandNeedsCall(ShellLoopCommand *command) {
-    if (gShellRuntime.xtrace_enabled || shellTrapIsLive(&gShellDebugTrap)) {
+    if (gShellRuntime.xtrace_enabled || shellCompoundIsWatched()) {
         return true;
     }
     const char *name = shellLoopCommandName(command);
@@ -13877,10 +14369,17 @@ Value vmHostShellLoopAdvance(VM *vm) {
     }
 
     bool should_continue = true;
-    if (frame->kind == SHELL_LOOP_KIND_FOR) {
+    if (frame->kind == SHELL_LOOP_KIND_FOR && frame->is_select) {
+        /* An empty $REPLY, which the body may leave, asks for the menu as an empty answer does. */
+        const char *reply = shellSafeGetenv("REPLY");
+        frame->shows_menu = reply && !*reply;
+        VM *previous_vm = shellSwapCurrentVm(vm);
+        should_continue = shellSelectNext(vm, frame);
+        shellRestoreCurrentVm(previous_vm);
+    } else if (frame->kind == SHELL_LOOP_KIND_FOR) {
         if (frame->for_index < frame->for_count) {
             if (frame->trace_header) {
-                shellTraceLine("%s", frame->trace_header);
+                shellLoopTellHeader(frame);
             }
             if (!shellAssignLoopVariable(vm, frame->for_variable, frame->for_values[frame->for_index])) {
                 frame->status = 1;

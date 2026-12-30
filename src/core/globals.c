@@ -59,6 +59,7 @@ PSCAL_THREAD_LOCAL int gWindowLeft            = 1;
 PSCAL_THREAD_LOCAL int gWindowTop             = 1;
 PSCAL_THREAD_LOCAL int gWindowRight           = 0;    // 0: no window, up to the screen's edges
 PSCAL_THREAD_LOCAL int gWindowBottom          = 0;
+PSCAL_THREAD_LOCAL CrtScreen *gCrtScreen      = NULL;
 // --- End CRT State Variables ---
 
 void crtAttributesCapture(CrtAttributes *out) {
@@ -75,6 +76,7 @@ void crtAttributesCapture(CrtAttributes *out) {
     out->windowTop = gWindowTop;
     out->windowRight = gWindowRight;
     out->windowBottom = gWindowBottom;
+    out->screen = gCrtScreen;
 }
 
 void crtAttributesApply(const CrtAttributes *in) {
@@ -91,6 +93,7 @@ void crtAttributesApply(const CrtAttributes *in) {
     gWindowTop = in->windowTop;
     gWindowRight = in->windowRight;
     gWindowBottom = in->windowBottom;
+    gCrtScreen = in->screen;
 }
 
 // Flag used by builtins like GraphLoop to signal a quit request from the user.

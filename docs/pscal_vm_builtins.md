@@ -47,7 +47,7 @@ VM. For instructions on adding your own routines, see
 | clrscr | () | void | Clear screen. |
 | clreol | () | void | Clear to end of line. |
 | insline | () | void | Insert line. |
-| deline | () | void | Delete line. |
+| deline (also `delline` in Pascal, CLike and Rea) | () | void | Delete line. |
 | cursoron / showcursor | () | void | Show cursor. |
 | cursoroff / hidecursor | () | void | Hide cursor. |
 | savecursor | () | void | Save cursor position. |
@@ -74,14 +74,15 @@ VM. For instructions on adding your own routines, see
 | pushscreen | () | void | Enter alternate screen. |
 
 A program that names a call for single keys or for a place on the screen (`readkey`, `keypressed`, `pollkeyany`,
-`gotoxy`, `wherex`, `wherey`, `window`, `insline`, `deline`, `pushscreen`, `popscreen`, those for the cursor) has the
+`gotoxy`, `wherex`, `wherey`, `window`, `insline`, `delline`, `pushscreen`, `popscreen`, those for the cursor) has the
 terminal out of line mode while it runs: what is typed isn't shown, and a key needs no Enter. Its `read` and `readln`
 take a line as usual. In any other program the terminal stays in line mode all the time: what is typed while the
 program works is shown and can be corrected, and Ctrl-D ends the input.
 
-`window` makes a part of the screen the text window. `gotoxy`, `wherex` and `wherey` count from its corner, `clrscr`
-and `clreol` clear only inside it, text scrolls in its rows, and `writeln` begins the next line at its left edge. Text
-that is too long for it isn't wrapped there. `window(1, 1, screencols, screenrows)` makes it the whole screen again,
+`window` makes a part of the screen the text window. `gotoxy`, `wherex` and `wherey` count from its corner, `clrscr`,
+`clreol`, `insline` and `delline` change only what is inside it, text wraps at its right edge and scrolls in its rows and
+columns, and `writeln` begins the next line at its left edge. A `gotoxy` to a place outside of it does nothing. What is
+cleared or comes in empty has the background colour in force. `window(1, 1, screencols, screenrows)` makes it the whole screen again,
 and so does the end of the program.
 
 ## File I/O
@@ -461,7 +462,7 @@ end sees them all, which is harmless because names are resolved when compiling.
 CLike and Rea only: `strinsert(s, pos, t)` and `strdelete(s, pos, n)`.
 
 Pascal, CLike and Rea (Free Pascal's names; the languages' references give
-their meaning): `Pred`, `Frac`, `HexStr`, `BinStr`, `PopCnt`, `SwapEndian`,
+their meaning): `DelLine`, `Pred`, `Frac`, `HexStr`, `BinStr`, `PopCnt`, `SwapEndian`,
 the `Bsf`, `Bsr`, `Rol` and `Ror` families, `Assert`, `GetCurrentThreadId`,
 `ThreadSwitch`, the ten `Interlocked` atomics, `CompareStr` and
 `CompareText`. Pascal and CLike: `SysErrorMessage` (CLike's `strerror`).
@@ -480,17 +481,17 @@ meaning):
 | Strings and ordinals | `Delete`, `Insert`, `Pred`, `Concat`, `Lo`, `Hi`, `HexStr`, `BinStr`, `Frac`, `CompareStr`, `CompareText`, `AnsiCompareStr`, `AnsiCompareText` |
 | Errors | `SysErrorMessage` |
 | Program control | `RunError`, `Assert` |
-| Files | `Seek`, `FilePos`, `Eoln`, `SeekEof`, `SeekEoln`, `SetTextBuf`, `FileRead` |
-| Memory | `Assigned`, `Move`, `GetMem`, `AllocMem`, `FreeMem`, `FillChar` |
+| Files | `Seek`, `FilePos`, `Eoln`, `SeekEof`, `SeekEoln`, `SetTextBuf`, `FileRead`, `ReadStr` |
+| Memory | `Assigned`, `Move`, `GetMem`, `AllocMem`, `ReallocMem`, `FreeMem`, `FillChar`, `FillByte`, `FillWord`, `FillDWord`, `FillQWord`, `IndexByte`, `IndexChar`, `IndexWord`, `IndexDWord`, `IndexQWord`, `CompareByte`, `CompareChar`, `CompareWord`, `CompareDWord` |
 | Time | `GetTickCount`, `GetTickCount64` (monotonic milliseconds) |
 | Bits | `BsfByte`..`BsfQWord`, `BsrByte`..`BsrQWord`, `RolByte`..`RolQWord`, `RorByte`..`RorQWord`, `SarShortInt`, `SarSmallInt`, `SarLongInt`, `SarInt64`, `PopCnt`, `SwapEndian` |
 | Threads | `GetCurrentThreadId`, `WaitForThreadTerminate`, `CloseThread`, `ThreadSwitch`; `BeginThread` and `Init`/`Enter`/`Leave`/`DoneCriticalSection` are compiled to the VM's thread and mutex opcodes rather than called |
 | Atomics | `InterlockedIncrement`, `InterlockedDecrement`, `InterlockedExchange`, `InterlockedExchangeAdd`, `InterlockedCompareExchange`, and each with a `64` suffix |
 | PChar (Strings unit) | `StrLen`, `StrPas`, `StrCopy`, `StrPCopy`, `StrLCopy`, `StrPLCopy`, `StrCat`, `StrComp`, `StrIComp`, `StrLComp`, `StrLIComp`, `StrEnd`, `StrScan`, `StrPos`, `StrUpper`, `StrLower`, `StrNew`, `StrAlloc`, `StrDispose` |
 
-Names beginning `__pas_` or `__pascal_` are emitted by the Pascal compiler for
-its own use (exceptions, PChar and pointer conversions, overflow checks, the md5
-unit) and are not meant to be called from source.
+Names beginning `__pas_`, `__pascal_`, `__cl_` or `__rea_` are emitted by the
+compilers of Pascal, CLike and Rea for their own use (exceptions, pointer
+conversions, C's library, the md5 unit) and are not meant to be called from source.
 
 ## Examples
 

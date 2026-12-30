@@ -683,6 +683,7 @@ void pscalStorageCountAsPin(ObjHeader *storage);
 // The pin a pointer holds on the array it points into.
 void pscalPointerRetainArray(ArrayObj* owner);
 void pscalPointerReleaseArray(ArrayObj* owner);
+bool pscalKeepRow(Value* pointer);
 // The number of the element that `po` leads to in the array it keeps alive (of
 // the byte, in a packed one), or -1 when it leads to none of them. `total` gets
 // how many there are, with those a shorter SetLength left behind (ArrayObj.

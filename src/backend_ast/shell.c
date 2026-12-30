@@ -3,6 +3,7 @@
 #ifdef fcntl
 #undef fcntl
 #endif
+#include "common/glyph_width_tables.h"
 #include "common/frontend_kind.h"
 #include "common/runtime_tty.h"
 #include "vm/vm.h"
@@ -17,8 +18,11 @@ static void shellBuiltinError(VM *vm, const char *format, ...) __attribute__((fo
 #include "shell/shell_runtime_state.inc"
 #include "shell/shell_command_utils.inc"
 #include "shell/shell_word_expansion.inc"
+#include "shell/shell_prompt.inc"
 #include "shell/shell_execution.inc"
 #include "shell/shell_builtins.inc"
+#include "shell/shell_directories.inc"
+#include "shell/shell_own_values.inc"
 
 #undef runtimeError
 

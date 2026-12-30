@@ -99,6 +99,10 @@ static char *shellFindExecutableOnPath(const char *name) {
     if (!name || strchr(name, '/')) {
         return NULL;
     }
+    const char *given = shellHashGivenPath(name);
+    if (given) {
+        return strdup(given);
+    }
     char *path_value = shellLookupParameterValue("PATH", strlen("PATH"));
     const char *path = (path_value && *path_value) ? path_value : getenv("PATH");
     char candidate[PATH_MAX];
@@ -525,9 +529,14 @@ static bool shellProgramDeniedByPolicy(VM *vm, const char *name) {
 static bool shellLookupForExec(const char *name, char **out_found, bool always_search);
 static void shellChildSignalAsTold(int signo);
 
+static void shellChangeLevel(int by);
+
 static int shellExecFound(const char *name, char **found, char *const *argv) {
     if (!*found && !strchr(name, '/')) {
         (void)shellLookupForExec(name, found, true);
+    }
+    if (environ && environ[0]) { /* exec -c gives none at all */
+        setenv("_", *found ? *found : name, 1);
     }
     shellChildSignalAsTold(SIGCHLD); /* No shell ignores it, and what comes now is none. */
     if (*found || strchr(name, '/')) {
@@ -732,7 +741,11 @@ static void shellPatchCombinedRedirectTokens(ShellCommand *cmd) {
 
 /* What only the shell knows goes into a program's environment: exported locals, outermost
  * first so an inner one wins, and what is set for this command only. */
-static void shellEnvironmentAddCommandValues(const ShellCommand *cmd) {
+static void shellOwnVariablesExported(char *values[SHELL_OWN_COUNT]);
+static void shellOwnVariablesToEnvironment(char *values[SHELL_OWN_COUNT]);
+
+static void shellEnvironmentAddCommandValues(const ShellCommand *cmd, char *own_values[SHELL_OWN_COUNT]) {
+    shellOwnVariablesToEnvironment(own_values);
     for (size_t depth = 0; depth < gShellLocalScopeDepth; ++depth) {
         const ShellLocalScopeFrame *frame = &gShellLocalScopeStack[depth];
         for (size_t i = 0; i < frame->count; ++i) {
@@ -747,13 +760,12 @@ static void shellEnvironmentAddCommandValues(const ShellCommand *cmd) {
         const char *eq = text && !cmd->assignments[i].is_element ? strchr(text, '=') : NULL;
         if (eq && !cmd->assignments[i].is_array_literal) {
             char *name = strndup(text, (size_t)(eq - text));
-            if (name) {
-                /* A readonly one was refused. Attributes do not reach a prefix. */
-                if (!shellReadonlyContains(name)) {
-                    setenv(name, eq + 1, 1);
-                }
-                free(name);
+            /* What a reference stands for has its value by now, and is exported. A readonly one was
+             * refused. Attributes do not reach a prefix. */
+            if (name && !shellVariableHasOwnAttribute(name, SHELL_VAR_ATTR_NAMEREF) && !shellReadonlyContains(name)) {
+                setenv(name, eq + 1, 1);
             }
+            free(name);
         }
     }
 }
@@ -761,6 +773,8 @@ static void shellEnvironmentAddCommandValues(const ShellCommand *cmd) {
 /* In the child, about to exec: what bash would have left out goes. No lock: another
  * thread's lock does not survive into a child. */
 static void shellEnvironmentForChild(const ShellCommand *cmd) {
+    char *own_values[SHELL_OWN_COUNT];
+    shellOwnVariablesExported(own_values);
     const ShellNameSet *unexported = &shellExportFlagsCurrent()->unexported;
     for (size_t i = 0; i < unexported->count; ++i) {
         unsetenv(unexported->names[i]);
@@ -771,7 +785,7 @@ static void shellEnvironmentForChild(const ShellCommand *cmd) {
             unsetenv(gShellArrayVars[i].name);
         }
     }
-    shellEnvironmentAddCommandValues(cmd);
+    shellEnvironmentAddCommandValues(cmd, own_values);
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -806,11 +820,17 @@ static VProcEnv *shellProgramEnvCapture(const ShellCommand *cmd) {
     VProcEnv *env = vprocEnvCaptureFiltered(shellEnvEntryIsExported, &shellExportFlagsCurrent()->unexported);
     SHELL_EXPORT_UNLOCK();
     if (env) {
+        /* What is exported goes with the environment that is current. */
+        char *own_values[SHELL_OWN_COUNT];
+        shellOwnVariablesExported(own_values);
         VProcEnv *previous = vprocEnvActivate(env);
         char status[16];
         snprintf(status, sizeof(status), "%d", gShellRuntime.last_status);
         setenv("EXSH_LAST_STATUS", status, 1);
-        shellEnvironmentAddCommandValues(cmd);
+        shellEnvironmentAddCommandValues(cmd, own_values);
+        if (cmd && cmd->argc > 0 && cmd->argv && cmd->argv[0]) {
+            setenv("_", cmd->argv[0], 1); /* A tool has no path here. */
+        }
         vprocEnvActivate(previous);
     }
     return env;
@@ -915,6 +935,11 @@ static char *shellExecShownName(const char *program, const char *arg0, bool logi
  * means no such program. */
 static bool shellLookupForExec(const char *name, char **out_found, bool always_search) {
     *out_found = NULL;
+    const char *given = strchr(name, '/') ? NULL : shellHashGivenPath(name);
+    if (given) {
+        *out_found = strdup(given);
+        return true;
+    }
     if (strchr(name, '/') || (!always_search && !shellExportIsHidden("PATH") && !shellLocalScopeFind("PATH"))) {
         return true;
     }
@@ -939,21 +964,12 @@ static bool shellLookupForExec(const char *name, char **out_found, bool always_s
     return *out_found != NULL;
 }
 
-/* set -x: a word needs quotes if the shell would read anything into it. */
 /* What stands before a traced command: PS4, expanded, with its first character once more for each level. */
-static void shellTracePrompt(void) {
+static void shellTracePrompt(ShellText *out) {
     bool is_set = false;
     char *prompt = shellLookupParameterValueInternal("PS4", 3, &is_set);
     if (prompt && strpbrk(prompt, "$`\\")) {
-        /* What runs in it isn't shown, and leaves $? as it was. */
-        const int status = gShellRuntime.last_status;
-        const ShellWordContext outer = gShellWordContext;
-        gShellWordContext.nounset_suppressed = true;
-        gShellRuntime.xtrace_enabled = false;
-        char *expanded = shellParamExpandWord(prompt, strlen(prompt), true, NULL, NULL);
-        gShellRuntime.xtrace_enabled = true;
-        gShellWordContext = outer;
-        gShellRuntime.last_status = status;
+        char *expanded = shellRuntimeExpandPrompt(prompt);
         if (expanded) {
             free(prompt);
             prompt = expanded;
@@ -965,67 +981,107 @@ static void shellTracePrompt(void) {
             first++;
         }
         for (int i = 0; i < gShellRuntime.trace_level; ++i) {
-            fwrite(prompt, 1, first, stderr);
+            shellTextAddSlice(out, prompt, first);
         }
-        fputs(prompt, stderr);
+        shellTextAdd(out, prompt);
     }
     free(prompt);
 }
+
+/* To standard error, or where BASH_XTRACEFD says. */
+static void shellTraceSend(ShellText *line) {
+    shellTextAdd(line, "\n");
+    fflush(stdout);
+    if (gShellRuntime.trace_to > 0 && line->text) {
+        for (size_t gone = 0; gone < line->length;) {
+            const ssize_t some = write(gShellRuntime.trace_to - 1, line->text + gone, line->length - gone);
+            if (some < 0 && errno != EINTR) {
+                break;
+            }
+            gone += some > 0 ? (size_t)some : 0;
+        }
+    } else if (line->text) {
+        fwrite(line->text, 1, line->length, stderr);
+        fflush(stderr);
+    }
+    free(line->text);
+    memset(line, 0, sizeof(*line));
+}
+
+/* BASH_XTRACEFD=N. Nothing, or no number of an open file, is standard error. */
+static void shellNoteTraceFile(const char *text) {
+    char *end = NULL;
+    const long number = text && *text ? strtol(text, &end, 10) : -1;
+    gShellRuntime.trace_to = 0;
+    if (!text || !*text) {
+        return;
+    }
+    if (*end || number < 0 || number > INT_MAX - 1 || fcntl((int)number, F_GETFD) < 0) {
+        shellReportRecoverableError(gShellCurrentVm, true, "BASH_XTRACEFD: %s: invalid value for trace file descriptor", text);
+        return;
+    }
+    gShellRuntime.trace_to = (int)number + 1;
+}
+
 
 /* A line of its own for what is no simple command. */
 static void shellTraceLine(const char *format, ...) {
     if (!gShellRuntime.xtrace_enabled) {
         return;
     }
-    fflush(stdout);
-    shellTracePrompt();
+    char *text = NULL;
     va_list args;
     va_start(args, format);
-    vfprintf(stderr, format, args);
+    const int length = vasprintf(&text, format, args);
     va_end(args);
-    fputc('\n', stderr);
-    fflush(stderr);
+    if (length >= 0) {
+        ShellText line = {0};
+        shellTracePrompt(&line);
+        shellTextAdd(&line, text);
+        shellTraceSend(&line);
+        free(text);
+    }
 }
 
-static void shellTraceWord(const char *word) {
+static void shellTraceWord(ShellText *out, const char *word) {
     char *quoted = shellTraceQuote(word);
-    fputs(quoted ? quoted : word, stderr);
+    shellTextAdd(out, quoted ? quoted : word);
     free(quoted);
 }
 
 /* [[ ]] shows itself, a test at a time. */
 static void shellTraceCommand(const ShellCommand *cmd) {
     const char *name = cmd->argc > 0 && cmd->argv[0] ? cmd->argv[0] : NULL;
-    fflush(stdout);
     /* An assignment gets a line of its own. */
     for (size_t i = 0; i < cmd->assignment_count; ++i) {
         const ShellAssignmentEntry *entry = &cmd->assignments[i];
         const char *text = entry->text ? entry->text : "";
         const char *value = entry->is_element ? text + strcspn(text, "[") + 1 + entry->key_len + 1 : strchr(text, '=');
-        shellTracePrompt();
+        ShellText line = {0};
+        shellTracePrompt(&line);
         if (entry->shown) {
-            fputs(entry->shown, stderr);
+            shellTextAdd(&line, entry->shown);
         } else if (value) {
-            fwrite(text, 1, (size_t)(value - text) + 1, stderr);
+            shellTextAddSlice(&line, text, (size_t)(value - text) + 1);
             if (value[1]) {
-                shellTraceWord(value + 1);
+                shellTraceWord(&line, value + 1);
             }
         }
-        fputc('\n', stderr);
+        shellTraceSend(&line);
     }
     if (name && cmd->argc == 2 && strcmp(name, "__shell_arithmetic") == 0) {
         shellTraceLine("(( %s ))", cmd->argv[1]);
     } else if (name && strcmp(name, "__shell_double_bracket") != 0) {
-        shellTracePrompt();
+        ShellText line = {0};
+        shellTracePrompt(&line);
         for (size_t i = 0; i < cmd->argc; ++i) {
             if (i > 0) {
-                fputc(' ', stderr);
+                shellTextAdd(&line, " ");
             }
-            shellTraceWord(cmd->argv[i] ? cmd->argv[i] : "");
+            shellTraceWord(&line, cmd->argv[i] ? cmd->argv[i] : "");
         }
-        fputc('\n', stderr);
+        shellTraceSend(&line);
     }
-    fflush(stderr);
 }
 
 /* While a command's prefixes are expanded, those already done are set: `A=1 B=$A cmd`. Then
@@ -2468,7 +2524,7 @@ static bool shellShouldRunCommandInForegroundWorker(const ShellCommand *cmd) {
      * does: Ctrl-Z stops it and its commands. On the prompt's own thread it could only end. Any
      * other thread can park as it is, and a kill of what started it takes this shell with it. */
     if (cmd->argc > 1 && vprocIsShellSelfThread() &&
-        (strcasecmp(name, "sh") == 0 || strcasecmp(name, "exsh") == 0)) {
+        shellNameIsOwnShell(name)) {
         return true;
     }
     /* Keep shell builtins (fg/bg/jobs/cd/etc.) on the shell thread; they
@@ -2540,7 +2596,6 @@ typedef struct {
     ShellRuntimeState *prev_shell_ctx;
     VM *prev_vm;
     ShellThreadLink link;
-    bool procsub; /* <(cmd) or >(cmd): not a job, so nothing asks for its status. */
 #endif
 } ShellBackgroundStageCtx;
 
@@ -2832,7 +2887,7 @@ static void shellInProcessBackgroundCancelCleanup(void *arg) {
         vprocDeactivate();
         /* `wait` asks for the status, and this thread can get here before it does. The job
          * table reaps it, as on the normal way out. A signal's status is already recorded. */
-        shellFinalizeStageVprocEx(ctx->vp, 128 + SIGKILL, !ctx->procsub);
+        shellFinalizeStageVprocEx(ctx->vp, 128 + SIGKILL, true);
         ctx->vp = NULL;
     }
     if (ctx->bg_vm) {
@@ -2901,6 +2956,7 @@ static ShellCommand *shellCloneCommandForBackground(const ShellCommand *src) {
         for (size_t i = 0; i < dst->assignment_count; ++i) {
             dst->assignments[i].is_array_literal = src->assignments[i].is_array_literal;
             dst->assignments[i].is_element = src->assignments[i].is_element;
+            dst->assignments[i].adds_elements = src->assignments[i].adds_elements;
             dst->assignments[i].key_len = src->assignments[i].key_len;
             dst->assignments[i].shown = src->assignments[i].shown ? strdup(src->assignments[i].shown) : NULL;
             if (src->assignments[i].text) {
@@ -3154,7 +3210,7 @@ static void *__attribute__((unused)) shellInProcessBackgroundMain(void *arg) {
     vprocDeactivate();
     if (vp) {
         /* `wait` asks for the status. The job table reaps it, as it would a process. */
-        shellFinalizeStageVprocEx(vp, bg_status, !ctx->procsub);
+        shellFinalizeStageVprocEx(vp, bg_status, true);
         ctx->vp = NULL;
     }
 #endif
@@ -3547,7 +3603,9 @@ static bool shellEnsurePipeline(size_t stages, bool negated) {
         ctx->window_cols = pscalRuntimeDetectWindowCols();
         ctx->window_rows = pscalRuntimeDetectWindowRows();
         ctx->sigpipe_ignored = shellRuntimeGetSignalTrapAction(SIGPIPE) == SHELL_TRAP_ACTION_IGNORE;
-        ctx->in_order = stages > 1 && !vprocRoomForTasks(stages);
+        /* With lastpipe the shell's own input becomes the last pipe, and the first stage takes a copy of that input. */
+        ctx->in_order = stages > 1 && (!vprocRoomForTasks(stages) ||
+                                       (shellShoptOptionEnabled("lastpipe") && !shellMonitorOn()));
         atomic_store(&ctx->settled, 0);
         atomic_store(&ctx->fork_retry_told, false);
         atomic_store(&ctx->fork_failure_told, false);
@@ -3922,7 +3980,7 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
             if (pid <= 0) {
                 continue;
             }
-            if (gShellExitRequested || gShellRuntime.break_requested) {
+            if ((gShellExitRequested || gShellRuntime.break_requested) && !ctx->tail_ran_here) {
                 if (ctx->pgid > 0 && shellGroupIsItsOwn(ctx->pgid)) {
                     shellJobControlSendPgid(ctx->pgid, SIGTERM);
                 } else {
@@ -3953,6 +4011,13 @@ static int shellFinishPipeline(const ShellCommand *tail_cmd) {
                     gShellPipeStatus[i] = wait_res.status_mapped;
                     gShellPipeStatusCount = i + 1;
                 }
+            }
+        }
+        if (ctx->tail_ran_here) {
+            final_status = shellPipelineNextStatus(final_status, ctx->tail_status);
+            if (ctx->launched < SHELL_PIPESTATUS_MAX) {
+                gShellPipeStatus[ctx->launched] = ctx->tail_status;
+                gShellPipeStatusCount = ctx->launched + 1;
             }
         }
         gShellPipeStatusFresh = ctx->launched > 0;
@@ -6580,7 +6645,6 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
                 : NULL;
             bg_ctx->link = shellThreadLinkCapture();
             bool procsub = gShellProcSubStarting;
-            bg_ctx->procsub = procsub;
             unsigned fork_wait = 1;
             while (!(bg_ctx->vp = shellBackgroundStageCreateVProc(bg_ctx, cloned)) &&
                    shellWaitToFork(errno, &fork_wait, false)) {
@@ -6605,6 +6669,9 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             }
             pthread_detach(stage_thread);
 
+            if (procsub) {
+                gShellProcSubStarted = async_stage_pid;
+            }
             if (async_stage_pid > 0 && !procsub) {
                 pid_t bg_pgid = (async_bg_pgid > 0) ? async_bg_pgid : async_stage_pid;
                 pid_t bg_pids[1] = { async_stage_pid };
@@ -7032,6 +7099,9 @@ static bool shellExecuteExecBuiltin(VM *vm, ShellCommand *cmd) {
         shellEnvironmentClear();
     } else {
         shellEnvironmentForChild(cmd);
+        if (gShellRuntime.subshell_level == 0) {
+            shellChangeLevel(-1); /* what comes takes this shell's place */
+        }
     }
     char *original = argv[0];
     char *shown = shellExecShownName(original, arg0, login);
@@ -7233,7 +7303,149 @@ static void shellFinishPipelineOfOne(ShellPipelineContext *ctx, const ShellComma
     shellResetPipeline();
 }
 
+static Value shellExecuteCommand(VM *vm, ShellCommand *cmd);
+static bool shellStdinFromPipe(ShellPipelineContext *ctx, size_t pipe_index);
+
+/* What a compound command does as the shell itself: `exit` ends the shell, and `break` and `return` what is around. */
+static void shellRunBodyHere(VM *vm, ShellCommand *cmd) {
+    VM *body_vm = (VM *)malloc(sizeof(VM));
+    if (!body_vm) {
+        runtimeError(vm, "shell exec: out of memory");
+        shellUpdateStatus(1);
+        return;
+    }
+    initVM(body_vm);
+    body_vm->frontendContext = vm ? vm->frontendContext : NULL;
+    const size_t loop_depth = gShellLoopStackSize;
+    const size_t case_depth = gShellCaseStack.count;
+    const size_t redirect_scope_depth = shellRuntimeRedirectScopeDepth();
+    InterpretResult result = interpretBytecode(body_vm, &cmd->body->chunk,
+                                               globalSymbols, constGlobalSymbols, procedure_table, 0);
+    shellRuntimeFinishChunk(body_vm);
+    shellRuntimeUnwindRedirectScopes(redirect_scope_depth);
+    shellUnwindChunk(loop_depth, case_depth);
+    const bool exits = shellRuntimeConsumeExitRequested();
+    const int status = result == INTERPRET_OK || exits ? shellRuntimeLastStatus() : 1;
+    if (!shellRuntimeChunkLeftStages()) {
+        freeVM(body_vm);
+        free(body_vm);
+    }
+    if (exits) {
+        shellRuntimeRequestExit();
+    }
+    if (vm && (exits || gShellReturnPending || gShellDiscardPending)) {
+        vm->exit_requested = true;
+    }
+    shellUpdateStatus(gShellReturnPending ? gShellReturnStatus : status);
+}
+
+/* `shopt -s lastpipe`, with no job control: the last command of `a | read x` runs in the shell, reading the pipe as its
+ * standard input, and the shell waits for the others when it is done. */
+static bool shellStageRunsHere(bool is_tail) {
+    const ShellPipelineContext *ctx = &gShellRuntime.pipeline;
+    return is_tail && ctx->active && ctx->stage_count > 1 && !ctx->async && !ctx->background && ctx->pipes &&
+           shellShoptOptionEnabled("lastpipe") && !shellMonitorOn();
+}
+
+static Value shellRunLastStageHere(VM *vm, ShellCommand *cmd) {
+    ShellRuntimeState *owner = shellGetContext();
+    ShellPipelineContext *ctx = &owner->pipeline;
+    const size_t stage = ctx->stage_count - 1;
+    ShellExecRedirBackup *backups = NULL;
+    size_t backup_count = 0;
+    size_t backup_capacity = 0;
+    if (!shellEnsureExecRedirBackup(STDIN_FILENO, -1, &backups, &backup_count, &backup_capacity) ||
+        !shellStdinFromPipe(ctx, stage - 1)) {
+        runtimeError(vm, "shell exec: %s", strerror(errno));
+        shellRestoreExecRedirections(backups, backup_count);
+        shellFreeExecRedirBackups(backups, backup_count);
+        shellFreeCommand(cmd);
+        shellAbortPipeline();
+        shellUpdateStatus(1);
+        return makeVoid();
+    }
+    /* The stages that run use the pipeline where it is, on threads in the app: what runs here has a state without one. */
+    ShellRuntimeState *here = owner;
+    ShellPipelineContext held = *ctx;
+#if defined(PSCAL_TARGET_IOS)
+    here = (ShellRuntimeState *)malloc(sizeof(ShellRuntimeState));
+    if (here) {
+        *here = *owner;
+        shellSetContext(here);
+    } else {
+        here = owner;
+    }
+    /* Each builtin that a VM calls takes the state from there. */
+    void *vm_state = vm ? vm->frontendContext : NULL;
+    if (vm && here != owner) {
+        vm->frontendContext = here;
+    }
+#endif
+    memset(&here->pipeline, 0, sizeof(here->pipeline));
+    here->pipeline.pgid = -1;
+    cmd->pipeline_index = 0;
+    cmd->is_pipeline_head = true;
+    cmd->is_pipeline_tail = true;
+    if (cmd->body) {
+        shellRunBodyHere(vm, cmd);
+        shellFreeCommand(cmd);
+    } else {
+        (void)shellExecuteCommand(vm, cmd);
+    }
+    const int status = gShellRuntime.last_status;
+    if (!shellRuntimeChunkLeftStages()) {
+        shellResetPipeline();
+    }
+    if (here == owner) {
+        *ctx = held;
+    } else {
+        const size_t start = offsetof(ShellRuntimeState, pipeline);
+        const size_t end = start + sizeof(ShellPipelineContext);
+        memcpy(owner, here, start);
+        memcpy((char *)owner + end, (char *)here + end, sizeof(ShellRuntimeState) - end);
+        shellSetContext(owner);
+#if defined(PSCAL_TARGET_IOS)
+        if (vm) {
+            vm->frontendContext = vm_state;
+        }
+#endif
+        free(here);
+    }
+    fflush(stdout);
+    shellRestoreExecRedirections(backups, backup_count);
+    shellFreeExecRedirBackups(backups, backup_count);
+    ctx->tail_ran_here = true;
+    ctx->tail_status = status;
+#if defined(PSCAL_TARGET_IOS)
+    if (ctx->in_process) {
+        ctx->last_status = status;
+        if (ctx->stage_status) {
+            ctx->stage_status[stage] = status;
+        }
+        if (ctx->pids) {
+            ctx->pids[stage] = 0;
+        }
+        ctx->launched = stage + 1;
+        for (size_t i = 0; i < stage; ++i) {
+            if (ctx->thread_started && ctx->thread_started[i]) {
+                pthread_join(ctx->threads[i], NULL);
+                ctx->thread_started[i] = false;
+            }
+        }
+    }
+#endif
+    /* An ERR trap and `set -e` have had what the command itself did. */
+    shellRuntimeEnterCondition();
+    (void)shellFinishPipeline(NULL);
+    shellRuntimeLeaveCondition();
+    shellRuntimeProcessPendingSignals();
+    return makeVoid();
+}
+
 static Value shellExecuteCommand(VM *vm, ShellCommand *cmd) {
+    if (cmd && shellStageRunsHere(cmd->is_pipeline_tail && !cmd->is_subshell)) {
+        return shellRunLastStageHere(vm, cmd);
+    }
     if (!cmd) {
         shellScalarCacheInvalidate();
         return makeVoid();
@@ -7287,6 +7499,35 @@ static __attribute__((noinline)) void shellCopyInputToOutput(void) {
         } while (got < 0 && errno == EINTR && !shellWaitEndsHere());
         shellSignalsBreakCalls(false);
     } while (got > 0 && shellWriteAllFd(STDOUT_FILENO, buffer, (size_t)got));
+}
+
+/* The reading end of a pipe goes onto standard input, and is nowhere else then: the writer gets SIGPIPE when what
+ * reads here is done. */
+static bool shellStdinFromPipe(ShellPipelineContext *ctx, size_t pipe_index) {
+#if defined(PSCAL_TARGET_IOS)
+    VProc *vp = vprocCurrent();
+    if (vp && ctx->pscal_pipe_read && ctx->pscal_pipe_read[pipe_index]) {
+        struct pscal_fd *end = ctx->pscal_pipe_read[pipe_index];
+        const int slot = vprocInsertPscalFd(vp, end);
+        if (slot < 0) {
+            return false;
+        }
+        const bool placed = slot == STDIN_FILENO || vprocDup2(vp, slot, STDIN_FILENO) >= 0;
+        if (slot != STDIN_FILENO) {
+            vprocClose(vp, slot);
+        }
+        pscal_fd_close(end);
+        ctx->pscal_pipe_read[pipe_index] = NULL;
+        return placed;
+    }
+#endif
+    const int fd = ctx->pipes[pipe_index][0];
+    const bool placed = fd >= 0 && dup2(fd, STDIN_FILENO) >= 0;
+    if (fd >= 0) {
+        close(fd);
+        ctx->pipes[pipe_index][0] = -1;
+    }
+    return placed;
 }
 
 static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {

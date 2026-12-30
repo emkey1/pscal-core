@@ -370,7 +370,7 @@ disassembles.
     * **Action:** Initializes an array field within an existing object/record. Similar to `INIT_LOCAL_ARRAY` but targets a specific field by index rather than a local slot.
 * **`PUSH_TYPE_DEFAULT`**:
     * **Operands:** 1-byte `VarType`, 2-byte constant index of a type name.
-    * **Action:** Pushes a fresh default value of the named type, built with `makeValueForType` from the type table, as `DEFINE_GLOBAL_SLOT` does for a global. The compiler uses it instead of a pooled constant for record and interface defaults (locals, function results, record literals, field defaults), whose type ASTs the bytecode cache cannot encode.
+    * **Action:** Pushes a fresh default value of the named type, built with `makeValueForType` from the type table, as `DEFINE_GLOBAL_SLOT` does for a global. The compiler uses it instead of a pooled constant for record and interface defaults (locals, function results, record literals, field defaults) and for arrays in Pascal, whose type ASTs the bytecode cache cannot encode.
 
 #### **Record and Object Opcodes**
 

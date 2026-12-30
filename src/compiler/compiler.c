@@ -380,6 +380,13 @@ static void recordAddressConstant(int constant_index, int address) {
     recordAddressConstantEntry(constant_index, -1, address, NULL, NULL);
 }
 
+/* A constant for a routine's address. Until settleAddressConstants() gives it its value it is a Void, which no other
+ * constant is the same as: a number of the program's that is equal to an address must not move with it. */
+static int addAddressConstant(BytecodeChunk* chunk) {
+    Value place = makeVoid();
+    return addConstantToChunk(chunk, &place);
+}
+
 static void recordArrayAddressConstant(int constant_index, int element_index, int address) {
     recordAddressConstantEntry(constant_index, element_index, address, NULL, NULL);
 }
@@ -1385,6 +1392,7 @@ static void compileRValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 static void pascalEmitAnsiIndexCheck(AST* node, BytecodeChunk* chunk, int line);
 static int getLine(AST* node);
 
+static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int argc, int line);
 /* Pascal's Move(Source, Dest, Count). A VM variable holds values, not bytes,
  * so the builtin copies whole elements and must know where each side's array
  * ends: pass each side as (variable or array by reference, start index or
@@ -1417,27 +1425,44 @@ static bool compilePascalMoveSideArg(AST* arg, BytecodeChunk* chunk, int line) {
     return true;
 }
 
-static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line) {
+/* How many of the arguments of one of the routines that work on a variable's bytes are such variables, the first ones;
+ * 0 for any other name. *gives says whether it is a function. */
+int pascalByteRoutineSides(const char* name, bool* gives) {
+    static const struct { const char* name; int sides; bool gives; } routines[] = {
+        {"move", 2, false}, {"fillchar", 1, false}, {"fillbyte", 1, false}, {"fillword", 1, false},
+        {"filldword", 1, false}, {"fillqword", 1, false}, {"indexbyte", 1, true}, {"indexchar", 1, true},
+        {"indexchar0", 1, true}, {"indexword", 1, true}, {"indexdword", 1, true}, {"indexqword", 1, true},
+        {"comparebyte", 2, true}, {"comparechar", 2, true}, {"comparechar0", 2, true}, {"compareword", 2, true},
+        {"comparedword", 2, true},
+    };
+    for (size_t i = 0; name && i < sizeof(routines) / sizeof(routines[0]); i++) {
+        if (strcasecmp(name, routines[i].name) != 0) continue;
+        if (gives) *gives = routines[i].gives;
+        return routines[i].sides;
+    }
+    return 0;
+}
+
+/* Move, FillChar and their relatives: each side as compilePascalMoveSideArg passes it, then the other arguments. The
+ * value of a function that is called as a statement is dropped. */
+static bool compilePascalMoveCall(AST* node, BytecodeChunk* chunk, int line, bool want_value) {
+    bool gives = false;
     if (!frontendIsPascal() || !node || node->left || !node->token || !node->token->value) {
         return false;
     }
-    /* FillChar(X, Count, Value) passes X as Move passes each side. */
-    if (node->child_count == 3 && strcasecmp(node->token->value, "fillchar") == 0 &&
-        !lookupProcedure("fillchar")) {
-        if (!compilePascalMoveSideArg(node->children[0], chunk, line)) return false;
-        compileRValue(node->children[1], chunk, line);
-        compileRValue(node->children[2], chunk, line);
-        emitBuiltinProcedureCall(chunk, "fillchar", 4, line);
-        return true;
-    }
-    if (node->child_count != 3 || strcasecmp(node->token->value, "move") != 0 || lookupProcedure("move")) {
-        return false;
-    }
-    for (int k = 0; k < 2; k++) {
+    const char* name = node->token->value;
+    int sides = pascalByteRoutineSides(name, &gives);
+    if (sides == 0 || node->child_count != 3 || (want_value && !gives) || lookupProcedure(name)) return false;
+    for (int k = 0; k < sides; k++) {
         if (!compilePascalMoveSideArg(node->children[k], chunk, line)) return false;
     }
-    compileRValue(node->children[2], chunk, line);
-    emitBuiltinProcedureCall(chunk, "move", 5, line);
+    for (int k = sides; k < 3; k++) compileRValue(node->children[k], chunk, line);
+    if (gives) {
+        emitPascalCastBuiltin(chunk, name, 3 + sides, line);
+        if (!want_value) writeBytecodeChunk(chunk, POP, line);
+    } else {
+        emitBuiltinProcedureCall(chunk, name, (uint8_t)(3 + sides), line);
+    }
     return true;
 }
 
@@ -2238,9 +2263,9 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
     int countConst = addIntConstant(chunk, capture_count);
     emitConstant(chunk, countConst, line);
 
-    int addrConst = addIntConstant(chunk, psym->bytecode_address);
+    int addrConst = addAddressConstant(chunk);
     recordAddressConstant(addrConst, psym->bytecode_address);
-    emitConstant(chunk, addrConst, line);
+    emitConstantNoImmediate(chunk, addrConst, line);
 
     writeBytecodeChunk(chunk, CALL_HOST, line);
     writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_CLOSURE, line);
@@ -2290,7 +2315,7 @@ static bool emitProcedureReferenceLiteral(Symbol *psym, BytecodeChunk *chunk, in
         return emitClosureLiteral(psym, chunk, line);
     }
 
-    int addrConst = addIntConstant(chunk, psym->bytecode_address);
+    int addrConst = addAddressConstant(chunk);
     recordNamedAddressConstant(addrConst, psym->bytecode_address, psym->name, psym);
     emitConstantNoImmediate(chunk, addrConst, line);
     return true;
@@ -3290,10 +3315,9 @@ static void emitDefineGlobal(BytecodeChunk* chunk, int name_idx, int line) {
 
 static const char* ensureSerializableTypeName(AST* type_node) {
     if (frontendIsPascal() && type_node && type_node->type == AST_VARIABLE && type_node->var_type == TYPE_STRING) {
-        /* string[N] by that name. A plain `string`, which holds 255, keeps its own: room for so many in each
-         * element of an array costs more than the cut of a longer text is worth. */
+        /* string[N] by that name; a plain `string` is string[255]. */
         long long room = pascalShortStringCap(type_node);
-        if (room > 0 && room < 255) {
+        if (room > 0) {
             char name[16];
             snprintf(name, sizeof(name), "string[%lld]", room);
             if (!findTypeEntry(name)) insertType(name, type_node);
@@ -3442,14 +3466,15 @@ static const char* anonymousPointerTypeName(AST* pointer_type) {
 // type with no entry (an anonymous `record ... end` or `^T`) is registered
 // under a generated name.
 static const char* typeDefaultName(VarType type, AST* type_node) {
-    if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER) {
+    const bool array = type == TYPE_ARRAY && frontendIsPascal();
+    if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER && !array) {
         return NULL;
     }
     AST* resolved = resolveTypeAlias(type_node);
     if (resolved && resolved->type == AST_TYPE_DECL && resolved->left) {
         resolved = resolveTypeAlias(resolved->left);
     }
-    if (!resolved || (type == TYPE_RECORD && resolved->type != AST_RECORD_TYPE)) {
+    if (!resolved || (type == TYPE_RECORD && resolved->type != AST_RECORD_TYPE) || (array && resolved->type != AST_ARRAY_TYPE)) {
         return NULL;
     }
 
@@ -3474,8 +3499,9 @@ static const char* typeDefaultName(VarType type, AST* type_node) {
 // Pushes the default value of a declared `type`, as makeValueForType builds it.
 //
 // Most defaults are pooled as a constant. A record, interface or pointer
-// default is built at runtime by PUSH_TYPE_DEFAULT instead: it carries type
-// ASTs (a record its fields', an interface its own, a pointer its base type)
+// default, and in Pascal an array, is built at runtime by PUSH_TYPE_DEFAULT
+// instead: it carries type ASTs (a record its fields', an interface its own,
+// a pointer its base type, an array its elements')
 // that the PSB3 codec cannot encode. A chunk holding a record or interface
 // constant is never cached, and a cached pointer constant comes back with
 // OPAQUE_POINTER_SENTINEL for a base type, which field access through the
@@ -4560,6 +4586,10 @@ static void emitEmptyArrayLiteralForType(AST* targetType, BytecodeChunk* chunk, 
     }
     if (resolvedType && resolvedType->type == AST_VAR_DECL && resolvedType->right) {
         resolvedType = resolveTypeAlias(resolvedType->right);
+    }
+    if (frontendIsPascal() && resolvedType && resolvedType->type == AST_ARRAY_TYPE && resolvedType->child_count == 0) {
+        emitDefaultValue(chunk, TYPE_ARRAY, resolvedType, line);
+        return;
     }
     if (resolvedType && resolvedType->type == AST_ARRAY_TYPE) {
         elementTypeNode = resolveTypeAlias(resolvedType->right);
@@ -6183,17 +6213,18 @@ static AST* pascalProcVarCallParam(AST* call, int index) {
  * the stack, then the routine, then an indirect call. False when node is not
  * such a call. */
 static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int line, bool want_value) {
-    if (!frontendIsPascal() || !node || node->token || !node->left) return false;
+    bool checked = frontendIsClike(); /* its front end has compared the arguments with the parameters */
+    if (!(frontendIsPascal() || checked) || !node || node->token || !node->left) return false;
     AST* ptype = node->left->type_def ? resolveTypeAlias(node->left->type_def) : NULL;
-    if (!ptype || ptype->type != AST_PROC_PTR_TYPE) {
+    if (!checked && (!ptype || ptype->type != AST_PROC_PTR_TYPE)) {
         fprintf(stderr, "%s: Compiler error: only a routine can be called.\n", pscalLineName(line));
         compiler_had_error = true;
         if (want_value) emitConstant(chunk, addNilConstant(chunk), line);
         return true;
     }
-    AST* params = ptype->child_count > 0 ? ptype->children[0] : NULL;
+    AST* params = !checked && ptype->child_count > 0 ? ptype->children[0] : NULL;
     int expected = params ? params->child_count : 0;
-    if (expected != node->child_count) {
+    if (!checked && expected != node->child_count) {
         fprintf(stderr, "%s: Compiler error: the routine takes %d argument(s), got %d.\n",
                 pscalLineName(line), expected, node->child_count);
         compiler_had_error = true;
@@ -6201,7 +6232,7 @@ static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int lin
         return true;
     }
     for (int i = 0; i < node->child_count; i++) {
-        AST* param = params->children[i];
+        AST* param = params ? params->children[i] : NULL;
         AST* arg = node->children[i];
         if (param && param->by_ref) compileVarArgument(arg, chunk, getLine(arg), true);
         else compileRValue(arg, chunk, getLine(arg));
@@ -7435,7 +7466,7 @@ static void pascalConstantTakesString(Value* value, AST* type) {
 static void pascalElementTakesString(Value* value, AST* type) {
     pascalConstantTakesString(value, type);
     long long room = frontendIsPascal() && VALUE_TYPE(*value) == TYPE_STRING ? pascalShortStringCap(type) : 0;
-    StringObj* string = room > 0 && room < 255 ? PSCAL_VALUE_PTR(*value, StringObj) : NULL;
+    StringObj* string = room > 0 ? PSCAL_VALUE_PTR(*value, StringObj) : NULL;
     char* wider = string ? realloc(string->buffer, (size_t)room + 1) : NULL;
     if (!wider) return;
     string->buffer = wider;
@@ -7472,6 +7503,36 @@ static bool pascalValueIsOfType(const char* what, const Value* value, AST* type,
             enumeration ? pscalPlainName(enumeration) : varTypeToString(want), found ? pscalPlainName(found) : varTypeToString(have));
     compiler_had_error = true;
     return false;
+}
+
+/* Whether a variable of the type `want` takes a value of the type `have` in Pascal: true where either is one this
+ * doesn't look at. A number is no Boolean and no Char, and only a real takes a real. */
+static bool pascalScalarTakes(VarType want, VarType have) {
+    bool plain = isIntegerFamilyType(have) || isRealType(have) || have == TYPE_BOOLEAN || isPascalCharType(have) ||
+                 isPascalStringType(have) || have == TYPE_ENUM || have == TYPE_SET || have == TYPE_RECORD || have == TYPE_ARRAY ||
+                 have == TYPE_NIL;
+    if (!plain) return true;
+    if (want == TYPE_BOOLEAN) return have == want;
+    if (isPascalCharType(want)) return isPascalCharType(have) || isPascalStringType(have);   /* 'x' may be either */
+    if (want == TYPE_ENUM) return have == want;
+    if (isIntegerFamilyType(want)) return isIntegerFamilyType(have);
+    if (isRealType(want)) return isRealType(have) || isIntegerFamilyType(have);
+    return true;
+}
+
+/* Reports a value in a place where Pascal takes another type; false then. */
+static bool pascalTakesValue(const char* what, VarType want, AST* value, int line) {
+    if (!frontendIsPascal() || !value || pascalScalarTakes(want, value->var_type)) return true;
+    fprintf(stderr, "%s: Compiler Error: %s expects type %s but got %s.\n", pscalLineName(line > 0 ? line : getLine(value)),
+            what, varTypeToString(want), varTypeToString(value->var_type));
+    compiler_had_error = true;
+    return false;
+}
+
+/* An index is a whole number, a Char, a Boolean or a value of an enumeration. */
+static void pascalCheckIndex(AST* index, int line) {
+    if (index && (isRealType(index->var_type) || index->var_type == TYPE_STRING || index->var_type == TYPE_UNICODE_STRING))
+        pascalTakesValue("the index", TYPE_INTEGER, index, line);
 }
 
 /* The same for the type as the declaration has it, which may be an alias or missing. */
@@ -8189,6 +8250,10 @@ Value evaluateCompileTimeValue(AST* node) {
                 /* Free Pascal's Pi, written without parentheses. */
                 if (!sym && frontendIsPascal() && strcasecmp(node->token->value, "pi") == 0) {
                     return makeDouble(3.14159265358979323846);
+                }
+                if (!sym && frontendIsPascal() && (strcasecmp(node->token->value, "maxint") == 0 ||
+                                                   strcasecmp(node->token->value, "maxlongint") == 0)) {
+                    return makeInt(2147483647);
                 }
                 
                 return makeVoid();
@@ -9317,7 +9382,9 @@ static void emitPascalCharsOfText(BytecodeChunk* chunk, AST* array_type, int lin
 static bool pascalBuiltinTakesCharArray(const char* name) {
     static const char* const names[] = {
         "length", "high", "low", "sizeof", "bitsizeof", "copy", "setlength", "write", "writeln", "read", "readln",
-        "fillchar", "move", "blockread", "blockwrite", "fileread", "filewrite", "pchar", "pansichar", "swap",
+        "fillchar", "move", "fillbyte", "fillword", "filldword", "fillqword", "indexbyte", "indexchar", "indexchar0",
+        "indexword", "indexdword", "indexqword", "comparebyte", "comparechar", "comparechar0", "compareword",
+        "comparedword", "readstr", "reallocmem", "blockread", "blockwrite", "fileread", "filewrite", "pchar", "pansichar", "swap",
         "new", "dispose", "addr", "assigned", "pos", "strpas", "strlen", "strcopy", "strpcopy", "strlcopy", "strplcopy",
         "strcat", "strcomp", "stricomp", "strlcomp", "strlicomp", "strend", "strscan", "strpos", "strupper", "strlower",
         "strnew", "strdispose"
@@ -9330,8 +9397,18 @@ static bool pascalBuiltinTakesCharArray(const char* name) {
     return false;
 }
 
+/* Whether arg is an array in a Concat of arrays or an Insert into one, where it isn't text. */
+static bool pascalArgumentStaysArray(const char* builtin, const AST* arg) {
+    const AST* call = arg ? arg->parent : NULL;
+    if (!call || call->type != AST_PROCEDURE_CALL) return false;
+    if (strcasecmp(builtin, "concat") == 0) return call->var_type == TYPE_ARRAY;
+    return strcasecmp(builtin, "insert") == 0 && call->child_count == 3 && call->children[1] &&
+           call->children[1]->var_type == TYPE_ARRAY;
+}
+
 /* The argument of a built-in, on the stack: an array of Char as its text. */
 static void emitPascalTextArgument(const char* builtin, AST* arg, BytecodeChunk* chunk, int line) {
+    if (builtin && pascalArgumentStaysArray(builtin, arg)) return;
     if (!builtin || !pascalIsCharArrayExpr(arg) || pascalBuiltinTakesCharArray(builtin)) return;
     emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
 }
@@ -9355,9 +9432,18 @@ static bool expressionHasCall(const AST* node) {
     return false;
 }
 
+/* After the address of a row, b[2] of array[1..2, 1..3]: it has to last as long as the parameter or pointer it is for.
+ * (Its type is the one pascalRowType made, the `extra` of the array's.) */
+static void emitPascalRowPointer(AST* arg, BytecodeChunk* chunk, int line) {
+    AST* type = frontendIsPascal() && arg && arg->type == AST_ARRAY_ACCESS ? arg->type_def : NULL;
+    if (type && type->type == AST_ARRAY_TYPE && type->parent && type->parent->type == AST_ARRAY_TYPE && type->parent->extra == type)
+        emitPascalCastBuiltin(chunk, "__pas_row_pointer", 1, line);
+}
+
 /* After the address of `@a[k]`: ties the pointer to the array it points into
  * (__pas_element_pointer), which p[i] needs. */
 static void emitPascalElementPointerOwner(AST* element, BytecodeChunk* chunk, int line) {
+    emitPascalRowPointer(element, chunk, line);
     if (!frontendIsPascal() || !element || element->type != AST_ARRAY_ACCESS || !element->left) return;
     /* a[i, j] of an array of arrays is (a[i])[j]: the array is a[i]. */
     AST* nested = buildNestedArrayAccessChain(element);
@@ -9474,7 +9560,9 @@ bool builtinChangesArgument(const char* name, int index, int count, const AST* a
         ((strcasecmp(name, "blockread") == 0 || strcasecmp(name, "blockwrite") == 0) && (index == 0 || index == 1 || index == 3)) ||
         /* GetMem(var p, size) (not GetMem(size)); SetTextBuf(var f, var buf). */
         (index == 0 && count == 2 &&
-         (strcasecmp(name, "getmem") == 0 || strcasecmp(name, "allocmem") == 0)) ||
+         (strcasecmp(name, "getmem") == 0 || strcasecmp(name, "allocmem") == 0 ||
+          strcasecmp(name, "reallocmem") == 0)) ||
+        (frontendIsPascal() && index > 0 && strcasecmp(name, "readstr") == 0) ||
         (index <= 1 && strcasecmp(name, "settextbuf") == 0) ||
         /* Swap(var A, var B); Swap(X) with one argument is a function. */
         (index <= 1 && count == 2 &&
@@ -9544,6 +9632,7 @@ bool builtinChangesArgument(const char* name, int index, int count, const AST* a
 static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool user_routine) {
     if (user_routine && pascalIsInteriorLValue(arg)) pascal_interior_refs = true;
     compileLValue(arg, chunk, line);
+    emitPascalRowPointer(arg, chunk, line);
 }
 
 /* The same question about statements not compiled yet. */
@@ -10357,6 +10446,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
 
                 // Push indices first
                 for (int i = 0; i < node->child_count; i++) {
+                    pascalCheckIndex(node->children[i], line);
                     compileRValue(node->children[i], chunk, getLine(node->children[i]));
                 }
                 // Push address of the array variable (Value*) last so base is on top.
@@ -10567,6 +10657,93 @@ static bool readConstantInt(BytecodeChunk* chunk, int index, long long* out_valu
         *out_value = AS_INTEGER(const_val);
     }
     return true;
+}
+
+/* The routines have their places: gives the constants for their addresses, those of the units and modules compiled
+ * before included, their values. `offset_map` tells where the code that was taken out has moved the rest to, or is
+ * NULL when none was. */
+static void settleAddressConstants(BytecodeChunk* chunk, const int* offset_map, int original_count) {
+    for (int i = 0; i < address_constant_count; ++i) {
+        int const_index = address_constant_entries[i].constant_index;
+        if (const_index < 0 || const_index >= chunk->constants_count) continue;
+        int mapped = -1;
+        Symbol* target = resolveSymbolAlias(address_constant_entries[i].symbol_ref);
+        const char* symbol_name = address_constant_entries[i].symbol_name;
+        if ((!target || !target->is_defined || target->bytecode_address < 0) &&
+            symbol_name && procedure_table) {
+            target = hashTableLookup(procedure_table, symbol_name);
+            target = resolveSymbolAlias(target);
+        }
+        if (target) {
+            target = resolveSymbolAlias(target);
+        }
+        if (target && target->is_defined && target->bytecode_address >= 0) {
+            mapped = target->bytecode_address;
+        }
+        if (mapped < 0 && symbol_name && procedure_table) {
+            target = hashTableLookup(procedure_table, symbol_name);
+            target = resolveSymbolAlias(target);
+            if (target && target->is_defined && target->bytecode_address >= 0) {
+                mapped = target->bytecode_address;
+            }
+        }
+        if (mapped < 0) {
+            int old_address = address_constant_entries[i].original_address;
+            if (old_address < 0) old_address = 0;
+            if (old_address > original_count) old_address = original_count;
+            mapped = offset_map ? offset_map[old_address] : old_address;
+            if (mapped < 0) mapped = offset_map[original_count];
+        }
+        int element_index = address_constant_entries[i].element_index;
+        if (element_index >= 0) {
+            Value* array_const = &chunk->constants[const_index];
+            if (VALUE_TYPE(*array_const) == TYPE_ARRAY && AS_ARRAY(*array_const)) {
+                int total = calculateArrayTotalSize(array_const);
+                if (element_index >= 0 && element_index < total) {
+                    Value* elem = &AS_ARRAY(*array_const)[element_index];
+                    SET_VALUE_TYPE(elem, TYPE_INT32);
+                    SET_INT_VALUE(elem, mapped);
+                }
+            }
+        } else {
+            chunk->constants[const_index] = makeInt(mapped);
+        }
+    }
+    resetAddressConstantTracking();
+}
+
+typedef struct {
+    HashTable** tables;
+    int count, capacity;
+} MovedTables;
+
+/* Gives the routines of a table, and those inside them, the places their code has moved to. Two entries may lead to
+ * the same inner table, which is moved once. */
+static void moveRoutines(HashTable* table, const int* offset_map, int original_count, MovedTables* moved) {
+    if (!table) return;
+    for (int i = 0; i < moved->count; i++) {
+        if (moved->tables[i] == table) return;
+    }
+    if (moved->count == moved->capacity) {
+        const int capacity = moved->capacity ? moved->capacity * 2 : 32;
+        HashTable** more = realloc(moved->tables, (size_t)capacity * sizeof(*more));
+        if (!more) return;
+        moved->tables = more;
+        moved->capacity = capacity;
+    }
+    moved->tables[moved->count++] = table;
+    for (int bucket = 0; bucket < HASHTABLE_SIZE; ++bucket) {
+        for (Symbol* sym = table->buckets[bucket]; sym; sym = sym->next) {
+            if (sym->type_def && sym->type_def->symbol_table &&
+                (sym->type_def->type == AST_FUNCTION_DECL || sym->type_def->type == AST_PROCEDURE_DECL)) {
+                moveRoutines((HashTable*)sym->type_def->symbol_table, offset_map, original_count, moved);
+            }
+            if (resolveSymbolAlias(sym) != sym || !sym->is_defined) continue;
+            const int old_address = sym->bytecode_address;
+            if (old_address < 0 || old_address > original_count) continue;
+            sym->bytecode_address = offset_map[old_address] < 0 ? offset_map[original_count] : offset_map[old_address];
+        }
+    }
 }
 
 static void applyPeepholeOptimizations(BytecodeChunk* chunk) {
@@ -10933,67 +11110,11 @@ static void applyPeepholeOptimizations(BytecodeChunk* chunk) {
     }
     chunk->file_span_count = spans;
 
-    if (procedure_table) {
-        for (int bucket = 0; bucket < HASHTABLE_SIZE; ++bucket) {
-            for (Symbol* sym = procedure_table->buckets[bucket]; sym; sym = sym->next) {
-                Symbol* target = resolveSymbolAlias(sym);
-                if (!target || target != sym || !target->is_defined) continue;
-                int old_address = target->bytecode_address;
-                if (old_address < 0 || old_address > original_count) continue;
-                int mapped = offset_map[old_address];
-                if (mapped < 0) mapped = offset_map[original_count];
-                target->bytecode_address = mapped;
-            }
-        }
-    }
+    MovedTables moved = {0};
+    moveRoutines(procedure_table, offset_map, original_count, &moved);
+    free(moved.tables);
 
-    for (int i = 0; i < address_constant_count; ++i) {
-        int const_index = address_constant_entries[i].constant_index;
-        if (const_index < 0 || const_index >= chunk->constants_count) continue;
-        int mapped = -1;
-        Symbol* target = resolveSymbolAlias(address_constant_entries[i].symbol_ref);
-        const char* symbol_name = address_constant_entries[i].symbol_name;
-        if ((!target || !target->is_defined || target->bytecode_address < 0) &&
-            symbol_name && procedure_table) {
-            target = hashTableLookup(procedure_table, symbol_name);
-            target = resolveSymbolAlias(target);
-        }
-        if (target) {
-            target = resolveSymbolAlias(target);
-        }
-        if (target && target->is_defined && target->bytecode_address >= 0) {
-            mapped = target->bytecode_address;
-        }
-        if (mapped < 0 && symbol_name && procedure_table) {
-            target = hashTableLookup(procedure_table, symbol_name);
-            target = resolveSymbolAlias(target);
-            if (target && target->is_defined && target->bytecode_address >= 0) {
-                mapped = target->bytecode_address;
-            }
-        }
-        if (mapped < 0) {
-            int old_address = address_constant_entries[i].original_address;
-            if (old_address < 0) old_address = 0;
-            if (old_address > original_count) old_address = original_count;
-            mapped = offset_map[old_address];
-            if (mapped < 0) mapped = offset_map[original_count];
-        }
-        int element_index = address_constant_entries[i].element_index;
-        if (element_index >= 0) {
-            Value* array_const = &chunk->constants[const_index];
-            if (VALUE_TYPE(*array_const) == TYPE_ARRAY && AS_ARRAY(*array_const)) {
-                int total = calculateArrayTotalSize(array_const);
-                if (element_index >= 0 && element_index < total) {
-                    Value* elem = &AS_ARRAY(*array_const)[element_index];
-                    SET_VALUE_TYPE(elem, TYPE_INT32);
-                    SET_INT_VALUE(elem, mapped);
-                }
-            }
-        } else {
-            Value* val = &chunk->constants[const_index];
-            SET_INT_VALUE(val, (long long)mapped);
-        }
-    }
+    settleAddressConstants(chunk, offset_map, original_count);
     abort_optimizations = false;
 
 cleanup:
@@ -11004,6 +11125,7 @@ cleanup:
     if (abort_optimizations) {
         free(optimized_code);
         free(optimized_lines);
+        settleAddressConstants(chunk, NULL, original_count);
     }
 }
 
@@ -11016,7 +11138,6 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     // Type ASTs may change during a compile; record layouts cached before it
     // (core/utils.c) must not outlive it.
     pscalNoteTypeTablesChanged();
-    resetAddressConstantTracking();
     if (!compiler_debug) {
         const char* d = getenv("REA_DEBUG");
         if (d && *d && *d != '0') compiler_debug = 1;
@@ -11104,7 +11225,6 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
     compiler_reported_nesting = false;
     if (reportTooDeepTree()) return false;
     if (!ensureProcedureTableInitialized()) return false;
-    resetAddressConstantTracking();
     if (!compiler_debug) {
         const char* d = getenv("REA_DEBUG");
         if (d && *d && *d != '0') compiler_debug = 1;
@@ -12671,6 +12791,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
         current_procedure_table = (HashTable*)func_decl_node->symbol_table;
     }
     if (blockNode) {
+        if (blockNode->type == AST_COMPOUND) registerLabelDeclarations(blockNode); /* CLike's; an AST_BLOCK does it itself */
         compileNode(blockNode, chunk, getLine(blockNode));
     }
     current_procedure_table = saved_table;
@@ -13402,7 +13523,7 @@ static bool pascalIoCheckedCall(AST* node) {
     static const char* const kIoRoutines[] = {
         "reset", "rewrite", "append", "close", "rename", "erase", "seek",
         "filepos", "filesize", "blockread", "blockwrite", "write", "writeln",
-        "read", "readln", "mkdir", "chdir", "rmdir", "eof", "eoln", "seekeof", "seekeoln", NULL
+        "read", "readln", "readstr", "mkdir", "chdir", "rmdir", "eof", "eoln", "seekeof", "seekeoln", NULL
     };
     const char* name = node->token->value;
     bool listed = false;
@@ -13538,7 +13659,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
     switch (node->type) {
         case AST_NOOP:
             break;
-        case AST_RETURN: {
+        case AST_RETURN: { // its children, if any, run once the value is known: each closes a try that it leaves
             if (inline_routine_active) {
                 if (node->left) {
                     AST* func_decl = (current_function_compiler && current_function_compiler->function_symbol)
@@ -13583,6 +13704,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 }
                 maybeAutoBoxInterfaceForType(return_type, node->left, chunk, getLine(node->left), true, false);
             }
+            for (int i = 0; i < node->child_count; i++) compileStatement(node->children[i], chunk, line);
             writeBytecodeChunk(chunk, RETURN, line);
             break;
         }
@@ -13595,6 +13717,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             }
             break;
         }
+        case AST_LABEL_DECL:
+            break;
         case AST_GOTO: {
             compileGotoStatement(node, chunk, line);
             break;
@@ -13783,6 +13907,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             // in `extra`, and there 'continue' jumps to the step, which follows the body.
             if (!node->extra) loop_stack[loop_depth].continue_target = loopStart;
 
+            pascalTakesValue("the condition", TYPE_BOOLEAN, node->left, line);
             compileRValue(node->left, chunk, line);
 
             writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
@@ -13961,6 +14086,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             patchContinuesTo(chunk, chunk->count);
 
             if (node->right) {
+                pascalTakesValue("the condition", TYPE_BOOLEAN, node->right, getLine(node->right));
                 compileRValue(node->right, chunk, getLine(node->right));
             } else {
                 int falseConstIdx = addBooleanConstant(chunk, false);
@@ -14117,6 +14243,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                             pscalLineName(line), varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
             }
+
+            if (rvalue && !pascalTakesValue("the variable assigned to", lvalue->var_type, rvalue, line)) break;
 
             OpCode compound_op;
             if (compoundAssignOpcode(node, &compound_op)) {
@@ -14277,6 +14405,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 // exit leave it where they were). Under {$R+} a bound outside
                 // the variable's type is an error, once the loop runs.
                 bool checked = pascalRangeChecked(node);
+                pascalTakesValue("the loop's first value", var_node->var_type, start_node, getLine(start_node));
+                pascalTakesValue("the loop's last value", var_node->var_type, end_node, getLine(end_node));
                 pascalWarnConstantArgRange(var_node->type_def, start_node, getLine(start_node));
                 pascalWarnConstantArgRange(var_node->type_def, end_node, getLine(end_node));
                 compileRValue(start_node, chunk, getLine(start_node));
@@ -14445,6 +14575,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
         }
         case AST_IF: {
             if (!node->left || !node->right) { return; }
+            pascalTakesValue("the condition", TYPE_BOOLEAN, node->left, line);
             compileRValue(node->left, chunk, line);
             int jump_to_else_or_end_addr = chunk->count;
             writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
@@ -14508,7 +14639,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     break;
                 }
             }
-            if (compilePascalMoveCall(node, chunk, line) ||
+            if (compilePascalMoveCall(node, chunk, line, false) ||
                 compileReaStringMethodCall(node, chunk, line)) {
                 break;
             }
@@ -15498,6 +15629,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                         if (func_decl && func_decl->type == AST_FUNCTION_DECL) {
                             return_type = func_decl->right;
                         }
+                        if (return_type) pascalTakesValue("the function's result", return_type->var_type, node->children[0], line);
                         maybeAutoBoxInterfaceForType(return_type, node->children[0], chunk, getLine(node->children[0]), true, false);
                         noteLocalSlotUse(current_function_compiler, slot);
                         writeBytecodeChunk(chunk, SET_LOCAL, line);
@@ -16065,9 +16197,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         break;
                     }
                 } else {
-                    int addrConstIndex = addIntConstant(chunk, proc_symbol->bytecode_address);
+                    int addrConstIndex = addAddressConstant(chunk);
                     recordAddressConstant(addrConstIndex, proc_symbol->bytecode_address);
-                    emitConstant(chunk, addrConstIndex, line);
+                    emitConstantNoImmediate(chunk, addrConstIndex, line);
                 }
                 for (int i = 0; i < call->child_count; i++) {
                     compileSpawnArgument(proc_symbol, call, i, chunk);
@@ -16316,6 +16448,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             }
 
             for (int i = 0; i < node->child_count; i++) {
+                pascalCheckIndex(node->children[i], line);
                 compileRValue(node->children[i], chunk, getLine(node->children[i]));
             }
 
@@ -16682,6 +16815,11 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             patchInt32(chunk, jumpToEnd + 1, endOffset);
             break;
         }
+        case AST_SEQUENCE: {
+            for (int i = 0; i < node->child_count; i++) compileStatement(node->children[i], chunk, getLine(node->children[i]));
+            compileRValue(node->left, chunk, line);
+            break;
+        }
         case AST_BOOLEAN: {
             // The check for node_token is still useful for malformed ASTs,
             // though the first 'if' condition was unusual. We can simplify the check.
@@ -16717,6 +16855,26 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     i += take;
                     take = n - i < 254 ? n - i : 254;
                 }
+                break;
+            }
+
+            /* [a, b, c] as a dynamic array: in pieces too, each call adding to the array before. */
+            if (frontendIsPascal() && node->token && node->token->value && !node->left &&
+                strcmp(node->token->value, "__pas_array") == 0) {
+                emitEmptyArrayLiteralForType(node->type_def, chunk, line);
+                int nameIndex = ensureBuiltinStringConstants(chunk, "__pas_array", NULL);
+                for (int i = 0; i < node->child_count; i += 254) {
+                    int take = node->child_count - i < 254 ? node->child_count - i : 254;
+                    for (int j = 0; j < take; j++) compileRValue(node->children[i + j], chunk, line);
+                    writeBytecodeChunk(chunk, CALL_BUILTIN, line);
+                    emitShort(chunk, (uint16_t)nameIndex, line);
+                    writeBytecodeChunk(chunk, (uint8_t)(take + 1), line);
+                }
+                break;
+            }
+            if ((frontendIsPascal() || frontendIsClike()) && node->right && node->token && node->token->value && !node->left &&
+                strcasecmp(node->token->value, "default") == 0) {
+                emitDefaultValue(chunk, node->var_type, node->right, line);
                 break;
             }
 
@@ -17004,6 +17162,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             }
 
             if (compilePascalExpressionCall(node, chunk, line, true)) break;
+            if (compilePascalMoveCall(node, chunk, line, true)) break;
             const char* functionName = NULL;
             const char* methodIdentifier = NULL;
             bool isCallQualified = false;
@@ -17643,7 +17802,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                                     strcasecmp(functionName, "mstreamloadfromfile") == 0)) {
                             is_var_param = true;
                         } else if (functionName && param_index == 0 &&
-                                   strncasecmp(functionName, "interlocked", 11) == 0) {
+                                   (strncasecmp(functionName, "interlocked", 11) == 0 ||
+                                    strcasecmp(functionName, "reallocmem") == 0)) {
                             /* Pascal, CLike and Rea; the others cannot see them. */
                             is_var_param = true;
                         } else if (functionName && param_index == 1 &&

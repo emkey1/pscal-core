@@ -141,97 +141,6 @@ static char *shellJoinWithIfs(char **items, size_t count) {
     return out;
 }
 
-typedef enum { SHELL_CALL_ARRAY_FUNCTION, SHELL_CALL_ARRAY_SOURCE, SHELL_CALL_ARRAY_LINE } ShellCallArray;
-
-/* Innermost first, and the script itself last. */
-static void shellRefreshCallArray(const char *name, ShellCallArray which) {
-    size_t frames = gShellCallStackCount;
-    size_t count = frames + (gShellScriptName ? 1 : 0);
-    if (count == 0) {
-        shellArrayRegistryRemove(name);
-        return;
-    }
-    char **items = (char **)calloc(count, sizeof(char *));
-    if (!items) {
-        return;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const ShellCallFrame *frame = i < frames ? &gShellCallStack[frames - 1 - i] : NULL;
-        if (which == SHELL_CALL_ARRAY_FUNCTION) {
-            items[i] = strdup(frame ? frame->function : "main");
-        } else if (which == SHELL_CALL_ARRAY_SOURCE) {
-            items[i] = strdup(frame ? frame->source : gShellScriptName);
-        } else {
-            char line[16];
-            snprintf(line, sizeof(line), "%d", frame ? frame->line : 0);
-            items[i] = strdup(line);
-        }
-    }
-    shellArrayRegistryStore(name, items, NULL, count, SHELL_ARRAY_KIND_INDEXED);
-    shellFreeArrayValues(items, count);
-}
-
-/* Bash's arrays that the runtime keeps elsewhere: copy them in when they are read. */
-static void shellRefreshSpecialArray(const char *name, size_t len) {
-    if (len == 13 && strncmp(name, "BASH_VERSINFO", 13) == 0) {
-        struct utsname info;
-        char *items[6] = {"5", "2", "0", "1", "exsh", "unknown"};
-        if (uname(&info) == 0) {
-            items[5] = info.machine;
-        }
-        shellArrayRegistryStore("BASH_VERSINFO", items, NULL, 6, SHELL_ARRAY_KIND_INDEXED);
-    } else if (len == 13 && strncmp(name, "EXSH_VERSINFO", 13) == 0) {
-        /* As BASH_VERSINFO is laid out: major, minor, patch, build, release status, machine. */
-        char parts[3][16] = {"0", "0", "0"};
-        const char *cursor = EXSH_RELEASE_VERSION;
-        for (int part = 0; part < 3 && *cursor; ++part) {
-            size_t n = 0;
-            while (cursor[n] && cursor[n] != '.' && n + 1 < sizeof(parts[part])) {
-                n++;
-            }
-            memcpy(parts[part], cursor, n);
-            parts[part][n] = '\0';
-            cursor += n;
-            if (*cursor == '.') {
-                cursor++;
-            }
-        }
-        struct utsname info;
-        char *items[6] = {parts[0], parts[1], parts[2], "0", "release", "unknown"};
-        if (uname(&info) == 0) {
-            items[5] = info.machine;
-        }
-        shellArrayRegistryStore("EXSH_VERSINFO", items, NULL, 6, SHELL_ARRAY_KIND_INDEXED);
-    } else if (len == 11 && strncmp(name, "BASH_SOURCE", 11) == 0) {
-        shellRefreshCallArray("BASH_SOURCE", SHELL_CALL_ARRAY_SOURCE);
-    } else if (len == 11 && strncmp(name, "BASH_LINENO", 11) == 0) {
-        shellRefreshCallArray("BASH_LINENO", SHELL_CALL_ARRAY_LINE);
-    } else if (len == 10 && strncmp(name, "PIPESTATUS", 10) == 0) {
-        char **items = (char **)calloc(gShellPipeStatusCount ? gShellPipeStatusCount : 1, sizeof(char *));
-        if (!items) {
-            return;
-        }
-        for (size_t i = 0; i < gShellPipeStatusCount; ++i) {
-            char buffer[16];
-            snprintf(buffer, sizeof(buffer), "%d", gShellPipeStatus[i]);
-            items[i] = strdup(buffer);
-        }
-        shellArrayRegistryStore("PIPESTATUS", items, NULL, gShellPipeStatusCount, SHELL_ARRAY_KIND_INDEXED);
-        shellFreeArrayValues(items, gShellPipeStatusCount);
-    } else if (len == 8 && strncmp(name, "FUNCNAME", 8) == 0) {
-        /* A sourced file is listed here, but alone it does not make the list appear. */
-        bool in_function = false;
-        for (size_t i = 0; i < gShellCallStackCount; ++i) {
-            in_function = in_function || gShellCallStack[i].is_function;
-        }
-        if (!in_function) {
-            shellArrayRegistryRemove("FUNCNAME");
-            return;
-        }
-        shellRefreshCallArray("FUNCNAME", SHELL_CALL_ARRAY_FUNCTION);
-    }
-}
-
 /* The word inside ${x:-word}: the lexer left it as raw shell text. Quotes become the
  * markers shellExpandWord reads, and nested expansions stay as they are. */
 static char *shellParamMarkWord(const char *raw, size_t len, bool in_double) {
@@ -471,15 +380,6 @@ static bool shellParamSubscriptKeyChecked(const char *name, size_t name_len, con
     return !failed;
 }
 
-typedef struct {
-    bool is_list; /* $@ $* a[@] a[*] */
-    char style;
-    char **items;
-    size_t count;
-    char *value;
-    bool is_set;
-    bool failed; /* its subscript's arithmetic, reported by then */
-} ShellParamSubject;
 
 static void shellParamSubjectFree(ShellParamSubject *subject) {
     shellFreeArrayValues(subject->items, subject->count);
@@ -697,8 +597,8 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
     return out ? out : strdup("");
 }
 
-/* ${x^^}, ${x,} and the like, declare -u and -l. With a pattern only the characters it matches change. */
-static char *shellParamChangeCase(const char *value, bool upper, bool all, const char *pattern) {
+/* ${x^^}, ${x,}, ${x~} and the like, declare -u and -l. With a pattern only the characters it matches change. */
+static char *shellParamChangeCase(const char *value, ShellCaseChange change, bool all, const char *pattern) {
     const size_t len = strlen(value);
     char *out = NULL;
     size_t length = 0;
@@ -715,7 +615,10 @@ static char *shellParamChangeCase(const char *value, bool upper, bool all, const
             codepoint = 0; /* a byte that is no character stays */
             size = 1;
         }
-        const uint32_t changed = codepoint ? shellUtf8ChangeCase(codepoint, upper) : 0;
+        uint32_t changed = codepoint ? shellUtf8ChangeCase(codepoint, change != SHELL_CASE_LOWER) : 0;
+        if (change == SHELL_CASE_OTHER && changed == codepoint && codepoint) {
+            changed = shellUtf8ChangeCase(codepoint, false);
+        }
         char one[8] = "";
         if (changed != codepoint && pattern && *pattern && size < sizeof(one)) {
             memcpy(one, value + i, size);
@@ -756,18 +659,153 @@ static char *shellParamQuote(const char *value) {
     return out;
 }
 
+static size_t shellPrintfEscape(const char *text, bool argument, char bytes[6], size_t *count, bool *stop);
+
+/* As between $' and ': ${x@E}. */
+static char *shellParamDecodeEscapes(const char *value) {
+    ShellText out = {0};
+    shellTextAdd(&out, "");
+    for (const char *cursor = value; *cursor;) {
+        char bytes[6];
+        size_t count = 1;
+        size_t used = 1;
+        bool stop = false;
+        bytes[0] = *cursor;
+        if (cursor[0] == '\\' && cursor[1] == 'c' && cursor[2]) {
+            bytes[0] = (char)(cursor[2] == '?' ? 0x7f : cursor[2] & 0x1f);
+            used = 3;
+        } else if (cursor[0] == '\\' && cursor[1]) {
+            used = shellPrintfEscape(cursor, false, bytes, &count, &stop);
+        }
+        if (count > 0 && !bytes[0]) {
+            break;
+        }
+        shellTextAddSlice(&out, bytes, count);
+        cursor += used;
+    }
+    return out.text;
+}
+
+static bool shellVariableHasNoValue(const char *name);
+static size_t shellDeclareFlags(const char *name, const ShellArrayVariable *array_var, char *flags);
+static void shellTextAddArray(ShellText *out, const ShellArrayVariable *array_var, bool declared);
+
+static void shellTextAddParamQuoted(ShellText *out, const char *value) {
+    char *quoted = shellParamQuote(value);
+    shellTextAdd(out, quoted);
+    free(quoted);
+}
+
+/* ${x@A} ${x@a} ${x@K} ${x@k}: what is said of the variable and not made of its value. For a list, these leave one word
+ * behind, but `a` one for each element, and `k` the keys and the values as words. */
+static void shellParamDescribe(const char *written, size_t name_len, char letter, ShellParamSubject *subject) {
+    const bool positional = !isalpha((unsigned char)written[0]) && written[0] != '_';
+    char *name = strndup(written, name_len);
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        free(name);
+        name = target;
+    }
+    const ShellArrayVariable *array_var = positional ? NULL : shellArrayRegistryFindConst(name);
+    char flags[8] = "";
+    if (!positional && (subject->is_set || array_var || shellVariableHasNoValue(name))) {
+        (void)shellDeclareFlags(name, array_var, flags);
+    }
+    ShellText out = {0};
+    shellTextAdd(&out, "");
+    if (letter == 'a') {
+        shellTextAdd(&out, flags);
+    } else if (letter == 'A' && positional) {
+        if (subject->is_list && subject->count > 0) {
+            shellTextAdd(&out, "set --");
+            for (size_t i = 0; i < subject->count; ++i) {
+                shellTextAdd(&out, " ");
+                shellTextAddParamQuoted(&out, subject->items[i]);
+            }
+        }
+    } else if (letter == 'A') {
+        if (*flags && (subject->is_set || array_var || shellVariableHasNoValue(name))) {
+            shellTextAdd(&out, "declare -");
+            shellTextAdd(&out, flags);
+            shellTextAdd(&out, " ");
+        }
+        const bool whole = subject->is_list && array_var && !shellVariableHasNoValue(name);
+        if (*flags || subject->is_set) {
+            shellTextAdd(&out, name);
+        }
+        if (whole) {
+            shellTextAdd(&out, "=");
+            shellTextAddArray(&out, array_var, true);
+        } else if (subject->is_set) {
+            shellTextAdd(&out, "=");
+            shellTextAddParamQuoted(&out, subject->is_list ? subject->items[0] : subject->value);
+        }
+    } else if (array_var && subject->is_list) {
+        if (letter == 'K') {
+            shellTextAddArray(&out, array_var, false);
+        } else {
+            char **words = (char **)calloc(array_var->count * 2 + 1, sizeof(char *));
+            for (size_t i = 0; words && i < array_var->count; ++i) {
+                char number[24];
+                snprintf(number, sizeof(number), "%zu", i);
+                words[i * 2] = strdup(array_var->keys ? array_var->keys[i] : number);
+                words[i * 2 + 1] = strdup(array_var->values[i] ? array_var->values[i] : "");
+            }
+            shellFreeArrayValues(subject->items, subject->count);
+            subject->items = words;
+            subject->count = words ? array_var->count * 2 : 0;
+            free(name);
+            free(out.text);
+            return;
+        }
+    } else if (subject->is_list) {
+        /* The positional parameters: each quoted. */
+        for (size_t i = 0; i < subject->count; ++i) {
+            char *quoted = shellParamQuote(subject->items[i]);
+            free(subject->items[i]);
+            subject->items[i] = quoted;
+        }
+        free(name);
+        free(out.text);
+        return;
+    } else if (subject->is_set) {
+        shellTextAddParamQuoted(&out, subject->value);
+    }
+    free(name);
+    if (!subject->is_list) {
+        free(subject->value);
+        subject->value = out.text;
+        return;
+    }
+    if (letter != 'a') {
+        shellFreeArrayValues(subject->items, subject->count);
+        subject->items = (char **)calloc(1, sizeof(char *));
+        subject->count = 0;
+        if (subject->items && out.text && *out.text) {
+            subject->items[subject->count++] = strdup(out.text);
+        }
+    }
+    for (size_t i = 0; letter == 'a' && i < subject->count; ++i) {
+        free(subject->items[i]);
+        subject->items[i] = strdup(out.text ? out.text : "");
+    }
+    free(out.text);
+}
+
 typedef enum {
     SHELL_PARAM_OP_REMOVE,
     SHELL_PARAM_OP_REPLACE,
     SHELL_PARAM_OP_CASE,
-    SHELL_PARAM_OP_QUOTE
+    SHELL_PARAM_OP_QUOTE,
+    SHELL_PARAM_OP_ESCAPES,
+    SHELL_PARAM_OP_PROMPT
 } ShellParamOpKind;
 
 typedef struct {
     ShellParamOpKind kind;
     bool suffix;
     bool all;
-    bool upper;
+    ShellCaseChange change;
     char anchor;
     const char *pattern;
     const char *replacement;
@@ -782,9 +820,13 @@ static char *shellParamApplyOp(const ShellParamOp *op, const char *value) {
         case SHELL_PARAM_OP_REPLACE:
             return shellParamReplace(value, op->pattern, op->replacement, op->matches, op->all, op->anchor);
         case SHELL_PARAM_OP_CASE:
-            return shellParamChangeCase(value, op->upper, op->all, op->pattern);
+            return shellParamChangeCase(value, op->change, op->all, op->pattern);
         case SHELL_PARAM_OP_QUOTE:
             return shellParamQuote(value);
+        case SHELL_PARAM_OP_ESCAPES:
+            return shellParamDecodeEscapes(value);
+        case SHELL_PARAM_OP_PROMPT:
+            return shellRuntimeExpandPrompt(value);
     }
     return NULL;
 }
@@ -954,6 +996,8 @@ static int shellParamCompareStrings(const void *a, const void *b) {
 }
 
 /* ${!prefix*}: the names of the set variables. */
+static char **shellVariableNamesSorted(size_t *out_count, bool all);
+
 static char *shellParamNamesWithPrefix(const char *prefix, size_t prefix_len, char style, bool in_double,
                                        bool *out_array, size_t *out_count) {
     ShellParamSubject subject;
@@ -961,31 +1005,17 @@ static char *shellParamNamesWithPrefix(const char *prefix, size_t prefix_len, ch
     subject.is_list = true;
     subject.style = gShellWordContext.star == SHELL_STAR_HERE_DOCUMENT ? '@' : style;
     size_t capacity = 0;
-    void *walk = NULL;
-    for (char **entry = pscalEnvironWalkBegin(&walk); entry && *entry; ++entry) {
-        const char *eq = strchr(*entry, '=');
-        if (!eq || strncmp(*entry, prefix, prefix_len) != 0) {
-            continue;
-        }
-        char *name = strndup(*entry, (size_t)(eq - *entry));
-        if (name && !shellAppendArrayValue(&subject.items, &subject.count, &capacity, name)) {
-            break;
-        }
-    }
-    pscalEnvironWalkEnd(walk);
-    for (size_t i = 0; i < gShellArrayVarCount; ++i) {
-        const char *name = gShellArrayVars[i].name;
-        if (!name || strncmp(name, prefix, prefix_len) != 0 || shellSafeGetenv(name)) {
-            continue;
-        }
-        char *copy = strdup(name);
-        if (copy && !shellAppendArrayValue(&subject.items, &subject.count, &capacity, copy)) {
-            break;
+    size_t count = 0;
+    char **names = shellVariableNamesSorted(&count, true);
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(names[i], prefix, prefix_len) == 0 &&
+            (shellVariableIsSet(names[i]) || shellArrayRegistryFindConst(names[i]))) {
+            shellAppendArrayValue(&subject.items, &subject.count, &capacity, names[i]);
+        } else {
+            free(names[i]);
         }
     }
-    if (subject.count > 1) {
-        qsort(subject.items, subject.count, sizeof(char *), shellParamCompareStrings);
-    }
+    free(names);
     char *result = shellParamFinishList(&subject, in_double, out_array, out_count);
     shellParamSubjectFree(&subject);
     return result;
@@ -998,6 +1028,7 @@ static char *shellParamArrayKeys(const char *name, size_t name_len, char style, 
     memset(&subject, 0, sizeof(subject));
     subject.is_list = true;
     subject.style = gShellWordContext.star == SHELL_STAR_HERE_DOCUMENT ? '@' : style;
+    shellRefreshSpecialArray(name, name_len);
     const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
     size_t capacity = 0;
     if (var) {
@@ -1242,7 +1273,18 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
             return shellParamArrayKeys(rest, name_len, subscript[0], in_double, out_array, out_count);
         }
         ShellParamSubject reference;
-        if (!shellParamLoadSubject(rest, name_len, subscript, subscript_len, &reference)) {
+        char *written = subscript ? NULL : strndup(rest, name_len);
+        char *stands_for = written ? shellNameRefTarget(written) : NULL;
+        free(written);
+        if (stands_for) {
+            /* ${!r} of a reference is the name that it stands for. */
+            memset(&reference, 0, sizeof(reference));
+            if (consumed == rest_len) {
+                return stands_for;
+            }
+            reference.value = stands_for;
+            reference.is_set = true;
+        } else if (!shellParamLoadSubject(rest, name_len, subscript, subscript_len, &reference)) {
             return strdup("");
         }
         bool reference_set = reference.is_set;
@@ -1470,19 +1512,27 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         apply.pattern = pattern;
         apply.replacement = replacement;
         apply.matches = matches;
-    } else if (op[0] == '^' || op[0] == ',') {
+    } else if (op[0] == '^' || op[0] == ',' || op[0] == '~') {
         apply.kind = SHELL_PARAM_OP_CASE;
-        apply.upper = op[0] == '^';
+        apply.change = op[0] == '^' ? SHELL_CASE_UPPER : op[0] == ',' ? SHELL_CASE_LOWER : SHELL_CASE_OTHER;
         apply.all = op_len >= 2 && op[1] == op[0];
         size_t skip = apply.all ? 2 : 1;
         pattern = shellParamExpandPattern(op + skip, op_len - skip);
         apply.pattern = pattern;
-    } else if (op_len == 2 && op[0] == '@' && strchr("QUuL", op[1])) {
-        if (op[1] == 'Q') {
-            apply.kind = SHELL_PARAM_OP_QUOTE;
+    } else if (op_len == 2 && op[0] == '@' && strchr("AaKk", op[1])) {
+        shellParamDescribe(inner, name_len, op[1], &subject);
+        char *described = subject.is_list ? shellParamFinishList(&subject, in_double, out_array, out_count)
+                                          : strdup(subject.value ? subject.value : "");
+        shellParamSubjectFree(&subject);
+        return described;
+    } else if (op_len == 2 && op[0] == '@' && strchr("QUuLEP", op[1])) {
+        if (strchr("QEP", op[1])) {
+            apply.kind = op[1] == 'Q'   ? SHELL_PARAM_OP_QUOTE
+                         : op[1] == 'E' ? SHELL_PARAM_OP_ESCAPES
+                                        : SHELL_PARAM_OP_PROMPT;
         } else {
             apply.kind = SHELL_PARAM_OP_CASE;
-            apply.upper = op[1] != 'L';
+            apply.change = op[1] != 'L' ? SHELL_CASE_UPPER : SHELL_CASE_LOWER;
             apply.all = op[1] != 'u';
         }
     } else {
@@ -1492,8 +1542,10 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
     }
 
     char *result = NULL;
-    if ((apply.kind == SHELL_PARAM_OP_QUOTE || apply.pattern) || apply.kind == SHELL_PARAM_OP_CASE) {
-        if (subject.is_list) {
+    if (apply.pattern || (apply.kind != SHELL_PARAM_OP_REMOVE && apply.kind != SHELL_PARAM_OP_REPLACE)) {
+        if (apply.kind == SHELL_PARAM_OP_QUOTE && !subject.is_list && !subject.is_set) {
+            result = strdup(""); /* no value: not even quotes */
+        } else if (subject.is_list) {
             for (size_t i = 0; i < subject.count; ++i) {
                 char *changed = shellParamApplyOp(&apply, subject.items[i] ? subject.items[i] : "");
                 if (changed) {
@@ -1556,6 +1608,17 @@ static char *shellTildeExpansion(const char *text, size_t text_len, bool in_assi
     }
     memcpy(user, name, name_len);
     user[name_len] = '\0';
+    /* ~2, ~+2 and ~-2 are places of the directory stack, the last counted from its end. */
+    const char *digits = user + (*user == '+' || *user == '-');
+    if (*digits && digits[strspn(digits, "0123456789")] == '\0') {
+        const size_t count = gShellRuntime.dir_stack_count;
+        const unsigned long place = strtoul(digits, NULL, 10);
+        if (place >= count) {
+            char *here = place == 0 ? shellLookupParameterValue("PWD", 3) : NULL;
+            return here;
+        }
+        return strdup(gShellRuntime.dir_stack[*user == '-' ? count - 1 - place : place]);
+    }
     struct passwd *pw = getpwnam(user);
     return (pw && pw->pw_dir) ? strdup(pw->pw_dir) : NULL;
 }

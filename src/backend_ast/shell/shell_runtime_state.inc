@@ -105,6 +105,16 @@ static __thread ShellVprocThreadStreams gShellVprocThreadStreamsNoHeap = SHELL_V
 static pthread_key_t gShellVprocThreadStreamsKey;
 static pthread_once_t gShellVprocThreadStreamsOnce = PTHREAD_ONCE_INIT;
 
+/* A shell started by one of these names is this one. On a host `bash` is the system's own. */
+static bool shellNameIsOwnShell(const char *name) {
+#if defined(PSCAL_TARGET_IOS)
+    if (strcasecmp(name, "bash") == 0) {
+        return true;
+    }
+#endif
+    return strcasecmp(name, "exsh") == 0 || strcasecmp(name, "sh") == 0;
+}
+
 static void shellVprocThreadStreamEnd(ShellVprocStream *stream) {
     if (stream->fp) {
         vprocStreamEndWithThread(stream->fp, stream->write_out_at_thread_end);
@@ -625,11 +635,22 @@ typedef enum {
     SHELL_ARRAY_KIND_ASSOCIATIVE
 } ShellArrayKind;
 
+/* Where a key is in a list of keys: slots of position + 1, 0 for a free one, SHELL_KEY_GONE for one that was taken out. */
+typedef struct {
+    uint32_t *slots;
+    size_t size; /* a power of two */
+    size_t used;
+} ShellKeyIndex;
+
 typedef struct {
     char *name;
     char **values;
     char **keys;
     size_t count;
+    size_t capacity; /* what values, and keys if there are any, have room for */
+    ShellKeyIndex index;
+    /* The environment, or the local, has the text of before: see shellArrayChanged. */
+    bool text_is_old;
     ShellArrayKind kind;
     /* Keyed only because its indices have gaps: a=([5]=x), unset 'a[1]'. Subscripts are
      * still arithmetic. */
@@ -649,10 +670,12 @@ typedef struct {
     char *name;
     char *path;
     unsigned long hits;
+    bool given; /* by hash -p or BASH_CMDS: it is run, whatever PATH says */
 } ShellHashEntry;
 
 typedef struct {
     char **entries;
+    time_t *times; /* when each came in, 0 if nobody knows */
     size_t count;
     size_t capacity;
     size_t dropped;       /* entries HISTSIZE took off the front: `history` numbers from dropped + 1 */
@@ -750,6 +773,8 @@ typedef struct {
     int last_status;
     pid_t pgid;
     bool interrupt_pending_at_start;
+    bool tail_ran_here; /* lastpipe: its last command was the shell's own, with this status */
+    int tail_status;
 #if defined(PSCAL_TARGET_IOS)
     bool in_process;
     bool in_process_worker;
@@ -793,6 +818,8 @@ typedef struct ShellRuntimeState {
     /* Commands so far, and which of them last sent a signal: the very next one is too soon to
      * have heard what came of it. */
     size_t commands_run;
+    size_t prompt_commands; /* the lines that a prompt has taken */
+    bool prompt_line_runs;
     size_t kill_command;
     /* set -m: fg and bg work outside a prompt. Nothing else follows from it yet. */
     bool monitor_enabled;
@@ -807,6 +834,7 @@ typedef struct ShellRuntimeState {
     bool noclobber_enabled;
     bool xtrace_enabled;
     int trace_level; /* the evals, files, traps and substitutions this runs in: a `+` more for each */
+    int traps_running; /* $BASH_COMMAND stays what it was when a trap began */
     bool verbose_enabled;
     bool braceexpand_disabled;
     bool allexport_enabled;
@@ -830,6 +858,11 @@ typedef struct ShellRuntimeState {
     bool body_in_loop; /* iOS: a body started inside a loop, which `break` there has only itself to leave */
     unsigned int random_seed; /* $RANDOM: a job goes on from here, and the shell does not see that */
     bool random_seeded;
+    unsigned int random_last; /* no value comes twice running */
+    int subshell_level; /* BASH_SUBSHELL, without the substitutions that run in this shell */
+    time_t started_at;
+    int trace_to; /* 0: standard error, else BASH_XTRACEFD and one more */
+    uint64_t own_unset; /* which of the shell's own variables a script has unset: 1 << ShellOwnVariable */
     int break_requested_levels;
     int continue_requested_levels;
     char **dir_stack;
@@ -852,12 +885,10 @@ typedef struct ShellRuntimeState {
     unsigned long command_substitutions_run;
     ShellHistory history;
     char *history_path;
-    size_t history_size_limit;
+    size_t history_size_limit; /* SIZE_MAX without one */
     size_t history_file_size_limit;
     bool history_persist_enabled;
-    bool history_append_mode;
     bool history_loaded_from_file;
-    bool history_loading;
     char *arg0;
     ShellTrapEntry signal_traps[NSIG];
     bool signal_ignored_on_entry[NSIG]; /* ignored when this shell started: no trap can change it */
@@ -973,6 +1004,9 @@ typedef struct {
     char *source;   /* the file its text came from */
     int line;       /* where in its caller's text it was called */
     bool is_function;
+    bool arguments_kept; /* after shopt -s extdebug: for BASH_ARGV */
+    char **arguments;
+    size_t argument_count;
 } ShellCallFrame;
 
 /* On iOS a subshell or pipeline stage runs its own interpreter on a thread. */
@@ -988,6 +1022,10 @@ typedef struct ShellFunctionEntry {
     ShellCompiledFunction *compiled;
     bool traced; /* declare -ft: it sees the caller's RETURN trap */
     char *source; /* the file it was defined in: its entry in BASH_SOURCE */
+    int line;     /* and the line there */
+    char *text; /* its body, laid out as `declare -f` shows it */
+    bool exported;
+    bool readonly;
 } ShellFunctionEntry;
 
 static pthread_mutex_t gShellFunctionTableMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1026,12 +1064,16 @@ static int shellParseEnvBool(const char *value) {
     return -1;
 }
 
+static void shellFreeArrayValues(char **items, size_t count);
+static PSCAL_THREAD_LOCAL VM *gShellCurrentVm = NULL;
+
 static void shellRuntimeFreeCallFrame(ShellCallFrame *frame) {
     if (!frame) {
         return;
     }
     free(frame->function);
     free(frame->source);
+    shellFreeArrayValues(frame->arguments, frame->argument_count);
     memset(frame, 0, sizeof(*frame));
 }
 
@@ -1135,6 +1177,9 @@ static bool shellAssociativeArraysSupported(void) {
 }
 
 static void shellArrayVariableClear(ShellArrayVariable *var);
+static void shellArrayFlushText(const char *name);
+static void shellKeyIndexDrop(ShellKeyIndex *index);
+static ShellArrayVariable *shellArrayNewSlot(const char *name);
 static bool shellArrayRegistryEnsureCapacity(size_t needed);
 static ShellArrayVariable *shellArrayRegistryFindMutable(const char *name);
 static const ShellArrayVariable *shellArrayRegistryFindConst(const char *name);
@@ -1145,6 +1190,8 @@ static bool shellArrayRegistryStore(const char *name,
                                    ShellArrayKind kind);
 static void shellArrayRegistryRemove(const char *name);
 static const ShellArrayVariable *shellArrayRegistryLookup(const char *name, size_t len);
+static bool shellVariableIsSet(const char *name);
+static bool shellSetOptionIsOn(const char *name);
 static void shellArrayRegistryAssignFromText(const char *name, const char *value);
 static bool shellSetTrackedVariable(const char *name, const char *value, bool is_array_literal);
 static bool shellAssignVariable(const char *name, const char *value, bool is_array_literal);
@@ -1153,6 +1200,7 @@ static bool shellFdVarAssign(const char *name, int fd);
 static char *shellLookupParameterValue(const char *name, size_t len);
 static bool shellAssignmentIsArrayLiteral(const char *raw_assignment, uint8_t word_flags);
 static bool shellArrayRegistrySetElement(const char *name, const char *subscript, const char *value);
+static bool shellArrayAddElements(const char *name, const char *literal);
 static bool shellParseArrayLiteral(const char *value,
                                    char ***out_items,
                                    char ***out_keys,
@@ -1348,62 +1396,119 @@ static int shellCompareGlobMatches(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-/* An extended pattern in the last part of a path: read the directory and test each name. */
-static int shellExpandExtglob(const char *pattern, char ***out_matches, size_t *out_count) {
-    const char *slash = strrchr(pattern, '/');
-    const char *base = slash ? slash + 1 : pattern;
-    size_t dir_len = slash ? (size_t)(slash - pattern) + 1 : 0;
-    char *dir_name = strndup(pattern, dir_len);
-    if (!dir_name) {
-        return GLOB_NOSPACE;
-    }
-    DIR *dir = opendir(dir_len ? dir_name : ".");
-    if (!dir) {
-        free(dir_name);
-        return GLOB_NOMATCH;
-    }
-    bool hidden_too = base[0] == '.' || shellShoptOptionEnabled("dotglob");
-    bool dots_too = base[0] == '.' && !shellShoptOptionEnabled("globskipdots");
-    ShellPatternFlags flags = shellShoptOptionEnabled("nocaseglob") ? SHELL_PATTERN_NOCASE : SHELL_PATTERN_NONE;
-    char **matches = NULL;
-    size_t count = 0;
-    size_t capacity = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        const char *name = entry->d_name;
-        if ((name[0] == '.' && !hidden_too) || (!dots_too && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))) {
-            continue;
+typedef struct {
+    char **items;
+    size_t count;
+    size_t capacity;
+} ShellGlobNames;
+
+/* Takes the name over. */
+static void shellGlobNamesAdd(ShellGlobNames *names, char *name) {
+    if (name && names->count == names->capacity) {
+        const size_t capacity = names->capacity ? names->capacity * 2 : 32;
+        char **grown = (char **)realloc(names->items, capacity * sizeof(char *));
+        if (!grown) {
+            free(name);
+            return;
         }
-        if (shellPatternMatchEx(base, name, flags) != 0) {
-            continue;
+        names->items = grown;
+        names->capacity = capacity;
+    }
+    if (name) {
+        names->items[names->count++] = name;
+    }
+}
+
+static bool shellGlobPartIsLiteral(const char *part, bool any_case) {
+    for (const char *at = part; *at; ++at) {
+        if (*at == '\\' && at[1]) {
+            at++;
+        } else if (*at == '*' || *at == '?' || *at == '[') {
+            return false;
         }
-        if (count == capacity) {
-            capacity = capacity ? capacity * 2 : 16;
-            char **grown = (char **)realloc(matches, capacity * sizeof(char *));
-            if (!grown) {
-                break;
+    }
+    return !any_case && !shellExtglobFind(part);
+}
+
+/* A pattern part by part, for what glob(3) doesn't know: extended patterns, and stars that find hidden names. `base`
+ * is what the parts before came to. */
+static void shellGlobWalk(const char *base, const char *pattern, ShellGlobNames *found) {
+    const size_t len = strcspn(pattern, "/");
+    const char *rest = pattern + len;
+    const size_t slashes = strspn(rest, "/");
+    const bool any_case = shellShoptOptionEnabled("nocaseglob");
+    char *part = strndup(pattern, len);
+    if (!part || pscalStackLow()) {
+        free(part);
+        return;
+    }
+    const size_t base_len = strlen(base);
+    if (shellGlobPartIsLiteral(part, any_case && len > 0)) {
+        char *path = (char *)malloc(base_len + len + slashes + 1);
+        struct stat info;
+        if (path) {
+            memcpy(path, base, base_len);
+            char *to = path + base_len;
+            for (const char *from = part; *from; ++from) {
+                from += *from == '\\' && from[1] ? 1 : 0;
+                *to++ = *from;
             }
-            matches = grown;
+            memcpy(to, rest, slashes);
+            to[slashes] = '\0';
+            if (rest[slashes]) {
+                shellGlobWalk(path, rest + slashes, found);
+            } else if (lstat(path, &info) == 0) {
+                shellGlobNamesAdd(found, path);
+                path = NULL;
+            }
         }
-        size_t n = strlen(name);
-        char *path = (char *)malloc(dir_len + n + 1);
-        if (!path) {
-            break;
+        free(path);
+        free(part);
+        return;
+    }
+    const bool starts_with_dot = part[0] == '.' || (part[0] == '\\' && part[1] == '.');
+    const bool hidden_too = starts_with_dot || shellShoptOptionEnabled("dotglob");
+    const bool dots_too = starts_with_dot && !shellShoptOptionEnabled("globskipdots");
+    const ShellPatternFlags flags = any_case ? SHELL_PATTERN_NOCASE : SHELL_PATTERN_NONE;
+    DIR *dir = opendir(base_len ? base : ".");
+    ShellGlobNames matching = {0};
+    struct dirent *entry;
+    while (dir && (entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        const bool dots = strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+        if ((dots ? dots_too : name[0] != '.' || hidden_too) && shellPatternMatchEx(part, name, flags) == 0) {
+            shellGlobNamesAdd(&matching, strdup(name));
         }
-        memcpy(path, dir_name, dir_len);
-        memcpy(path + dir_len, name, n + 1);
-        matches[count++] = path;
     }
-    closedir(dir);
-    free(dir_name);
-    if (count == 0) {
-        free(matches);
-        return GLOB_NOMATCH;
+    if (dir) {
+        closedir(dir);
     }
-    qsort(matches, count, sizeof(char *), shellCompareGlobMatches);
-    *out_matches = matches;
-    *out_count = count;
-    return 0;
+    free(part);
+    for (size_t i = 0; i < matching.count; ++i) {
+        const size_t name_len = strlen(matching.items[i]);
+        char *path = (char *)malloc(base_len + name_len + slashes + 1);
+        struct stat info;
+        if (path) {
+            memcpy(path, base, base_len);
+            memcpy(path + base_len, matching.items[i], name_len);
+            memcpy(path + base_len + name_len, rest, slashes);
+            path[base_len + name_len + slashes] = '\0';
+            if (slashes == 0) {
+                shellGlobNamesAdd(found, path);
+                path = NULL;
+            } else if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) {
+                if (rest[slashes]) {
+                    shellGlobWalk(path, rest + slashes, found);
+                } else {
+                    shellGlobNamesAdd(found, path);
+                    path = NULL;
+                }
+            }
+        }
+        free(path);
+        free(matching.items[i]);
+    }
+    free(matching.items);
 }
 
 /* Whether a part of a pattern is this name itself, however it is quoted. */
@@ -1459,62 +1564,22 @@ static int shellGlobWithoutDots(const char *pattern, char ***matches, size_t *co
     return 0;
 }
 
-/* shellExpandGlobPattern and what shopt adds to it, in byte order. A hidden name only matches a
- * pattern that starts with a dot, so dotglob asks again with one and merges the two. */
+/* shellExpandGlobPattern and what shopt adds to it, in byte order. */
 static int shellExpandGlobInByteOrder(const char *pattern, char ***out_matches, size_t *out_count) {
     *out_matches = NULL;
     *out_count = 0;
-    if (shellExtglobFind(pattern)) {
-        return shellExpandExtglob(pattern, out_matches, out_count);
+    if (!shellExtglobFind(pattern) && !shellShoptOptionEnabled("dotglob")) {
+        return shellGlobWithoutDots(pattern, out_matches, out_count);
     }
-    int status = shellGlobWithoutDots(pattern, out_matches, out_count);
-    if (!shellShoptOptionEnabled("dotglob")) {
-        return status;
-    }
-    const char *slash = strrchr(pattern, '/');
-    const char *base = slash ? slash + 1 : pattern;
-    if (base[0] == '.') {
-        return status;
-    }
-    size_t dir_len = (size_t)(base - pattern);
-    size_t n = strlen(pattern);
-    char *hidden_pattern = (char *)malloc(n + 2);
-    if (!hidden_pattern) {
-        return status;
-    }
-    memcpy(hidden_pattern, pattern, dir_len);
-    hidden_pattern[dir_len] = '.';
-    memcpy(hidden_pattern + dir_len + 1, base, n - dir_len + 1);
-    char **hidden = NULL;
-    size_t hidden_count = 0;
-    int hidden_status = shellExpandGlobPattern(hidden_pattern, &hidden, &hidden_count);
-    free(hidden_pattern);
-    if (hidden_status != 0) {
-        return status;
-    }
-    size_t count = *out_count;
-    char **merged = (char **)realloc(*out_matches, (count + hidden_count) * sizeof(char *));
-    if (!merged) {
-        return status;
-    }
-    for (size_t i = 0; i < hidden_count; ++i) {
-        const char *name = strrchr(hidden[i], '/');
-        name = name ? name + 1 : hidden[i];
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-            free(hidden[i]);
-        } else {
-            merged[count++] = hidden[i];
-        }
-    }
-    free(hidden);
-    if (count == 0) {
-        free(merged);
-        *out_matches = NULL;
+    ShellGlobNames found = {0};
+    shellGlobWalk("", pattern, &found);
+    if (found.count == 0) {
+        free(found.items);
         return GLOB_NOMATCH;
     }
-    qsort(merged, count, sizeof(char *), shellCompareGlobMatches);
-    *out_matches = merged;
-    *out_count = count;
+    qsort(found.items, found.count, sizeof(char *), shellCompareGlobMatches);
+    *out_matches = found.items;
+    *out_count = found.count;
     return 0;
 }
 
@@ -1577,9 +1642,235 @@ static int shellCompareGlobCollated(const void *a, const void *b) {
     return order != 0 ? order : strcmp(left, right);
 }
 
+static char *shellGlobEscaped(const char *text) {
+    char *out = (char *)malloc(strlen(text) * 2 + 1);
+    char *to = out;
+    for (; out && *text; ++text) {
+        if (strchr("*?[]\\()|!@+", *text)) {
+            *to++ = '\\';
+        }
+        *to++ = *text;
+    }
+    if (out) {
+        *to = '\0';
+    }
+    return out;
+}
+
+/* What `**` comes to below `folder`, which is "" or ends with a slash. With only_folders, those a link leads to are
+ * there too, with a slash behind each. `into` gets the folders that `**` goes through, whose names end with one. */
+static void shellGlobStarWalk(const char *folder, bool only_folders, ShellGlobNames *found, ShellGlobNames *into) {
+    DIR *dir = pscalStackLow() ? NULL : opendir(*folder ? folder : ".");
+    const bool hidden_too = shellShoptOptionEnabled("dotglob");
+    ShellGlobNames below = {0};
+    struct dirent *entry;
+    while (dir && (entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || (*name == '.' && !hidden_too)) {
+            continue;
+        }
+        const size_t folder_len = strlen(folder);
+        const size_t len = strlen(name);
+        char *path = (char *)malloc(folder_len + len + 2);
+        if (!path) {
+            break;
+        }
+        memcpy(path, folder, folder_len);
+        memcpy(path + folder_len, name, len + 1);
+        struct stat info;
+        const bool known = lstat(path, &info) == 0;
+        const bool is_folder = known && S_ISDIR(info.st_mode);
+        const bool leads_to_one = known && S_ISLNK(info.st_mode) && stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+        if (found && !only_folders) {
+            shellGlobNamesAdd(found, strdup(path));
+        }
+        path[folder_len + len] = '/';
+        path[folder_len + len + 1] = '\0';
+        if (found && only_folders && (is_folder || leads_to_one)) {
+            shellGlobNamesAdd(found, strdup(path));
+        }
+        if (is_folder) {
+            shellGlobNamesAdd(&below, path);
+        } else {
+            free(path);
+        }
+    }
+    if (dir) {
+        closedir(dir);
+    }
+    for (size_t i = 0; i < below.count; ++i) {
+        shellGlobStarWalk(below.items[i], only_folders, found, into);
+        if (into) {
+            shellGlobNamesAdd(into, below.items[i]);
+        } else {
+            free(below.items[i]);
+        }
+    }
+    free(below.items);
+}
+
+/* The first part of a pattern that is `**` and nothing else, or NULL. */
+static const char *shellGlobStarPart(const char *pattern) {
+    for (const char *at = pattern; *at; at += strspn(at, "/")) {
+        const size_t len = strcspn(at, "/");
+        if (len == 2 && at[0] == '*' && at[1] == '*') {
+            return at;
+        }
+        at += len;
+    }
+    return NULL;
+}
+
+static int shellExpandGlobStar(const char *pattern, char ***out_matches, size_t *out_count) {
+    const char *stars = shellGlobStarPart(pattern);
+    if (!stars) {
+        return shellExpandGlobInByteOrder(pattern, out_matches, out_count);
+    }
+    const char *rest = stars + 2;
+    while (strncmp(rest, "/**", 3) == 0 && (rest[3] == '/' || !rest[3])) {
+        rest += 3; /* a second one adds nothing */
+    }
+    const char *behind = rest + strspn(rest, "/");
+    ShellGlobNames starts = {0};
+    ShellGlobNames found = {0};
+    char *front = strndup(pattern, (size_t)(stars - pattern));
+    const bool front_matches = front && strpbrk(front, "*?[(") != NULL;
+    if (front_matches) {
+        (void)shellExpandGlobStar(front, &starts.items, &starts.count);
+    } else if (front) {
+        char *to = front;
+        for (const char *from = front; *from; ++from) {
+            from += *from == '\\' && from[1] ? 1 : 0;
+            *to++ = *from;
+        }
+        *to = '\0';
+        shellGlobNamesAdd(&starts, strdup(front));
+    }
+    free(front);
+    for (size_t i = 0; i < starts.count; ++i) {
+        const char *start = starts.items[i];
+        struct stat info;
+        if (*start && (stat(start, &info) != 0 || !S_ISDIR(info.st_mode))) {
+            continue;
+        }
+        if (!*behind) {
+            if (*start) {
+                char *itself = strdup(start);
+                if (itself && front_matches && !*rest) {
+                    itself[strlen(itself) - 1] = '\0';
+                }
+                shellGlobNamesAdd(&found, itself);
+            }
+            shellGlobStarWalk(start, *rest == '/', &found, NULL);
+            continue;
+        }
+        ShellGlobNames folders = {0};
+        shellGlobStarWalk(start, true, NULL, &folders);
+        shellGlobNamesAdd(&folders, strdup(start));
+        for (size_t f = 0; f < folders.count; ++f) {
+            char *escaped = shellGlobEscaped(folders.items[f]);
+            const size_t len = escaped ? strlen(escaped) : 0;
+            char *inner = escaped ? (char *)malloc(len + strlen(behind) + 1) : NULL;
+            char **matches = NULL;
+            size_t count = 0;
+            if (inner) {
+                memcpy(inner, escaped, len);
+                strcpy(inner + len, behind);
+                if (shellExpandGlobStar(inner, &matches, &count) == 0) {
+                    for (size_t m = 0; m < count; ++m) {
+                        shellGlobNamesAdd(&found, matches[m]);
+                    }
+                    free(matches);
+                }
+            }
+            free(inner);
+            free(escaped);
+            free(folders.items[f]);
+        }
+        free(folders.items);
+    }
+    for (size_t i = 0; i < starts.count; ++i) {
+        free(starts.items[i]);
+    }
+    free(starts.items);
+    if (found.count == 0) {
+        free(found.items);
+        return GLOB_NOMATCH;
+    }
+    qsort(found.items, found.count, sizeof(char *), shellCompareGlobMatches);
+    size_t kept = 1;
+    for (size_t i = 1; i < found.count; ++i) {
+        if (strcmp(found.items[i], found.items[kept - 1]) == 0) {
+            free(found.items[i]);
+        } else {
+            found.items[kept++] = found.items[i];
+        }
+    }
+    *out_matches = found.items;
+    *out_count = kept;
+    return 0;
+}
+
+/* A pattern and a path part by part: no star goes over a slash. */
+static bool shellGlobIgnores(const char *pattern, const char *path) {
+    return shellPatternMatchEx(pattern, path, shellShoptOptionEnabled("nocaseglob") ? SHELL_PATTERN_NOCASE : SHELL_PATTERN_NONE) == 0;
+}
+
+/* Ends the first pattern of a list with colons, and gives where the next one starts. */
+static char *shellPatternListNext(char *list) {
+    char *end = list;
+    /* Up to a colon that isn't in brackets: [[:alpha:]]. */
+    for (bool inside = false; *end && (inside || *end != ':'); ++end) {
+        if (*end == '\\' && end[1]) {
+            end++;
+        } else if (inside && *end == '[' && end[1] == ':') {
+            char *closed = strstr(end + 2, ":]");
+            end = closed ? closed + 1 : end;
+        } else if (*end == '[' && strchr(end, ']')) {
+            inside = true;
+        } else if (*end == ']') {
+            inside = false;
+        }
+    }
+    char *next = *end ? end + 1 : end;
+    *end = '\0';
+    return next;
+}
+
+/* GLOBIGNORE: what a pattern finds without those that one of these matches. */
+static int shellGlobDropIgnored(char ***matches, size_t *count) {
+    char *ignored = shellLookupParameterValue("GLOBIGNORE", strlen("GLOBIGNORE"));
+    size_t kept = *count;
+    for (char *at = ignored; at && *at && kept > 0;) {
+        char *next = shellPatternListNext(at);
+        size_t left = 0;
+        for (size_t i = 0; i < kept; ++i) {
+            if (*at && shellGlobIgnores(at, (*matches)[i])) {
+                free((*matches)[i]);
+            } else {
+                (*matches)[left++] = (*matches)[i];
+            }
+        }
+        kept = left;
+        at = next;
+    }
+    free(ignored);
+    *count = kept;
+    if (kept > 0) {
+        return 0;
+    }
+    free(*matches);
+    *matches = NULL;
+    return GLOB_NOMATCH;
+}
+
 /* A glob's matches, sorted as the locale collates them, as bash does. */
 static int shellExpandGlobWithOptions(const char *pattern, char ***out_matches, size_t *out_count) {
-    int status = shellExpandGlobInByteOrder(pattern, out_matches, out_count);
+    int status = shellShoptOptionEnabled("globstar") ? shellExpandGlobStar(pattern, out_matches, out_count)
+                                                     : shellExpandGlobInByteOrder(pattern, out_matches, out_count);
+    if (status == 0 && *out_count > 0) {
+        status = shellGlobDropIgnored(out_matches, out_count);
+    }
     if (status != 0 || *out_count < 2) {
         return status;
     }
@@ -2468,6 +2759,29 @@ static int shellExpandGlobPattern(const char *pattern, char ***out_matches, size
 
 static void shellBufferAppendChar(char **buffer, size_t *length, size_t *capacity, char c);
 static void shellBufferAppendString(char **buffer, size_t *length, size_t *capacity, const char *str);
+static void shellBufferAppendSlice(char **buffer, size_t *length, size_t *capacity, const char *data, size_t slice_length);
+
+/* Text put together piece by piece. It starts as {0}, and the caller frees `text`, which is NULL until something is added. */
+typedef struct {
+    char *text;
+    size_t length;
+    size_t capacity;
+} ShellText;
+
+static void shellTextAddSlice(ShellText *text, const char *bytes, size_t count) {
+    shellBufferAppendSlice(&text->text, &text->length, &text->capacity, bytes, count);
+}
+
+static void shellTextAdd(ShellText *text, const char *more) {
+    if (more && *more) {
+        shellBufferAppendString(&text->text, &text->length, &text->capacity, more);
+    } else if (!text->text) {
+        text->text = (char *)calloc(1, 16);
+        text->capacity = text->text ? 16 : 0;
+    }
+}
+
+static void shellTextPrint(ShellText *text);
 static char *shellRemovePatternSuffix(const char *value, const char *pattern, bool longest) {
     if (!value) {
         return strdup("");
@@ -2532,6 +2846,7 @@ typedef struct {
     char *text;
     bool is_array_literal;
     bool is_element;
+    bool adds_elements; /* a list whose elements go into the array that is there */
     size_t key_len;
     char *shown; /* for set -x, when that isn't text: `a+=(b)` as written */
 } ShellAssignmentEntry;
@@ -2551,8 +2866,10 @@ typedef struct {
     bool ifs_unset;
     char *err_trap;
     char *return_trap;
+    char *debug_trap;
     bool traps_dormant_err;
     bool traps_dormant_return;
+    bool traps_dormant_debug;
     ShellCallStack calls;
     bool in_loop;
     bool lists_jobs;
@@ -2586,6 +2903,7 @@ typedef struct {
     int pipeline_index;
     bool is_pipeline_head;
     bool is_pipeline_tail;
+    bool is_subshell; /* `( … )`: never the shell itself */
     int line;
     int column;
     /* A compound command run apart from the shell; argv[0] only names it. */
@@ -2650,6 +2968,7 @@ typedef struct {
     bool was_exported;
     bool was_pending_export;
     bool previous_no_value;
+    bool is_seconds;
 } ShellAssignmentBackup;
 
 static bool shellVariableIsExported(const char *name);
@@ -2682,6 +3001,7 @@ typedef struct ShellLocalScopeFrame {
 } ShellLocalScopeFrame;
 
 static bool *shellSetOptionsKeep(void);
+static void shellNameRefSelf(bool on);
 static void shellSetOptionsPutBack(bool *kept);
 
 static void shellLocalVariableDispose(ShellLocalVariable *var) {
@@ -2762,6 +3082,7 @@ static ShellLocalVariable *shellLocalScopeFrameFind(ShellLocalScopeFrame *frame,
 /* declare -g looks past every local of that name. Gives the outermost one, which hides the global itself. */
 static ShellLocalVariable *shellLocalScopeHide(const char *name, bool hide) {
     ShellLocalVariable *outermost = NULL;
+    shellArrayFlushText(name);
     for (size_t depth = gShellLocalScopeDepth; depth > 0; --depth) {
         ShellLocalScopeFrame *frame = &gShellLocalScopeStack[depth - 1];
         for (size_t i = 0; i < frame->count; ++i) {
@@ -2816,11 +3137,13 @@ static void shellArrayRegistryRestoreVisibleValue(const char *name, const ShellL
     if (shadow ? !shadow->is_array_literal : !global_is_array) {
         return;
     }
+    shellNameRefSelf(true);
     if (shadow ? shadow->is_associative : global_is_associative) {
         shellArrayRegistryInitializeAssociative(name);
     }
     const char *text = shadow ? shadow->value : shellSafeGetenv(name);
     shellArrayRegistryAssignFromText(name, text ? text : "");
+    shellNameRefSelf(false);
 }
 
 static bool shellLocalScopePush(void) {
@@ -2883,8 +3206,11 @@ static bool shellLocalScopeSetOnCurrentFrame(const char *name, const char *value
     bool created_new = false;
     if (!existing) {
         /* A local of an exported name stays exported, as under bash. */
+        shellNameRefSelf(true);
         const ShellArrayVariable *shadowed = shellArrayRegistryFindConst(name);
+        shellArrayFlushText(name); /* what comes back when the local goes */
         const bool exported = shellVariableAllExportEnabled() || shellVariableIsExported(name);
+        shellNameRefSelf(false);
         if (!shellLocalScopeEnsureCapacity(frame, frame->count + 1)) {
             return false;
         }
@@ -2922,7 +3248,9 @@ static bool shellLocalScopeSetOnCurrentFrame(const char *name, const char *value
     existing->no_value = false;
     if (is_array_literal) {
         const char *text = existing->value ? existing->value : "";
+        shellNameRefSelf(true);
         shellArrayRegistryAssignFromText(existing->name, text);
+        shellNameRefSelf(false);
     } else {
         existing->is_associative = false;
         shellArrayRegistryRemove(existing->name);
@@ -3080,6 +3408,8 @@ typedef struct {
 
 typedef struct ShellLoopFrame {
     ShellLoopKind kind;
+    bool is_select; /* a for loop whose next value is the one that is picked */
+    bool shows_menu;
     bool skip_body;
     bool break_pending;
     bool continue_pending;
@@ -3151,12 +3481,10 @@ static ShellRuntimeState gShellRuntimeDefault = {
     .scalar_capture_peak_depth = 0,
     .history = {NULL, 0, 0},
     .history_path = NULL,
-    .history_size_limit = 0,
-    .history_file_size_limit = 0,
+    .history_size_limit = SIZE_MAX,
+    .history_file_size_limit = SIZE_MAX,
     .history_persist_enabled = false,
-    .history_append_mode = true,
     .history_loaded_from_file = false,
-    .history_loading = false,
     .arg0 = NULL,
     .signal_traps = { {SHELL_TRAP_ACTION_DEFAULT, NULL} },
     .exit_trap = {SHELL_TRAP_ACTION_DEFAULT, NULL},
@@ -3253,6 +3581,11 @@ static PSCAL_THREAD_LOCAL bool gShellErrTrapSkipOnce = false;
 static PSCAL_THREAD_LOCAL int gShellThreadReturnScope = 0;
 static PSCAL_THREAD_LOCAL int gShellReturnStatus = 0;
 static PSCAL_THREAD_LOCAL char *gShellLastWord = NULL;
+/* $BASH_COMMAND: the arguments of the command that runs, which give its text when it is asked for, and the text itself
+ * where a trap may ask for it when the command is over. */
+static PSCAL_THREAD_LOCAL const Value *gShellCommandArgs = NULL;
+static PSCAL_THREAD_LOCAL int gShellCommandArgCount = 0;
+static PSCAL_THREAD_LOCAL char *gShellCommandText = NULL;
 static PSCAL_THREAD_LOCAL time_t gShellSecondsBase = 0;
 
 /* Innermost function first: ${FUNCNAME[0]}. */
@@ -3479,6 +3812,10 @@ void shellRuntimeInitExports(void) {
 #define SHELL_VAR_ATTR_DECLARED 16u
 /* export of an array: only declare -p tells, no program gets one. */
 #define SHELL_VAR_ATTR_EXPORTED 32u
+/* declare -n: its value is the name of the variable that it stands for. */
+#define SHELL_VAR_ATTR_NAMEREF 64u
+/* declare -c: a capital first and no other. */
+#define SHELL_VAR_ATTR_CAPITAL 128u
 typedef struct ShellVariableAttribute {
     char *name;
     unsigned flags;
@@ -3486,11 +3823,22 @@ typedef struct ShellVariableAttribute {
 static PSCAL_THREAD_LOCAL ShellVariableAttribute *gShellVariableAttributes = NULL;
 static PSCAL_THREAD_LOCAL size_t gShellVariableAttributeCount = 0;
 
-static bool shellVariableHasAttribute(const char *name, unsigned flag) {
+#include "shell_own_variables.inc"
+static bool shellHashSetPath(const char *name, const char *path);
+static bool shellSetAlias(const char *name, const char *value);
+static char *shellCurrentCommandText(void);
+/* The parameters outside the outermost call, while functions run. */
+static PSCAL_THREAD_LOCAL char *const *gShellOutermostArguments = NULL;
+static PSCAL_THREAD_LOCAL size_t gShellOutermostArgumentCount = 0;
+
+static bool shellVariableHasOwnAttribute(const char *name, unsigned flag) {
     /* A local has its own, and takes none from what it hides. */
     ShellLocalVariable *local = shellLocalScopeFind(name);
     if (local) {
         return (local->attributes & flag) != 0;
+    }
+    if (shellOwnVariableAttributes(name) & flag) {
+        return true;
     }
     for (size_t i = 0; i < gShellVariableAttributeCount; ++i) {
         if (strcmp(gShellVariableAttributes[i].name, name) == 0) {
@@ -3498,6 +3846,107 @@ static bool shellVariableHasAttribute(const char *name, unsigned flag) {
         }
     }
     return false;
+}
+
+typedef struct {
+    bool is_list; /* $@ $* a[@] a[*] */
+    char style;
+    char **items;
+    size_t count;
+    char *value;
+    bool is_set;
+    bool failed; /* its subscript's arithmetic, reported by then */
+} ShellParamSubject;
+
+static bool shellParamLoadSubject(const char *name, size_t name_len, const char *subscript, size_t subscript_len,
+                                  ShellParamSubject *subject);
+static void shellParamSubjectFree(ShellParamSubject *subject);
+static bool shellParamParseName(const char *inner, size_t inner_len, size_t *out_name_len, const char **out_subscript,
+                                size_t *out_subscript_len, size_t *out_consumed);
+static bool shellParamSubscriptKeyChecked(const char *name, size_t name_len, const char *subscript, size_t subscript_len,
+                                          char **out_key);
+static void shellReportRecoverableError(VM *vm, bool with_location, const char *fmt, ...);
+static char *shellJoinArrayValuesWithSeparator(char **items, size_t count, char separator);
+
+/* ---- declare -n ----
+ * Everything that takes a variable's name takes what the name stands for: the functions that look up, store and
+ * mark go through shellNameRefTarget first. Between shellNameRefSelf(true) and (false) a name is itself again. */
+
+/* Whether any shell of this process has made one. Until then nothing looks. */
+static atomic_bool gShellNameRefsMade = false;
+static PSCAL_THREAD_LOCAL int gShellNameRefSelfDepth = 0;
+
+static void shellNameRefSelf(bool on) {
+    gShellNameRefSelfDepth += on ? 1 : -1;
+}
+
+static bool shellIsNameRef(const char *name) {
+    return atomic_load_explicit(&gShellNameRefsMade, memory_order_relaxed) &&
+           shellVariableHasOwnAttribute(name, SHELL_VAR_ATTR_NAMEREF);
+}
+
+/* What a reference stands for in the end: a name, or a name with a subscript. NULL if `name` is no reference, or one
+ * without a target yet, which takes a value as any variable does. "" for a circle, which is reported. The caller
+ * frees it. */
+static char *shellNameRefFollow(const char *name, bool reports) {
+    if (gShellNameRefSelfDepth > 0 || !shellIsNameRef(name)) {
+        return NULL;
+    }
+    char *at = NULL;
+    for (int steps = 0; steps < 10; ++steps) {
+        const char *from = at ? at : name;
+        if (!shellIsNameRef(from)) {
+            return at;
+        }
+        const ShellLocalVariable *local = shellLocalScopeFind(from);
+        const char *next = local ? local->value : shellSafeGetenv(from);
+        if (!next || !*next) {
+            return at;
+        }
+        char *copy = strdup(next);
+        free(at);
+        at = copy;
+        if (!at) {
+            return NULL;
+        }
+    }
+    free(at);
+    if (reports) {
+        shellReportRecoverableError(gShellCurrentVm, true, "warning: %s: circular name reference", name);
+    }
+    return strdup("");
+}
+
+static char *shellNameRefTarget(const char *name) {
+    return shellNameRefFollow(name, false);
+}
+
+/* Cuts the subscript off a target and gives it, or NULL if it has none. */
+static char *shellNameRefCutSubscript(char *target) {
+    char *open = strchr(target, '[');
+    const size_t len = strlen(target);
+    if (!open || target[len - 1] != ']') {
+        return NULL;
+    }
+    target[len - 1] = '\0';
+    *open = '\0';
+    return open + 1;
+}
+
+/* The variable that a name's marks belong to: the array for one of its elements. */
+static char *shellNameRefVariable(const char *name) {
+    char *target = shellNameRefTarget(name);
+    if (target) {
+        (void)shellNameRefCutSubscript(target);
+    }
+    return target;
+}
+
+static bool shellVariableHasAttribute(const char *name, unsigned flag) {
+    char *target = shellNameRefVariable(name);
+    const bool has = shellVariableHasOwnAttribute(target ? target : name, flag);
+    free(target);
+    return has;
 }
 
 static void shellVariableSetAttribute(const char *name, unsigned set_flags, unsigned clear_flags) {
@@ -3561,6 +4010,14 @@ static bool shellVariableAttributesCopy(ShellVariableAttribute **out, size_t *ou
 
 /* export, declare -x and the like act on what the name means here. */
 static void shellVariableSetExported(const char *name, bool exported) {
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        if (*target) {
+            shellVariableSetExported(target, exported);
+        }
+        free(target);
+        return;
+    }
     ShellLocalVariable *local = shellLocalScopeFind(name);
     if (local) {
         local->exported = exported;
@@ -3575,6 +4032,12 @@ static void shellVariableSetExported(const char *name, bool exported) {
 }
 
 static bool shellVariableIsExported(const char *name) {
+    char *target = shellNameRefVariable(name);
+    if (target) {
+        const bool exported = shellVariableIsExported(target);
+        free(target);
+        return exported;
+    }
     ShellLocalVariable *local = shellLocalScopeFind(name);
     return local ? local->exported : shellVariableHasAttribute(name, SHELL_VAR_ATTR_EXPORTED) || shellGlobalIsExported(name);
 }
@@ -3590,7 +4053,8 @@ static void shellExportKeepArray(const char *name, bool was_exported) {
 static bool shellArithmeticEvaluateText(const char *text, int depth, long long *out_value, const char *label);
 static bool shellArithmeticEvaluate(const char *expr, long long *out_value, const char *label);
 static void shellArithmeticExpansionFail(void);
-static char *shellParamChangeCase(const char *value, bool upper, bool all, const char *pattern);
+typedef enum { SHELL_CASE_LOWER, SHELL_CASE_UPPER, SHELL_CASE_OTHER } ShellCaseChange;
+static char *shellParamChangeCase(const char *value, ShellCaseChange change, bool all, const char *pattern);
 
 /* The value after a variable's attributes, or NULL if they leave it as it is. A wrong expression is reported
  * under the built-in's name, if one is at work. */
@@ -3612,16 +4076,21 @@ static char *shellApplyVariableAttributesFor(const char *name, const char *value
     }
     bool lower = shellVariableHasAttribute(name, SHELL_VAR_ATTR_LOWER);
     bool upper = shellVariableHasAttribute(name, SHELL_VAR_ATTR_UPPER);
+    if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_CAPITAL)) {
+        char *small = shellParamChangeCase(value, SHELL_CASE_LOWER, true, NULL);
+        char *capital = small ? shellParamChangeCase(small, SHELL_CASE_UPPER, false, NULL) : NULL;
+        free(small);
+        return capital;
+    }
     if (!lower && !upper) {
         return NULL;
     }
-    return shellParamChangeCase(value, upper, true, NULL);
+    return shellParamChangeCase(value, upper ? SHELL_CASE_UPPER : SHELL_CASE_LOWER, true, NULL);
 }
 
 static char *shellApplyVariableAttributes(const char *name, const char *value) {
     return shellApplyVariableAttributesFor(name, value, "");
 }
-static PSCAL_THREAD_LOCAL VM *gShellCurrentVm = NULL;
 /* On iOS the task holds them (vprocNoteCaughtSignal): a subshell shares this process, and what
  * it is sent is not its parent's. */
 #if !defined(PSCAL_TARGET_IOS)
@@ -3823,6 +4292,22 @@ static void shellUpdateStatus(int status);
 static void shellSignalHandler(int signo);
 #endif
 
+static void shellRuntimeRunDebugTrap(void);
+
+/* A trap or a function names $BASH_COMMAND, and in a trap it is a command that is over: from then on each command
+ * leaves its text. */
+static atomic_bool gShellCommandTextWanted;
+
+static void shellNoteCommandTextUse(const char *text) {
+    if (text && strstr(text, "BASH_COMMAND")) {
+        atomic_store_explicit(&gShellCommandTextWanted, true, memory_order_relaxed);
+    }
+}
+
+static bool shellCommandTextIsWanted(void) {
+    return atomic_load_explicit(&gShellCommandTextWanted, memory_order_relaxed) && gShellRuntime.traps_running == 0;
+}
+
 static void shellTrapClearEntry(ShellTrapEntry *entry) {
     if (!entry) {
         return;
@@ -3851,6 +4336,7 @@ static bool shellTrapSetCommand(ShellTrapEntry *entry, const char *command) {
     }
     entry->action = SHELL_TRAP_ACTION_COMMAND;
     entry->command = copy;
+    shellNoteCommandTextUse(copy);
     entry->dormant = false;
     return true;
 }
@@ -4008,6 +4494,41 @@ void shellRuntimeSetPromptStatus(int status) {
     gShellRuntime.last_status = status;
 }
 
+/* From when a line has been taken until the next prompt. */
+void shellRuntimePromptLineRuns(bool runs) {
+    gShellRuntime.prompt_commands += runs;
+    gShellRuntime.prompt_line_runs = runs;
+}
+
+/* NULL for one that isn't set. The caller frees it. */
+static char *shellSetVariableValue(const char *name) {
+    return shellVariableIsSet(name) ? shellLookupParameterValue(name, strlen(name)) : NULL;
+}
+
+/* PROMPT_COMMAND's element INDEX, or the whole of one that is no array. The caller frees it. */
+char *shellRuntimePromptCommand(size_t index) {
+    const char *name = "PROMPT_COMMAND";
+    const ShellArrayVariable *array = shellArrayRegistryLookup(name, strlen(name));
+    if (array) {
+        return index < array->count ? strdup(array->values[index] ? array->values[index] : "") : NULL;
+    }
+    return index == 0 ? shellSetVariableValue(name) : NULL;
+}
+
+/* How often Ctrl-D is only answered: IGNOREEOF, 10 if that is no number, and 0 without it. */
+long shellRuntimeIgnoredEofs(void) {
+    char *value = shellSetVariableValue("IGNOREEOF");
+    if (!value) {
+        return 0;
+    }
+    char *end = NULL;
+    errno = 0;
+    const long limit = strtol(value, &end, 10);
+    const bool is_number = isdigit((unsigned char)*value) && *end == '\0' && errno == 0;
+    free(value);
+    return is_number ? limit : 10;
+}
+
 /* What such a line leaves for the next: this is the shell's state, not the line's.
  * What it owns is swapped, so that the line's context frees what the shell had.
  * Everything else in there ends with the line, loop, pipeline and condition state
@@ -4032,6 +4553,11 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     KEEP(nounset_enabled);
     KEEP(random_seed);
     KEEP(random_seeded);
+    KEEP(random_last);
+    KEEP(subshell_level);
+    KEEP(started_at);
+    KEEP(trace_to);
+    KEEP(own_unset);
     KEEP(noglob_enabled);
     KEEP(noclobber_enabled);
     KEEP(xtrace_enabled);
@@ -4130,6 +4656,28 @@ static void shellHeldWordsFree(ShellHeldWords *held) {
 enum { SHELL_PSEUDO_EXIT = 1, SHELL_PSEUDO_ERR = 2, SHELL_PSEUDO_DEBUG = 4, SHELL_PSEUDO_RETURN = 8 };
 
 /* PSEUDO is the trap's bit, or 0 for a signal's. */
+static void shellKeepCommandText(char *text) {
+    if (gShellRuntime.traps_running == 0) {
+        free(gShellCommandText);
+        gShellCommandText = text;
+    } else {
+        free(text);
+    }
+}
+
+/* Whether `for`, `case` and an expression of `for ((…))` have to tell what they are. */
+static bool shellCompoundIsWatched(void) {
+    return shellTrapIsLive(&gShellDebugTrap) || shellCommandTextIsWanted();
+}
+
+static void shellCompoundStarts(const char *before, const char *text, const char *after) {
+    char *whole = NULL;
+    if (shellCommandTextIsWanted() && asprintf(&whole, "%s%s%s", before, text, after) >= 0) {
+        shellKeepCommandText(whole);
+    }
+    shellRuntimeRunDebugTrap();
+}
+
 static void shellRuntimeExecuteTrap(const char *command, const char *label, unsigned pseudo) {
     if (!command || (gShellPseudoTrapsRunning & pseudo) ||
         shellCallTooDeep(gShellCurrentVm, "trap", "trap", gShellTextDepth)) {
@@ -4230,10 +4778,12 @@ static void shellRuntimeExecuteTrap(const char *command, const char *label, unsi
         gShellTextDepth++;
         const int trace_step = pseudo == SHELL_PSEUDO_EXIT ? 0 : 1; /* That one's text comes behind the script. */
         gShellRuntime.trace_level += trace_step;
+        gShellRuntime.traps_running++;
         int line_here = gShellCurrentCommandLine;
         status = shellRunSource(command, label ? label : "<trap>", &opts, &exit_requested);
         gShellCurrentCommandLine = line_here;
         gShellRuntime.trace_level -= trace_step;
+        gShellRuntime.traps_running--;
         gShellTextDepth--;
         shellHeldWordsFree(&gShellHeldWords);
         gShellHeldWords = caller_words;
@@ -4538,12 +5088,33 @@ void shellRuntimeRunSignalTrap(int signo) {
 }
 
 static void shellRuntimeRunDebugTrap(void) {
-    if (!shellTrapIsLive(&gShellDebugTrap)) {
+    if (!shellTrapIsLive(&gShellDebugTrap) || (gShellPseudoTrapsRunning & SHELL_PSEUDO_DEBUG)) {
         return;
     }
     int status_before = gShellRuntime.last_status;
     bool returned_before = gShellReturnPending;
+    const bool exit_before = gShellExitRequested;
     shellRuntimeExecuteTrap(gShellDebugTrap.command, "<debug-trap>", SHELL_PSEUDO_DEBUG);
+    /* One that fails ends a shell with set -e, before a condition too. */
+    if (gShellRuntime.last_status != 0 && gShellRuntime.errexit_enabled && !gShellExitRequested &&
+        gShellReturnPending == returned_before) {
+        const int status = gShellRuntime.last_status;
+        if (shellTrapIsLive(&gShellErrTrap)) {
+            const unsigned running = gShellPseudoTrapsRunning;
+            gShellPseudoTrapsRunning |= SHELL_PSEUDO_DEBUG;
+            shellRuntimeExecuteTrap(gShellErrTrap.command, "<err-trap>", SHELL_PSEUDO_ERR);
+            gShellPseudoTrapsRunning = running;
+            gShellRuntime.last_status = gShellExitRequested ? gShellRuntime.last_status : status;
+        }
+        shellRuntimeRequestExit();
+        if (gShellCurrentVm) {
+            gShellCurrentVm->exit_requested = true;
+        }
+    }
+    /* What it ended has only its EXIT trap left, and that is no place for it. */
+    if (gShellExitRequested && !exit_before) {
+        gShellPseudoTrapsRunning |= SHELL_PSEUDO_DEBUG;
+    }
     /* The command it runs before sees $? as it was. */
     if (!gShellExitRequested && gShellReturnPending == returned_before) {
         gShellRuntime.last_status = status_before;
@@ -5106,6 +5677,7 @@ bool shellRuntimeSetSignalTrap(int signo, ShellTrapAction action, const char *co
     if (action == SHELL_TRAP_ACTION_COMMAND) {
         gShellSignalTraps[signo].action = SHELL_TRAP_ACTION_COMMAND;
         gShellSignalTraps[signo].command = command_copy;
+        shellNoteCommandTextUse(command_copy);
     } else {
         gShellSignalTraps[signo].action = action;
         if (command_copy) {
@@ -5292,6 +5864,7 @@ static void shellRandomEnsureSeeded(void) {
 }
 
 static void shellRandomReseed(unsigned int seed) {
+    gShellRuntime.random_last = 0;
     gShellRuntime.random_seed = seed;
     gShellRuntime.random_seeded = true;
 }
@@ -5312,28 +5885,19 @@ static void shellRandomAssignFromText(const char *value) {
 
 static unsigned int shellRandomNextValue(void) {
     shellRandomEnsureSeeded();
-    gShellRuntime.random_seed = gShellRuntime.random_seed * 1103515245u + 12345u;
-    return (gShellRuntime.random_seed / 65536u) % 32768u;
+    unsigned int value;
+    do {
+        /* Park and Miller's generator, as bash has it: a script that sets a seed gets the same numbers. */
+        const uint32_t seed = gShellRuntime.random_seed ? gShellRuntime.random_seed : 123459876u;
+        const uint32_t next = 16807u * (seed % 127773u) - 2836u * (seed / 127773u);
+        gShellRuntime.random_seed = next > INT32_MAX ? next + 0x7fffffffu : next;
+        value = (gShellRuntime.random_seed ^ (gShellRuntime.random_seed >> 16)) & 32767u;
+    } while (value == gShellRuntime.random_last);
+    gShellRuntime.random_last = value;
+    return value;
 }
 
-static bool shellHandleSpecialAssignment(const char *name, const char *value) {
-    /* A local of such a name is a variable like any other. */
-    if (!name || ((strcmp(name, "RANDOM") == 0 || strcmp(name, "SECONDS") == 0) && shellLocalScopeFind(name))) {
-        return false;
-    }
-    if (strcmp(name, "RANDOM") == 0) {
-        shellRandomAssignFromText(value);
-        return true;
-    }
-    if (strcmp(name, "SECONDS") == 0) {
-        gShellSecondsBase = time(NULL) - (value ? strtol(value, NULL, 10) : 0);
-        return true;
-    }
-    if (strcmp(name, "EPOCHSECONDS") == 0 || strcmp(name, "EPOCHREALTIME") == 0) {
-        return true;
-    }
-    return false;
-}
+static bool shellHandleSpecialAssignment(const char *name, const char *value);
 
 static void shellArrayVariableClear(ShellArrayVariable *var) {
     if (!var) {
@@ -5351,9 +5915,12 @@ static void shellArrayVariableClear(ShellArrayVariable *var) {
         }
         free(var->keys);
     }
+    shellKeyIndexDrop(&var->index);
     var->values = NULL;
     var->keys = NULL;
     var->count = 0;
+    var->capacity = 0;
+    var->text_is_old = false;
     var->kind = SHELL_ARRAY_KIND_INDEXED;
     var->sparse = false;
 }
@@ -5371,22 +5938,152 @@ static bool shellArrayRegistryEnsureCapacity(size_t needed) {
     if (!resized) {
         return false;
     }
-    for (size_t i = gShellArrayVarCapacity; i < new_capacity; ++i) {
-        resized[i].name = NULL;
-        resized[i].values = NULL;
-        resized[i].keys = NULL;
-        resized[i].count = 0;
-        resized[i].kind = SHELL_ARRAY_KIND_INDEXED;
-        resized[i].sparse = false;
-    }
+    memset(resized + gShellArrayVarCapacity, 0, (new_capacity - gShellArrayVarCapacity) * sizeof(*resized));
     gShellArrayVars = resized;
     gShellArrayVarCapacity = new_capacity;
     return true;
 }
 
+static ShellArrayVariable *shellArrayNewSlot(const char *name) {
+    char *copy = strdup(name);
+    if (!copy || !shellArrayRegistryEnsureCapacity(gShellArrayVarCount + 1)) {
+        free(copy);
+        return NULL;
+    }
+    ShellArrayVariable *var = &gShellArrayVars[gShellArrayVarCount++];
+    memset(var, 0, sizeof(*var));
+    var->kind = SHELL_ARRAY_KIND_INDEXED;
+    var->name = copy;
+    return var;
+}
+
+/* Room for one more element. */
+static bool shellArrayMakeRoom(ShellArrayVariable *var) {
+    if (var->count < var->capacity) {
+        return true;
+    }
+    const size_t capacity = var->count < 8 ? 16 : var->count * 2;
+    char **values = (char **)realloc(var->values, capacity * sizeof(char *));
+    var->values = values ? values : var->values;
+    const bool keyed = var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE;
+    char **keys = keyed ? (char **)realloc(var->keys, capacity * sizeof(char *)) : NULL;
+    var->keys = keys ? keys : var->keys;
+    if (!values || (keyed && !keys)) {
+        return false;
+    }
+    var->capacity = capacity;
+    return true;
+}
+
+#define SHELL_KEY_GONE UINT32_MAX
+
+static void shellKeyIndexDrop(ShellKeyIndex *index) {
+    free(index->slots);
+    memset(index, 0, sizeof(*index));
+}
+
+/* The slot that has KEY, or the free one where it would go. */
+static size_t shellKeyIndexSlot(const ShellKeyIndex *index, char *const *keys, const char *key) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const char *at = key; *at; ++at) {
+        hash = (hash ^ (unsigned char)*at) * 1099511628211ULL;
+    }
+    size_t slot = (size_t)(hash ^ (hash >> 32)) & (index->size - 1);
+    while (index->slots[slot] != 0 &&
+           (index->slots[slot] == SHELL_KEY_GONE || strcmp(keys[index->slots[slot] - 1], key) != 0)) {
+        slot = (slot + 1) & (index->size - 1);
+    }
+    return slot;
+}
+
+/* The last of the keys is new. */
+static void shellKeyIndexAdd(ShellKeyIndex *index, char *const *keys, size_t count) {
+    if (index->slots && index->used * 2 >= index->size) {
+        shellKeyIndexDrop(index); /* the next search makes a larger one */
+    }
+    if (index->slots) {
+        index->slots[shellKeyIndexSlot(index, keys, keys[count - 1])] = (uint32_t)count;
+        index->used++;
+    }
+}
+
+/* The key at AT goes, and those behind it move up. */
+static void shellKeyIndexTakeOut(ShellKeyIndex *index, size_t at) {
+    for (size_t i = 0; i < index->size; ++i) {
+        const uint32_t held = index->slots[i];
+        if (held == at + 1) {
+            index->slots[i] = SHELL_KEY_GONE;
+        } else if (held > at + 1 && held != SHELL_KEY_GONE) {
+            index->slots[i] = held - 1;
+        }
+    }
+}
+
+/* COUNT if the key isn't among them. */
+static size_t shellKeyFind(ShellKeyIndex *index, char *const *keys, size_t count, const char *key) {
+    if (!index->slots && count > 16 && count < SHELL_KEY_GONE / 4) {
+        size_t size = 64;
+        while (size < count * 4) {
+            size *= 2;
+        }
+        index->slots = (uint32_t *)calloc(size, sizeof(uint32_t));
+        index->size = index->slots ? size : 0;
+        for (size_t i = 0; index->slots && i < count; ++i) {
+            index->slots[shellKeyIndexSlot(index, keys, keys[i])] = (uint32_t)(i + 1);
+        }
+        index->used = count;
+    }
+    if (index->slots) {
+        const uint32_t held = index->slots[shellKeyIndexSlot(index, keys, key)];
+        return held != 0 ? held - 1 : count;
+    }
+    size_t at = 0;
+    while (at < count && strcmp(keys[at], key) != 0) {
+        at++;
+    }
+    return at;
+}
+
+/* Where an array with gaps has an index, or would have it. */
+static size_t shellArraySparsePlace(const ShellArrayVariable *var, unsigned long long index) {
+    size_t low = 0;
+    size_t high = var->count;
+    if (high > 0 && strtoull(var->keys[high - 1], NULL, 10) < index) {
+        return high; /* filled from the front */
+    }
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (strtoull(var->keys[middle], NULL, 10) < index) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+/* Where the element with this subscript is, or its count if it has none. The index of the keys is made as it is needed. */
+static size_t shellArrayPlace(const ShellArrayVariable *var, const char *key) {
+    if (var->kind != SHELL_ARRAY_KIND_ASSOCIATIVE) {
+        const unsigned long long index = strtoull(key, NULL, 10);
+        return index < var->count ? (size_t)index : var->count;
+    }
+    if (var->sparse) {
+        const size_t at = shellArraySparsePlace(var, strtoull(key, NULL, 10));
+        return at < var->count && strcmp(var->keys[at], key) == 0 ? at : var->count;
+    }
+    return shellKeyFind(&((ShellArrayVariable *)var)->index, var->keys, var->count, key);
+}
+
 static ShellArrayVariable *shellArrayRegistryFindMutable(const char *name) {
     if (!name) {
         return NULL;
+    }
+    char *target = shellNameRefTarget(name);
+    if (target) {
+        ShellArrayVariable *found = *target && !strchr(target, '[') ? shellArrayRegistryFindMutable(target) : NULL;
+        free(target);
+        return found;
     }
     for (size_t i = 0; i < gShellArrayVarCount; ++i) {
         ShellArrayVariable *var = &gShellArrayVars[i];
@@ -5411,20 +6108,10 @@ static bool shellArrayRegistryStore(const char *name,
     }
     ShellArrayVariable *var = shellArrayRegistryFindMutable(name);
     if (!var) {
-        if (!shellArrayRegistryEnsureCapacity(gShellArrayVarCount + 1)) {
+        var = shellArrayNewSlot(name);
+        if (!var) {
             return false;
         }
-        var = &gShellArrayVars[gShellArrayVarCount++];
-        var->name = strdup(name);
-        if (!var->name) {
-            gShellArrayVarCount--;
-            return false;
-        }
-        var->values = NULL;
-        var->keys = NULL;
-        var->count = 0;
-        var->kind = SHELL_ARRAY_KIND_INDEXED;
-        var->sparse = false;
     } else {
         shellArrayVariableClear(var);
     }
@@ -5463,6 +6150,7 @@ static bool shellArrayRegistryStore(const char *name,
         }
     }
     var->count = count;
+    var->capacity = count;
     return true;
 }
 
@@ -5489,6 +6177,12 @@ static void shellArrayRegistryRemove(const char *name) {
 static const ShellArrayVariable *shellArrayRegistryLookup(const char *name, size_t len) {
     if (!name) {
         return NULL;
+    }
+    if (atomic_load_explicit(&gShellNameRefsMade, memory_order_relaxed)) {
+        char *copy = strndup(name, len);
+        const ShellArrayVariable *found = copy ? shellArrayRegistryFindConst(copy) : NULL;
+        free(copy);
+        return found;
     }
     for (size_t i = 0; i < gShellArrayVarCount; ++i) {
         ShellArrayVariable *var = &gShellArrayVars[i];
@@ -5678,6 +6372,9 @@ static void shellCopyDefinitionTables(ShellRuntimeState *ctx,
             /* Bodies are never freed: another session may be running them. */
             dst->compiled = functions[i].compiled;
             dst->traced = functions[i].traced;
+            dst->text = functions[i].text ? strdup(functions[i].text) : NULL;
+            dst->exported = functions[i].exported;
+            dst->readonly = functions[i].readonly;
             if (dst->name) {
                 ctx->private_function_count++;
             }
@@ -5712,6 +6409,7 @@ static void shellFreeDefinitions(ShellRuntimeState *ctx) {
         free(ctx->private_functions[i].name);
         free(ctx->private_functions[i].parameter_metadata);
         free(ctx->private_functions[i].source);
+        free(ctx->private_functions[i].text);
     }
     free(ctx->private_functions);
     ctx->private_functions = NULL;
@@ -5779,6 +6477,7 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
                 ShellHashEntry *dst = &ctx->hash_entries[i];
                 const ShellHashEntry *src = &template_ctx->hash_entries[i];
                 dst->hits = src->hits;
+                dst->given = src->given;
                 if (src->name) {
                     dst->name = strdup(src->name);
                 }
@@ -5810,6 +6509,7 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
     }
 
     ctx->history.entries = NULL;
+    ctx->history.times = NULL;
     ctx->history.count = 0;
     ctx->history.capacity = 0;
     ctx->history.dropped = template_ctx->history.dropped;
@@ -5819,13 +6519,13 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
     ctx->history_size_limit = template_ctx->history_size_limit;
     ctx->history_file_size_limit = template_ctx->history_file_size_limit;
     ctx->history_persist_enabled = template_ctx->history_persist_enabled;
-    ctx->history_append_mode = template_ctx->history_append_mode;
     ctx->history_loaded_from_file = false;
-    ctx->history_loading = false;
     if (template_ctx->history.count > 0 && template_ctx->history.entries) {
         ctx->history.entries =
             (char **)calloc(template_ctx->history.count, sizeof(char *));
-        if (ctx->history.entries) {
+        ctx->history.times = (time_t *)calloc(template_ctx->history.count, sizeof(time_t));
+        if (ctx->history.entries && ctx->history.times) {
+            memcpy(ctx->history.times, template_ctx->history.times, template_ctx->history.count * sizeof(time_t));
             ctx->history.capacity = template_ctx->history.count;
             for (size_t i = 0; i < template_ctx->history.count; ++i) {
                 if (template_ctx->history.entries[i]) {
@@ -5916,6 +6616,8 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
                 dst->kind = src->kind;
                 dst->sparse = src->sparse;
                 dst->count = src->count;
+                dst->capacity = src->count;
+                dst->text_is_old = src->text_is_old;
                 if (src->count > 0 && src->values) {
                     dst->values = (char **)calloc(src->count, sizeof(char *));
                     if (dst->values) {
@@ -6102,6 +6804,8 @@ static ShellRuntimeState *shellRuntimeCreateProgramContext(void) {
     ctx->last_bg_pid = 0;
     ctx->loops_around = 0;
     ctx->started_as_command = true;
+    ctx->subshell_level = 0;
+    ctx->own_unset = 0;
     ctx->commands_from = 0;
     ctx->monitor_request = 0;
     ctx->monitor_inherited = false;
@@ -6253,7 +6957,9 @@ void shellRuntimeDestroyContext(ShellRuntimeState *ctx) {
             free(ctx->history.entries[i]);
         }
         free(ctx->history.entries);
+        free(ctx->history.times);
         ctx->history.entries = NULL;
+        ctx->history.times = NULL;
         ctx->history.count = 0;
         ctx->history.capacity = 0;
     }
@@ -6428,11 +7134,35 @@ shellReadLineFromStream(FILE *stream,
     return SHELL_READ_LINE_OK;
 }
 
+/* NAME, NAME=VALUE, NAME+=VALUE, or one of these for NAME[SUBSCRIPT]: a word of a declaration. */
+typedef struct {
+    char *name;
+    const char *subscript; /* NULL without one */
+    size_t subscript_len;
+    const char *value; /* NULL without one */
+    bool append;
+} ShellDeclareWord;
+static bool shellSplitDeclareWord(const char *text, ShellDeclareWord *word);
+
 /* False if it was refused, which it has said: the loop ends, with status 1. */
 static bool shellAssignLoopVariable(VM *vm, const char *name, const char *value) {
     if (!name || !shellIsValidEnvName(name)) {
         shellReportRecoverableError(vm, true, "`%s': not a valid identifier", name ? name : "");
         return false;
+    }
+    if (shellIsNameRef(name)) {
+        /* for r in x y: the reference takes one after the other. */
+        ShellDeclareWord word;
+        const bool names = shellSplitDeclareWord(value, &word) && !word.value;
+        free(word.name);
+        if (!names) {
+            shellReportRecoverableError(vm, true, "`%s': not a valid identifier", value);
+            return false;
+        }
+        shellNameRefSelf(true);
+        const bool stored = shellSetTrackedVariable(name, value, false);
+        shellNameRefSelf(false);
+        return stored;
     }
     if (shellReadonlyContains(name)) {
         shellReportRecoverableError(vm, true, "%s: readonly variable", name);
@@ -6509,6 +7239,13 @@ static bool shellLoopEvaluateConditionText(const char *expr, bool *out_ready) {
     return true;
 }
 
+/* An expression of `for ((…))` counts as a command of its own. */
+static void shellLoopExpressionStarts(const char *expression) {
+    if (shellCompoundIsWatched()) {
+        shellCompoundStarts("((", expression && *expression ? expression : "1", "))");
+    }
+}
+
 static bool shellLoopEvaluateCForCondition(ShellLoopFrame *frame, bool *out_ready) {
     if (!frame || !out_ready) {
         return false;
@@ -6518,6 +7255,7 @@ static bool shellLoopEvaluateCForCondition(ShellLoopFrame *frame, bool *out_read
         return true;
     }
     bool ready = false;
+    shellLoopExpressionStarts(frame->cfor_condition);
     if (!shellLoopEvaluateConditionText(frame->cfor_condition, &ready)) {
         return false;
     }
@@ -6531,6 +7269,7 @@ static bool shellLoopExecuteCForInitializer(ShellLoopFrame *frame) {
         return false;
     }
     frame->cfor_condition_cached = false;
+    shellLoopExpressionStarts(frame->cfor_init);
     if (!frame->cfor_init || frame->cfor_init[0] == '\0') {
         shellTraceLine("(( 1 ))");
         return true;
@@ -6548,6 +7287,7 @@ static bool shellLoopExecuteCForUpdate(ShellLoopFrame *frame) {
         return false;
     }
     frame->cfor_condition_cached = false;
+    shellLoopExpressionStarts(frame->cfor_update);
     if (!frame->cfor_update || frame->cfor_update[0] == '\0') {
         shellTraceLine("(( 1 ))");
         return true;
@@ -7308,6 +8048,8 @@ void shellRuntimeContextIsSubstitution(ShellRuntimeState *ctx) {
 /* A shell that a tool starts, as `timeout` and `xargs` do for a script: another program than the shell above. */
 void shellRuntimeContextStartedAsCommand(ShellRuntimeState *ctx) {
     ctx->started_as_command = true;
+    ctx->subshell_level = 0;
+    ctx->own_unset = 0;
 }
 
 typedef enum {

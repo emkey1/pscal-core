@@ -339,7 +339,10 @@ static bool shellArithmeticStoreVariable(ShellArithmeticParser *parser, ShellAri
         parser->failed = true;
         return false;
     }
-    bool ok = lvalue->key ? shellArrayRegistrySetElement(name, lvalue->key, buffer) : shellAssignVariable(name, buffer, false);
+    bool ok = lvalue->key ? shellArrayRegistrySetElement(name, lvalue->key, buffer)
+              : shellHandleSpecialAssignment(name, buffer)
+                  ? true
+                  : shellAssignVariable(name, buffer, false);
     if (!ok) {
         /* No expression and no label either. */
         shellReportRecoverableError(gShellCurrentVm, true, "%s: readonly variable", name);

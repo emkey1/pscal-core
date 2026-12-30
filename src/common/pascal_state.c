@@ -50,6 +50,7 @@ void pascalPushGlobalState(PascalGlobalState *state) {
     state->gWindowTop = gWindowTop;
     state->gWindowRight = gWindowRight;
     state->gWindowBottom = gWindowBottom;
+    state->gCrtScreen = gCrtScreen;
 
     gCurrentTextColor = 7;
     gCurrentTextBackground = 0;
@@ -64,6 +65,7 @@ void pascalPushGlobalState(PascalGlobalState *state) {
     gWindowTop = 1;
     gWindowRight = 0;
     gWindowBottom = 0;
+    gCrtScreen = NULL;
 
     state->last_io_error = last_io_error;
     state->typeWarn = typeWarn;
@@ -126,6 +128,8 @@ void pascalPopGlobalState(PascalGlobalState *state) {
     gWindowTop = state->gWindowTop;
     gWindowRight = state->gWindowRight;
     gWindowBottom = state->gWindowBottom;
+    crtScreenFree(gCrtScreen);
+    gCrtScreen = state->gCrtScreen;
 
     last_io_error = state->last_io_error;
     typeWarn = state->typeWarn;

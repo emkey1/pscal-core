@@ -260,12 +260,12 @@ static bool verifyOperands(VCtx* ctx) {
         }
 
         // PUSH_TYPE_DEFAULT builds one default per chunk and pushes shared
-        // copies of it. Compilers emit it only for record, interface and
-        // pointer defaults (whose type ASTs the constant codec cannot encode);
+        // copies of it. Compilers emit it only for record, interface, pointer
+        // and array defaults (whose type ASTs the constant codec cannot encode);
         // a handle such as a file must not be shared that way.
         if (opcode == PUSH_TYPE_DEFAULT) {
             VarType type = (VarType)code[pc + 1];
-            if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER) {
+            if (type != TYPE_RECORD && type != TYPE_INTERFACE && type != TYPE_POINTER && type != TYPE_ARRAY) {
                 return vfail(ctx, "pc %d: PUSH_TYPE_DEFAULT of type %s", pc, varTypeToString(type));
             }
         }

@@ -36,6 +36,7 @@ Value evaluateConstantDeclaration(AST* expr, VarType type);
 Value evaluateTypedConstant(AST* expr, AST* type); // the same; `type` is the declaration's, or NULL
 bool becomeLiteral(AST* node, const Value* value);
 bool builtinChangesArgument(const char* name, int index, int count, const AST* arg);
+int pascalByteRoutineSides(const char* name, bool* gives);
 
 bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk);
 bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk);

@@ -428,6 +428,11 @@ typedef struct VM_s {
     int pas_try_depth;        // Pascal try blocks open on this VM; see vmBuiltinPascalRaiseCheck
     struct PasTryRecord* pas_try_stack; // one resume point per open try (vmPascalTryEnter)
     int pas_try_capacity;
+    uint32_t* exit_code;      // Root VM: where the finalization sections of the program's Pascal units start, in their order
+    int exit_code_count;
+    int exit_code_capacity;
+    bool has_exit_code;       // it has any: a Halt then ends the run, not the process, which has these to run yet
+    bool exit_code_done;      // the section that ran last got to its end
     atomic_int uses_screen;   // Root VM: 1 when its program asks for single keys or for a place on the screen, -1 when not, 0 before anybody asked
     atomic_int ended_by_call; // Root VM: a call ended the run: 1 + the status its halt gave, or -1 for a raise no thread caught; 0 while it runs
     atomic_int thread_failure_status;    // Root VM: the exit status of the first run-time error that ended one of its threads, or 0
@@ -589,6 +594,10 @@ void vmOwnCellForWrite(VM* vm, Value* cell);
  * shape is copied into the target's own storage, as an assignment is, so that
  * addresses into it see what it holds now. */
 void vmAssignCell(VM* vm, Value* target, const Value* src);
+/* The node a pointer to a built-in type (`^byte`) has as its base type: one for each name, kept to the end. */
+AST* vmBuiltinPointerBaseNode(const char* tn);
+/* The assignment a[index] := value, with its conversions; false with an error raised. The value stays the caller's. */
+bool vmStoreElement(VM* vm, ArrayObj* array, size_t index, const Value* value);
 
 // Main function to interpret a chunk of bytecode
 // Takes a BytecodeChunk that was successfully compiled.
@@ -788,7 +797,14 @@ void vmProfileShellBuiltin(const char *name);
 
 /* Pascal exceptions: a try records where to resume, a raise unwinds to it. */
 bool vmPascalTryEnter(struct VM_s* vm);
+/* A unit's finalization section starts here, after the call: the first time nothing runs it (false), and it is run at
+ * the program's end, by coming back to this place with true. False with an error raised when there is no memory. */
+bool vmPascalAtExit(struct VM_s* vm);
+/* The section is over. */
+void vmPascalExitCodeDone(struct VM_s* vm);
 void vmPascalTryLeave(struct VM_s* vm);
+void vmReaThrow(struct VM_s* vm, Value value, const char* kind);
+bool vmReaUnwind(struct VM_s* vm);
 bool vmPascalUnwindToTry(struct VM_s* vm);
 int vmPascalOpenTryCount(struct VM_s* vm);
 /* A runtime error Free Pascal raises as an exception (ERangeError,
