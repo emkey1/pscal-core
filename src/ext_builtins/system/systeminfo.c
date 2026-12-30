@@ -945,7 +945,7 @@ static Value vmBuiltinSystemInfo(struct VM_s *vm, int arg_count, Value *args) {
     }
 
     pscalCharArgToString(&args[0]);
-    if (!isPascalStringType(VALUE_TYPE(args[0])) || !AS_STRING(args[0])) {
+    if (!vmArgIsText(&args[0]) || !AS_STRING(args[0])) {
         free(text);
         runtimeError(vm, "SystemInfo's key must be a string.");
         return makeString("");

@@ -172,6 +172,8 @@ static const char *shellCommandLookupName(const char *name,
 static bool shellBufferEnsure(char **buffer, size_t *length, size_t *capacity, size_t extra);
 static bool shellCommandAppendArgOwned(ShellCommand *cmd, char *value);
 static bool shellCommandAppendAssignmentOwned(ShellCommand *cmd, char *value, bool is_array_literal);
+static bool shellAssignmentEntrySplit(const ShellAssignmentEntry *entry, char **out_name, char **out_key,
+                                      const char **out_value);
 static bool shellLooksLikeAssignment(const char *text);
 static bool shellParseAssignment(const char *assignment, char **out_name, const char **out_value);
 static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
@@ -901,6 +903,9 @@ static char *shellRunCommandSubstitution(const char *command) {
     bool previous_pipeline_flag = gShellRuntime.pipeline_subshell_active;
     PscalEnvSnapshot env_snapshot = {0};
     ShellExportFlags *export_snapshot = NULL;
+    ShellVariableAttribute *outer_attributes = NULL;
+    size_t outer_attribute_count = 0;
+    const ShellWordContext outer_word = gShellWordContext;
     bool runtime_state_overridden = false;
     bool saved_exit_requested = gShellExitRequested;
     bool saved_expansion_failed = gShellExpansionFailed;
@@ -1103,6 +1108,8 @@ static char *shellRunCommandSubstitution(const char *command) {
         runtime_state_overridden = true;
         (void)pscalEnvSnapshotTake(&env_snapshot);
         export_snapshot = shellExportFlagsSnapshot();
+        (void)shellVariableAttributesCopy(&outer_attributes, &outer_attribute_count);
+        memset(&gShellWordContext, 0, sizeof(gShellWordContext));
         ShellCwdScope cwd_scope;
         shellCwdScopeEnter(&cwd_scope);
         opts.first_line = gShellCurrentCommandLine;
@@ -1117,7 +1124,9 @@ static char *shellRunCommandSubstitution(const char *command) {
         shellFinishedJobsForgetWaited();
         size_t saved_loops_around = gShellRuntime.loops_around;
         gShellRuntime.loops_around += gShellLoopStackSize - gShellCallersLoops;
+        gShellRuntime.trace_level++;
         status = shellRunSource(source, "<command-substitution>", &opts, &exit_requested);
+        gShellRuntime.trace_level--;
         gShellRuntime.loops_around = saved_loops_around;
         shellSubstitutionSignalsLeave(&saved_signals);
         shellCwdScopeLeave(&cwd_scope);
@@ -1276,6 +1285,12 @@ substitution_finish:
 
     (void)pscalEnvSnapshotRestore(&env_snapshot);
     shellExportFlagsRestore(export_snapshot);
+    if (runtime_state_overridden) {
+        shellVariableAttributesFree(gShellVariableAttributes, gShellVariableAttributeCount);
+        gShellVariableAttributes = outer_attributes;
+        gShellVariableAttributeCount = outer_attribute_count;
+        gShellWordContext = outer_word;
+    }
 
     if (shellRuntimeSignalEndsCommand()) {
         gShellExpansionFailed = true;
@@ -1521,8 +1536,32 @@ static bool shellCommandAppendAssignmentOwned(ShellCommand *cmd, char *value, bo
     cmd->assignments = entries;
     cmd->assignments[cmd->assignment_count].text = value;
     cmd->assignments[cmd->assignment_count].is_array_literal = is_array_literal;
+    cmd->assignments[cmd->assignment_count].is_element = false;
+    cmd->assignments[cmd->assignment_count].key_len = 0;
+    cmd->assignments[cmd->assignment_count].shown = NULL;
     cmd->assignment_count++;
     return true;
+}
+
+/* The key is NULL unless the entry names an element. The caller frees both. */
+static bool shellAssignmentEntrySplit(const ShellAssignmentEntry *entry, char **out_name, char **out_key,
+                                      const char **out_value) {
+    *out_key = NULL;
+    if (!entry->is_element) {
+        return shellParseAssignment(entry->text, out_name, out_value);
+    }
+    size_t name_len = strcspn(entry->text, "[");
+    *out_name = strndup(entry->text, name_len);
+    *out_key = strndup(entry->text + name_len + 1, entry->key_len);
+    *out_value = entry->text + name_len + 1 + entry->key_len + 2;
+    if (*out_name && *out_key) {
+        return true;
+    }
+    free(*out_name);
+    free(*out_key);
+    *out_name = NULL;
+    *out_key = NULL;
+    return false;
 }
 
 static bool shellLooksLikeAssignment(const char *text) {
@@ -1591,61 +1630,6 @@ static bool shellParseAssignment(const char *assignment, char **out_name, const 
     return true;
 }
 
-static bool shellExtractArrayNameAndSubscript(const char *text,
-                                             char **out_name,
-                                             char **out_subscript) {
-    if (out_name) {
-        *out_name = NULL;
-    }
-    if (out_subscript) {
-        *out_subscript = NULL;
-    }
-    if (!text) {
-        return false;
-    }
-    const char *open = strchr(text, '[');
-    if (!open) {
-        return false;
-    }
-    const char *close = strrchr(text, ']');
-    if (!close || close < open || close[1] != '\0') {
-        return false;
-    }
-    size_t name_len = (size_t)(open - text);
-    if (name_len == 0) {
-        return false;
-    }
-    char *name_copy = (char *)malloc(name_len + 1);
-    if (!name_copy) {
-        return false;
-    }
-    memcpy(name_copy, text, name_len);
-    name_copy[name_len] = '\0';
-
-    size_t sub_len = (size_t)(close - (open + 1));
-    char *sub_copy = (char *)malloc(sub_len + 1);
-    if (!sub_copy) {
-        free(name_copy);
-        return false;
-    }
-    if (sub_len > 0) {
-        memcpy(sub_copy, open + 1, sub_len);
-    }
-    sub_copy[sub_len] = '\0';
-
-    if (out_name) {
-        *out_name = name_copy;
-    } else {
-        free(name_copy);
-    }
-    if (out_subscript) {
-        *out_subscript = sub_copy;
-    } else {
-        free(sub_copy);
-    }
-    return true;
-}
-
 static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
                                              const char **out_failed_assignment,
                                              bool *out_invalid_assignment) {
@@ -1663,8 +1647,9 @@ static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
         const ShellAssignmentEntry *entry = &cmd->assignments[i];
         const char *assignment = entry->text;
         char *name = NULL;
+        char *key = NULL;
         const char *value = NULL;
-        if (!shellParseAssignment(assignment, &name, &value)) {
+        if (!shellAssignmentEntrySplit(entry, &name, &key, &value)) {
             if (out_failed_assignment) {
                 *out_failed_assignment = assignment;
             }
@@ -1674,43 +1659,23 @@ static bool shellApplyAssignmentsPermanently(const ShellCommand *cmd,
             free(name);
             return false;
         }
-        char *base_name = NULL;
-        char *subscript_text = NULL;
-        bool is_element = shellExtractArrayNameAndSubscript(name, &base_name, &subscript_text);
-        if (is_element && (!subscript_text || !shellSubscriptIsNumeric(subscript_text)) &&
-            !shellAssociativeArraysSupported()) {
-            free(base_name);
-            base_name = NULL;
-            free(subscript_text);
-            subscript_text = NULL;
-            is_element = false;
-        }
-        const char *effective_name = is_element ? base_name : name;
-        if (shellHandleSpecialAssignment(effective_name, value)) {
+        if (!key && shellHandleSpecialAssignment(name, value)) {
             free(name);
-            free(base_name);
-            free(subscript_text);
             continue;
         }
-        bool set_ok;
-        char *attributed = entry->is_array_literal ? NULL : shellApplyVariableAttributes(effective_name, value);
+        char *attributed = entry->is_array_literal ? NULL : shellApplyVariableAttributes(name, value);
         if (gShellExpansionFailed) {
             /* Its arithmetic failed: this one and those after it are not assigned. */
             free(attributed);
             free(name);
-            free(base_name);
-            free(subscript_text);
+            free(key);
             return true;
         }
         const char *assigned = attributed ? attributed : value;
-        if (is_element) {
-            set_ok = shellArrayRegistrySetElement(effective_name, subscript_text, assigned);
-        } else {
-            set_ok = shellAssignVariable(effective_name, assigned, entry->is_array_literal);
-        }
+        bool set_ok = key ? shellArrayRegistrySetElement(name, key, assigned)
+                          : shellAssignVariable(name, assigned, entry->is_array_literal);
         free(attributed);
-        free(base_name);
-        free(subscript_text);
+        free(key);
         if (!set_ok) {
             if (out_failed_assignment) {
                 *out_failed_assignment = assignment;
@@ -1733,6 +1698,14 @@ static void shellRestoreAssignments(ShellAssignmentBackup *backups, size_t count
             continue;
         }
         if (backup->had_previous) {
+            if (backup->previous_was_keyed && !shellArrayIsKeyed(shellArrayRegistryFindConst(backup->name))) {
+                /* m=x cmd, with m a map. */
+                ShellLocalVariable *local = shellLocalScopeFind(backup->name);
+                if (local) {
+                    local->is_associative = local->is_array_literal = true;
+                }
+                shellArrayRegistryInitializeAssociative(backup->name);
+            }
             shellSetTrackedVariable(backup->name, backup->previous_value, backup->previous_was_array);
             shellVariableSetExported(backup->name, backup->was_exported);
             if (backup->previous_no_value) {
@@ -1746,6 +1719,9 @@ static void shellRestoreAssignments(ShellAssignmentBackup *backups, size_t count
             if (backup->was_pending_export) {
                 shellExportMarkExported(backup->name);
             }
+        }
+        if (backup->was_declared) {
+            shellVariableSetAttribute(backup->name, SHELL_VAR_ATTR_DECLARED, 0);
         }
         free(backup->name);
         free(backup->previous_value);
@@ -1798,8 +1774,9 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
         const ShellAssignmentEntry *entry = &cmd->assignments[i];
         const char *assignment = entry->text;
         char *name = NULL;
+        char *key = NULL;
         const char *value = NULL;
-        if (!shellParseAssignment(assignment, &name, &value)) {
+        if (!shellAssignmentEntrySplit(entry, &name, &key, &value)) {
             if (out_failed_assignment) {
                 *out_failed_assignment = assignment;
             }
@@ -1809,47 +1786,19 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
             shellRestoreAssignments(backups, i);
             return false;
         }
-        char *base_name = NULL;
-        char *subscript_text = NULL;
-        bool is_element = shellExtractArrayNameAndSubscript(name, &base_name, &subscript_text);
-        if (is_element && (!subscript_text || !shellSubscriptIsNumeric(subscript_text)) &&
-            !shellAssociativeArraysSupported()) {
-            free(base_name);
-            base_name = NULL;
-            free(subscript_text);
-            subscript_text = NULL;
-            is_element = false;
-        }
-        char *effective_name_owned = NULL;
-        if (is_element) {
-            effective_name_owned = base_name;
-            base_name = NULL;
-        } else {
-            effective_name_owned = name;
-            name = NULL;
-        }
-        const char *effective_name = effective_name_owned;
-
-        if (shellHandleSpecialAssignment(effective_name, value)) {
+        if (!key && shellHandleSpecialAssignment(name, value)) {
             free(name);
-            free(base_name);
-            free(subscript_text);
-            free(effective_name_owned);
-            backups[i].name = NULL;
-            backups[i].previous_value = NULL;
-            backups[i].had_previous = false;
-            backups[i].previous_was_array = false;
             continue;
         }
 
-        backups[i].name = effective_name_owned;
-        effective_name_owned = NULL;
-        free(name);
-        free(base_name);
+        backups[i].name = name;
+        backups[i].previous_was_keyed = shellArrayIsKeyed(shellArrayRegistryFindConst(name));
+        backups[i].was_declared = shellVariableHasAttribute(name, SHELL_VAR_ATTR_DECLARED);
         ShellLocalVariable *local_entry = shellLocalScopeFind(backups[i].name);
         if (local_entry) {
             if (!shellLocalScopeGetCopy(backups[i].name, &backups[i].previous_value,
                                         &backups[i].previous_was_array)) {
+                free(key);
                 shellRestoreAssignments(backups, i + 1);
                 return false;
             }
@@ -1863,6 +1812,7 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
             if (previous) {
                 backups[i].previous_value = strdup(previous);
                 if (!backups[i].previous_value) {
+                    free(key);
                     shellRestoreAssignments(backups, i + 1);
                     return false;
                 }
@@ -1874,20 +1824,17 @@ static bool shellApplyAssignments(const ShellCommand *cmd,
                 backups[i].previous_was_array = false;
             }
         }
-        bool set_ok;
         /* In front of a command it holds the text as it is: `declare -i n; n=1+1 cmd`. */
         char *attributed = (entry->is_array_literal || for_command)
                                ? NULL
                                : shellApplyVariableAttributes(backups[i].name, value);
         const char *assigned = attributed ? attributed : value;
-        if (is_element) {
-            set_ok = shellArrayRegistrySetElement(backups[i].name, subscript_text, assigned);
-        } else {
-            set_ok = shellSetTrackedVariable(backups[i].name, assigned, entry->is_array_literal);
-        }
+        const bool is_element = key != NULL;
+        bool set_ok = is_element ? shellArrayRegistrySetElement(backups[i].name, key, assigned)
+                                 : shellSetTrackedVariable(backups[i].name, assigned, entry->is_array_literal);
         free(attributed);
-        free(subscript_text);
-        if (!set_ok && shellReadonlyGetErrorName()) {
+        free(key);
+        if (!set_ok && *shellReadonlyGetErrorName()) {
             if (report_readonly) {
                 shellReportReadonly(shellReadonlyGetErrorName());
             }
@@ -2170,16 +2117,6 @@ static bool shellStringArrayAppend(ShellStringArray *array, char *value) {
     }
     array->items[array->count++] = value;
     return true;
-}
-
-static void shellFreeStringArray(char **items, size_t count) {
-    if (!items) {
-        return;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        free(items[i]);
-    }
-    free(items);
 }
 
 static bool shellQuotedMapEnsureCapacity(bool track, bool **map, size_t *length, size_t *capacity, size_t extra) {
@@ -3263,7 +3200,7 @@ static char *shellLookupParameterValueInternal(const char *name,
         if (len == 6 && strncmp(name, "LINENO", 6) == 0) {
             computed = gShellCurrentCommandLine;
             have_computed = true;
-        } else if (len == 7 && strncmp(name, "SECONDS", 7) == 0) {
+        } else if (len == 7 && strncmp(name, "SECONDS", 7) == 0 && !shellLocalScopeFind("SECONDS")) {
             if (gShellSecondsBase == 0) {
                 gShellSecondsBase = time(NULL);
             }
@@ -3308,7 +3245,7 @@ static char *shellLookupParameterValueInternal(const char *name,
         }
     }
 
-    if (len == 6 && strncmp(name, "RANDOM", 6) == 0) {
+    if (len == 6 && strncmp(name, "RANDOM", 6) == 0 && !shellLocalScopeFind("RANDOM")) {
         unsigned int value = shellRandomNextValue();
         char buffer[16];
         snprintf(buffer, sizeof(buffer), "%u", value);
@@ -3884,33 +3821,12 @@ static bool shellParseArrayLiteral(const char *value,
     return true;
 }
 
+/* An index written plainly. With a 0 in front it is an expression, in octal. */
 static bool shellSubscriptIsNumeric(const char *text) {
-    if (!text) {
+    if (!text || !isdigit((unsigned char)*text) || (*text == '0' && text[1])) {
         return false;
     }
-    const char *cursor = text;
-    while (*cursor && isspace((unsigned char)*cursor)) {
-        cursor++;
-    }
-    if (*cursor == '\0') {
-        return false;
-    }
-    while (*cursor) {
-        if (isspace((unsigned char)*cursor)) {
-            while (*cursor && isspace((unsigned char)*cursor)) {
-                cursor++;
-            }
-            if (*cursor == '\0') {
-                return true;
-            }
-            return false;
-        }
-        if (!isdigit((unsigned char)*cursor)) {
-            return false;
-        }
-        cursor++;
-    }
-    return true;
+    return text[strspn(text, "0123456789")] == '\0';
 }
 
 static void shellBufferAppendQuoted(char **buffer,
@@ -3976,8 +3892,16 @@ static void shellArrayRegistryAssignFromText(const char *name, const char *value
         shellArrayRegistryRemove(name);
         return;
     }
-    const ShellArrayVariable *before = shellArrayRegistryFindConst(name);
-    bool declared_associative = before && before->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && !before->sparse;
+    bool declared_associative = shellArrayIsKeyed(shellArrayRegistryFindConst(name));
+    if (declared_associative && kind == SHELL_ARRAY_KIND_INDEXED) {
+        /* m=(): it has nothing in it, and is what it was. `declare "m=(k v)"` has keys and values in turn. */
+        shellArrayRegistryInitializeAssociative(name);
+        for (size_t i = 0; i < count; i += 2) {
+            shellArrayRegistrySetElement(name, items[i] ? items[i] : "", i + 1 < count ? items[i + 1] : "");
+        }
+        shellFreeArrayValues(items, count);
+        return;
+    }
     /* Only declare -A makes a keyed array: elsewhere a subscript is arithmetic, a=([1+1]=x). */
     if (kind == SHELL_ARRAY_KIND_ASSOCIATIVE && !declared_associative && keys) {
         for (size_t i = 0; i < count; ++i) {
@@ -4036,6 +3960,33 @@ static bool shellArrayMakeSparse(ShellArrayVariable *var) {
     return true;
 }
 
+/* Whether declare -A made it. An indexed array with gaps has keys too, its indices. */
+static bool shellArrayIsKeyed(const ShellArrayVariable *var) {
+    return var && var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && !var->sparse;
+}
+
+/* One past the highest index, which negative subscripts count back from. */
+static long long shellArrayEnd(const ShellArrayVariable *var) {
+    if (!var || var->count == 0) {
+        return 0;
+    }
+    return var->sparse ? strtoll(var->keys[var->count - 1], NULL, 10) + 1 : (long long)var->count;
+}
+
+/* The text an array has in the environment, or in its local: a local that hides it goes by that when it ends. */
+static void shellArrayKeepText(const char *name, const ShellArrayVariable *var) {
+    char *literal = shellBuildArrayLiteral(var);
+    if (shellLocalScopeFind(name)) {
+        shellLocalScopeAssignExisting(name, literal ? literal : "", true);
+    } else {
+        setenv(name, literal ? literal : "", 1);
+        if (gShellVariableAttributeCount > 0) {
+            shellVariableSetAttribute(name, 0, SHELL_VAR_ATTR_DECLARED);
+        }
+    }
+    free(literal);
+}
+
 /* Index order, as ${a[@]} gives them. */
 static void shellArraySortSparse(ShellArrayVariable *var) {
     for (size_t i = 1; i < var->count; ++i) {
@@ -4083,6 +4034,7 @@ static void shellArrayRegistryUnsetElement(const char *name, const char *subscri
         var->keys[i - 1] = var->keys[i];
     }
     var->count--;
+    shellArrayKeepText(name, var);
 }
 
 static bool shellArrayRegistryInitializeAssociative(const char *name) {
@@ -4197,6 +4149,7 @@ static const char *shellReadonlyGetErrorName(void) {
     return gShellReadonlyErrorName ? gShellReadonlyErrorName : "";
 }
 
+/* The key is worked out by now: an index in digits, or an associative array's key as it is. */
 static bool shellArrayRegistrySetElement(const char *name,
                                          const char *subscript,
                                          const char *value) {
@@ -4210,31 +4163,13 @@ static bool shellArrayRegistrySetElement(const char *name,
         return false;
     }
     const char *text_value = value ? value : "";
-    const char *trim_start = subscript;
-    while (*trim_start && isspace((unsigned char)*trim_start)) {
-        trim_start++;
-    }
-    size_t sub_len = strlen(trim_start);
-    while (sub_len > 0 && isspace((unsigned char)trim_start[sub_len - 1])) {
-        sub_len--;
-    }
-    char *sub_copy = (char *)malloc(sub_len + 1);
+    char *sub_copy = strdup(subscript);
     if (!sub_copy) {
         return false;
     }
-    memcpy(sub_copy, trim_start, sub_len);
-    sub_copy[sub_len] = '\0';
-
     ShellArrayVariable *var = shellArrayRegistryFindMutable(name);
-    /* Only declare -A makes a keyed array: elsewhere a subscript is arithmetic. */
-    if ((!var || var->kind == SHELL_ARRAY_KIND_INDEXED || var->sparse) && !shellSubscriptIsNumeric(sub_copy)) {
-        char *key = shellParamSubscriptKey(name, strlen(name), sub_copy, sub_len);
-        free(sub_copy);
-        if (!key) {
-            return false;
-        }
-        sub_copy = key;
-    }
+    const bool is_new = !var;
+    const bool was_exported = is_new && shellGlobalIsExported(name);
     ShellArrayKind target_kind;
     if (var) {
         target_kind = var->kind;
@@ -4296,11 +4231,7 @@ static bool shellArrayRegistrySetElement(const char *name,
             errno = EINVAL;
             return false;
         }
-        char *decoded_key = shellDecodeAssociativeKey(sub_copy, strlen(sub_copy));
-        free(sub_copy);
-        if (!decoded_key) {
-            return false;
-        }
+        char *decoded_key = sub_copy;
         size_t index = SIZE_MAX;
         for (size_t i = 0; i < var->count; ++i) {
             const char *existing = (var->keys && var->keys[i]) ? var->keys[i] : "";
@@ -4381,15 +4312,9 @@ static bool shellArrayRegistrySetElement(const char *name,
         var->values[index] = dup_value;
     }
 
-    char *literal = shellBuildArrayLiteral(var);
-    if (shellLocalScopeFind(name)) {
-        shellLocalScopeAssignExisting(name, literal ? literal : "", true);
-        free(literal);
-    } else if (literal) {
-        setenv(name, literal, 1);
-        free(literal);
-    } else {
-        setenv(name, "", 1);
+    shellArrayKeepText(name, var);
+    if (is_new && !shellLocalScopeFind(name)) {
+        shellExportKeepArray(name, was_exported);
     }
     return ok;
 }
@@ -4434,6 +4359,9 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
         return false;
     }
     const char *text = value ? value : "";
+    if (gShellVariableAttributeCount > 0) {
+        shellVariableSetAttribute(name, 0, SHELL_VAR_ATTR_DECLARED);
+    }
     const char *current = shellSafeGetenv(name);
     bool is_new = current == NULL;
     if ((is_new || strcmp(current, text) != 0) && setenv(name, text, 1) != 0) {
@@ -4448,13 +4376,39 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
         shellExportMarkExported(name);
     }
     if (is_array_literal) {
-        shellExportMarkUnexported(name);
+        shellExportKeepArray(name, shellGlobalIsExported(name));
         const char *current = shellSafeGetenv(name);
         shellArrayRegistryAssignFromText(name, current);
     } else {
         shellArrayRegistryRemove(name);
     }
     return true;
+}
+
+/* declare -i a=(1+1 2): the literal with each element as the variable's attributes have it, or NULL if they
+ * change nothing. */
+static char *shellLiteralWithAttributes(const char *name, const char *literal, const char *builtin_name) {
+    if (!shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER | SHELL_VAR_ATTR_LOWER | SHELL_VAR_ATTR_UPPER)) {
+        return NULL;
+    }
+    ShellArrayVariable var;
+    memset(&var, 0, sizeof(var));
+    if (!shellParseArrayLiteral(literal, &var.values, &var.keys, &var.count, &var.kind)) {
+        return NULL;
+    }
+    for (size_t i = 0; i < var.count && !gShellExpansionFailed; ++i) {
+        char *attributed = shellApplyVariableAttributesFor(name, var.values[i] ? var.values[i] : "", builtin_name);
+        if (attributed) {
+            free(var.values[i]);
+            var.values[i] = attributed;
+        }
+    }
+    char *result = shellBuildArrayLiteral(&var);
+    shellFreeArrayValues(var.values, var.count);
+    if (var.keys) {
+        shellFreeArrayValues(var.keys, var.count);
+    }
+    return result;
 }
 
 /* What a script assigns by name: an array takes a plain value as its element 0 and keeps the others,
@@ -4774,6 +4728,12 @@ static bool shellDirectoryStackChdir(VM *vm,
     if (logical_base[0]) {
         snprintf(old_cwd, sizeof(old_cwd), "%s", logical_base);
     }
+#else
+    /* A task's folder is the name that it came by, links and all. */
+    char real[PATH_MAX];
+    if (gShellCdPhysical && realpath(new_cwd, real) && strcmp(real, new_cwd) != 0 && SHELL_CHDIR(real) == 0) {
+        snprintf(new_cwd, sizeof(new_cwd), "%s", real);
+    }
 #endif
     char *new_copy = strdup(new_cwd);
     if (!new_copy) {
@@ -4841,32 +4801,6 @@ static void shellDirectoryStackPrint(void) {
     fputs("\n", stdout);
 }
 
-static char *shellLookupRawEnvironmentValue(const char *name, size_t len) {
-    if (!name) {
-        return strdup("");
-    }
-    char *key = (char *)malloc(len + 1);
-    if (!key) {
-        return NULL;
-    }
-    memcpy(key, name, len);
-    key[len] = '\0';
-    char *local_value = NULL;
-    if (shellLocalScopeGetCopy(key, &local_value, NULL)) {
-        free(key);
-        if (!local_value) {
-            return strdup("");
-        }
-        return local_value;
-    }
-    const char *env = shellSafeGetenv(key);
-    free(key);
-    if (!env) {
-        return strdup("");
-    }
-    return strdup(env);
-}
-
 static char *shellJoinArrayValuesWithSeparator(char **items, size_t count, char separator) {
     char *joined = NULL;
     size_t length = 0;
@@ -4883,140 +4817,28 @@ static char *shellJoinArrayValuesWithSeparator(char **items, size_t count, char 
     return joined;
 }
 
-static char *shellJoinArrayValues(char **items, size_t count) {
-    if (!items || count == 0) {
-        return strdup("");
-    }
-    return shellJoinArrayValuesWithSeparator(items, count, ' ');
-}
-
-static char *shellJoinNumericIndices(size_t count, char separator) {
-    if (count == 0) {
-        return strdup("");
-    }
-    char *joined = NULL;
-    size_t length = 0;
-    size_t capacity = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (i > 0) {
-            shellBufferAppendChar(&joined, &length, &capacity, separator);
+/* The value kept under a key, or NULL if there is none. A plain variable is its own element 0. */
+static char *shellElementValue(const char *name, size_t name_len, const char *key) {
+    const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
+    if (!var) {
+        bool is_set = false;
+        char *value = shellLookupParameterValueInternal(name, name_len, &is_set);
+        if (is_set && strcmp(key, "0") == 0) {
+            return value;
         }
-        char buffer[32];
-        snprintf(buffer, sizeof(buffer), "%zu", i);
-        shellBufferAppendString(&joined, &length, &capacity, buffer);
+        free(value);
+        return NULL;
     }
-    if (!joined) {
-        joined = strdup("");
-    }
-    return joined;
-}
-
-static char *shellExpandArraySubscriptValue(const char *name,
-                                            size_t name_len,
-                                            const char *subscript,
-                                            size_t subscript_len,
-                                            size_t *out_count,
-                                            bool *out_is_full_expansion) {
-    if (out_count) {
-        *out_count = 0;
-    }
-    if (out_is_full_expansion) {
-        *out_is_full_expansion = false;
-    }
-    if (!name || name_len == 0 || !subscript) {
-        return strdup("");
-    }
-    while (subscript_len > 0 && isspace((unsigned char)subscript[0])) {
-        subscript++;
-        subscript_len--;
-    }
-    while (subscript_len > 0 && isspace((unsigned char)subscript[subscript_len - 1])) {
-        subscript_len--;
-    }
-    const ShellArrayVariable *array_var = shellArrayRegistryLookup(name, name_len);
-    char **items = NULL;
-    char **keys = NULL;
-    size_t count = 0;
-    bool using_registry = false;
-    ShellArrayKind kind = SHELL_ARRAY_KIND_INDEXED;
-    if (array_var) {
-        items = array_var->values;
-        count = array_var->count;
-        keys = array_var->keys;
-        kind = array_var->kind;
-        using_registry = true;
-    } else {
-        char *raw = shellLookupRawEnvironmentValue(name, name_len);
-        if (!raw) {
-            return NULL;
-        }
-        if (!shellParseArrayLiteral(raw, &items, &keys, &count, &kind)) {
-            free(raw);
-            return NULL;
-        }
-        free(raw);
-    }
-
-    char *result = NULL;
-    if (subscript_len == 0) {
-        result = strdup("");
-    } else if (subscript_len == 1 && (subscript[0] == '*' || subscript[0] == '@')) {
-        if (out_count) {
-            *out_count = count;
-        }
-        if (subscript[0] == '@') {
-            if (out_is_full_expansion) {
-                *out_is_full_expansion = true;
-            }
-            result = shellJoinArrayValuesWithSeparator(items, count, SHELL_ARRAY_ELEMENT_SEP);
-        } else {
-            result = shellJoinArrayValues(items, count);
-        }
-    } else if (kind == SHELL_ARRAY_KIND_ASSOCIATIVE) {
-        char *key_text = (char *)malloc(subscript_len + 1);
-        if (key_text) {
-            memcpy(key_text, subscript, subscript_len);
-            key_text[subscript_len] = '\0';
-            char *decoded_key = shellDecodeAssociativeKey(key_text, subscript_len);
-            free(key_text);
-            if (decoded_key) {
-                for (size_t i = 0; i < count; ++i) {
-                    const char *stored_key = (keys && keys[i]) ? keys[i] : "";
-                    if (strcmp(stored_key, decoded_key) == 0) {
-                        result = strdup(items[i] ? items[i] : "");
-                        break;
-                    }
-                }
-                if (!result) {
-                    result = strdup("");
-                }
-                free(decoded_key);
+    size_t at = var->count;
+    if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE) {
+        for (at = 0; at < var->count; ++at) {
+            if (var->keys && var->keys[at] && strcmp(var->keys[at], key) == 0) {
+                break;
             }
         }
     } else {
-        char *index_text = (char *)malloc(subscript_len + 1);
-        if (index_text) {
-            memcpy(index_text, subscript, subscript_len);
-            index_text[subscript_len] = '\0';
-            char *endptr = NULL;
-            long index = strtol(index_text, &endptr, 10);
-            if (endptr && *endptr == '\0' && index >= 0 && (size_t)index < count) {
-                result = strdup(items[index] ? items[index] : "");
-            } else {
-                result = strdup("");
-            }
-            free(index_text);
-        }
+        unsigned long long index = strtoull(key, NULL, 10);
+        at = index < var->count ? (size_t)index : var->count;
     }
-
-    if (!using_registry) {
-        shellFreeArrayValues(items, count);
-        if (keys) {
-            shellFreeArrayValues(keys, count);
-        }
-    }
-    if (!result) {
-        result = strdup("");
-    }
-    return result;
+    return at < var->count ? strdup(var->values && var->values[at] ? var->values[at] : "") : NULL;
 }

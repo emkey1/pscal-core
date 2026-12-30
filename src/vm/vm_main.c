@@ -1,3 +1,4 @@
+#include "common/cli_help.h"
 #include "core/cache.h"
 #include "core/utils.h"
 #include "core/list.h"
@@ -42,8 +43,17 @@ static void initSymbolSystem(void) {
 #endif
 }
 
-static const char *PSCALVM_USAGE = "Usage: pscalvm [--native] <bytecode_file> [program_parameters...]\n"
-    "  --native  translate the program to C, compile it (cached) and run that; the VM if it fails\n";
+static const char PSCALVM_USAGE[] =
+    "Usage: pscalvm [options] program.bc [arguments...]\n"
+    "Run a bytecode file, which clike --emit-bytecode, pscaljson2bc and pscalasm\n"
+    "write.\n"
+    "\n"
+    "Options:\n"
+    PSCAL_HELP_ABOUT
+    PSCAL_HELP_NATIVE
+    "\n"
+    "What the program may do:\n"
+    PSCAL_HELP_EFFECTS;
 
 int pscalvm_main(int argc, char* argv[]) {
     FrontendKind previousKind = frontendPushKind(FRONTEND_KIND_PASCAL);
@@ -75,26 +85,31 @@ int pscalvm_main(int argc, char* argv[]) {
         frontendPopKind(previousKind);                            \
         return __vm_rc;                                           \
     } while (0)
-    if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        printf("%s", PSCALVM_USAGE);
-        PSCALVM_RETURN(vmExitWithCleanup(EXIT_SUCCESS));
-    }
-
     int argi = 1;
     bool native = false;
-    while (argi < argc && (strcmp(argv[argi], "--native") == 0 || pscalFxIsCliFlag(argv[argi]) || pscalExtIsCliFlag(argv[argi]))) {
-        if (strcmp(argv[argi], "--native") == 0) {
+    for (; argi < argc && argv[argi][0] == '-' && argv[argi][1]; argi++) {
+        const char *option = argv[argi];
+        if (strcmp(option, "-h") == 0 || strcmp(option, "--help") == 0) {
+            printf("%s", PSCALVM_USAGE);
+            PSCALVM_RETURN(vmExitWithCleanup(EXIT_SUCCESS));
+        }
+        if (strcmp(option, "-v") == 0 || strcmp(option, "--version") == 0) {
+            pscalPrintToolVersion("pscalvm");
+            PSCALVM_RETURN(vmExitWithCleanup(EXIT_SUCCESS));
+        }
+        if (strcmp(option, "--native") == 0) {
             native = true;
-            argi++;
             continue;
         }
-        const char *value = (argi + 1 < argc) ? argv[argi + 1] : NULL;
-        bool ok = pscalFxIsCliFlag(argv[argi]) ? pscalFxHandleCliFlag(argv[argi], value)
-                                                : pscalExtHandleCliFlag(argv[argi], value);
-        if (!ok) {
+        bool effects = pscalFxIsCliFlag(option);
+        if (!effects && !pscalExtIsCliFlag(option)) {
+            pscalUnknownOption("pscalvm", option);
             PSCALVM_RETURN(vmExitWithCleanup(EXIT_FAILURE));
         }
-        argi += 2;
+        const char *value = ++argi < argc ? argv[argi] : NULL;
+        if (!(effects ? pscalFxHandleCliFlag(option, value) : pscalExtHandleCliFlag(option, value))) {
+            PSCALVM_RETURN(vmExitWithCleanup(EXIT_FAILURE));
+        }
     }
 
     if (argi >= argc) {
@@ -105,6 +120,7 @@ int pscalvm_main(int argc, char* argv[]) {
     const char* bytecode_path = argv[argi];
     gParamCount = argc - (argi + 1);
     gParamValues = (gParamCount > 0) ? &argv[argi + 1] : NULL;
+    gProgramPath = bytecode_path;
 
     initSymbolSystem();
     ownsSymbolTables = true;

@@ -195,7 +195,7 @@ static void writeGlobals(FILE *out, const BytecodeChunk *chunk) {
     for (int i = 0; chunk && i < chunk->global_slot_count; i++) {
         const Symbol *symbol = chunk->global_slots[i].symbol;
         if (!symbol || !symbol->value) continue;
-        const char *name = chunk->global_slot_names && chunk->global_slot_names[i] ? chunk->global_slot_names[i] : "";
+        const char *name = chunk->global_slot_names && chunk->global_slot_names[i] ? pscalPlainName(chunk->global_slot_names[i]) : "";
         fprintf(out, "%s{\"slot\":%d,\"name\":", first ? "" : ",", i);
         first = false;
         pscalWriteJsonString(out, name, strlen(name));
@@ -208,7 +208,7 @@ static void writeGlobals(FILE *out, const BytecodeChunk *chunk) {
 static void writeFrame(FILE *out, const VM *vm, int index, int at) {
     const CallFrame *frame = &vm->frames[index];
     const Symbol *routine = frame->function_symbol;
-    const char *name = routine && routine->name ? routine->name : "";
+    const char *name = routine && routine->name ? pscalPlainName(routine->name) : "";
     int start = routine ? routine->bytecode_address : 0;
     int line = lineAt(vm->chunk, at);
     fputs("{\"name\":", out);

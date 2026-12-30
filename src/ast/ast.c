@@ -8,6 +8,8 @@
 #include "lexer/lexer.h"
 #include "common/frontend_kind.h"
 #include "common/stack_guard.h"
+#include "compiler/compiler.h"
+#include <float.h>
 #include <string.h>
 
 bool isNodeInTypeTable(AST* nodeToFind) {
@@ -115,7 +117,7 @@ static void applyRecordLiteralType(AST *literal, AST *recordType) {
         AST *fieldDecl = findRecordFieldDecl(resolvedRecord, fieldAssign->left->token->value);
         if (!fieldDecl) {
             fprintf(stderr, "Type error: unknown record-constructor field '%s'.\n",
-                    fieldAssign->left->token->value);
+                    pscalPlainName(fieldAssign->left->token->value));
             pascal_semantic_error_count++;
             continue;
         }
@@ -133,30 +135,13 @@ static void applyRecordLiteralType(AST *literal, AST *recordType) {
 
 static Symbol *lookupProcedureInAncestors(const char *loweredName, AST *scope) {
     for (AST *curr = scope; curr; curr = curr->parent) {
-        if (!curr->symbol_table) {
+        /* A unit's list is no routine table: it has the names of its interface, variables among them. */
+        if (!curr->symbol_table || curr->type == AST_UNIT) {
             continue;
         }
 
-        Symbol *sym = NULL;
-        if (curr->type == AST_UNIT) {
-            for (Symbol *unitSym = curr->symbol_table; unitSym; unitSym = unitSym->next) {
-                if (!unitSym->name) {
-                    continue;
-                }
-                char lowered_unit_name[MAX_SYMBOL_LENGTH];
-                strncpy(lowered_unit_name, unitSym->name, sizeof(lowered_unit_name) - 1);
-                lowered_unit_name[sizeof(lowered_unit_name) - 1] = '\0';
-                toLowerString(lowered_unit_name);
-                if (strcmp(lowered_unit_name, loweredName) == 0) {
-                    sym = unitSym;
-                    break;
-                }
-            }
-        } else {
-            HashTable *table = (HashTable *)curr->symbol_table;
-            sym = hashTableLookup(table, loweredName);
-        }
-
+        HashTable *table = (HashTable *)curr->symbol_table;
+        Symbol *sym = hashTableLookup(table, loweredName);
         if (sym) {
             return resolveSymbolAlias(sym);
         }
@@ -175,11 +160,21 @@ Symbol *resolveProcedureSymbolInScope(const char *name, AST *referenceNode, AST 
     toLowerString(lowered);
 
     Symbol *sym = lookupProcedure(lowered);
-    if (!sym) {
+    /* Pascal: `f(1)` where f is a unit's variable calls what f holds, and f's type has the parameters and the result. */
+    if (!sym && !frontendIsPascal()) {
         sym = lookupGlobalSymbol(lowered);
     }
     if (sym) {
         return resolveSymbolAlias(sym);
+    }
+    /* A routine of the Pascal unit being read: entered as unit.name until the unit is linked. */
+    const char *unit = compilerCurrentUnitName();
+    if (unit && frontendIsPascal() && !strchr(lowered, '.')) {
+        char qualified[MAX_SYMBOL_LENGTH * 2 + 2];
+        snprintf(qualified, sizeof(qualified), "%s.%s", unit, lowered);
+        toLowerString(qualified);
+        sym = lookupProcedure(qualified);
+        if (sym) return resolveSymbolAlias(sym);
     }
 
     sym = lookupProcedureInAncestors(lowered, referenceNode);
@@ -228,7 +223,7 @@ static bool compareProcPointerParams(AST* lhsParams, AST* rhsParams, const char*
         if (rhsName) {
             fprintf(stderr,
                     "Type error: proc pointer arity mismatch for '%s' (expected %d, got %d).\n",
-                    rhsName, lhsCount, rhsCount);
+                    pscalPlainName(rhsName), lhsCount, rhsCount);
         } else {
             fprintf(stderr,
                     "Type error: proc pointer arity mismatch in assignment (expected %d, got %d).\n",
@@ -252,7 +247,7 @@ static bool compareProcPointerParams(AST* lhsParams, AST* rhsParams, const char*
             if (rhsName) {
                 fprintf(stderr,
                         "Type error: proc pointer param %lld passing convention mismatch for '%s' (expected %s, got %s).\n",
-                        (long long)i + 1, rhsName, expected_conv, got_conv);
+                        (long long)i + 1, pscalPlainName(rhsName), expected_conv, got_conv);
             } else {
                 fprintf(stderr,
                         "Type error: proc pointer param %lld passing convention mismatch in assignment (expected %s, got %s).\n",
@@ -267,7 +262,7 @@ static bool compareProcPointerParams(AST* lhsParams, AST* rhsParams, const char*
             if (rhsName) {
                 fprintf(stderr,
                         "Type error: proc pointer param %lld type mismatch for '%s' (expected %s, got %s).\n",
-                        (long long)i + 1, rhsName,
+                        (long long)i + 1, pscalPlainName(rhsName),
                         varTypeToString(lhsType),
                         varTypeToString(rhsType));
             } else {
@@ -304,7 +299,7 @@ static bool verifyProcPointerAgainstDecl(AST* lhsProcPtr, AST* decl, const char*
         if (emitError) {
             fprintf(stderr,
                     "Type error: proc pointer arity mismatch for '%s' (expected %d, got %d).\n",
-                    procName, lhsCount, declCount);
+                    pscalPlainName(procName), lhsCount, declCount);
             pascal_semantic_error_count++;
         }
         return false;
@@ -322,7 +317,7 @@ static bool verifyProcPointerAgainstDecl(AST* lhsProcPtr, AST* decl, const char*
             if (emitError) {
                 fprintf(stderr,
                         "Type error: proc pointer param %lld passing convention mismatch for '%s' (expected %s, got %s).\n",
-                        (long long)i + 1, procName,
+                        (long long)i + 1, pscalPlainName(procName),
                         lhsByRef ? "VAR/OUT" : "value",
                         declByRef ? "VAR/OUT" : "value");
                 pascal_semantic_error_count++;
@@ -335,7 +330,7 @@ static bool verifyProcPointerAgainstDecl(AST* lhsProcPtr, AST* decl, const char*
             if (emitError) {
                 fprintf(stderr,
                         "Type error: proc pointer param %lld type mismatch for '%s' (expected %s, got %s).\n",
-                        (long long)i + 1, procName,
+                        (long long)i + 1, pscalPlainName(procName),
                         varTypeToString(lhsType),
                         varTypeToString(declType));
                 pascal_semantic_error_count++;
@@ -352,7 +347,7 @@ static bool verifyProcPointerAgainstDecl(AST* lhsProcPtr, AST* decl, const char*
         if (emitError) {
             fprintf(stderr,
                     "Type error: proc pointer return type mismatch for '%s' (expected %s, got %s).\n",
-                    procName,
+                    pscalPlainName(procName),
                     varTypeToString(lhsRetType),
                     varTypeToString(declRetType));
             pascal_semantic_error_count++;
@@ -843,14 +838,14 @@ AST* findDeclarationInScope(const char* varName, AST* currentScopeNode, AST* ref
             if (found) {
                 if (!scanningParameters && referenceLine > 0) {
                     int declLine = declarationLine(paramDeclGroup);
-                    if (declLine > referenceLine) continue;
+                    if (pscalIsLineBelow(declLine, referenceLine)) continue;
                 }
                 return paramDeclGroup;
             }
         } else if (constDeclMatches(paramDeclGroup, varName)) {
             if (referenceLine > 0) {
                 int declLine = declarationLine(paramDeclGroup);
-                if (declLine > referenceLine) continue;
+                if (pscalIsLineBelow(declLine, referenceLine)) continue;
             }
             return paramDeclGroup;
         }
@@ -878,14 +873,14 @@ AST* findDeclarationInScope(const char* varName, AST* currentScopeNode, AST* ref
                     if (found) {
                         if (referenceLine > 0) {
                             int declLine = declarationLine(varDeclGroup);
-                            if (declLine > referenceLine) continue;
+                            if (pscalIsLineBelow(declLine, referenceLine)) continue;
                         }
                         return varDeclGroup;
                     }
                 } else if (constDeclMatches(varDeclGroup, varName)) {
                     if (referenceLine > 0) {
                         int declLine = declarationLine(varDeclGroup);
-                        if (declLine > referenceLine) continue;
+                        if (pscalIsLineBelow(declLine, referenceLine)) continue;
                     }
                     return varDeclGroup;
                 }
@@ -1041,7 +1036,7 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
                     if (m) {
                         if (referenceLine > 0) {
                             int declLine = declarationLine(m);
-                            if (declLine > referenceLine) continue;
+                            if (pscalIsLineBelow(declLine, referenceLine)) continue;
                         }
                         foundDecl = m;
                         break;
@@ -1089,14 +1084,14 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
                                if (varNameNode) {
                                    if (varNameNode->token && varNameNode->type == AST_VARIABLE &&
                                        strcasecmp(varNameNode->token->value, varName) == 0) {
-                                       if (referenceLine <= 0 || declarationLine(declGroup) <= referenceLine) {
+                                       if (referenceLine <= 0 || !pscalIsLineBelow(declarationLine(declGroup), referenceLine)) {
                                            foundDecl = declGroup;
                                            goto found_static_decl;
                                        }
                                     } else if (varNameNode->type == AST_ASSIGN && varNameNode->left &&
                                                 varNameNode->left->type == AST_VARIABLE && varNameNode->left->token &&
                                                 strcasecmp(varNameNode->left->token->value, varName) == 0) {
-                                       if (referenceLine <= 0 || declarationLine(declGroup) <= referenceLine) {
+                                       if (referenceLine <= 0 || !pscalIsLineBelow(declarationLine(declGroup), referenceLine)) {
                                            foundDecl = declGroup;
                                            goto found_static_decl;
                                        }
@@ -1106,7 +1101,7 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
                        }
                         else if (declGroup && declGroup->type == AST_CONST_DECL) {
                              if (declGroup->token && strcasecmp(declGroup->token->value, varName) == 0) {
-                                  if (referenceLine <= 0 || declarationLine(declGroup) <= referenceLine) {
+                                  if (referenceLine <= 0 || !pscalIsLineBelow(declarationLine(declGroup), referenceLine)) {
                                       foundDecl = declGroup;
                                       goto found_static_decl;
                                   }
@@ -1677,6 +1672,16 @@ static bool phIsShortStringExpr(AST* e) {
     return t && t->type == AST_VARIABLE && t->var_type == TYPE_STRING && t->right != NULL;
 }
 
+/* An expression whose type is an array of Char with one dimension. In Pascal
+ * it stands for the text it holds. */
+static bool pascalIsCharArrayValue(AST* e) {
+    AST* t = (e && e->var_type == TYPE_ARRAY && frontendIsPascal()) ? resolveTypeAlias(e->type_def) : NULL;
+    if (t && t->type == AST_TYPE_DECL && t->left) t = resolveTypeAlias(t->left);
+    if (!t || t->type != AST_ARRAY_TYPE || t->child_count > 1 || !t->right) return false;
+    AST* element = resolveTypeAlias(t->right);
+    return element && element->var_type == TYPE_CHAR;
+}
+
 /* The SysUtils constructor of the TVarRec for an argument, or NULL. */
 static const char* phVarRecMaker(AST* e) {
     if (!e) return NULL;
@@ -1687,6 +1692,9 @@ static const char* phVarRecMaker(AST* e) {
         case TYPE_INT64: return "_VRInt64";
         case TYPE_UINT64: return "_VRQWord";
         case TYPE_CURRENCY: return "_VRCurr";
+        case TYPE_ARRAY:
+            if (pascalIsCharArrayValue(e)) return "_VRAnsi";
+            break;
         case TYPE_STRING:
             if (e->type == AST_STRING && e->token && e->token->value && strlen(e->token->value) == 1) return "_VRChar";
             return phIsShortStringExpr(e) ? "_VRShort" : "_VRAnsi";
@@ -1749,7 +1757,7 @@ static void pascalWrapArrayOfConst(AST* node, AST* scope, AST* global) {
             }
             const char* mk = phVarRecMaker(e);
             if (!mk) {
-                fprintf(stderr, "L%d: Compiler error: this value can't be an element of an 'array of const' argument.\n", phLine(e));
+                fprintf(stderr, "%s: Compiler error: this value can't be an element of an 'array of const' argument.\n", pscalLineName(phLine(e)));
                 pascal_semantic_error_count++;
                 continue;
             }
@@ -2187,12 +2195,7 @@ static AST *pascalCallProcType(AST *call, AST *scope, AST *globalProgramNode) {
     if (resolveProcedureSymbolInScope(call->token->value, call, globalProgramNode)) return NULL;
     AST *vdecl = findStaticDeclarationInASTWithRef(call->token->value, scope, call, globalProgramNode);
     AST *vt = NULL;
-    if (vdecl && vdecl->type == AST_VAR_DECL) {
-        vt = vdecl->right;
-    } else if (!vdecl) {
-        Symbol *gs = lookupGlobalSymbol(call->token->value);
-        if (gs) vt = gs->type_def;
-    }
+    if (vdecl) vt = vdecl->type == AST_VAR_DECL ? vdecl->right : vdecl; /* a unit's variable is found as its type */
     return vt ? resolveTypeAlias(vt) : NULL;
 }
 
@@ -2211,6 +2214,160 @@ static void pascalApplyProcTypeDefaults(AST *call, AST *scope, AST *globalProgra
         if (!arg) return;
         addChild(call, arg);
         annotateTypes(arg, scope, globalProgramNode);
+    }
+}
+
+static bool isExtended(AST *type) {
+    AST *actual = type ? resolveTypeAlias(type) : NULL;
+    return actual && actual->var_type == TYPE_LONG_DOUBLE;
+}
+
+static bool numberInText(const AST *node, long double *value) {
+    if (!node || node->type != AST_NUMBER || !node->token ||
+        (node->token->type != TOKEN_REAL_CONST && node->token->type != TOKEN_INTEGER_CONST)) return false;
+    *value = strtold(node->token->value, NULL);
+    return true;
+}
+
+static bool isSum(TokenType op) {
+    return op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_MUL || op == TOKEN_SLASH;
+}
+
+static void becomeNumber(AST *node, long double value) {
+    Value number = value == (double)value ? makeReal((double)value) : makeLongDouble(value);
+    becomeLiteral(node, &number);
+    freeValue(&number);
+}
+
+/* On Linux an Extended has more digits than a Double, whose 0.1 isn't what an Extended 1 divided by 10 is. So the
+ * numbers of the program's text that are given to an Extended, or calculated or compared with one, are read as
+ * Extended, and so are constants declared without a type. In Pascal what a Double holds exactly stays as it is:
+ * 1.0 / 10 is calculated as a Single there, whatever takes it. */
+void becomeExtended(AST *node) {
+    if (LDBL_MANT_DIG == DBL_MANT_DIG || !node) return;
+    TokenType op = node->token ? node->token->type : TOKEN_UNKNOWN;
+    long double a = 0, b = 0;
+    if (node->type == AST_NUMBER) {
+        if (op == TOKEN_REAL_CONST && (!frontendIsPascal() || strtold(node->token->value, NULL) != strtod(node->token->value, NULL))) {
+            setTypeAST(node, TYPE_LONG_DOUBLE);
+        }
+        return;
+    }
+    if (node->type == AST_VARIABLE) {
+        /* A name that is all of a variable's first value has been given the variable's type, not its own. */
+        bool first = node->parent && node->parent->type == AST_VAR_DECL;
+        bool typed = !first && node->var_type != TYPE_VOID && node->var_type != TYPE_UNKNOWN;
+        if ((typed && (!isRealType(node->var_type) || node->var_type == TYPE_LONG_DOUBLE)) || !node->token) return;
+        AST *routine = NULL, *program = NULL;
+        for (AST *up = node->parent; up; program = up, up = up->parent) {
+            if (!routine && (up->type == AST_FUNCTION_DECL || up->type == AST_PROCEDURE_DECL)) routine = up;
+        }
+        const char *name = node->token->value;
+        AST *found = findStaticDeclarationInASTWithRef(name, routine, node, program);
+        AST *text = !found ? compilerConstantText(name) : found->type == AST_CONST_DECL && !found->right ? found->left : NULL;
+        if (text) {
+            AST *value = copyAST(text);
+            value->parent = found;
+            becomeExtended(value);
+            if (numberInText(value, &a)) becomeNumber(node, a);
+            value->parent = NULL;
+            freeAST(value);
+        } else if (!found && frontendIsPascal() && strcasecmp(name, "pi") == 0 && !lookupGlobalSymbol(name) && !findCompilerConstant(name)) {
+            becomeNumber(node, 3.14159265358979323846264338327950288L);
+        }
+        return;
+    }
+    if (node->type == AST_TERNARY) {
+        becomeExtended(node->right);
+        becomeExtended(node->extra);
+        return;
+    }
+    bool sign = node->type == AST_UNARY_OP && (op == TOKEN_PLUS || op == TOKEN_MINUS);
+    if (!sign && !(node->type == AST_BINARY_OP && isSum(op) && node->left && node->right)) return;
+    becomeExtended(node->left);
+    becomeExtended(node->right);
+    if (op == TOKEN_SLASH && isIntegerFamilyType(node->left->var_type) && isIntegerFamilyType(node->right->var_type)) {
+        AST *number = numberInText(node->right, &b) ? node->right : numberInText(node->left, &a) ? node->left : NULL;
+        if (number) setTypeAST(number, TYPE_LONG_DOUBLE);
+    }
+    bool wide = node->left->var_type == TYPE_LONG_DOUBLE || (!sign && node->right->var_type == TYPE_LONG_DOUBLE);
+    if (!wide) return;
+    setTypeAST(node, TYPE_LONG_DOUBLE);
+    if (!numberInText(node->left, &a) || (!sign && !numberInText(node->right, &b)) || (op == TOKEN_SLASH && b == 0)) return;
+    if (sign) becomeNumber(node, op == TOKEN_MINUS ? -a : a);
+    else becomeNumber(node, op == TOKEN_PLUS ? a + b : op == TOKEN_MINUS ? a - b : op == TOKEN_MUL ? a * b : a / b);
+}
+
+/* A variable's or a constant's first value; an array's is a list, or lists in a list, a record's its fields. */
+static void firstValueBecomesExtended(AST *type, AST *value) {
+    AST *actual = type ? resolveTypeAlias(type) : NULL;
+    if (!value || !actual) return;
+    if (value->type == AST_ARRAY_LITERAL) {
+        while (actual && actual->type == AST_ARRAY_TYPE) actual = resolveTypeAlias(actual->right);
+        for (int i = 0; i < value->child_count; i++) firstValueBecomesExtended(actual, value->children[i]);
+    } else if (value->type == AST_RECORD_LITERAL && actual->type == AST_RECORD_TYPE) {
+        for (int i = 0; i < value->child_count; i++) {
+            AST *given = value->children[i];
+            if (!given || given->type != AST_ASSIGN || !given->left || !given->left->token) continue;
+            AST *field = findRecordFieldDecl(actual, given->left->token->value);
+            if (field) firstValueBecomesExtended(field->right, given->right);
+        }
+    } else if (isExtended(actual)) {
+        becomeExtended(value);
+    }
+}
+
+/* What `node` gives to an Extended, or calculates or compares with one. */
+static void numbersBecomeExtended(AST *node, AST *scope, AST *program) {
+    AST *left = node->left, *right = node->right;
+    bool in_extended_function = scope && scope->type == AST_FUNCTION_DECL && isExtended(scope->right);
+    switch (node->type) {
+        case AST_ASSIGN:
+            if (left && left->var_type == TYPE_LONG_DOUBLE) becomeExtended(right);
+            break;
+        case AST_BINARY_OP:
+            if (!left || !right) break;
+            if (left->var_type == TYPE_LONG_DOUBLE) becomeExtended(right);
+            else if (right->var_type == TYPE_LONG_DOUBLE) becomeExtended(left);
+            else break;
+            if (node->token && isSum(node->token->type)) setTypeAST(node, TYPE_LONG_DOUBLE);
+            break;
+        case AST_NEW:
+            for (int i = 0; node->token && node->extra && i < node->extra->child_count; i++) {
+                AST *given = node->extra->children[i];
+                AST *field = given && given->left && given->left->token
+                                 ? findRecordFieldDecl(lookupType(node->token->value), given->left->token->value) : NULL;
+                if (field && isExtended(field->right)) becomeExtended(given->right);
+            }
+            break;
+        case AST_VAR_DECL:
+        case AST_CONST_DECL:
+            firstValueBecomesExtended(right, left);
+            break;
+        case AST_RETURN:
+            if (in_extended_function) becomeExtended(left);
+            break;
+        case AST_PROCEDURE_CALL: {
+            bool any = false;
+            for (int i = 0; i < node->child_count && !any; i++) {
+                AST *given = node->children[i];
+                any = given && (isRealType(given->var_type) || given->type == AST_BINARY_OP); /* 1 / 10 may count as whole here */
+            }
+            if (!any || left || !node->token) break;
+            if (in_extended_function && strcasecmp(node->token->value, "exit") == 0) {
+                becomeExtended(node->children[0]);
+                break;
+            }
+            Symbol *routine = resolveProcedureSymbolInScope(node->token->value, node, program);
+            AST *declaration = routine ? routine->type_def : NULL;
+            for (int i = 0; declaration && i < declaration->child_count && i < node->child_count; i++) {
+                AST *parameter = declaration->children[i];
+                if (parameter && !parameter->by_ref && isExtended(parameter->right)) becomeExtended(node->children[i]);
+            }
+            break;
+        }
+        default:
+            break;
     }
 }
 
@@ -2538,12 +2695,12 @@ void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode) {
                                 node->var_type = typeDef->var_type;
                                 node->type_def = typeDef;
                                 #ifdef DEBUG
-                                fprintf(stderr, "[Annotate Warning] Type identifier '%s' used directly in expression?\n", varName);
+                                fprintf(stderr, "[Annotate Warning] Type identifier '%s' used directly in expression?\n", pscalPlainName(varName));
                                 #endif
                             } else {
                                 #ifdef DEBUG
                                 if (currentScopeNode != globalProgramNode || (globalProgramNode && globalProgramNode->left != node)) {
-                                    fprintf(stderr, "[Annotate Warning] Undeclared identifier '%s' used in expression.\n", varName);
+                                    fprintf(stderr, "[Annotate Warning] Undeclared identifier '%s' used in expression.\n", pscalPlainName(varName));
                                 }
                                 #endif
                                 node->var_type = TYPE_VOID;
@@ -2645,6 +2802,9 @@ resolved_field: ;
                          (isPascalStringType(leftType) || isPascalStringType(rightType) ||
                           isPascalCharType(leftType) || isPascalCharType(rightType))) {
                     node->var_type = inferBinaryOpType(leftType, rightType);
+                }
+                else if (op == TOKEN_PLUS && pascalIsCharArrayValue(node->left) && pascalIsCharArrayValue(node->right)) {
+                    node->var_type = TYPE_STRING; /* chars + chars */
                 }
                 else if (leftType == TYPE_INTEGER && rightType == TYPE_INTEGER) {
                     node->var_type = TYPE_INTEGER;
@@ -2785,8 +2945,8 @@ resolved_field: ;
                     }
                     if (!m && pascal_semantic_pass_active && node->left->var_type == TYPE_INTERFACE &&
                         pascalInterfaceDeclares(node->left->type_def, node->token->value, 0) == 0) {
-                        fprintf(stderr, "L%d: Compiler error: the interface has no method '%s'.\n",
-                                phLine(node), node->token->value);
+                        fprintf(stderr, "%s: Compiler error: the interface has no method '%s'.\n",
+                                pscalLineName(phLine(node)), pscalPlainName(node->token->value));
                         pascal_semantic_error_count++;
                     }
                 }
@@ -2797,9 +2957,8 @@ resolved_field: ;
                     AST *vt = NULL;
                     if (vdecl && vdecl->type == AST_VAR_DECL) {
                         vt = vdecl->right;
-                    } else if (!vdecl && !procSymbol) {
-                        Symbol *gs = lookupGlobalSymbol(node->token->value);
-                        if (gs) vt = gs->type_def;
+                    } else if (!procSymbol) {
+                        vt = vdecl; /* a unit's variable is found as its type */
                     }
                     vt = vt ? resolveTypeAlias(vt) : NULL;
                     if (vt && vt->type == AST_PROC_PTR_TYPE && vt->right) {
@@ -2867,7 +3026,7 @@ resolved_field: ;
                               // Known built-in procedure
                           } else if (node->var_type == TYPE_VOID) {
                                #ifdef DEBUG
-                               fprintf(stderr, "[Annotate Warning] Call to undeclared procedure/function '%s'.\n", node->token->value);
+                               fprintf(stderr, "[Annotate Warning] Call to undeclared procedure/function '%s'.\n", pscalPlainName(node->token->value));
                                #endif
                           }
                      } else {
@@ -2950,7 +3109,7 @@ resolved_field: ;
                                      } else if (as && as->type_def) {
                                          verifyProcPointerAgainstDecl(ftype, as->type_def, aname, true);
                                      } else {
-                                         fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", aname);
+                                         fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", pscalPlainName(aname));
                                          pascal_semantic_error_count++;
                                      }
                                  } else if (actual->type == AST_NIL) {
@@ -2991,10 +3150,10 @@ resolved_field: ;
                         strcasecmp(builtin_name, "low")  == 0 ||
                         strcasecmp(builtin_name, "high") == 0) {
                         AST* arg = node->children[0];
-                        AST* resolved = NULL;
-                        if (arg->token) {
-                            resolved = lookupType(arg->token->value);
-                        }
+                        /* What the program calls by a type's name is not the type. */
+                        bool names_type = arg->token && arg->token->value && !arg->left && arg->child_count == 0 &&
+                                          !findStaticDeclarationInAST(arg->token->value, arg, globalProgramNode);
+                        AST* resolved = names_type ? lookupType(arg->token->value) : NULL;
                         if (!resolved) {
                             resolved = arg->type_def;
                         }
@@ -3008,7 +3167,7 @@ resolved_field: ;
                         } else if (resolved) {
                             node->var_type = resolved->var_type;
                             node->type_def = resolved;
-                        } else if (arg->token && arg->token->value) {
+                        } else if (names_type) {
                             const char* tn = arg->token->value;
                             if      (strcasecmp(tn, "integer") == 0) node->var_type = TYPE_INTEGER;
                             else if (strcasecmp(tn, "char")    == 0) node->var_type = TYPE_CHAR;
@@ -3120,8 +3279,8 @@ resolved_field: ;
                             }
                             #ifdef DEBUG
                             fprintf(stderr, "[Annotate Warning] Field '%s' not found in record type '%s'.\n",
-                                    field_to_find,
-                                    node->left->token ? node->left->token->value : "UNKNOWN_RECORD");
+                                    pscalPlainName(field_to_find),
+                                    pscalPlainName(node->left->token ? node->left->token->value : "UNKNOWN_RECORD"));
                             #endif
                         }
                         // If we got here without continue, break out of while
@@ -3140,8 +3299,8 @@ resolved_field: ;
                         node->var_type = res ? res->var_type : method->var_type;
                     } else if (pascal_semantic_pass_active && node->left->var_type == TYPE_INTERFACE &&
                                pascalInterfaceDeclares(node->left->type_def, node->token->value, 0) == 0) {
-                        fprintf(stderr, "L%d: Compiler error: the interface has no method '%s'.\n",
-                                phLine(node), node->token->value);
+                        fprintf(stderr, "%s: Compiler error: the interface has no method '%s'.\n",
+                                pscalLineName(phLine(node)), pscalPlainName(node->token->value));
                         pascal_semantic_error_count++;
                     }
                 }
@@ -3342,7 +3501,7 @@ resolved_field: ;
                                 rhsIsProcPointer = true;
                                 verifyProcPointerAgainstDecl(lhsType, psym->type_def, pname, true);
                             } else {
-                                fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", pname);
+                                fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", pscalPlainName(pname));
                                 pascal_semantic_error_count++;
                             }
                         } else {
@@ -3476,8 +3635,8 @@ resolved_field: ;
                                 case TYPE_NIL:
                                     break;
                                 default:
-                                    fprintf(stderr, "L%d: Type error: expected '@proc' on right-hand side of proc pointer assignment.\n",
-                                            lhs->token ? lhs->token->line : 0);
+                                    fprintf(stderr, "%s: Type error: expected '@proc' on right-hand side of proc pointer assignment.\n",
+                                            pscalLineName(lhs->token ? lhs->token->line : 0));
                                     pascal_semantic_error_count++;
                                     break;
                             }
@@ -3489,6 +3648,10 @@ resolved_field: ;
             default:
                  break;
         }
+    }
+
+    if (LDBL_MANT_DIG > DBL_MANT_DIG && (frontendIsPascal() || frontendIsRea())) {
+        numbersBecomeExtended(node, childScopeNode, globalProgramNode);
     }
 }
 
@@ -3556,6 +3719,9 @@ VarType getBuiltinReturnType(const char* name) {
         strcasecmp(name, "trunc")     == 0 ||
         strcasecmp(name, "random")    == 0 ||
         strcasecmp(name, "ioresult")  == 0 ||
+        strcasecmp(name, "getfattr")  == 0 ||
+        strcasecmp(name, "__remove")  == 0 ||
+        strcasecmp(name, "__rename")  == 0 ||
         strcasecmp(name, "filesize")  == 0 ||
         strcasecmp(name, "filepos")   == 0 ||
         strcasecmp(name, "paramcount")== 0 ||
@@ -3830,6 +3996,7 @@ static AST *copyASTRecursive(AST *node, ASTCopyContext *ctx) {
     newNode->is_forward_decl = node->is_forward_decl;
     newNode->open_arrays_rebased = node->open_arrays_rebased;
     newNode->untyped_param = node->untyped_param;
+    newNode->bare_name = node->bare_name;
     newNode->is_absolute = node->is_absolute;
     newNode->pas_checks = node->pas_checks;
     newNode->depth = node->depth;
@@ -3946,13 +4113,13 @@ bool verifyASTLinks(AST *node, AST *expectedParent) {
      #ifdef DEBUG
      fprintf(stderr, "[VERIFY_CHECK] Node %p (Type: %s, Token: '%s'), Actual Parent: %p, Expected Parent Param: %p\n",
              (void*)node, astTypeToString(node->type),
-             (node->token && node->token->value) ? node->token->value : "NULL",
+             pscalPlainName((node->token && node->token->value) ? node->token->value : "NULL"),
              (void*)node->parent, (void*)expectedParent);
      #endif
      if (node->parent != expectedParent) {
          fprintf(stderr, "AST Link Error: Node %p (Type: %s, Token: '%s') has parent %p, but expected %p\n",
                  (void*)node, astTypeToString(node->type),
-                 (node->token && node->token->value) ? node->token->value : "NULL",
+                 pscalPlainName((node->token && node->token->value) ? node->token->value : "NULL"),
                  (void*)node->parent, (void*)expectedParent);
          links_ok = false;
      }
@@ -4104,7 +4271,7 @@ static void dumpASTJSONRecursive(AST *node, FILE *outFile, int indentLevel, bool
         if (node->token->line > 0) {
             fprintf(outFile, ",\n");
             printJSONIndent(outFile, nextIndent + 1);
-            fprintf(outFile, "  \"line\": %d", node->token->line);
+            fprintf(outFile, "  \"line\": %d", pscalPlainLine(node->token->line));
         }
         fprintf(outFile, "\n");
         printJSONIndent(outFile, nextIndent);

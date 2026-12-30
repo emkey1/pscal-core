@@ -3,6 +3,7 @@
 #include "lexer/lexer.h"
 #include "core/utils.h"
 #include "core/globals.h"
+#include <errno.h>
 #include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
@@ -67,6 +68,20 @@ void pscalLexerResetPackedSets(void) {
     sLexerPackRecords = 0;
     sLexerPackEnum = 4;
     sLexerBareRoutineValues = false;
+}
+
+PascalSwitches pscalLexerDefaultSwitches(void) {
+    return (PascalSwitches){.pack_enum = 4};
+}
+
+PascalSwitches pscalLexerExchangeSwitches(PascalSwitches now) {
+    PascalSwitches before = {sLexerPackedSets, sLexerBareRoutineValues, sLexerPackRecords, sLexerPackEnum, sLexerCurChecks};
+    sLexerPackedSets = now.packed_sets;
+    sLexerBareRoutineValues = now.bare_routine_values;
+    sLexerPackRecords = now.pack_records;
+    sLexerPackEnum = now.pack_enum;
+    sLexerCurChecks = now.checks;
+    return before;
 }
 
 /* A loaded chunk's record of the two switches SizeOf reads at run time
@@ -374,6 +389,11 @@ static Keyword keywords[] = {
 
 #define NUM_KEYWORDS (sizeof(keywords)/sizeof(Keyword))
 
+static void lexerErrorAt(int line, int column, const char *msg) {
+    fprintf(stderr, "Lexer error at %s: %s\n", pscalPlaceName(line, column), msg);
+    pascalParseStop();
+}
+
 void initLexer(Lexer *lexer, const char *text) {
     if (!lexer) {
         return;
@@ -512,9 +532,8 @@ Token *number(Lexer *lexer) {
                     advance(lexer);
                 }
 
-                // Require at least one digit in exponent
                 if (!isdigit((unsigned char)lexer->current_char)) {
-                    goto make_number; // Invalid exponent, stop here
+                    lexerError(lexer, "the exponent of a number needs a digit");
                 }
 
                 while (isdigit((unsigned char)lexer->current_char)) {
@@ -540,10 +559,15 @@ make_number:
 
     if (is_hex) {
         token = newToken(TOKEN_HEX_CONST, num_str, token_line, token_column);
-    } else if (has_decimal || has_exponent) {
-        token = newToken(TOKEN_REAL_CONST, num_str, token_line, token_column);
     } else {
-        token = newToken(TOKEN_INTEGER_CONST, num_str, token_line, token_column);
+        /* A whole number that no integer type holds is a real, as in Free Pascal. */
+        bool is_real = has_decimal || has_exponent;
+        if (!is_real) {
+            errno = 0;
+            (void)strtoull(num_str, NULL, 10);
+            is_real = errno == ERANGE;
+        }
+        token = newToken(is_real ? TOKEN_REAL_CONST : TOKEN_INTEGER_CONST, num_str, token_line, token_column);
     }
 
     free(num_str);
@@ -552,7 +576,7 @@ make_number:
 
 void advance(Lexer *lexer) {
     if (lexer->current_char == '\n') {
-        lexer->line++;
+        lexer->line = pscalNextLine(lexer->line);
         lexer->column = 0;
     }
     lexer->pos++;
@@ -657,8 +681,7 @@ Token *stringLiteral(Lexer *lexer) {
         /* A backslash is an ordinary character, as in Free Pascal: '\n' is
          * two characters. Control characters are #10, ^J and the like. */
         } else if (lexer->current_char == '\0') {
-            fprintf(stderr, "Unterminated string literal\n");
-            pascalParseStop();
+            lexerErrorAt(token_line, token_column - 1, "the text that begins here has no end");
         } else {
             if (buffer_pos + 1 >= buffer_capacity) {
                 buffer_capacity *= 2;
@@ -679,6 +702,22 @@ Token *stringLiteral(Lexer *lexer) {
     return token;
 }
 
+#define NO_END_OF_COMMENT "the comment that begins here has no end"
+#define TOO_LARGE_FOR_AN_INTEGER "the number is too large for any integer type"
+
+/* The bytes of what counts as a blank although isspace() doesn't say so: a control character, a no-break or zero-width
+ * space, the wide ones, a byte order mark. 0 for anything else. */
+static size_t strayBlankLength(const char *text) {
+    const unsigned char *c = (const unsigned char *)text;
+    if (c[0] < ' ' || c[0] == 127) return 1;
+    if (c[0] == 0xC2 && c[1] == 0xA0) return 2;
+    if (c[0] == 0xE2 && c[1] == 0x80 && ((c[2] >= 0x80 && c[2] <= 0x8F) || c[2] == 0xA8 || c[2] == 0xA9 || c[2] == 0xAF)) return 3;
+    if (c[0] == 0xE2 && c[1] == 0x81 && c[2] == 0x9F) return 3;
+    if (c[0] == 0xE3 && c[1] == 0x80 && c[2] == 0x80) return 3;
+    if (c[0] == 0xEF && c[1] == 0xBB && c[2] == 0xBF) return 3;
+    return 0;
+}
+
 Token *getNextToken(Lexer *lexer) {
     sLexerCurChecks = lexer->pas_checks | (lexer->long_strings ? PSCAL_LEXER_LONG_STRINGS : 0);
     int start_line = lexer->line;
@@ -691,6 +730,14 @@ Token *getNextToken(Lexer *lexer) {
         // Skip whitespace first
         if (isspace((unsigned char)lexer->current_char)) {
             skipWhitespace(lexer);
+        }
+        size_t mark = pscalReadPlaceMark(lexer->text + lexer->pos, &lexer->line, &lexer->column);
+        if (mark) {
+            lexer->pos += mark;
+            lexer->current_char = lexer->pos < lexer->text_len ? lexer->text[lexer->pos] : '\0';
+            start_line = lexer->line;
+            start_column = lexer->column;
+            continue;
         }
 
         // Establish token start position AFTER skipping whitespace/comments
@@ -729,10 +776,7 @@ Token *getNextToken(Lexer *lexer) {
                  }
             }
              // Check if comment was terminated
-             if (comment_level > 0) {
-                  fprintf(stderr, "Lexer error at line %d, column %d: Unterminated brace comment.\n", lexer->line, lexer->column);
-                  // Optionally return an error token or advance past the problematic char
-             }
+             if (comment_level > 0) lexerErrorAt(start_line, start_column, NO_END_OF_COMMENT);
             if (comment_level == 0) {
                 size_t comment_end = (lexer->pos >= 1) ? lexer->pos - 1 : 0;
                 size_t comment_length = (comment_end >= comment_start) ? (comment_end - comment_start) : 0;
@@ -766,9 +810,7 @@ Token *getNextToken(Lexer *lexer) {
                  }
              }
              // Check if comment was terminated
-             if (comment_level > 0) {
-                 fprintf(stderr, "Lexer error at line %d, column %d: Unterminated parenthesis-star comment.\n", lexer->line, lexer->column);
-             }
+             if (comment_level > 0) lexerErrorAt(start_line, start_column, NO_END_OF_COMMENT);
              if (comment_level == 0) {
                  size_t comment_end = (lexer->pos >= 2) ? lexer->pos - 2 : 0; // account for the ')' already consumed
                  size_t comment_length = (comment_end >= comment_start) ? (comment_end - comment_start) : 0;
@@ -847,6 +889,8 @@ Token *getNextToken(Lexer *lexer) {
                 lexerError(lexer, "Hex literal must have at least one digit after '$'");
                 return newToken(TOKEN_UNKNOWN, "$", start_line, start_column);
             }
+            size_t zeros = strspn(lexer->text + start, "0");
+            if (len > zeros + 16) lexerErrorAt(start_line, start_column, TOO_LARGE_FOR_AN_INTEGER);
             char *hex_str = malloc(len + 1);
             if (!hex_str) { fprintf(stderr, "malloc failed in getNextToken for hex const\n"); pascalParseStop(); }
             memcpy(hex_str, lexer->text + start, len);
@@ -999,7 +1043,13 @@ Token *getNextToken(Lexer *lexer) {
             unsigned long long v = 0;
             while ((lexer->current_char >= '0' && lexer->current_char < (char)('0' + base)) ||
                    lexer->current_char == '_') {
-                if (lexer->current_char != '_') v = v * (unsigned long long)base + (unsigned long long)(lexer->current_char - '0');
+                if (lexer->current_char != '_') {
+                    unsigned long long digit = (unsigned long long)(lexer->current_char - '0');
+                    if (v > (ULLONG_MAX - digit) / (unsigned long long)base) {
+                        lexerErrorAt(start_line, start_column, TOO_LARGE_FOR_AN_INTEGER);
+                    }
+                    v = v * (unsigned long long)base + digit;
+                }
                 advance(lexer);
             }
             char hex_str[24];
@@ -1048,10 +1098,15 @@ Token *getNextToken(Lexer *lexer) {
             }
         }
 
-        // If character is not recognized by any rule above, skip it silently.
-        // Some files may contain stray non-ASCII whitespace or editor markers.
-        // Treat them as whitespace to keep the lexer tolerant.
-        advance(lexer);
+        size_t stray = strayBlankLength(lexer->text + lexer->pos);
+        if (!stray) {
+            size_t length = 1; // a UTF-8 character's bytes together
+            while (length < 4 && ((unsigned char)lexer->text[lexer->pos + length] & 0xC0) == 0x80) length++;
+            char message[48];
+            snprintf(message, sizeof(message), "'%.*s' has no meaning here", (int)length, lexer->text + lexer->pos);
+            lexerErrorAt(start_line, start_column, message);
+        }
+        while (stray--) advance(lexer);
         continue; // Resume token search
 
     } // End while (lexer->current_char)
@@ -1074,13 +1129,7 @@ void pascalParseStop(void) {
 }
 
 void lexerError(Lexer *lexer, const char *msg) {
-    if (!lexer || !msg) {
-        fprintf(stderr, "Lexer error: (null lexer or message passed to handler)\n");
-    } else {
-        fprintf(stderr, "Lexer error at line %d, column %d: %s (current char: '%c')\n",
-                lexer->line, lexer->column, msg, lexer->current_char);
-    }
-    pascalParseStop();
+    lexerErrorAt(lexer->line, lexer->column, msg);
 }
 
 bool lexerConsumeOverrideBuiltinDirective(Lexer *lexer, const char *procedure_name) {

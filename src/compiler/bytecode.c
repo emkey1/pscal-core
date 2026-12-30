@@ -101,6 +101,7 @@ void initBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     chunk->global_pas_exc_pending_slot = -1;
     chunk->global_pas_exc_message_slot = -1;
     chunk->global_pas_exc_class_slot = -1;
+    chunk->global_text_attr_slot = -1;
     chunk->globals_linked = false;
     chunk->prepared_for_execution = false;
     chunk->code_is_mapped = false;
@@ -140,7 +141,6 @@ void freeBytecodeChunk(BytecodeChunk* chunk) { // From all.txt
     pscalReleaseChunkCode(chunk);
     free(chunk->lines);
     free(chunk->source_path);
-    for (int i = 0; i < chunk->file_span_count; i++) free(chunk->file_spans[i].path);
     free(chunk->file_spans);
     for (int i = 0; i < chunk->constants_count; i++) {
         freeValue(&chunk->constants[i]);
@@ -281,12 +281,15 @@ void bytecodeSetEmitFile(const char* path) {
 
 static void startFileSpan(BytecodeChunk* chunk) {
     chunk->emit_file = g_emitFile;
-    struct BytecodeFileSpan* grown = (struct BytecodeFileSpan*)realloc(
-        chunk->file_spans, sizeof(*grown) * (size_t)(chunk->file_span_count + 1));
-    if (!grown) return;
-    chunk->file_spans = grown;
-    grown[chunk->file_span_count].start = chunk->count;
-    grown[chunk->file_span_count].path = g_emitFile ? strdup(g_emitFile) : NULL;
+    int count = chunk->file_span_count;
+    if ((count & (count - 1)) == 0) { // full at each power of two
+        struct BytecodeFileSpan* grown = (struct BytecodeFileSpan*)realloc(
+            chunk->file_spans, sizeof(*grown) * (size_t)(count ? count * 2 : 1));
+        if (!grown) return;
+        chunk->file_spans = grown;
+    }
+    chunk->file_spans[count].start = chunk->count;
+    chunk->file_spans[count].path = pscalInternName(g_emitFile);
     chunk->file_span_count++;
 }
 
@@ -299,6 +302,10 @@ const char* bytecodeFileAt(const BytecodeChunk* chunk, size_t offset) {
 }
 
 void writeBytecodeChunk(BytecodeChunk* chunk, uint8_t byte, int line) { // From all.txt
+    if (line > 0 && pscalLinesNameFiles()) {
+        g_emitFile = pscalFileOfLine(line);
+        line = pscalPlainLine(line);
+    }
     if (chunk->emit_file != g_emitFile) startFileSpan(chunk);
     if (aetherHasRewriteLineMap()) {
         line = aetherMapRewrittenLineToSource(line);
@@ -597,9 +604,10 @@ bool pscalDecodeInstructionLength(const BytecodeChunk* chunk, int offset, int* o
         uint8_t instruction = chunk->code[offset];
         switch (instruction) {
             case INIT_FIELD_ARRAY:
+            case INIT_FIELD_ARRAY16:
             case INIT_LOCAL_ARRAY: {
                 int current_pos = offset + 1; // after opcode
-                current_pos++; // slot (INIT_LOCAL_ARRAY) / field index (INIT_FIELD_ARRAY)
+                current_pos += instruction == INIT_FIELD_ARRAY16 ? 2 : 1; // slot (INIT_LOCAL_ARRAY) / field index
                 if (current_pos >= chunk->count) {
                     length = 1;
                     break;
@@ -1465,11 +1473,14 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
         }
 
         case INIT_FIELD_ARRAY:
+        case INIT_FIELD_ARRAY16:
         case INIT_LOCAL_ARRAY: {
-            uint8_t target = chunk->code[offset + 1];
+            bool wide = instruction == INIT_FIELD_ARRAY16;
+            int target = wide ? readU16BE(chunk, offset + 1) : chunk->code[offset + 1];
+            if (wide) offset++;
             uint8_t dim_count = chunk->code[offset + 2];
             fprintf(disasmOut(), "%-16s %s:%d Dims:%d", info->name,
-                    (instruction == INIT_FIELD_ARRAY) ? "Field" : "Slot",
+                    (instruction == INIT_LOCAL_ARRAY) ? "Slot" : "Field",
                     target, dim_count);
             int current_offset = offset + 3 + dim_count * 4;
             int next_offset = offset + 6 + dim_count * 4;

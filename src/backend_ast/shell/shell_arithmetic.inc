@@ -12,12 +12,45 @@ typedef struct {
     int noeval; /* inside the side of && || ?: that is not taken */
     int depth;
     const char *label; /* what a report starts with: "((", "let", "" for nothing */
+    bool expanded;     /* its `$x` and `$(cmd)` are done, and one that still stands there is text */
     bool failed;
 } ShellArithmeticParser;
 
 static bool shellArithmeticParseComma(ShellArithmeticParser *parser, long long *out_value);
 static bool shellArithmeticParseAssignment(ShellArithmeticParser *parser, long long *out_value);
 static bool shellArithmeticEvaluateText(const char *text, int depth, long long *out_value, const char *label);
+static bool shellArithmeticEvaluateAs(const char *text, int depth, bool expanded, long long *out_value, const char *label);
+
+/* m[$k]: the key stands in the expression as it came out of its expansion, a mark in front of it and one before each
+ * byte that would end it. */
+#define SHELL_ARITHMETIC_KEY_MARK SHELL_QUOTE_MARK_DOUBLE
+
+static void shellArithmeticAppendKey(char **buffer, size_t *length, size_t *capacity, const char *key) {
+    shellBufferAppendChar(buffer, length, capacity, SHELL_ARITHMETIC_KEY_MARK);
+    for (; *key; ++key) {
+        if (*key == ']' || *key == SHELL_QUOTE_MARK_BYTE) {
+            shellBufferAppendChar(buffer, length, capacity, SHELL_QUOTE_MARK_BYTE);
+        }
+        shellBufferAppendChar(buffer, length, capacity, *key);
+    }
+}
+
+static char *shellArithmeticWithoutMarks(const char *text, size_t len) {
+    char *out = (char *)malloc(len + 1);
+    size_t used = 0;
+    for (size_t i = 0; out && i < len; ++i) {
+        if (text[i] == SHELL_QUOTE_MARK_BYTE && i + 1 < len) {
+            i++;
+        } else if (text[i] == SHELL_ARITHMETIC_KEY_MARK) {
+            continue;
+        }
+        out[used++] = text[i];
+    }
+    if (out) {
+        out[used] = '\0';
+    }
+    return out;
+}
 
 /* Bash's report: the expression this level is reading, up to `expr_end`, and from `token` to there. */
 static bool shellArithmeticFailAt(ShellArithmeticParser *parser, const char *message, size_t token, size_t expr_end) {
@@ -26,9 +59,12 @@ static bool shellArithmeticFailAt(ShellArithmeticParser *parser, const char *mes
         while (start < expr_end && (parser->input[start] == ' ' || parser->input[start] == '\t')) {
             start++;
         }
-        shellReportRecoverableError(gShellCurrentVm, true, "%s%s%.*s: %s (error token is \"%.*s\")", parser->label,
-                                    parser->label[0] ? ": " : "", (int)(expr_end - start), parser->input + start, message,
-                                    (int)(expr_end - token), parser->input + token);
+        char *read = shellArithmeticWithoutMarks(parser->input + start, expr_end - start);
+        char *wrong = shellArithmeticWithoutMarks(parser->input + token, expr_end - token);
+        shellReportRecoverableError(gShellCurrentVm, true, "%s%s%s: %s (error token is \"%s\")", parser->label,
+                                    parser->label[0] ? ": " : "", read ? read : "", message, wrong ? wrong : "");
+        free(read);
+        free(wrong);
     }
     parser->failed = true;
     return false;
@@ -142,6 +178,9 @@ typedef struct {
     size_t name_len;
     const char *subscript;
     size_t subscript_len;
+    /* Once it was asked for: a[i++]+=1 reads and writes one place. */
+    bool has_key;
+    char *key; /* NULL if there is no such place */
 } ShellArithmeticLvalue;
 
 /* name or name[subscript] at the cursor. */
@@ -155,12 +194,17 @@ static bool shellArithmeticParseLvalue(ShellArithmeticParser *parser, ShellArith
     out->name_len = name_len;
     out->subscript = NULL;
     out->subscript_len = 0;
+    out->has_key = false;
+    out->key = NULL;
     parser->pos += name_len;
     if (parser->pos < parser->length && parser->input[parser->pos] == '[') {
         size_t i = parser->pos + 1;
         int depth = 1;
+        const bool is_key = i < parser->length && parser->input[i] == SHELL_ARITHMETIC_KEY_MARK;
         while (i < parser->length && depth > 0) {
-            if (parser->input[i] == '[') {
+            if (is_key && parser->input[i] == SHELL_QUOTE_MARK_BYTE) {
+                i++;
+            } else if (parser->input[i] == '[' && !is_key) {
                 depth++;
             } else if (parser->input[i] == ']') {
                 depth--;
@@ -177,34 +221,83 @@ static bool shellArithmeticParseLvalue(ShellArithmeticParser *parser, ShellArith
     return true;
 }
 
-static bool shellArithmeticReadVariable(ShellArithmeticParser *parser, const ShellArithmeticLvalue *lvalue,
-                                        long long *out_value) {
+/* Its key, worked out the first time. False if the subscript's own arithmetic has failed. */
+static bool shellArithmeticFindKey(ShellArithmeticParser *parser, ShellArithmeticLvalue *lvalue) {
+    if (lvalue->has_key) {
+        return true;
+    }
+    lvalue->has_key = true;
+    const ShellArrayVariable *var = shellArrayRegistryLookup(lvalue->name, lvalue->name_len);
+    const char *subscript = lvalue->subscript;
+    size_t len = lvalue->subscript_len;
+    if (!parser->expanded) {
+        /* let 'a[$i]=1', or a variable's value. */
+        if (!shellParamSubscriptKeyChecked(lvalue->name, lvalue->name_len, subscript, len, &lvalue->key)) {
+            parser->failed = true;
+        }
+        return !parser->failed;
+    }
+    char *text = shellArithmeticWithoutMarks(subscript, len);
+    if (!text) {
+        parser->failed = true;
+        return false;
+    }
+    if (shellArrayIsKeyed(var)) {
+        lvalue->key = *text ? text : NULL;
+        if (!lvalue->key) {
+            free(text);
+        }
+        return true;
+    }
+    long long index = 0;
+    if (len > 0 && strcmp(text, "@") != 0 && strcmp(text, "*") != 0) {
+        if (shellArithmeticEvaluateAs(text, parser->depth + 1, true, &index, "")) {
+            lvalue->key = shellIndexKey(index, shellArrayEnd(var));
+        } else {
+            /* This drops the rest of the line, though the same mistake outside a subscript is the command's own. */
+            shellArithmeticExpansionFail();
+            parser->failed = true;
+        }
+    }
+    free(text);
+    return !parser->failed;
+}
+
+static bool shellArithmeticReadVariable(ShellArithmeticParser *parser, ShellArithmeticLvalue *lvalue, long long *out_value) {
     if (parser->noeval > 0) {
         *out_value = 0;
         return true;
     }
     char *text = NULL;
+    bool is_set = true;
     if (lvalue->subscript) {
-        char *key = NULL;
-        if (!shellParamSubscriptKeyChecked(lvalue->name, lvalue->name_len, lvalue->subscript, lvalue->subscript_len, &key)) {
-            parser->failed = true;
+        if (!shellArithmeticFindKey(parser, lvalue)) {
             return false;
         }
-        if (key) {
-            text = shellExpandArraySubscriptValue(lvalue->name, lvalue->name_len, key, strlen(key), NULL, NULL);
-            free(key);
+        if (lvalue->key) {
+            text = shellElementValue(lvalue->name, lvalue->name_len, lvalue->key);
+            if (!text && !shellArrayRegistryLookup(lvalue->name, lvalue->name_len)) {
+                free(shellLookupParameterValueInternal(lvalue->name, lvalue->name_len, &is_set));
+            }
+        } else if (lvalue->subscript_len > 0 && !strchr("@*", lvalue->subscript[0]) &&
+                   lvalue->subscript[0] != SHELL_ARITHMETIC_KEY_MARK) {
+            /* It counts as 0. */
+            shellReportRecoverableError(gShellCurrentVm, true, "%.*s: bad array subscript", (int)lvalue->name_len, lvalue->name);
+        } else {
+            shellReportRecoverableError(gShellCurrentVm, true, "%.*s[%s]: bad array subscript", (int)lvalue->name_len,
+                                        lvalue->name, lvalue->subscript_len == 0 ? "" : lvalue->subscript[0] == '@' ? "@"
+                                                                                    : lvalue->subscript[0] == '*'  ? "*" : "");
         }
     } else {
-        bool is_set = false;
         text = shellLookupParameterValueInternal(lvalue->name, lvalue->name_len, &is_set);
-        if (!is_set && gShellRuntime.nounset_enabled) {
-            free(text);
-            /* It ends a script from any command, with no expression and no label. */
-            shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)lvalue->name_len, lvalue->name);
-            shellExpansionFail();
-            parser->failed = true;
-            return false;
-        }
+    }
+    if (!is_set && gShellRuntime.nounset_enabled) {
+        free(text);
+        /* It ends a script from any command, with no expression and no label. */
+        shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)lvalue->name_len, lvalue->name);
+        shellExpansionFail();
+        parser->failed = true;
+        return false;
     }
     if (!text) {
         *out_value = 0;
@@ -222,31 +315,31 @@ static bool shellArithmeticReadVariable(ShellArithmeticParser *parser, const She
     return ok;
 }
 
-static bool shellArithmeticStoreVariable(ShellArithmeticParser *parser, const ShellArithmeticLvalue *lvalue,
-                                         long long value) {
+static bool shellArithmeticStoreVariable(ShellArithmeticParser *parser, ShellArithmeticLvalue *lvalue, long long value) {
     if (parser->noeval > 0) {
         return true;
     }
     char buffer[32];
     snprintf(buffer, sizeof(buffer), "%lld", value);
-    char *key = NULL;
     if (lvalue->subscript) {
-        if (!shellParamSubscriptKeyChecked(lvalue->name, lvalue->name_len, lvalue->subscript, lvalue->subscript_len, &key)) {
-            parser->failed = true;
+        if (!shellArithmeticFindKey(parser, lvalue)) {
             return false;
         }
-        if (!key) {
-            return shellArithmeticFail(parser, "bad array subscript");
+        if (!lvalue->key) {
+            /* Nothing is stored, and the expression goes on. */
+            char *written = shellArithmeticWithoutMarks(lvalue->subscript, lvalue->subscript_len);
+            shellReportRecoverableError(gShellCurrentVm, true, "%.*s[%s]: bad array subscript", (int)lvalue->name_len,
+                                        lvalue->name, written ? written : "");
+            free(written);
+            return true;
         }
     }
     char *name = strndup(lvalue->name, lvalue->name_len);
     if (!name) {
-        free(key);
         parser->failed = true;
         return false;
     }
-    bool ok = key ? shellArrayRegistrySetElement(name, key, buffer) : shellAssignVariable(name, buffer, false);
-    free(key);
+    bool ok = lvalue->key ? shellArrayRegistrySetElement(name, lvalue->key, buffer) : shellAssignVariable(name, buffer, false);
     if (!ok) {
         /* No expression and no label either. */
         shellReportRecoverableError(gShellCurrentVm, true, "%s: readonly variable", name);
@@ -279,17 +372,17 @@ static bool shellArithmeticParsePrimary(ShellArithmeticParser *parser, long long
     }
     ShellArithmeticLvalue lvalue;
     if (shellArithmeticParseLvalue(parser, &lvalue)) {
-        if (!shellArithmeticReadVariable(parser, &lvalue, out_value)) {
-            return false;
+        bool ok = shellArithmeticReadVariable(parser, &lvalue, out_value);
+        if (ok) {
+            shellArithmeticSkipWhitespace(parser);
+            bool increment = shellArithmeticPeek(parser, "++");
+            if (increment || shellArithmeticPeek(parser, "--")) {
+                parser->pos += 2;
+                ok = shellArithmeticStoreVariable(parser, &lvalue, *out_value + (increment ? 1 : -1));
+            }
         }
-        shellArithmeticSkipWhitespace(parser);
-        bool increment = shellArithmeticPeek(parser, "++");
-        bool decrement = shellArithmeticPeek(parser, "--");
-        if (increment || decrement) {
-            parser->pos += 2;
-            return shellArithmeticStoreVariable(parser, &lvalue, *out_value + (increment ? 1 : -1));
-        }
-        return true;
+        free(lvalue.key);
+        return ok;
     }
     if (parser->failed) {
         return false;
@@ -313,12 +406,12 @@ static bool shellArithmeticParseUnary(ShellArithmeticParser *parser, long long *
         ShellArithmeticLvalue lvalue;
         if (shellArithmeticParseLvalue(parser, &lvalue)) {
             long long value = 0;
-            if (!shellArithmeticReadVariable(parser, &lvalue, &value)) {
-                return false;
-            }
+            bool ok = shellArithmeticReadVariable(parser, &lvalue, &value);
             value += increment ? 1 : -1;
             *out_value = value;
-            if (!shellArithmeticStoreVariable(parser, &lvalue, value)) {
+            ok = ok && shellArithmeticStoreVariable(parser, &lvalue, value);
+            free(lvalue.key);
+            if (!ok) {
                 return false;
             }
             shellArithmeticSkipWhitespace(parser);
@@ -592,23 +685,20 @@ static bool shellArithmeticParseAssignment(ShellArithmeticParser *parser, long l
         if (shellArithmeticPeekAssignment(parser, &op)) {
             bool plain = !op;
             parser->pos += plain ? 1 : strlen(op);
+            /* x += (x = 5) adds to what x was. */
+            long long current = 0;
             long long rhs = 0;
-            if (!shellArithmeticParseAssignment(parser, &rhs)) {
-                return false;
-            }
+            bool ok = (plain || shellArithmeticReadVariable(parser, &lvalue, &current)) &&
+                      shellArithmeticParseAssignment(parser, &rhs);
             long long value = rhs;
-            if (op) {
-                long long current = 0;
-                if (!shellArithmeticReadVariable(parser, &lvalue, &current)) {
-                    return false;
-                }
+            if (ok && op) {
                 char binary[3] = {op[0], strlen(op) == 3 ? op[1] : '\0', '\0'};
-                if (!shellArithmeticApply(parser, binary, current, rhs, parser->last_token, &value)) {
-                    return false;
-                }
+                ok = shellArithmeticApply(parser, binary, current, rhs, parser->last_token, &value);
             }
             *out_value = value;
-            return shellArithmeticStoreVariable(parser, &lvalue, value);
+            ok = ok && shellArithmeticStoreVariable(parser, &lvalue, value);
+            free(lvalue.key);
+            return ok;
         }
     }
     if (parser->failed) {
@@ -642,14 +732,16 @@ static bool shellArithmeticParseComma(ShellArithmeticParser *parser, long long *
     }
 }
 
-/* Text with its expansions already done. Empty text is 0. What goes wrong is reported under
- * `label`: "((" or "let" for `((: 1/0: division by 0`, and "" for no label. */
-static bool shellArithmeticEvaluateText(const char *text, int depth, long long *out_value, const char *label) {
+/* Text without expansions of its own. Empty text is 0. What goes wrong is reported under `label`: "((" or "let" for
+ * `((: 1/0: division by 0`, and "" for no label. `expanded` is for what shellArithmeticEvaluate has made: a `$` in one of
+ * its subscripts is text, and never a command to run. */
+static bool shellArithmeticEvaluateAs(const char *text, int depth, bool expanded, long long *out_value, const char *label) {
     ShellArithmeticParser parser;
     memset(&parser, 0, sizeof(parser));
     parser.input = text ? text : "";
     parser.length = strlen(parser.input);
     parser.depth = depth;
+    parser.expanded = expanded;
     parser.label = label;
     *out_value = 0;
     shellArithmeticSkipWhitespace(&parser);
@@ -664,6 +756,10 @@ static bool shellArithmeticEvaluateText(const char *text, int depth, long long *
         return shellArithmeticFail(&parser, "syntax error in expression");
     }
     return true;
+}
+
+static bool shellArithmeticEvaluateText(const char *text, int depth, long long *out_value, const char *label) {
+    return shellArithmeticEvaluateAs(text, depth, false, out_value, label);
 }
 
 /* An expression as written, without its double quotes, which mean nothing here. Those in a
@@ -700,34 +796,108 @@ static char *shellArithmeticDropQuotes(const char *expr) {
     return out;
 }
 
-/* An expression as written: `$x` and `$(cmd)` first, as text. The flag keeps `~1` from
- * being taken for a tilde and treats backslashes as in double quotes. */
+/* A stretch of an expression with its `$x` and `$(cmd)` as text. The flag keeps `~1` from being taken for a tilde and
+ * treats backslashes as in double quotes. NULL if an expansion failed, which it has said: $(($((1/0))+1)). */
+static char *shellArithmeticExpand(const char *expr, size_t len) {
+    char *copy = strndup(expr, len);
+    char *unquoted = copy ? shellArithmeticDropQuotes(copy) : NULL;
+    char *text = unquoted ? unquoted : copy;
+    if (unquoted) {
+        free(copy);
+    }
+    if (!text || !strpbrk(text, "$`")) {
+        return text;
+    }
+    bool failed_before = gShellExpansionFailed;
+    gShellExpansionFailed = false;
+    char *expanded = shellExpandWhole(text, SHELL_WORD_FLAG_HERE_DOCUMENT, NULL, 0, NULL, NULL);
+    bool failed = gShellExpansionFailed;
+    gShellExpansionFailed = failed_before || failed;
+    free(text);
+    if (failed) {
+        free(expanded);
+        return NULL;
+    }
+    return expanded;
+}
+
+/* Past what no name starts in: an expansion or a number. */
+static size_t shellArithmeticSkipOther(const char *expr, size_t len, size_t i) {
+    size_t stop = i + 1;
+    if (expr[i] == '$') {
+        stop = shellScanDollar(expr, len, i, true);
+    } else if (expr[i] == '`') {
+        stop = shellScanBacktick(expr, len, i + 1);
+    } else if (isdigit((unsigned char)expr[i])) {
+        while (stop < len && (isalnum((unsigned char)expr[stop]) || strchr("_#@", expr[stop]))) {
+            stop++;
+        }
+    }
+    return stop == SHELL_SCAN_UNTERMINATED ? len : stop;
+}
+
+/* The same for one that names elements of associative arrays: m[$k] is one key whatever $k holds, `]` and `$(cmd)` too. */
+static char *shellArithmeticExpandKeyed(const char *expr) {
+    char *out = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    size_t len = strlen(expr);
+    size_t from = 0;
+    bool ok = true;
+    for (size_t i = 0; i < len && ok; ) {
+        size_t name_len = 0;
+        if (!consumeShellIdentifier(expr + i, len - i, &name_len, false)) {
+            i = shellArithmeticSkipOther(expr, len, i);
+            continue;
+        }
+        size_t open = i + name_len;
+        size_t stop = open < len && expr[open] == '[' && shellArrayIsKeyed(shellArrayRegistryLookup(expr + i, name_len))
+                          ? shellScanSubscript(expr, len, open + 1)
+                          : SHELL_SCAN_UNTERMINATED;
+        i = open;
+        if (stop == SHELL_SCAN_UNTERMINATED) {
+            continue;
+        }
+        char *before = shellArithmeticExpand(expr + from, open + 1 - from);
+        char *key = before ? shellParamSubscriptText(expr + open + 1, stop - open - 2) : NULL;
+        ok = key != NULL;
+        if (ok) {
+            shellBufferAppendString(&out, &length, &capacity, before);
+            shellArithmeticAppendKey(&out, &length, &capacity, key);
+        }
+        free(before);
+        free(key);
+        from = stop - 1;
+        i = stop;
+    }
+    char *rest = ok ? shellArithmeticExpand(expr + from, len - from) : NULL;
+    if (rest) {
+        shellBufferAppendString(&out, &length, &capacity, rest);
+        free(rest);
+        return out ? out : strdup("");
+    }
+    free(out);
+    return NULL;
+}
+
+/* An expression as written. */
 static bool shellArithmeticEvaluate(const char *expr, long long *out_value, const char *label) {
+    *out_value = 0;
     if (!expr) {
-        *out_value = 0;
         return true;
     }
-    char *unquoted = shellArithmeticDropQuotes(expr);
-    const char *text = unquoted ? unquoted : expr;
-    char *expanded = NULL;
-    if (strpbrk(text, "$`")) {
-        bool failed_before = gShellExpansionFailed;
-        gShellExpansionFailed = false;
-        expanded = shellExpandWord(text, SHELL_WORD_FLAG_HERE_DOCUMENT, NULL, 0, NULL, NULL, NULL);
-        bool failed = gShellExpansionFailed;
-        gShellExpansionFailed = failed_before || failed;
-        /* It has said why, and there is no expression to read: $(($((1/0))+1)). */
-        if (!expanded || failed) {
-            *out_value = 0;
-            free(expanded);
-            free(unquoted);
-            return false;
+    bool keyed = false;
+    if (strchr(expr, '[')) {
+        for (size_t i = 0; i < gShellArrayVarCount && !keyed; ++i) {
+            keyed = gShellArrayVars[i].name && shellArrayIsKeyed(&gShellArrayVars[i]);
         }
-        text = expanded;
     }
-    bool ok = shellArithmeticEvaluateText(text, 0, out_value, label);
-    free(expanded);
-    free(unquoted);
+    if (!keyed && !strpbrk(expr, "$`\"")) {
+        return shellArithmeticEvaluateAs(expr, 0, true, out_value, label);
+    }
+    char *text = keyed ? shellArithmeticExpandKeyed(expr) : shellArithmeticExpand(expr, strlen(expr));
+    bool ok = text && shellArithmeticEvaluateAs(text, 0, true, out_value, label);
+    free(text);
     return ok;
 }
 

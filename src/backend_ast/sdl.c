@@ -1129,7 +1129,7 @@ void sdlCleanupAtExit(void) {
 
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInitgraph) {
-    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "VM Error: InitGraph expects (Integer, Integer, String)");
         return makeVoid();
     }
@@ -2104,10 +2104,11 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinInittextsystem) {
     }
 
     // Get arguments from the args array
+    bool named = vmArgIsText(&args[0]);
     Value fontNameVal = args[0];
     Value fontSizeVal = args[1];
 
-    if (!isPascalStringType(VALUE_TYPE(fontNameVal)) || !isIntlikeType(VALUE_TYPE(fontSizeVal))) {
+    if (!named || !isIntlikeType(VALUE_TYPE(fontSizeVal))) {
         runtimeError(vm, "InitTextSystem argument type mismatch. Expected (String, Integer).");
         return makeVoid(); // Don't free args, they are on the VM stack
     }
@@ -2365,7 +2366,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinGetpixelcolor) {
 }
 
 PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinLoadimagetotexture) {
-    if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) { runtimeError(vm, "LoadImageToTexture expects 1 argument (FilePath: String)."); return makeInt(-1); }
+    if (arg_count != 1 || !vmArgIsText(&args[0])) { runtimeError(vm, "LoadImageToTexture expects 1 argument (FilePath: String)."); return makeInt(-1); }
     if (!gSdlInitialized || !gSdlRenderer) { runtimeError(vm, "Graphics system not initialized before LoadImageToTexture."); return makeInt(-1); }
 
     if (!gSdlImageInitialized) {
@@ -2406,7 +2407,7 @@ PSCAL_DEFINE_IOS_SDL_BUILTIN(vmBuiltinOuttextxy) {
     if (!gSdlInitialized || !gSdlRenderer) { runtimeError(vm, "Graphics system not initialized before OutTextXY."); return makeVoid(); }
     if (!gSdlTtfInitialized || !gSdlFont) { runtimeError(vm, "Text system or font not initialized before OutTextXY."); return makeVoid(); }
 
-    if (!IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !isPascalStringType(VALUE_TYPE(args[2]))) { runtimeError(vm, "OutTextXY argument type mismatch."); return makeVoid(); }
+    if (!IS_INTLIKE(args[0]) || !IS_INTLIKE(args[1]) || !vmArgIsText(&args[2])) { runtimeError(vm, "OutTextXY argument type mismatch."); return makeVoid(); }
 
     int x = (int)AS_INTEGER(args[0]);
     int y = (int)AS_INTEGER(args[1]);

@@ -318,6 +318,9 @@ static char *shellParamMarkWord(const char *raw, size_t len, bool in_double) {
     return out;
 }
 
+static char *shellAnsiQuoteValue(const char *value);
+static bool shellValueHasControlChar(const char *value);
+
 static char *shellParamExpandWord(const char *raw, size_t len, bool in_double, bool **out_map, size_t *out_map_len) {
     char *marked = shellParamMarkWord(raw, len, in_double);
     if (!marked) {
@@ -329,12 +332,49 @@ static char *shellParamExpandWord(const char *raw, size_t len, bool in_double, b
     return expanded;
 }
 
+/* One that isn't split, whatever the word around it is. */
+static char *shellParamExpandWhole(const char *raw, size_t len, bool **out_map, size_t *out_map_len) {
+    const ShellStarStyle outer = gShellWordContext.star;
+    gShellWordContext.star = SHELL_STAR_JOINED;
+    char *expanded = shellParamExpandWord(raw, len, false, out_map, out_map_len);
+    gShellWordContext.star = outer;
+    shellFlattenArraySeparators(expanded);
+    return expanded;
+}
+
+/* The word behind the second slash. An `&` in it stands for what matched, unless it was quoted, or an expansion gave it
+ * as `\&`. out_matches marks those that do, and is NULL when there are none. */
+static char *shellParamExpandReplacement(const char *raw, size_t len, bool **out_matches) {
+    bool *map = NULL;
+    size_t map_len = 0;
+    char *text = shellParamExpandWhole(raw, len, &map, &map_len);
+    *out_matches = NULL;
+    const size_t text_len = text && strpbrk(text, "&\\") && shellShoptOptionEnabled("patsub_replacement") ? strlen(text) : 0;
+    bool *matches = text_len ? (bool *)calloc(text_len, sizeof(bool)) : NULL;
+    if (matches) {
+        size_t used = 0;
+        for (size_t i = 0; i < text_len; ++i) {
+            const bool quoted = map && i < map_len && map[i];
+            if (!quoted && text[i] == '\\' && (text[i + 1] == '\\' || text[i + 1] == '&')) {
+                i++;
+            } else {
+                matches[used] = !quoted && text[i] == '&';
+            }
+            text[used++] = text[i];
+        }
+        text[used] = '\0';
+    }
+    free(map);
+    *out_matches = matches;
+    return text;
+}
+
 /* A pattern word: what came from quotes is literal, and an unquoted expansion still
  * matches as a pattern. Double quotes around the whole ${...} make no difference here. */
 static char *shellParamExpandPattern(const char *raw, size_t len) {
     bool *map = NULL;
     size_t map_len = 0;
-    char *text = shellParamExpandWord(raw, len, false, &map, &map_len);
+    char *text = shellParamExpandWhole(raw, len, &map, &map_len);
     if (!text) {
         return NULL;
     }
@@ -363,16 +403,45 @@ static void shellParamBadSubstitution(const char *inner, size_t inner_len) {
     shellExpansionFail();
 }
 
-/* Key to look an element up by: arithmetic for an indexed array, text for an associative
- * one. Past the start of the array by a negative index gives NULL. */
-static char *shellParamSubscriptKey(const char *name, size_t name_len, const char *subscript, size_t subscript_len) {
-    const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
+/* An index as a key. A negative one counts from the end, and one that comes before the start gives NULL. */
+static char *shellIndexKey(long long index, long long end) {
+    index += index < 0 ? end : 0;
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%lld", index);
+    return index < 0 ? NULL : strdup(buffer);
+}
+
+/* The key of an associative array as a subscript writes it, NULL if its expansion failed. */
+static char *shellParamSubscriptText(const char *subscript, size_t subscript_len) {
     bool *map = NULL;
     size_t map_len = 0;
-    if (var && var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && !var->sparse) {
-        char *key = shellParamExpandWord(subscript, subscript_len, false, &map, &map_len);
-        free(map);
+    bool failed_before = gShellExpansionFailed;
+    gShellExpansionFailed = false;
+    char *key = shellParamExpandWhole(subscript, subscript_len, &map, &map_len);
+    free(map);
+    bool failed = gShellExpansionFailed;
+    gShellExpansionFailed = failed_before || failed;
+    if (key && failed) {
+        free(key);
+        return NULL;
+    }
+    return key;
+}
+
+/* Key to look an element up by: arithmetic for an indexed array, text for an associative
+ * one. Past the start of the array by a negative index gives NULL, and so does a key with nothing in it. */
+static char *shellParamSubscriptKey(const char *name, size_t name_len, const char *subscript, size_t subscript_len) {
+    const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
+    if (shellArrayIsKeyed(var)) {
+        char *key = shellParamSubscriptText(subscript, subscript_len);
+        if (key && !*key) {
+            free(key);
+            key = NULL;
+        }
         return key;
+    }
+    if (subscript_len == 1 && (*subscript == '@' || *subscript == '*')) {
+        return NULL;
     }
     char *expr = (char *)malloc(subscript_len + 1);
     if (!expr) {
@@ -387,19 +456,11 @@ static char *shellParamSubscriptKey(const char *name, size_t name_len, const cha
         shellArithmeticExpansionFail();
         return NULL;
     }
-    if (value < 0) {
-        value += var ? (long long)var->count : 0;
-        if (value < 0) {
-            return NULL;
-        }
-    }
-    char buffer[32];
-    snprintf(buffer, sizeof(buffer), "%lld", value);
-    return strdup(buffer);
+    return shellIndexKey(value, shellArrayEnd(var));
 }
 
-/* False if the subscript's own arithmetic failed, reported by then. With no key and no failure
- * the index is before the start of the array. */
+/* False if the subscript's own arithmetic failed, reported by then. With no key and no failure there is no
+ * such place: an index before the start of the array, or an empty key. */
 static bool shellParamSubscriptKeyChecked(const char *name, size_t name_len, const char *subscript, size_t subscript_len,
                                           char **out_key) {
     bool failed_before = gShellExpansionFailed;
@@ -482,49 +543,25 @@ static bool shellParamLoadSubject(const char *name, size_t name_len, const char 
         return shellParamLoadList(name, name_len, name[0], subject);
     }
     if (subscript) {
-        const char *as_written = subscript;
-        size_t as_written_len = subscript_len;
-        while (subscript_len > 0 && isspace((unsigned char)subscript[0])) {
-            subscript++;
-            subscript_len--;
-        }
-        while (subscript_len > 0 && isspace((unsigned char)subscript[subscript_len - 1])) {
-            subscript_len--;
-        }
         if (subscript_len == 1 && (subscript[0] == '@' || subscript[0] == '*')) {
             return shellParamLoadList(name, name_len, subscript[0], subject);
         }
         shellRefreshSpecialArray(name, name_len);
-        /* An expression is reported as written. */
-        const ShellArrayVariable *keyed = shellArrayRegistryLookup(name, name_len);
-        bool arithmetic = !(keyed && keyed->kind == SHELL_ARRAY_KIND_ASSOCIATIVE && !keyed->sparse);
         char *key = NULL;
-        bool key_ok = shellParamSubscriptKeyChecked(name, name_len, arithmetic ? as_written : subscript,
-                                                    arithmetic ? as_written_len : subscript_len, &key);
-        if (!key) {
-            subject->failed = !key_ok;
-            subject->value = strdup("");
-            return subject->value != NULL;
-        }
-        const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
-        if (var) {
-            if (var->kind == SHELL_ARRAY_KIND_ASSOCIATIVE) {
-                for (size_t i = 0; i < var->count; ++i) {
-                    if (var->keys && var->keys[i] && strcmp(var->keys[i], key) == 0) {
-                        subject->is_set = true;
-                        break;
-                    }
-                }
-            } else {
-                subject->is_set = strtoull(key, NULL, 10) < var->count;
-            }
+        bool key_ok = shellParamSubscriptKeyChecked(name, name_len, subscript, subscript_len, &key);
+        if (key) {
+            subject->value = shellElementValue(name, name_len, key);
+            subject->is_set = subject->value != NULL;
+            free(key);
+        } else if (key_ok) {
+            /* It is reported, and has no value. */
+            shellReportRecoverableError(gShellCurrentVm, true, "%.*s: bad array subscript", (int)name_len, name);
         } else {
-            bool is_set = false;
-            free(shellLookupParameterValueInternal(name, name_len, &is_set));
-            subject->is_set = is_set && strcmp(key, "0") == 0;
+            subject->failed = true;
         }
-        subject->value = shellExpandArraySubscriptValue(name, name_len, key, strlen(key), NULL, NULL);
-        free(key);
+        if (!subject->value) {
+            subject->value = strdup("");
+        }
         return subject->value != NULL;
     }
     if (name_len == 1 && name[0] == '!') {
@@ -556,7 +593,7 @@ static bool shellParamPatternHasGlob(const char *pattern) {
 
 /* End of the longest match starting at `start`, or (size_t)-1. work is a private copy of value. */
 static size_t shellParamMatchAt(char *work, size_t len, size_t start, const char *pattern, bool plain, size_t plain_len,
-                                bool to_end) {
+                                bool to_end, ShellPatternFlags flags) {
     if (plain) {
         if (start + plain_len > len || memcmp(work + start, pattern, plain_len) != 0) {
             return (size_t)-1;
@@ -565,7 +602,7 @@ static size_t shellParamMatchAt(char *work, size_t len, size_t start, const char
         return (to_end && end != len) ? (size_t)-1 : end;
     }
     if (shellExtglobFind(pattern)) {
-        size_t end = shellExtglobMatch(pattern, work + start, len - start, SHELL_PATTERN_NONE,
+        size_t end = shellExtglobMatch(pattern, work + start, len - start, flags,
                                        to_end ? SHELL_MATCH_ALL : SHELL_MATCH_LONGEST);
         return end == SIZE_MAX ? (size_t)-1 : start + end;
     }
@@ -574,7 +611,7 @@ static size_t shellParamMatchAt(char *work, size_t len, size_t start, const char
         if (end == len || ((unsigned char)work[end] & 0xC0) != 0x80) {
             char saved = work[end];
             work[end] = '\0';
-            int rc = shellPatternMatch(pattern, work + start);
+            int rc = shellPatternMatchEx(pattern, work + start, flags);
             work[end] = saved;
             if (rc == 0) {
                 return end;
@@ -587,8 +624,11 @@ static size_t shellParamMatchAt(char *work, size_t len, size_t start, const char
     }
 }
 
-/* anchor: 0 anywhere, '#' at the start, '%' at the end. */
-static char *shellParamReplace(const char *value, const char *pattern, const char *replacement, bool all, char anchor) {
+/* anchor: 0 anywhere, '#' at the start, '%' at the end. `matches` marks what in the replacement stands for the match, and
+ * may be NULL. */
+static char *shellParamReplace(const char *value, const char *pattern, const char *replacement, const bool *matches, bool all,
+                               char anchor) {
+    const ShellPatternFlags flags = shellShoptOptionEnabled("nocasematch") ? SHELL_PATTERN_NOCASE : SHELL_PATTERN_NONE;
     size_t len = strlen(value);
     if (!*pattern && !anchor) {
         return strdup(value);
@@ -597,7 +637,7 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
     if (!work) {
         return NULL;
     }
-    bool plain = !shellParamPatternHasGlob(pattern);
+    bool plain = flags == SHELL_PATTERN_NONE && !shellParamPatternHasGlob(pattern);
     size_t plain_len = strlen(pattern);
     /* A match may be empty, but bash looks for one at the end of the text only for ${x/%*(a)/-} and
      * ${x/%?(a)/-}, and with no text at all for what starts with a star: ${x//(star)/-} is one `-`. */
@@ -611,7 +651,7 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
         size_t end = (size_t)-1;
         while (start <= len) {
             if ((anchor != '#' || start == 0) && (start < len || at_end)) {
-                end = shellParamMatchAt(work, len, start, pattern, plain, plain_len, anchor == '%');
+                end = shellParamMatchAt(work, len, start, pattern, plain, plain_len, anchor == '%', flags);
             }
             if (end != (size_t)-1 || anchor == '#') {
                 break;
@@ -625,7 +665,16 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
             break;
         }
         shellBufferAppendSlice(&out, &length, &capacity, value + pos, start - pos);
-        shellBufferAppendString(&out, &length, &capacity, replacement);
+        if (!matches) {
+            shellBufferAppendString(&out, &length, &capacity, replacement);
+        }
+        for (size_t i = 0; matches && replacement[i]; ++i) {
+            if (matches[i]) {
+                shellBufferAppendSlice(&out, &length, &capacity, value + start, end - start);
+            } else {
+                shellBufferAppendChar(&out, &length, &capacity, replacement[i]);
+            }
+        }
         if (end == start) {
             if (!all || start >= len) {
                 pos = start;
@@ -648,25 +697,39 @@ static char *shellParamReplace(const char *value, const char *pattern, const cha
     return out ? out : strdup("");
 }
 
-/* ASCII only, which is as far as the C locale goes too. */
+/* ${x^^}, ${x,} and the like, declare -u and -l. With a pattern only the characters it matches change. */
 static char *shellParamChangeCase(const char *value, bool upper, bool all, const char *pattern) {
-    char *out = strdup(value);
-    if (!out) {
+    const size_t len = strlen(value);
+    char *out = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    if (!shellBufferEnsure(&out, &length, &capacity, len)) {
         return NULL;
     }
-    for (size_t i = 0; out[i]; ++i) {
-        unsigned char c = (unsigned char)out[i];
-        if (c < 0x80) {
-            bool applies = true;
-            if (pattern && *pattern) {
-                char one[2] = {(char)c, '\0'};
-                applies = shellPatternMatch(pattern, one) == 0;
-            }
-            if (applies) {
-                out[i] = (char)(upper ? toupper(c) : tolower(c));
-            }
+    out[0] = '\0';
+    size_t size = 1;
+    for (size_t i = 0; i < len; i += size) {
+        uint32_t codepoint = (unsigned char)value[i];
+        size = 1;
+        if (codepoint >= 0x80 && !decodeUtf8Codepoint(value + i, len - i, &codepoint, &size)) {
+            codepoint = 0; /* a byte that is no character stays */
+            size = 1;
+        }
+        const uint32_t changed = codepoint ? shellUtf8ChangeCase(codepoint, upper) : 0;
+        char one[8] = "";
+        if (changed != codepoint && pattern && *pattern && size < sizeof(one)) {
+            memcpy(one, value + i, size);
+        }
+        if (changed == codepoint || (one[0] && shellPatternMatch(pattern, one) != 0)) {
+            shellBufferAppendSlice(&out, &length, &capacity, value + i, size);
+        } else if (changed < 0x80) {
+            shellBufferAppendChar(&out, &length, &capacity, (char)changed);
+        } else {
+            char encoded[5];
+            shellBufferAppendSlice(&out, &length, &capacity, encoded, encodeUtf8Codepoint(changed, encoded));
         }
         if (!all) {
+            shellBufferAppendString(&out, &length, &capacity, value + i + size);
             break;
         }
     }
@@ -675,6 +738,9 @@ static char *shellParamChangeCase(const char *value, bool upper, bool all, const
 
 /* Quoted so that it reads back as the same word: ${x@Q}. */
 static char *shellParamQuote(const char *value) {
+    if (shellValueHasControlChar(value)) {
+        return shellAnsiQuoteValue(value);
+    }
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
@@ -705,6 +771,7 @@ typedef struct {
     char anchor;
     const char *pattern;
     const char *replacement;
+    const bool *matches; /* where in the replacement what matched goes */
 } ShellParamOp;
 
 static char *shellParamApplyOp(const ShellParamOp *op, const char *value) {
@@ -713,7 +780,7 @@ static char *shellParamApplyOp(const ShellParamOp *op, const char *value) {
             return op->suffix ? shellRemovePatternSuffix(value, op->pattern, op->all)
                               : shellRemovePatternPrefix(value, op->pattern, op->all);
         case SHELL_PARAM_OP_REPLACE:
-            return shellParamReplace(value, op->pattern, op->replacement, op->all, op->anchor);
+            return shellParamReplace(value, op->pattern, op->replacement, op->matches, op->all, op->anchor);
         case SHELL_PARAM_OP_CASE:
             return shellParamChangeCase(value, op->upper, op->all, op->pattern);
         case SHELL_PARAM_OP_QUOTE:
@@ -870,7 +937,7 @@ static void shellParamSliceList(ShellParamSubject *subject, bool positional, lon
 }
 
 static char *shellParamFinishList(const ShellParamSubject *subject, bool in_double, bool *out_array, size_t *out_count) {
-    if (subject->style == '*' && in_double) {
+    if (subject->style == '*' && (in_double || gShellWordContext.star == SHELL_STAR_JOINED)) {
         return shellJoinWithIfs(subject->items, subject->count);
     }
     if (out_array) {
@@ -892,7 +959,7 @@ static char *shellParamNamesWithPrefix(const char *prefix, size_t prefix_len, ch
     ShellParamSubject subject;
     memset(&subject, 0, sizeof(subject));
     subject.is_list = true;
-    subject.style = style;
+    subject.style = gShellWordContext.star == SHELL_STAR_HERE_DOCUMENT ? '@' : style;
     size_t capacity = 0;
     void *walk = NULL;
     for (char **entry = pscalEnvironWalkBegin(&walk); entry && *entry; ++entry) {
@@ -930,7 +997,7 @@ static char *shellParamArrayKeys(const char *name, size_t name_len, char style, 
     ShellParamSubject subject;
     memset(&subject, 0, sizeof(subject));
     subject.is_list = true;
-    subject.style = style;
+    subject.style = gShellWordContext.star == SHELL_STAR_HERE_DOCUMENT ? '@' : style;
     const ShellArrayVariable *var = shellArrayRegistryLookup(name, name_len);
     size_t capacity = 0;
     if (var) {
@@ -1027,13 +1094,16 @@ static char *shellParamLength(const char *inner, size_t inner_len) {
         return NULL;
     }
     size_t length = 0;
+    /* An array counts 0 for an element it hasn't. A name with nothing behind it is an error. */
+    bool is_set = subject.is_list ? subject.count > 0 : subject.is_set;
+    if (!is_set && gShellRuntime.nounset_enabled && !gShellWordContext.nounset_suppressed && !strchr("?$-#@*", inner[0]) &&
+        !shellArrayRegistryLookup(inner, name_len)) {
+        shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)name_len, inner);
+        shellExpansionFail();
+    }
     if (subject.is_list) {
         length = subject.count;
     } else {
-        if (!subject.is_set && gShellRuntime.nounset_enabled && !gShellNounsetSuppressed && !strchr("?$-#", inner[0])) {
-            shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)name_len, inner);
-            shellExpansionFail();
-        }
         length = subject.value ? strlen(subject.value) : 0;
         if (length > 0 && isValidUtf8Bytes(subject.value, length)) {
             length = utf8CodepointCount(subject.value, length);
@@ -1070,7 +1140,7 @@ static char *shellParamIndirectPositional(const char *inner, size_t inner_len, b
             shellExpansionFail();
             return strdup("");
         }
-        if (gShellRuntime.nounset_enabled && !gShellNounsetSuppressed && op_len == 0) {
+        if (gShellRuntime.nounset_enabled && !gShellWordContext.nounset_suppressed && op_len == 0) {
             shellReportRecoverableError(gShellCurrentVm, true, "!%c: unbound variable", inner[1]);
             shellExpansionFail();
             return strdup("");
@@ -1227,6 +1297,12 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         shellParamBadSubstitution(inner, inner_len);
         return strdup("");
     }
+    if (subscript && subscript_len == 0) {
+        /* ${a[]}: the script goes on with the next line. */
+        shellReportRecoverableError(gShellCurrentVm, true, "${%.*s}: bad substitution", (int)inner_len, inner);
+        shellArithmeticExpansionFail();
+        return strdup("");
+    }
     const char *op = inner + consumed;
     size_t op_len = inner_len - consumed;
 
@@ -1241,7 +1317,12 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
 
     /* ${x:-word} ${x-word} ${x:=word} ${x=word} ${x:?word} ${x?word} ${x:+word} ${x+word} */
     bool colon = op_len >= 2 && op[0] == ':' && strchr("-=?+", op[1]);
-    if (colon || (op_len >= 1 && strchr("-=?+", op[0]))) {
+    const bool alternative = colon || (op_len >= 1 && strchr("-=?+", op[0]));
+    if (gShellWordContext.star == SHELL_STAR_HERE_DOCUMENT && subject.style == '*' &&
+        !(op_len == 0 || alternative ? subscript != NULL : strchr("/^,", op[0]) != NULL)) {
+        subject.style = '@'; /* bash has blanks there for $*, for a part of either list and for what a removal leaves */
+    }
+    if (alternative) {
         char kind = colon ? op[1] : op[0];
         const char *word = op + (colon ? 2 : 1);
         size_t word_len = op_len - (colon ? 2 : 1);
@@ -1267,7 +1348,11 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         } else if (kind == '-') {
             result = shellParamExpandWord(word, word_len, in_double, out_map, out_map_len);
         } else if (kind == '=') {
+            const ShellStarStyle outer = gShellWordContext.star;
+            gShellWordContext.star = SHELL_STAR_JOINED;
             result = shellParamExpandWord(word, word_len, in_double, NULL, NULL);
+            gShellWordContext.star = outer;
+            shellFlattenArraySeparators(result);
             if (result) {
                 if (name_len == 1 && !isalpha((unsigned char)inner[0]) && inner[0] != '_') {
                     shellReportRecoverableError(gShellCurrentVm, true, "$%.*s: cannot assign in this way", (int)name_len,
@@ -1290,7 +1375,7 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
                         } else {
                             stored = shellAssignVariable(name, result, false);
                         }
-                        if (!stored && shellReadonlyGetErrorName()) {
+                        if (!stored && *shellReadonlyGetErrorName()) {
                             shellReportReadonly(name);
                             shellArithmeticExpansionFail();
                         }
@@ -1310,9 +1395,10 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         return result;
     }
 
-    if (!subject.is_list && !subject.is_set && gShellRuntime.nounset_enabled && !gShellNounsetSuppressed &&
+    if (!subject.is_list && !subject.is_set && gShellRuntime.nounset_enabled && !gShellWordContext.nounset_suppressed &&
         !strchr("?$-#", inner[0])) {
-        shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)name_len, inner);
+        const size_t written = subscript ? (size_t)(subscript - inner) + subscript_len + 1 : name_len;
+        shellReportRecoverableError(gShellCurrentVm, true, "%.*s: unbound variable", (int)written, inner);
         shellExpansionFail();
         shellParamSubjectFree(&subject);
         return strdup("");
@@ -1355,6 +1441,7 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
     memset(&apply, 0, sizeof(apply));
     char *pattern = NULL;
     char *replacement = NULL;
+    bool *matches = NULL;
     if (op[0] == '#' || op[0] == '%') {
         apply.kind = SHELL_PARAM_OP_REMOVE;
         apply.suffix = op[0] == '%';
@@ -1376,12 +1463,13 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
         size_t pattern_len = shellParamPatternEnd(op + skip, rest_len);
         pattern = shellParamExpandPattern(op + skip, pattern_len);
         if (pattern_len < rest_len) {
-            replacement = shellParamExpandWord(op + skip + pattern_len + 1, rest_len - pattern_len - 1, false, NULL, NULL);
+            replacement = shellParamExpandReplacement(op + skip + pattern_len + 1, rest_len - pattern_len - 1, &matches);
         } else {
             replacement = strdup("");
         }
         apply.pattern = pattern;
         apply.replacement = replacement;
+        apply.matches = matches;
     } else if (op[0] == '^' || op[0] == ',') {
         apply.kind = SHELL_PARAM_OP_CASE;
         apply.upper = op[0] == '^';
@@ -1420,6 +1508,7 @@ static char *shellExpandBraceParameter(const char *inner, size_t inner_len, bool
     }
     free(pattern);
     free(replacement);
+    free(matches);
     shellParamSubjectFree(&subject);
     return result ? result : strdup("");
 }

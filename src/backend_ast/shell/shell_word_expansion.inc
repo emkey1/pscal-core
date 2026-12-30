@@ -21,6 +21,8 @@ static char *shellExpandWord(const char *text,
                              bool **out_quoted_map,
                              size_t *out_quoted_len,
                              bool *out_array_zero);
+static char *shellExpandWhole(const char *text, uint8_t flags, const char *meta, size_t meta_len, bool **out_quoted_map,
+                              size_t *out_quoted_len);
 static bool shellArithmeticEvaluate(const char *expr, long long *out_value, const char *label);
 
 static char *shellNormalizeDollarCommandInline(const char *command, size_t len) {
@@ -186,9 +188,12 @@ static char *shellExpandHereDocument(const char *body, bool quoted) {
     if (quoted) {
         return body ? strdup(body) : strdup("");
     }
+    const ShellStarStyle outer = gShellWordContext.star;
+    gShellWordContext.star = SHELL_STAR_HERE_DOCUMENT;
     char *expanded = shellExpandWord(body,
                                      SHELL_WORD_FLAG_HAS_ARITHMETIC | SHELL_WORD_FLAG_HERE_DOCUMENT,
                                      NULL, 0, NULL, NULL, NULL);
+    gShellWordContext.star = outer;
     shellFlattenArraySeparators(expanded);
     return expanded;
 }
@@ -232,7 +237,10 @@ static int shellProcSubRun(const char *source, const char *label) {
     opts.runs_as_job = true;
 #endif
     bool exit_requested = false;
-    return shellRunSource(source, label, &opts, &exit_requested);
+    gShellRuntime.trace_level++;
+    int status = shellRunSource(source, label, &opts, &exit_requested);
+    gShellRuntime.trace_level--;
+    return status;
 }
 
 #if defined(PSCAL_TARGET_IOS)
@@ -463,7 +471,7 @@ static char *shellExpandParameterEx(const char *input,
         }
         pid_t pid = gShellRuntime.last_bg_pid;
         if (pid <= 0) {
-            if (gShellRuntime.nounset_enabled && !gShellNounsetSuppressed) {
+            if (gShellRuntime.nounset_enabled && !gShellWordContext.nounset_suppressed) {
                 shellReportRecoverableError(gShellCurrentVm, true, "$!: unbound variable");
                 shellExpansionFail();
             }
@@ -488,10 +496,11 @@ static char *shellExpandParameterEx(const char *input,
             *out_consumed = 1;
         }
         size_t array_count = 0;
-        if (*input == '*' && in_double) {
+        if (*input == '*' && (gShellWordContext.star == SHELL_STAR_JOINED ||
+                              (in_double && gShellWordContext.star == SHELL_STAR_ELEMENTS))) {
             return shellJoinWithIfs(gParamValues, gParamCount > 0 ? (size_t)gParamCount : 0);
         }
-        /* Unquoted, $* is $@. */
+        /* In a word that is split, $* without quotes is $@. */
         char *joined = shellJoinPositionalParameters(true, &array_count);
         if (joined) {
             if (out_is_array_expansion) {
@@ -526,20 +535,13 @@ static char *shellExpandParameterEx(const char *input,
     }
     bool is_set = false;
     char *value = shellLookupParameterValueInternal(input, name_len, &is_set);
-    if (!is_set && gShellRuntime.nounset_enabled && !gShellNounsetSuppressed) {
+    if (!is_set && gShellRuntime.nounset_enabled && !gShellWordContext.nounset_suppressed) {
         /* `$1` by that name, and `${1}` by its number, as bash has it. */
         shellReportRecoverableError(gShellCurrentVm, true, "%s%.*s: unbound variable",
                                     isdigit((unsigned char)*input) ? "$" : "", (int)name_len, input);
         shellExpansionFail();
     }
     return value;
-}
-
-static char *shellExpandParameter(const char *input,
-                                  size_t *out_consumed,
-                                  bool *out_is_array_expansion,
-                                  size_t *out_array_count) {
-    return shellExpandParameterEx(input, false, out_consumed, out_is_array_expansion, out_array_count, NULL, NULL);
 }
 
 static void shellMarkArithmeticError(void) {
@@ -681,8 +683,7 @@ static char *shellExpandWordEx(const char *text,
             }
         }
 
-        if ((c == '<' || c == '>') && i + 1 < text_len && text[i + 1] == '(' && !quoted_flag && !here_document &&
-            !gShellProcSubDisabled) {
+        if ((c == '<' || c == '>') && i + 1 < text_len && text[i + 1] == '(' && !quoted_flag && !here_document) {
             size_t stop = shellScanDollarParen(text, text_len, i + 2);
             if (stop != SHELL_SCAN_UNTERMINATED) {
                 char *command = shellNormalizeDollarCommandInline(text + i + 2, stop - i - 3);
@@ -942,6 +943,17 @@ static char *shellExpandWord(const char *text,
     return shellExpandWordEx(text, flags, meta, meta_len, out_quoted_map, out_quoted_len, out_array_zero, NULL);
 }
 
+/* A word that isn't split: a value, a pattern, what `case`, `[[` and `<<<` take. */
+static char *shellExpandWhole(const char *text, uint8_t flags, const char *meta, size_t meta_len, bool **out_quoted_map,
+                              size_t *out_quoted_len) {
+    const ShellStarStyle outer = gShellWordContext.star;
+    gShellWordContext.star = SHELL_STAR_JOINED;
+    char *expanded = shellExpandWord(text, flags, meta, meta_len, out_quoted_map, out_quoted_len, NULL);
+    gShellWordContext.star = outer;
+    shellFlattenArraySeparators(expanded);
+    return expanded;
+}
+
 static void shellFreeRedirections(ShellCommand *cmd) {
     if (!cmd) {
         return;
@@ -965,6 +977,7 @@ static void shellFreeCommand(ShellCommand *cmd) {
     }
     for (size_t i = 0; i < cmd->assignment_count; ++i) {
         free(cmd->assignments[i].text);
+        free(cmd->assignments[i].shown);
     }
     free(cmd->assignments);
     cmd->assignments = NULL;
@@ -2722,6 +2735,7 @@ static void shellChildDefaultSignal(int signo);
  * ends are closed here or are not ours), jobs, job control and traps. */
 static void shellSubshellResetState(pid_t dollar_pid) {
     gShellRuntime.subshell_parent_pid = dollar_pid;
+    memset(&gShellWordContext, 0, sizeof(gShellWordContext)); /* a process substitution starts in the middle of a word */
     ShellPipelineContext *ctx = &gShellRuntime.pipeline;
     free(ctx->pids);
     free(ctx->merge_stderr);
@@ -2918,13 +2932,6 @@ static void shellCallStackCapture(ShellCallStack *stack) {
     stack->script_name = gShellScriptName ? strdup(gShellScriptName) : NULL;
 }
 
-static void shellVariableAttributesFree(ShellVariableAttribute *attributes, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        free(attributes[i].name);
-    }
-    free(attributes);
-}
-
 static void shellBodyStateFree(ShellBodyState *state) {
     if (!state) {
         return;
@@ -2994,21 +3001,9 @@ static ShellBodyState *shellBodyStateCapture(void) {
     }
     shellCallStackCapture(&state->calls);
     state->in_loop = gShellLoopStackSize > gShellCallersLoops || gShellRuntime.loops_around > 0;
-    if (gShellVariableAttributeCount > 0) {
-        state->attributes = (ShellVariableAttribute *)calloc(gShellVariableAttributeCount, sizeof(ShellVariableAttribute));
-        if (!state->attributes) {
-            shellBodyStateFree(state);
-            return NULL;
-        }
-        for (size_t i = 0; i < gShellVariableAttributeCount; ++i) {
-            state->attributes[i].name = strdup(gShellVariableAttributes[i].name);
-            state->attributes[i].flags = gShellVariableAttributes[i].flags;
-            state->attribute_count = i + 1;
-            if (!state->attributes[i].name) {
-                shellBodyStateFree(state);
-                return NULL;
-            }
-        }
+    if (!shellVariableAttributesCopy(&state->attributes, &state->attribute_count)) {
+        shellBodyStateFree(state);
+        return NULL;
     }
     return state;
 }
@@ -4874,172 +4869,568 @@ static bool shellExpandWordFields(const char *text,
     return ok;
 }
 
-/* Bash's arrays keep each element's quoting: a=("b c" d) has two. The word is one piece
- * of raw text with its markers, so split it into elements here, expand each as a word of
- * its own, and hand back the literal the array parser reads. */
-static char *shellExpandArrayLiteralAssignment(const char *text, uint8_t flags, bool mark_literal) {
-    const char *eq = strchr(text, '=');
-    const char *open = eq ? strchr(eq, '(') : NULL;
-    const char *close = text + strlen(text);
-    while (close > text && close[-1] != ')') {
-        close--;
+/* The `]` that closes a subscript whose text starts at i, or len. */
+static size_t shellSubscriptClose(const char *text, size_t len, size_t i) {
+    bool in_single = false;
+    bool in_double = false;
+    int depth = 1;
+    while (i < len) {
+        if (!in_single && !in_double) {
+            if (text[i] == ']' && --depth == 0) {
+                return i;
+            }
+            depth += text[i] == '[' ? 1 : 0;
+        }
+        i = shellBraceSkip(text, len, i, &in_single, &in_double);
     }
-    if (!open || close <= open + 1) {
-        return NULL;
-    }
-    close--;
-    bool append = eq > text && eq[-1] == '+';
-    size_t name_len = (size_t)(eq - text) - (append ? 1 : 0);
-    const ShellArrayVariable *existing = shellArrayRegistryLookup(text, name_len);
-    bool existing_associative = existing && existing->kind == SHELL_ARRAY_KIND_ASSOCIATIVE;
-    uint8_t element_flags = flags & (uint8_t)~SHELL_WORD_FLAG_ASSIGNMENT;
-    element_flags &= (uint8_t)~(SHELL_WORD_FLAG_SINGLE_QUOTED | SHELL_WORD_FLAG_DOUBLE_QUOTED);
+    return len;
+}
 
-    ShellStringArray keys = (ShellStringArray){0};
-    ShellStringArray values = (ShellStringArray){0};
-    bool any_key = false;
-    bool ok = true;
-    if (append && existing) {
-        for (size_t i = 0; i < existing->count && ok; ++i) {
-            char buffer[32];
-            snprintf(buffer, sizeof(buffer), "%zu", i);
-            ok = shellStringArrayAppend(&keys, strdup((existing->keys && existing->keys[i]) ? existing->keys[i] : buffer)) &&
-                 shellStringArrayAppend(&values, strdup(existing->values[i] ? existing->values[i] : ""));
-        }
-        any_key = existing_associative;
-    } else if (append) {
-        bool is_set = false;
-        char *scalar = shellLookupParameterValueInternal(text, name_len, &is_set);
-        if (is_set && scalar) {
-            ok = shellStringArrayAppend(&keys, strdup("0")) && shellStringArrayAppend(&values, strdup(scalar));
-        }
-        free(scalar);
-    }
-    /* Appending goes after the highest index. */
-    long long next_index = (long long)values.count;
-    if (append && existing && existing->sparse) {
-        next_index = 0;
-        for (size_t i = 0; i < keys.count; ++i) {
-            long long index = strtoll(keys.items[i], NULL, 10);
-            if (index >= next_index) {
-                next_index = index + 1;
-            }
-        }
-    }
+/* NAME[SUBSCRIPT]=VALUE, or [SUBSCRIPT]=VALUE in a literal, as written. */
+typedef struct {
+    const char *subscript;
+    size_t subscript_len;
+    const char *value; /* from its `=` on */
+    size_t value_len;
+    bool append;
+} ShellElementWord;
 
-    size_t body_len = (size_t)(close - open - 1);
-    const char *body = open + 1;
-    size_t pos = 0;
-    while (ok && pos < body_len) {
-        char c = body[pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            pos++;
-            continue;
+/* open is where its `[` would be. */
+static bool shellSplitElementWord(const char *text, size_t len, size_t open, ShellElementWord *word) {
+    if (open >= len || text[open] != '[') {
+        return false;
+    }
+    size_t close = shellSubscriptClose(text, len, open + 1);
+    size_t eq = close + 1;
+    word->append = eq < len && text[eq] == '+';
+    eq += word->append ? 1 : 0;
+    if (eq >= len || text[eq] != '=') {
+        return false;
+    }
+    word->subscript = text + open + 1;
+    word->subscript_len = close - open - 1;
+    word->value = text + eq;
+    word->value_len = len - eq;
+    return true;
+}
+
+/* A subscript or a value, expanded and not split. It starts with the `[` or the `=` in front of it: `~` counts behind
+ * the one and not behind the other. */
+static char *shellExpandAssignmentPart(const char *from, size_t len) {
+    char *copy = strndup(from, len);
+    char *expanded = copy ? shellExpandWhole(copy, *from == '=' ? SHELL_WORD_FLAG_ASSIGNMENT : 0, NULL, 0, NULL, NULL) : NULL;
+    free(copy);
+    if (expanded) {
+        memmove(expanded, expanded + 1, strlen(expanded));
+    }
+    return expanded;
+}
+
+/* A word as set -x shows it: in quotes if the shell would read it as anything else. */
+static char *shellTraceQuote(const char *word) {
+    if (*word && *word != '~' && *word != '#' && !strpbrk(word, " \t\n'\"\\|&;()<>!{}*[]?^$`") && !strstr(word, "=~") &&
+        !strstr(word, ":~")) {
+        const char *cursor = word;
+        while (*cursor && !iscntrl((unsigned char)*cursor)) {
+            cursor++;
         }
-        size_t start = pos;
-        bool in_single = false;
-        bool in_double = false;
-        while (pos < body_len) {
-            c = body[pos];
-            if (!in_single && !in_double && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
-                break;
-            }
-            pos = shellBraceSkip(body, body_len, pos, &in_single, &in_double);
-        }
-        size_t element_len = pos - start;
-        const char *element = body + start;
-        /* [key]=value */
-        size_t key_end = 0;
-        if (element[0] == '[') {
-            bool skip_single = false;
-            bool skip_double = false;
-            size_t k = 1;
-            while (k < element_len) {
-                if (element[k] == ']' && !skip_single && !skip_double) {
-                    if (k + 1 < element_len && element[k + 1] == '=') {
-                        key_end = k;
-                    }
-                    break;
-                }
-                k = shellBraceSkip(element, element_len, k, &skip_single, &skip_double);
-            }
-        }
-        char *copy = (char *)malloc(element_len + 1);
-        if (!copy) {
-            ok = false;
-            break;
-        }
-        memcpy(copy, element, element_len);
-        copy[element_len] = '\0';
-        if (key_end > 0) {
-            copy[key_end] = '\0';
-            char *key = shellExpandWord(copy + 1, element_flags, NULL, 0, NULL, NULL, NULL);
-            char *value = shellExpandWord(copy + key_end + 2, element_flags, NULL, 0, NULL, NULL, NULL);
-            if (key && value) {
-                shellFlattenArraySeparators(key);
-                shellFlattenArraySeparators(value);
-                char *end = NULL;
-                long long index = strtoll(key, &end, 10);
-                if (end && *end == '\0' && end != key && !existing_associative) {
-                    next_index = index + 1;
-                }
-                any_key = true;
-                ok = shellStringArrayAppend(&keys, key) && shellStringArrayAppend(&values, value);
-            } else {
-                free(key);
-                free(value);
-                ok = false;
-            }
+        return *cursor ? shellParamQuote(word) : strdup(word);
+    }
+    char *quoted = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    shellBufferAppendChar(&quoted, &length, &capacity, '\'');
+    for (const char *cursor = word; *cursor; ++cursor) {
+        if (*cursor == '\'') {
+            shellBufferAppendString(&quoted, &length, &capacity, "'\\''");
         } else {
-            ShellStringArray fields = (ShellStringArray){0};
-            ok = shellExpandWordFields(copy, element_flags, NULL, 0, true, &fields);
-            for (size_t i = 0; i < fields.count && ok; ++i) {
-                char buffer[32];
-                snprintf(buffer, sizeof(buffer), "%lld", next_index++);
-                ok = shellStringArrayAppend(&keys, strdup(buffer)) && shellStringArrayAppend(&values, fields.items[i]);
-                fields.items[i] = NULL;
-            }
-            shellStringArrayFree(&fields);
+            shellBufferAppendChar(&quoted, &length, &capacity, *cursor);
         }
-        free(copy);
     }
+    shellBufferAppendChar(&quoted, &length, &capacity, '\'');
+    return quoted;
+}
 
-    /* Keys 0, 1, 2... are a plain list. Anything else keeps its keys, which is how a
-     * sparse array holds together in a registry that has no gaps. */
-    bool dense = !existing_associative;
-    for (size_t i = 0; i < keys.count && dense; ++i) {
-        char buffer[32];
-        snprintf(buffer, sizeof(buffer), "%zu", i);
-        dense = strcmp(keys.items[i], buffer) == 0;
+/* A piece of a word for a message. Its quotes are marks by now. */
+static char *shellWordAsWritten(const char *text, size_t len) {
+    char *out = (char *)malloc(len + 1);
+    size_t used = 0;
+    for (size_t i = 0; out && i < len; ++i) {
+        char c = text[i];
+        if (c == SHELL_QUOTE_MARK_BYTE && i + 1 < len) {
+            c = text[++i];
+        } else if (c == SHELL_QUOTE_MARK_SINGLE) {
+            c = '\'';
+        } else if (c == SHELL_QUOTE_MARK_DOUBLE) {
+            c = '"';
+        }
+        out[used++] = c;
     }
-    (void)any_key;
+    if (out) {
+        out[used] = '\0';
+    }
+    return out;
+}
 
+/* What += makes of a value: the sum for declare -i, else the one text behind the other. */
+static char *shellAppendedValue(const char *name, const char *old_value, const char *value, const char *builtin_name) {
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
-    if (ok) {
-        shellBufferAppendSlice(&out, &length, &capacity, text, name_len);
-        shellBufferAppendChar(&out, &length, &capacity, '=');
-        if (mark_literal) {
-            shellBufferAppendChar(&out, &length, &capacity, SHELL_ARRAY_LITERAL_MARK);
+    if (shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER)) {
+        long long old_number = 0;
+        long long number = 0;
+        if (shellArithmeticEvaluateText(old_value, 0, &old_number, builtin_name) &&
+            shellArithmeticEvaluateText(value, 0, &number, builtin_name)) {
+            char buffer[32];
+            snprintf(buffer, sizeof(buffer), "%lld", (long long)((unsigned long long)old_number + (unsigned long long)number));
+            return strdup(buffer);
         }
-        shellBufferAppendChar(&out, &length, &capacity, '(');
-        for (size_t i = 0; i < values.count; ++i) {
-            if (i > 0) {
-                shellBufferAppendChar(&out, &length, &capacity, ' ');
-            }
-            if (!dense) {
-                shellBufferAppendChar(&out, &length, &capacity, '[');
-                shellBufferAppendQuoted(&out, &length, &capacity, keys.items[i]);
-                shellBufferAppendString(&out, &length, &capacity, "]=");
-            }
-            shellBufferAppendQuoted(&out, &length, &capacity, values.items[i]);
-        }
-        shellBufferAppendChar(&out, &length, &capacity, ')');
+        shellArithmeticExpansionFail();
+    } else {
+        shellBufferAppendString(&out, &length, &capacity, old_value);
+        shellBufferAppendString(&out, &length, &capacity, value);
     }
-    shellStringArrayFree(&keys);
-    shellStringArrayFree(&values);
+    return out ? out : strdup("");
+}
+
+/* The key an assignment goes to: text for an associative array, else the index its arithmetic gives. With no such
+ * place or wrong arithmetic the rest of the line goes, as under bash, and this gives NULL. */
+static char *shellAssignmentKey(const char *name, const char *subscript, const char *written) {
+    const ShellArrayVariable *var = shellArrayRegistryFindConst(name);
+    char *key = NULL;
+    if (shellArrayIsKeyed(var)) {
+        key = *subscript ? strdup(subscript) : NULL;
+    } else if (*written && strcmp(written, "@") != 0 && strcmp(written, "*") != 0) {
+        long long index = 0;
+        if (!shellArithmeticEvaluateText(subscript, 0, &index, "")) {
+            shellArithmeticExpansionFail();
+            return NULL;
+        }
+        bool is_set = var != NULL;
+        if (index < 0 && !var) {
+            free(shellLookupParameterValueInternal(name, strlen(name), &is_set));
+        }
+        key = shellIndexKey(index, var ? shellArrayEnd(var) : is_set ? 1 : 0);
+    }
+    if (!key) {
+        shellReportRecoverableError(gShellCurrentVm, true, "%s[%s]: bad array subscript", name, written);
+        shellArithmeticExpansionFail();
+    }
+    return key;
+}
+
+/* NAME[SUBSCRIPT]+=VALUE, as set -x shows it. No subscript is NULL. */
+static char *shellTracedAssignment(const char *name, const char *subscript, bool append, const char *value) {
+    char *quoted = *value ? shellTraceQuote(value) : NULL;
+    char *shown = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    shellBufferAppendString(&shown, &length, &capacity, name);
+    if (subscript) {
+        shellBufferAppendChar(&shown, &length, &capacity, '[');
+        shellBufferAppendString(&shown, &length, &capacity, subscript);
+        shellBufferAppendChar(&shown, &length, &capacity, ']');
+    }
+    shellBufferAppendString(&shown, &length, &capacity, append ? "+=" : "=");
+    shellBufferAppendString(&shown, &length, &capacity, quoted ? quoted : "");
+    free(quoted);
+    return shown;
+}
+
+/* a[i + 1]=x, a[$k]+=y. The value comes first, and then the subscript, once. False only without memory. */
+static bool shellAddElementAssignment(ShellCommand *cmd, const char *text, size_t name_len, const ShellElementWord *word) {
+    char *name = strndup(text, name_len);
+    char *written = shellWordAsWritten(word->subscript, word->subscript_len);
+    char *value = NULL;
+    char *subscript = NULL;
+    char *key = NULL;
+    bool ok = name && written;
+    if (ok && cmd->argc > 0) {
+        /* A command's environment has no elements. */
+        shellReportRecoverableError(gShellCurrentVm, true, "`%s[%s]': not a valid identifier", name, written);
+    } else if (ok && word->value_len > 1 && word->value[1] == '(') {
+        shellReportRecoverableError(gShellCurrentVm, true, "%s[%s]: cannot assign list to array member", name, written);
+        shellArithmeticExpansionFail();
+    } else if (ok) {
+        value = shellExpandAssignmentPart(word->value, word->value_len);
+        if (value && !gShellExpansionFailed) {
+            subscript = shellExpandAssignmentPart(word->subscript - 1, word->subscript_len + 1);
+        }
+        if (subscript && !gShellExpansionFailed) {
+            key = shellAssignmentKey(name, subscript, written);
+        }
+        ok = gShellExpansionFailed || key;
+    }
+    char *added = key && word->append && gShellRuntime.xtrace_enabled ? strdup(value) : NULL;
+    if (key && word->append) {
+        char *old_value = shellElementValue(name, name_len, key);
+        char *joined = shellAppendedValue(name, old_value ? old_value : "", value, "");
+        free(old_value);
+        free(value);
+        value = joined;
+        ok = value != NULL;
+    }
+    if (ok && key && !gShellExpansionFailed) {
+        char *entry_text = NULL;
+        size_t length = 0;
+        size_t capacity = 0;
+        shellBufferAppendString(&entry_text, &length, &capacity, name);
+        shellBufferAppendChar(&entry_text, &length, &capacity, '[');
+        shellBufferAppendString(&entry_text, &length, &capacity, key);
+        shellBufferAppendString(&entry_text, &length, &capacity, "]=");
+        shellBufferAppendString(&entry_text, &length, &capacity, value);
+        ok = entry_text && shellCommandAppendAssignmentOwned(cmd, entry_text, false);
+        if (ok) {
+            ShellAssignmentEntry *entry = &cmd->assignments[cmd->assignment_count - 1];
+            entry->is_element = true;
+            entry->key_len = strlen(key);
+            if (gShellRuntime.xtrace_enabled) {
+                entry->shown = shellTracedAssignment(name, written, word->append, added ? added : value);
+            }
+        }
+    }
+    free(added);
+    free(name);
+    free(written);
+    free(value);
+    free(subscript);
+    free(key);
+    return ok;
+}
+
+/* What a literal is put together in: under keys for declare -A, else in the order of the indices. */
+typedef struct {
+    bool keyed;
+    char **keys;
+    long long *indices;
+    char **values;
+    size_t count;
+    size_t capacity;
+} ShellLiteralArray;
+
+static void shellLiteralFree(ShellLiteralArray *array) {
+    for (size_t i = 0; i < array->count; ++i) {
+        free(array->keys[i]);
+        free(array->values[i]);
+    }
+    free(array->keys);
+    free(array->indices);
+    free(array->values);
+}
+
+/* Where a key or an index is, or where it would go. */
+static size_t shellLiteralFind(const ShellLiteralArray *array, const char *key, long long index, bool *found) {
+    size_t at = 0;
+    if (array->keyed) {
+        while (at < array->count && strcmp(array->keys[at], key) != 0) {
+            at++;
+        }
+        *found = at < array->count;
+        return at;
+    }
+    at = array->count;
+    while (at > 0 && array->indices[at - 1] >= index) {
+        at--;
+    }
+    *found = at < array->count && array->indices[at] == index;
+    return at;
+}
+
+/* Takes both texts. What is there under that key or index gets the new value. */
+static bool shellLiteralPut(ShellLiteralArray *array, char *key, long long index, char *value) {
+    bool found = false;
+    bool ok = value && (key || !array->keyed);
+    size_t at = ok ? shellLiteralFind(array, key, index, &found) : 0;
+    if (ok && found) {
+        free(key);
+        free(array->values[at]);
+        array->values[at] = value;
+        return true;
+    }
+    if (ok && array->count == array->capacity) {
+        size_t grown = array->capacity ? array->capacity * 2 : 16;
+        char **keys = (char **)realloc(array->keys, grown * sizeof(*keys));
+        array->keys = keys ? keys : array->keys;
+        long long *indices = (long long *)realloc(array->indices, grown * sizeof(*indices));
+        array->indices = indices ? indices : array->indices;
+        char **values = (char **)realloc(array->values, grown * sizeof(*values));
+        array->values = values ? values : array->values;
+        ok = keys && indices && values;
+        array->capacity = ok ? grown : array->capacity;
+    }
+    if (!ok) {
+        free(key);
+        free(value);
+        return false;
+    }
+    size_t behind = array->count - at;
+    memmove(array->keys + at + 1, array->keys + at, behind * sizeof(*array->keys));
+    memmove(array->indices + at + 1, array->indices + at, behind * sizeof(*array->indices));
+    memmove(array->values + at + 1, array->values + at, behind * sizeof(*array->values));
+    array->keys[at] = key;
+    array->indices[at] = index;
+    array->values[at] = value;
+    array->count++;
+    return true;
+}
+
+/* The literal the array parser reads. Indices 0, 1, 2... are a plain list, and anything else keeps its keys. */
+static char *shellLiteralText(const char *name, const ShellLiteralArray *array, bool declaration) {
+    char *out = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    bool dense = !array->keyed && (array->count == 0 || array->indices[array->count - 1] == (long long)array->count - 1);
+    shellBufferAppendString(&out, &length, &capacity, name);
+    shellBufferAppendChar(&out, &length, &capacity, '=');
+    if (declaration) {
+        shellBufferAppendChar(&out, &length, &capacity, SHELL_ARRAY_LITERAL_MARK);
+    }
+    shellBufferAppendChar(&out, &length, &capacity, '(');
+    for (size_t i = 0; i < array->count; ++i) {
+        if (i > 0) {
+            shellBufferAppendChar(&out, &length, &capacity, ' ');
+        }
+        if (!dense) {
+            char index[32];
+            snprintf(index, sizeof(index), "%lld", array->indices[i]);
+            shellBufferAppendChar(&out, &length, &capacity, '[');
+            shellBufferAppendQuoted(&out, &length, &capacity, array->keyed ? array->keys[i] : index);
+            shellBufferAppendString(&out, &length, &capacity, "]=");
+        }
+        shellBufferAppendQuoted(&out, &length, &capacity, array->values[i]);
+    }
+    shellBufferAppendChar(&out, &length, &capacity, ')');
     return out;
+}
+
+/* A word of a literal, expanded. */
+typedef struct {
+    char *subscript; /* NULL without one */
+    char *value;
+    bool append;
+} ShellLiteralWord;
+
+typedef struct {
+    ShellLiteralWord *items;
+    size_t count;
+    size_t capacity;
+} ShellLiteralWords;
+
+/* Takes both texts. */
+static bool shellLiteralAddWord(ShellLiteralWords *words, char *subscript, bool has_subscript, char *value, bool append) {
+    bool ok = value && (subscript || !has_subscript);
+    if (ok && words->count == words->capacity) {
+        size_t grown = words->capacity ? words->capacity * 2 : 16;
+        ShellLiteralWord *items = (ShellLiteralWord *)realloc(words->items, grown * sizeof(*items));
+        ok = items != NULL;
+        if (ok) {
+            words->items = items;
+            words->capacity = grown;
+        }
+    }
+    if (!ok) {
+        free(subscript);
+        free(value);
+        return false;
+    }
+    words->items[words->count++] = (ShellLiteralWord){subscript, value, append};
+    return true;
+}
+
+/* The words between the parentheses. For declare -A they are keys and values in turn, unless the first one starts
+ * with a `[`. False if an expansion has failed, or there is no memory. */
+static bool shellExpandLiteralWords(const char *name, const char *body, size_t body_len, bool keyed, ShellLiteralWords *out) {
+    bool pairs = false;
+    size_t pos = 0;
+    for (bool first = true;; first = false) {
+        while (pos < body_len && strchr(" \t\r\n", body[pos])) {
+            pos++;
+        }
+        if (pos >= body_len) {
+            return true;
+        }
+        const char *word = body + pos;
+        if (*word == '[') {
+            /* [i + 1]=x holds blanks. */
+            size_t close = shellSubscriptClose(body, body_len, pos + 1);
+            pos = close < body_len ? close : pos;
+        }
+        bool in_single = false;
+        bool in_double = false;
+        while (pos < body_len && (in_single || in_double || !strchr(" \t\r\n", body[pos]))) {
+            pos = shellBraceSkip(body, body_len, pos, &in_single, &in_double);
+        }
+        size_t len = (size_t)(body + pos - word);
+        pairs = first ? keyed && *word != '[' : pairs;
+        ShellElementWord element;
+        bool ok = true;
+        if (!pairs && shellSplitElementWord(word, len, 0, &element)) {
+            char *subscript = shellExpandAssignmentPart(element.subscript - 1, element.subscript_len + 1);
+            ok = shellLiteralAddWord(out, subscript, true, shellExpandAssignmentPart(element.value, element.value_len),
+                                     element.append);
+        } else if (keyed && !pairs) {
+            char *written = shellWordAsWritten(word, len);
+            shellReportRecoverableError(gShellCurrentVm, true,
+                                        "%s: '%s': must use subscript when assigning associative array", name,
+                                        written ? written : "");
+            free(written);
+        } else {
+            char *copy = strndup(word, len);
+            if (pairs) {
+                char *whole = copy ? shellExpandWhole(copy, 0, NULL, 0, NULL, NULL) : NULL;
+                ok = shellLiteralAddWord(out, NULL, false, whole, false);
+            } else {
+                ShellStringArray fields = (ShellStringArray){0};
+                ok = copy && shellExpandWordFields(copy, 0, NULL, 0, true, &fields);
+                for (size_t i = 0; i < fields.count && ok; ++i) {
+                    ok = shellLiteralAddWord(out, NULL, false, fields.items[i], false);
+                    fields.items[i] = NULL;
+                }
+                shellStringArrayFree(&fields);
+            }
+            free(copy);
+        }
+        if (!ok || gShellExpansionFailed) {
+            return false;
+        }
+    }
+}
+
+/* A declaration's option letter, if it is there. */
+static bool shellDeclarationHasOption(const ShellCommand *cmd, char option) {
+    for (size_t i = 1; i < cmd->argc && (cmd->argv[i][0] == '-' || cmd->argv[i][0] == '+'); ++i) {
+        if (cmd->argv[i][0] == '-' && strchr(cmd->argv[i], option)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether what the command declares is, or will be, the function's own. */
+static bool shellDeclarationIsLocal(const ShellCommand *cmd) {
+    return shellLocalScopeDepth() > 0 && strcmp(cmd->argv[0], "export") != 0 && strcmp(cmd->argv[0], "readonly") != 0 &&
+           !shellDeclarationHasOption(cmd, 'g');
+}
+
+/* NAME=(...) and NAME+=(...) as the literal the array parser reads, or NULL if an expansion has failed or there is no
+ * memory. Bash's arrays keep each element's quoting, a=("b c" d) has two, so the words are split off here. All of them
+ * are expanded, and then they go in one by one, each subscript worked out when its turn comes. */
+static char *shellExpandArrayLiteralAssignment(const ShellCommand *cmd, const char *text, bool declaration) {
+    const char *eq = strchr(text, '=');
+    const char *open = eq ? strchr(eq, '(') : NULL;
+    const char *close = open ? strrchr(open, ')') : NULL;
+    if (!close) {
+        return NULL;
+    }
+    bool append = eq > text && eq[-1] == '+';
+    char *name = strndup(text, (size_t)(eq - text) - (append ? 1 : 0));
+    if (!name) {
+        return NULL;
+    }
+    /* `local a+=(x)` starts from nothing unless the function has an a. */
+    bool visible = !(declaration && shellDeclarationIsLocal(cmd)) ||
+                   shellLocalScopeFrameFind(&gShellLocalScopeStack[gShellLocalScopeDepth - 1], name);
+    const ShellArrayVariable *existing = visible ? shellArrayRegistryFindConst(name) : NULL;
+    ShellLiteralArray array = (ShellLiteralArray){0};
+    array.keyed = shellArrayIsKeyed(existing) || (declaration && shellDeclarationHasOption(cmd, 'A'));
+    bool ok = true;
+    for (size_t i = 0; append && existing && i < existing->count && ok; ++i) {
+        char index[32];
+        snprintf(index, sizeof(index), "%zu", i);
+        const char *key = existing->keys && existing->keys[i] ? existing->keys[i] : index;
+        ok = shellLiteralPut(&array, array.keyed ? strdup(key) : NULL, strtoll(key, NULL, 10),
+                             strdup(existing->values[i] ? existing->values[i] : ""));
+    }
+    if (append && !existing && visible) {
+        bool is_set = false;
+        char *held = shellLookupParameterValueInternal(name, strlen(name), &is_set);
+        if (is_set) {
+            ok = shellLiteralPut(&array, array.keyed ? strdup("0") : NULL, 0, held);
+        } else {
+            free(held);
+        }
+    }
+
+    ShellLiteralWords words = (ShellLiteralWords){0};
+    bool expanded = ok && shellExpandLiteralWords(name, open + 1, (size_t)(close - open - 1), array.keyed, &words);
+    long long next = array.count > 0 && !array.keyed ? array.indices[array.count - 1] + 1 : 0;
+    for (size_t i = 0; expanded && ok && i < words.count; ++i) {
+        ShellLiteralWord *word = &words.items[i];
+        char *key = word->subscript;
+        word->subscript = NULL;
+        long long index = next;
+        bool refused = false;
+        if (array.keyed && !key) {
+            /* A pair: the next word is its value. */
+            key = word->value;
+            word->value = NULL;
+            word = i + 1 < words.count ? &words.items[++i] : word;
+            word->value = word->value ? word->value : strdup("");
+        }
+        if (array.keyed) {
+            refused = !*key;
+        } else if (key) {
+            refused = !*key || strcmp(key, "@") == 0 || strcmp(key, "*") == 0;
+            if (!refused && !shellArithmeticEvaluateText(key, 0, &index, "")) {
+                shellArithmeticExpansionFail();
+                free(key);
+                break;
+            }
+            index += index < 0 && array.count > 0 ? array.indices[array.count - 1] + 1 : 0;
+            refused = refused || index < 0;
+        }
+        if (refused) {
+            shellReportRecoverableError(gShellCurrentVm, true, "[%s]%s=%s: bad array subscript", key, word->append ? "+" : "",
+                                        word->value);
+            free(key);
+            continue;
+        }
+        char *value = word->value;
+        word->value = NULL;
+        if (value && word->append) {
+            bool found = false;
+            size_t at = shellLiteralFind(&array, key, index, &found);
+            char *joined = shellAppendedValue(name, found ? array.values[at] : "", value, "");
+            free(value);
+            value = joined;
+        }
+        if (value && !declaration && !gShellExpansionFailed) {
+            char *attributed = shellApplyVariableAttributes(name, value);
+            if (attributed) {
+                free(value);
+                value = attributed;
+            }
+        }
+        if (gShellExpansionFailed) {
+            free(key);
+            free(value);
+            break;
+        }
+        if (!array.keyed) {
+            free(key);
+            key = NULL;
+        }
+        ok = shellLiteralPut(&array, key, index, value);
+        next = index + 1;
+    }
+    char *literal = expanded && ok ? shellLiteralText(name, &array, declaration) : NULL;
+    if (literal && gShellExpansionFailed) {
+        /* A wrong subscript or number: what came before it is assigned, as under bash. */
+        if (!declaration) {
+            shellAssignVariable(name, literal + strlen(name) + 1, true);
+        }
+        free(literal);
+        literal = NULL;
+    }
+    for (size_t i = 0; i < words.count; ++i) {
+        free(words.items[i].subscript);
+        free(words.items[i].value);
+    }
+    free(words.items);
+    shellLiteralFree(&array);
+    free(name);
+    return literal;
 }
 
 /* x+=y as the x=... it comes to. The array forms are handled before this. */
@@ -5049,44 +5440,26 @@ static bool shellResolveAppendAssignment(char **assignment) {
     if (!eq || eq == text || eq[-1] != '+') {
         return true;
     }
-    size_t full_len = (size_t)(eq - 1 - text);
-    size_t name_len = 0;
-    size_t consumed = 0;
-    const char *subscript = NULL;
-    size_t subscript_len = 0;
-    if (!shellParamParseName(text, full_len, &name_len, &subscript, &subscript_len, &consumed) ||
-        consumed != full_len) {
-        return true;
+    char *name = strndup(text, (size_t)(eq - 1 - text));
+    if (!name || !shellIsValidEnvName(name)) {
+        bool have_memory = name != NULL;
+        free(name);
+        return have_memory;
     }
-    ShellParamSubject subject;
-    if (!shellParamLoadSubject(text, name_len, subscript, subscript_len, &subject)) {
-        return false;
-    }
-    const char *value = eq + 1;
-    const char *old_value = (subject.value && subject.is_set) ? subject.value : "";
-    char *name = strndup(text, name_len);
+    bool is_set = false;
+    char *old_value = shellLookupParameterValueInternal(name, strlen(name), &is_set);
+    char *value = shellAppendedValue(name, is_set && old_value ? old_value : "", eq + 1, "");
     char *out = NULL;
     size_t length = 0;
     size_t capacity = 0;
-    shellBufferAppendSlice(&out, &length, &capacity, text, full_len);
-    shellBufferAppendChar(&out, &length, &capacity, '=');
-    if (name && shellVariableHasAttribute(name, SHELL_VAR_ATTR_INTEGER)) {
-        /* Evaluated here, so the plain assignment sees a number. */
-        long long old_number = 0;
-        long long number = 0;
-        if (shellArithmeticEvaluateText(old_value, 0, &old_number, "") && shellArithmeticEvaluateText(value, 0, &number, "")) {
-            char buffer[32];
-            snprintf(buffer, sizeof(buffer), "%lld", (long long)((unsigned long long)old_number + (unsigned long long)number));
-            shellBufferAppendString(&out, &length, &capacity, buffer);
-        } else {
-            shellArithmeticExpansionFail();
-        }
-    } else {
-        shellBufferAppendString(&out, &length, &capacity, old_value);
+    if (value) {
+        shellBufferAppendString(&out, &length, &capacity, name);
+        shellBufferAppendChar(&out, &length, &capacity, '=');
         shellBufferAppendString(&out, &length, &capacity, value);
     }
     free(name);
-    shellParamSubjectFree(&subject);
+    free(old_value);
+    free(value);
     if (!out) {
         return false;
     }
@@ -5100,8 +5473,7 @@ static bool shellCommandIsDeclaration(const char *name) {
            strcmp(name, "export") == 0 || strcmp(name, "readonly") == 0;
 }
 
-/* What the [[ builtin reads as an operator. One that came out of quotes or an expansion
- * is an operand: `x='!'; [[ $x == '!' ]]`. */
+/* What [[ reads as an operator. One that came out of quotes or an expansion is an operand: `x='!'; [[ $x == '!' ]]`. */
 static bool shellCondTextLooksLikeOperator(const char *text) {
     static const char *const kOps[] = {"&&", "||", "(", ")", "!", "==", "=", "!=", "=~", "<", ">"};
     if (text[0] == '-') {
@@ -5130,47 +5502,14 @@ static char *shellRegexFromExpanded(const char *expanded, const bool *map, size_
     return out ? out : strdup("");
 }
 
-static bool shellAddDoubleBracketWord(ShellCommand *cmd, const char *text, uint8_t flags, const char *meta,
-                                      size_t meta_len, bool *saw_command_word) {
-    bool *quoted_map = NULL;
-    size_t quoted_len = 0;
-    /* Bash expands an operand only when it gets there: [[ -z ${x-} || $x == a ]] under set -u. */
-    bool saved_suppressed = gShellNounsetSuppressed;
-    gShellNounsetSuppressed = true;
-    gShellProcSubDisabled = true;
-    char *expanded = shellExpandWord(text, flags, meta, meta_len, &quoted_map, &quoted_len, NULL);
-    gShellProcSubDisabled = false;
-    gShellNounsetSuppressed = saved_suppressed;
-    if (!expanded) {
-        return false;
-    }
-    shellFlattenArraySeparators(expanded);
-    if (cmd->argc > 0 && strcmp(cmd->argv[cmd->argc - 1], "=~") == 0) {
-        char *regex = shellRegexFromExpanded(expanded, quoted_map, quoted_len);
-        free(expanded);
-        expanded = regex;
-    } else if (quoted_map && cmd->argc > 0 && !shellMarkQuotedGlobChars(&expanded, &quoted_map, &quoted_len, NULL)) {
-        free(expanded);
-        free(quoted_map);
-        return false;
-    }
-    free(quoted_map);
-    if (!expanded) {
-        return false;
-    }
-    if (cmd->argc > 0 && strcmp(text, expanded) != 0 && shellCondTextLooksLikeOperator(expanded)) {
-        size_t n = strlen(expanded);
-        char *protected_text = (char *)malloc(n + 2);
-        if (!protected_text) {
-            free(expanded);
-            return false;
-        }
-        protected_text[0] = SHELL_GLOB_LITERAL_MARK;
-        memcpy(protected_text + 1, expanded, n + 1);
-        free(expanded);
-        expanded = protected_text;
-    }
-    if (!shellCommandAppendArgOwned(cmd, expanded)) {
+/* Bash expands an operand when the test gets to it, and not at all if it doesn't: [[ -z ${x-} || $x == a ]]. So this
+ * only takes it down. An unquoted operator is taken as its text, which no operand can be: see shellCondOperand. */
+static bool shellAddDoubleBracketWord(ShellCommand *cmd, const char *spec, const char *text, bool *saw_command_word) {
+    static const char marks[] = {SHELL_QUOTE_MARK_SINGLE, SHELL_QUOTE_MARK_DOUBLE, SHELL_QUOTE_MARK_BYTE, '$', '`', '\0'};
+    const bool is_operator =
+        cmd->argc == 0 || strcmp(text, "]]") == 0 || (shellCondTextLooksLikeOperator(text) && !strpbrk(text, marks));
+    char *word = strdup(is_operator ? text : spec);
+    if (!word || !shellCommandAppendArgOwned(cmd, word)) {
         return false;
     }
     if (saw_command_word) {
@@ -5195,34 +5534,62 @@ static bool shellAddArg(ShellCommand *cmd, const char *arg, bool *saw_command_wo
     bool at_assignment = assignment_word && !has_command;
     bool declaration = assignment_word && has_command && cmd->argc > 0 && shellCommandIsDeclaration(cmd->argv[0]);
 
+    size_t name_len = 0;
+    ShellElementWord element;
+    if (at_assignment && consumeShellIdentifier(text, strlen(text), &name_len, false) &&
+        shellSplitElementWord(text, strlen(text), name_len, &element)) {
+        return shellAddElementAssignment(cmd, text, name_len, &element);
+    }
     if ((at_assignment || declaration) && shellAssignmentIsArrayLiteral(text, flags)) {
-        char *assignment = shellExpandArrayLiteralAssignment(text, flags, declaration);
+        char *assignment = shellExpandArrayLiteralAssignment(cmd, text, declaration);
         if (!assignment) {
+            return gShellExpansionFailed;
+        }
+        if (declaration) {
+            return shellCommandAppendArgOwned(cmd, assignment);
+        }
+        if (!shellCommandAppendAssignmentOwned(cmd, assignment, true)) {
             return false;
         }
-        return declaration ? shellCommandAppendArgOwned(cmd, assignment)
-                           : shellCommandAppendAssignmentOwned(cmd, assignment, true);
+        if (gShellRuntime.xtrace_enabled) {
+            cmd->assignments[cmd->assignment_count - 1].shown = shellWordAsWritten(text, strlen(text));
+        }
+        return true;
     }
 
     if ((cmd->argc == 0 && !has_command && strcmp(text, "[[") == 0) ||
         (cmd->argc > 0 && !at_assignment && strcmp(cmd->argv[0], "[[") == 0)) {
         cmd->disable_field_splitting = true;
-        return shellAddDoubleBracketWord(cmd, text, flags, meta, meta_len, saw_command_word);
+        return shellAddDoubleBracketWord(cmd, arg, text, saw_command_word);
     }
 
     if (at_assignment || declaration || cmd->disable_field_splitting) {
-        char *expanded = shellExpandWord(text, flags, meta, meta_len, NULL, NULL, NULL);
+        char *expanded = shellExpandWhole(text, flags, meta, meta_len, NULL, NULL);
         if (!expanded) {
             return false;
         }
-        shellFlattenArraySeparators(expanded);
-        if ((at_assignment || declaration) && !shellResolveAppendAssignment(&expanded)) {
+        /* A declaration's own += waits for the attributes it gives. */
+        const char *plus = at_assignment && gShellRuntime.xtrace_enabled ? strstr(expanded, "+=") : NULL;
+        char *shown = NULL;
+        if (plus && consumeShellIdentifier(expanded, strlen(expanded), &name_len, false) && plus == expanded + name_len) {
+            char *name = strndup(expanded, name_len);
+            shown = name ? shellTracedAssignment(name, NULL, true, plus + 2) : NULL;
+            free(name);
+        }
+        if (at_assignment && !shellResolveAppendAssignment(&expanded)) {
             free(expanded);
+            free(shown);
             return false;
         }
         if (at_assignment && shellLooksLikeAssignment(expanded)) {
-            return shellCommandAppendAssignmentOwned(cmd, expanded, false);
+            if (!shellCommandAppendAssignmentOwned(cmd, expanded, false)) {
+                free(shown);
+                return false;
+            }
+            cmd->assignments[cmd->assignment_count - 1].shown = shown;
+            return true;
         }
+        free(shown);
         if (declaration || cmd->disable_field_splitting) {
             if (!shellCommandAppendArgOwned(cmd, expanded)) {
                 return false;
@@ -5452,9 +5819,7 @@ static bool shellAddRedirection(ShellCommand *cmd, const char *spec) {
             return false;
         }
         if (strcmp(type_text, "<<<") == 0) {
-            expanded_target =
-                shellExpandWord(target_text, target_flags, target_meta, target_meta_len, NULL, NULL, NULL);
-            shellFlattenArraySeparators(expanded_target);
+            expanded_target = shellExpandWhole(target_text, target_flags, target_meta, target_meta_len, NULL, NULL);
         } else {
             expanded_target = shellExpandRedirectTarget(target_text, target_flags, target_meta, target_meta_len,
                                                         &ambiguous_target);

@@ -15,10 +15,9 @@
 //   name      enum identifier / mnemonic
 //   value     published ordinal.  NEVER renumber an existing opcode: ordinals
 //             are pinned by _Static_asserts in bytecode.h and are part of the
-//             on-disk bytecode-cache format.  The published page is 0x00-0x63.
-//             Planned reserved ranges (plan §5.1): 0x64-0x7F core,
-//             0x80-0x9F concurrency, 0xA0-0xBF reserved, 0xC0-0xFE
-//             experimental, 0xFF escape prefix.
+//             on-disk bytecode-cache format.  0x6A-0x94 are the VM's own
+//             fused opcodes, which no file may hold.  The next free number
+//             is 0x96.
 //   operands  operand encoding spec, one char per operand in encoding order
 //             (multi-byte operands are big-endian):
 //               'b'  u8   raw byte (slot, arg count, dims, field/host id, width)
@@ -99,7 +98,8 @@
 //                             not derivable statically, so the verifier
 //                             treats it as depth-preserving (net 0).
 //   INIT_LOCAL_ARRAY,
-//   INIT_FIELD_ARRAY        - each array dimension whose bounds are the
+//   INIT_FIELD_ARRAY,
+//   INIT_FIELD_ARRAY16      - each array dimension whose bounds are the
 //                             0xFFFF/0xFFFF runtime-computed sentinel pops
 //                             one extra size value; the verifier re-walks
 //                             the "?" payload (same bespoke decode as
@@ -416,3 +416,7 @@ OP(FIELD_ELEM_STORE_PTR,       0x91, "b",    0,  1)
 OP(FIELD_ELEM_LOAD_LOCAL,      0x92, "b",    0,  1)
 OP(FIELD_ELEM_STORE_LOCAL,     0x93, "b",    0,  1)
 OP(CONST_ELEM_LOAD,            0x94, "k",    0,  1)
+
+// --- Bytecode again ---
+// INIT_FIELD_ARRAY for a field behind place 255: its place takes two bytes.
+OP(INIT_FIELD_ARRAY16,         0x95, "?",   -1,  1)

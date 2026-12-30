@@ -47,6 +47,10 @@ typedef struct AST {
     // A Pascal `v: T absolute other` variable: extra holds the AST_VARIABLE
     // naming `other`; the semantic pass rewrites v's uses (semantic.c).
     bool is_absolute;
+    // Pascal: the source has a bare name here, which the parser took for a
+    // call of that function (AST_PROCEDURE_CALL) or for that procedure's
+    // address (AST_ADDR_OF). In a WITH or a method it may be a field after all.
+    bool bare_name;
     // Pascal: the {$Q}/{$R} switches where the parser made this node
     // (PSCAL_LEXER_CHECK_* in lexer/lexer.h). Arithmetic, assignments and
     // calls read them; nodes made after the parse have none.
@@ -100,6 +104,7 @@ void dumpAST(AST *node, int indent);
 void dumpASTFromRoot(AST *node);
 void debugAST(AST *node, int indent);
 void setTypeAST(AST *node, VarType type);
+void becomeExtended(AST *node);
 void annotateTypes(AST *node, AST *currentScopeNode, AST *globalProgramNode);
 AST *copyAST(AST *node);
 bool verifyASTLinks(AST *node, AST *expectedParent);

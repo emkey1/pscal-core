@@ -96,7 +96,6 @@ extern PSCAL_THREAD_LOCAL bool gCurrentTextUnderline;
 extern PSCAL_THREAD_LOCAL bool gCurrentTextBlink;
 extern PSCAL_THREAD_LOCAL bool gConsoleAttrDirty;
 extern PSCAL_THREAD_LOCAL bool gConsoleAttrDirtyFromReset;
-extern PSCAL_THREAD_LOCAL bool gTextAttrInitialized;
 extern PSCAL_THREAD_LOCAL int gWindowLeft;
 extern PSCAL_THREAD_LOCAL int gWindowTop;
 extern PSCAL_THREAD_LOCAL int gWindowRight;
@@ -114,7 +113,6 @@ typedef struct CrtAttributes {
     bool textBlink;
     bool attrDirty;
     bool attrDirtyFromReset;
-    bool textAttrInitialized;
     int windowLeft;
     int windowTop;
     int windowRight;

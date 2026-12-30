@@ -8,7 +8,7 @@ pscaljson2bc — compile AST JSON (from `--dump-ast-json`) into Pscal VM bytecod
 
 ```
 pscaljson2bc [--dump-bytecode | --dump-bytecode-only] [--frontend KIND] [-o OUT.bc] [FILE]
-pscaljson2bc -h | --help
+pscaljson2bc -h | --help | -v | --version
 ```
 
 - `FILE`: Path to an AST JSON file. If omitted or set to `-`, reads JSON from stdin.
@@ -58,6 +58,9 @@ they reach a name that is missing:
   - Write the bytecode file `OUT.bc`. If omitted, the same bytes go to stdout.
 - `-h`, `--help`
   - Show a short usage summary and exit.
+- `-v`, `--version`
+  - Show the version, the number of the bytecode's version and that of the file
+    format, and exit.
 
 ## Examples
 

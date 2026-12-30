@@ -292,7 +292,36 @@ void pscalStringEnsureObj(Value *v);
 // record or an enum shares the pointer. Safe from any thread; lookups of an
 // already-interned name take no lock.
 const char *pscalInternName(const char *name);
+/* A name as its file writes it. A Pascal unit and the program that uses it may each have a Total, and a routine's own
+ * types end with the routine: where two would meet, the parser gives one a name no program can write, `total$ua` or
+ * `tval$3`. The part from the `$` to the next period is for the tables; messages show the name without it. */
+const char *pscalPlainName(const char *name);
 const char *pscalEnumValueName(const Value *v);
+int pscalEnumMemberCount(const Value *v);
+
+/* A line number in a token, a tree or a message also says which file it is in. A line of the program's own file is the
+ * plain number; one of a unit, an import or an included file has the file's number in the upper bits. So lines are
+ * compared with pscalIsLineBelow, printed with pscalLineName or pscalPlaceName, and plain in the bytecode, which has
+ * a table of its files. Rea and Aether keep plain numbers only. */
+int pscalLineIn(const char *path, int line); /* `path` NULL: the program's own file */
+int pscalNextLine(int line);                 /* the one below; a file's last countable line stays */
+int pscalPlainLine(int line);
+const char *pscalFileOfLine(int line);       /* NULL: the program's own file */
+bool pscalLinesNameFiles(void);              /* there are other files than the program's own */
+bool pscalIsLineBelow(int line, int other);  /* further down in the same file */
+const char *pscalLineName(int line);              /* "L5", in a unit "ua.pas:5" */
+const char *pscalPlaceName(int line, int column); /* "line 5, column 3", in a unit "line 5, column 3 of ua.pas" */
+void pscalForgetLineFiles(void);             /* with the compiler's other state */
+
+/* Text put together from several files has marks in it: what stands behind one is at that line and column. */
+#define PSCAL_PLACE_MARK '\x01'
+#define PSCAL_PLACE_MARK_SIZE 32
+void pscalPlaceMark(char mark[PSCAL_PLACE_MARK_SIZE], int line, int column);
+size_t pscalReadPlaceMark(const char *text, int *line, int *column); /* the mark's length; 0 when there is none */
+void pscalDropPlaceMarks(char *text);
+
+/* The ordinal that `name`, in any case, has in the enumeration `v` belongs to, or -1. */
+int pscalEnumOrdinalOf(const Value *v, const char *name, size_t length);
 
 // Bumped whenever a symbol table or the type table gains an entry, and at
 // each compile's start and end. A record type's cached layout (see
@@ -591,6 +620,9 @@ static inline Value makeNil(void) {
 // private copy; a no-op otherwise (unique already, or not a CoW-eligible
 // type). TYPE_ARRAY with is_dynamic==true and TYPE_FILE are permanent
 // exemptions -- see Docs/pscal_vm2_plan.md sec 5.10.5.
+// The copy goes to *target, and addresses into it stay behind in the old
+// storage. A program's variable is written after vmOwnCellForWrite (vm/vm.h),
+// which leaves it where it is and gives the copy to those that share it.
 void valueEnsureUnique(Value *target);
 // Whole-value assignment of a record or static array into an existing one of
 // the same shape, copying field by field / element by element into the
@@ -601,11 +633,17 @@ void valueEnsureUnique(Value *target);
 // aggregate, the shapes differ, or the target's storage is shared (the caller
 // then replaces the value as before).
 bool valueAssignAggregateInPlace(Value *target, const Value *src);
-// Like valueAssignAggregateInPlace for two arrays, but also writes into a
+// The same for a VM's program, where parameters on the VM's stack may share
+// the target's storage or that of a part of it (`Show(a[1])` in a routine that
+// then assigns all of a): they get storage of their own, the target keeps its
+// (vmOwnCellForWrite). So does a string of fixed length while one of its
+// characters has an address. A part that something else shares is replaced.
+bool valueAssignAggregateInPlaceFor(struct VM_s *vm, Value *target, const Value *src);
+// Like valueAssignAggregateInPlaceFor for two arrays, but also writes into a
 // dynamic or shared target: used for a row/slice view (`m[1] := row`), whose
 // storage belongs to the array it was cut from. Returns false when the shapes
 // (element count per dimension, packing) differ.
-bool valueAssignArrayElementsInPlace(Value *target, const Value *src);
+bool valueAssignArrayElementsInPlaceFor(struct VM_s *vm, Value *target, const Value *src);
 // Exchanges the contents of two Value cells (the `Swap` builtin). A raw
 // three-way struct swap conserves whatever references each cell already
 // held (no clone, no retain/release needed either side), so this is just a
@@ -617,21 +655,43 @@ void pscalValueSwap(Value *a, Value *b);
 Value makePointer(void* address, AST* base_type_node); // <<< ADD THIS PROTOTYPE >>>
 // Like makePointer(), but for an address that points directly INTO a live
 // dynamic array's own storage (a GET_ELEMENT_ADDRESS/GET_ELEMENT_ADDRESS_CONST
-// result) rather than a freestanding allocation. `owner`'s ObjHeader
-// reference is TRANSFERRED into the resulting PointerObj (caller must
-// already hold a retained reference to hand off, e.g. from
-// copyDynamicArraySnapshotValue() -- this function does not retain it
-// itself); freeValue() releases it (dynamic_array_refcount_mutex-protected)
-// when the pointer Value is torn down, keeping `owner` alive for exactly as
-// long as this pointer is, even across a concurrent SetLength() on the same
-// array. See PointerObj.retained_array's comment (core/types.h).
+// result) rather than a freestanding allocation. The caller's pin on `owner`
+// goes to the resulting PointerObj (from pscalPointerRetainArray(), or the
+// reference of a copyDynamicArraySnapshotValue() turned into one by
+// pscalStorageCountAsPin() -- this function takes none itself); freeValue()
+// gives it back when the pointer Value is torn down, keeping `owner` alive
+// for exactly as long as this pointer is, even across a concurrent
+// SetLength() on the same array. See PointerObj.retained_array's comment
+// (core/types.h).
 Value makeRetainedArrayElementPointer(void* address, AST* base_type_node, struct ArrayObj* owner);
-// The reference a pointer holds on the array it points into. On a static array
-// it is also a pin (ArrayObj.pins): it keeps the storage alive without
-// counting as a share, so a write to the array does not clone it away from
-// the pointer.
+// The same for the address of a part of what one of `owner`'s elements holds,
+// an element of an inner array (PointerObj.inside_element).
+Value makeInnerElementPointer(void* address, AST* base_type_node, struct ArrayObj* owner);
+// A pin (StringObj.pins, RecordObj.pins, ArrayObj.pins): the reference that an
+// address into a string, a record or an array holds on its storage. It
+// keeps the storage alive without counting as a share of the value, so a write
+// to the variable does not move it away from the address. A pin is two counts,
+// and pscalStorageShares sees both of them changed or neither: in between,
+// another thread took a pin for a share, gave the variable new storage, and
+// left every address into it in memory that was freed.
+void pscalStoragePin(ObjHeader *storage);
+void pscalStorageUnpin(ObjHeader *storage);
+// How many hold the storage besides one variable and the addresses into it.
+uint32_t pscalStorageShares(ObjHeader *storage);
+// A reference that is held already becomes a pin.
+void pscalStorageCountAsPin(ObjHeader *storage);
+// The pin a pointer holds on the array it points into.
 void pscalPointerRetainArray(ArrayObj* owner);
 void pscalPointerReleaseArray(ArrayObj* owner);
+// The number of the element that `po` leads to in the array it keeps alive (of
+// the byte, in a packed one), or -1 when it leads to none of them. `total` gets
+// how many there are, with those a shorter SetLength left behind (ArrayObj.
+// kept_to) when `po` leads to one. An address past the last has number `total`.
+long long pscalPointerElement(const PointerObj* po, long long* total);
+// How many elements an address leads to, up to the end of its array: 0 for one
+// outside it, -1 when that isn't known.
+long long pscalPointerExtent(const PointerObj* po);
+void pscalPointerSetExtent(PointerObj* po, long long extent);
 // Releases what a pointer keeps alive besides its target address (the array
 // it points into, a pinned string, the recorded extent): for a pointer
 // variable that is about to point somewhere else in place, e.g. new(p).
@@ -660,6 +720,17 @@ Value makeStringLen(const char *val, size_t len);
 Value makeChar(int c);
 Value makeUnicodeString(const char *val);
 Value makeUnicodeStringLen(const char *val, size_t len);
+
+/* A text, or one letter, which then goes into `letter`. NULL for anything else. */
+const char *valueText(const Value *v, char letter[5]);
+
+/* The letter a char variable takes: a char, or a text of one letter. */
+bool valueLetter(const Value *v, int *letter);
+
+/* Whether a routine that wants a text can take this argument. One letter is a
+ * text too ('a' in Pascal, a letter of several bytes in the other languages):
+ * it becomes one where it stands, for the routine's caller to free. */
+bool vmArgIsText(Value *arg);
 Value makeWideChar(int c);
 static inline Value makeBoolean(int b) {
     Value v;
@@ -819,6 +890,8 @@ int calculateArrayTotalSize(const Value* array_val);
 
 // Unit Stuff
 char *findUnitFile(const char *unit_name);
+/* The folders it looks in, a line each with why there is no such unit in it; to be freed. */
+char *pascalUnitFolders(const char *unit_name);
 /* The directory of the Pascal program being compiled. findUnitFile looks
  * there first (and in the current directory) for <unit>.pas, .pp and .pl,
  * as Free Pascal finds a program's own units beside it. */
@@ -828,10 +901,11 @@ void exportUnitEnumMembers(AST *unit_ast);
  * for an installed binary and the repo's own lib/<language> for ./build/<binary>.
  * False if the binary's path can't be read or doesn't fit. */
 bool pscalLibDirBesideExecutable(const char *language, char *out, size_t out_size);
+/* Enters what the unit's interface declares under the names the parser gave it. Called again once the unit's routines
+ * have code, when the interface was needed before that (units that use each other). */
 void linkUnit(AST *unit_ast, int recursion_depth);
 Symbol *buildUnitSymbolTable(AST *interface_ast);
 void freeUnitSymbolTable(Symbol *symbol_table);
-bool isUnitDocumented(const char *unit_name);
 
 // General helpers
 // Helper function to map 0-15 to ANSI FG codes
@@ -841,7 +915,6 @@ int map16BgColorToAnsi(int pscalColorCode);
 bool applyCurrentTextAttributes(FILE* stream);
 void resetTextAttributes(FILE* stream);
 uint8_t computeCurrentTextAttr(void);
-void syncTextAttrSymbol(void);
 
 void markTextAttrDirty(void);
 

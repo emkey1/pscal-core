@@ -7,6 +7,9 @@
 #include "compiler/bytecode.h"
 #include "symbol/symbol.h"
 
+// The number of the file format that this build reads and writes.
+unsigned pscalBytecodeFileFormat(void);
+
 bool loadBytecodeFromCache(const char* source_path,
                            const char* compiler_id,
                            const char* frontend_path,
@@ -21,12 +24,13 @@ void saveBytecodeToCacheWithDependencies(const char* source_path,
                                          const char** dependencies,
                                          int dep_count,
                                          const BytecodeChunk* chunk);
+// A program to run elsewhere: no META section, so no local paths, and of each
+// module only the file's name (a FILE section), for run-time errors.
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk);
 bool loadBytecodeFromFile(const char* file_path, BytecodeChunk* chunk);
-// As saveBytecodeToFile(), onto an open stream at its current position (no
-// META section, so no local paths), plus each module's file name without its
-// directories (a FILE section) for a bundle's run-time errors; the container's
-// offsets are relative to where it starts. Returns false if a write failed.
+// As saveBytecodeToFile(), onto an open stream at its current position; the
+// container's offsets are relative to where it starts. Returns false if a
+// write failed.
 bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk* chunk);
 // As loadBytecodeFromFile(), from a container already in memory (the bytes
 // are copied). `label` names it in the messages printed on failure.

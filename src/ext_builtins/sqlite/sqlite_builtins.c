@@ -219,7 +219,7 @@ static Value vmSqliteOpen(struct VM_s *vm, int arg_count, Value *args) {
         return makeInt(-1);
     }
     if (arg_count > 0) pscalCharArgToString(&args[0]);
-    if (!isPascalStringType(VALUE_TYPE(args[0]))) {
+    if (!vmArgIsText(&args[0])) {
         runtimeError(vm, "SqliteOpen argument must be a string path.");
         return makeInt(-1);
     }
@@ -316,7 +316,7 @@ static Value sqliteExecCommon(struct VM_s *vm, int arg_count, Value *args, bool 
         return makeInt(-1);
     }
     if (arg_count > 1) pscalCharArgToString(&args[1]);
-    if (!IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (!IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "SqliteExec argument types are (int, string).");
         return makeInt(-1);
     }
@@ -365,7 +365,7 @@ static Value sqlitePrepareCommon(struct VM_s *vm, int arg_count, Value *args, bo
         return makeInt(-1);
     }
     if (arg_count > 1) pscalCharArgToString(&args[1]);
-    if (!IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (!IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "SqlitePrepare argument types are (int, string).");
         return makeInt(-1);
     }
@@ -663,7 +663,7 @@ static Value vmSqliteBindText(struct VM_s *vm, int arg_count, Value *args) {
         return makeInt(-1);
     }
     if (arg_count > 2) pscalCharArgToString(&args[2]);
-    if (!isPascalStringType(VALUE_TYPE(args[2]))) {
+    if (!vmArgIsText(&args[2])) {
         runtimeError(vm, "SqliteBindText value must be string.");
         return makeInt(-1);
     }

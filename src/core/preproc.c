@@ -1,6 +1,7 @@
 #include "core/preproc.h"
 #include "ast/ast.h"
 #include "backend_ast/builtin.h"
+#include "common/frontend_kind.h"
 #include "core/globals.h"
 #include "core/utils.h"
 #include "ext_builtins/registry.h"
@@ -14,6 +15,9 @@
 typedef struct {
     bool outer_active;
     bool branch_taken;
+    bool seen_else;
+    int line; /* of the directive that opened it */
+    const char *opened_by;
 } IfState;
 
 /* The #ifs around the line being read. Out of memory, one of them would go unnoticed. */
@@ -23,7 +27,7 @@ typedef struct {
     int capacity;
 } IfStack;
 
-static void pushIf(IfStack *stack, bool outer_active, bool taken) {
+static void pushIf(IfStack *stack, bool outer_active, bool taken, int line, const char *opened_by) {
     if (stack->depth == stack->capacity) {
         int capacity = stack->capacity ? stack->capacity * 2 : 16;
         IfState *grown = (IfState *)realloc(stack->levels, sizeof(IfState) * (size_t)capacity);
@@ -31,21 +35,7 @@ static void pushIf(IfStack *stack, bool outer_active, bool taken) {
         stack->levels = grown;
         stack->capacity = capacity;
     }
-    stack->levels[stack->depth++] = (IfState){outer_active, taken};
-}
-
-static bool isPreprocDirectiveName(const char *directive) {
-    if (!directive || !*directive) {
-        return false;
-    }
-
-    return strcmp(directive, "ifdef") == 0 ||
-           strcmp(directive, "ifndef") == 0 ||
-           strcmp(directive, "elif") == 0 ||
-           strcmp(directive, "elseif") == 0 ||
-           strcmp(directive, "else") == 0 ||
-           strcmp(directive, "endif") == 0 ||
-           strcmp(directive, "import") == 0;
+    stack->levels[stack->depth++] = (IfState){outer_active, taken, false, line, opened_by};
 }
 
 static bool isDefinedSimple(const char *name, const char **defines, int count) {
@@ -175,7 +165,85 @@ bool preprocConditionHolds(const char *arg, const char **defines, int define_cou
     return defined;
 }
 
-char *preprocessConditionals(const char *source, const char **defines, int define_count) {
+/* The next word of a condition, or NULL at its end or at a comment behind it. */
+static const char *conditionWord(const char **at, size_t *length) {
+    const char *p = *at;
+    while (isspace((unsigned char)*p)) p++;
+    if (!*p || *p == '{' || strncmp(p, "//", 2) == 0 || strncmp(p, "/*", 2) == 0 || strncmp(p, "(*", 2) == 0) return NULL;
+    const char *word = p;
+    while (*p && !isspace((unsigned char)*p)) p++;
+    *length = (size_t)(p - word);
+    *at = p;
+    return word;
+}
+
+bool preprocConditionIsWrong(const char *directive, const char *arg, char *text, size_t size) {
+    size_t length = 0;
+    const char *at = arg ? arg : "";
+    const char *word = conditionWord(&at, &length);
+    if (word && length == 8 && strncasecmp(word, "extended", 8) == 0) {
+        word = conditionWord(&at, &length);
+        if (word) conditionWord(&at, &length); /* the function, which may be left out */
+        if (!word) {
+            snprintf(text, size, "#%s extended needs the name of a group of built-ins, as in '#%s extended math'",
+                     directive, directive);
+            return true;
+        }
+    }
+    if (!word) {
+        snprintf(text, size, "#%s needs a name to look for", directive);
+        return true;
+    }
+    word = conditionWord(&at, &length);
+    if (!word) return false;
+    snprintf(text, size, "'%.*s' is too much here: #%s takes one name, or 'extended', a group and a routine",
+             (int)(length > 40 ? 40 : length), word, directive);
+    return true;
+}
+
+/* The comment a line leaves open: kind 0 for none, '*' for C's, '{' or '(' for Pascal's, which nest. */
+typedef struct {
+    char kind;
+    int level;
+} OpenComment;
+
+static void scanComments(const char *at, const char *end, OpenComment *open) {
+    bool pascal = frontendIsPascal();
+    while (at < end) {
+        char next = at + 1 < end ? at[1] : '\0';
+        if (open->kind == '{' || open->kind == '(') {
+            bool closes = open->kind == '{' ? *at == '}' : *at == '*' && next == ')';
+            bool opens = open->kind == '{' ? *at == '{' : *at == '(' && next == '*';
+            at += open->kind == '(' && (closes || opens) ? 2 : 1;
+            if (opens) open->level++;
+            if (closes && --open->level == 0) open->kind = 0;
+        } else if (open->kind) {
+            bool closes = *at == '*' && next == '/';
+            at += closes ? 2 : 1;
+            if (closes) open->kind = 0;
+        } else if (*at == '/' && next == '/') {
+            return;
+        } else if (*at == '\'' || (*at == '"' && !pascal)) {
+            char quote = *at++;
+            while (at < end && *at != quote) at += *at == '\\' && !pascal ? 2 : 1;
+            at++;
+        } else if (pascal ? *at == '{' || (*at == '(' && next == '*') : *at == '/' && next == '*') {
+            *open = (OpenComment){*at == '/' ? '*' : *at, 1};
+            at += *at == '{' ? 1 : 2;
+        } else {
+            at++;
+        }
+    }
+}
+
+static void noteFault(PreprocFault *fault, int line, const char *format, const char *word) {
+    if (!fault || fault->line > 0) return;
+    fault->line = line;
+    snprintf(fault->text, sizeof(fault->text), format, word);
+}
+
+char *preprocessConditionals(const char *source, const char **defines, int define_count, PreprocFault *fault) {
+    if (fault) *fault = (PreprocFault){0};
     if (!source) {
         return NULL;
     }
@@ -187,7 +255,9 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
     size_t out_pos = 0;
 
     IfStack ifs = {0};
+    OpenComment comment = {0, 0};
     bool emit = true;
+    int line = 0;
 
     const char *p = source;
     while (*p) {
@@ -196,14 +266,15 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
             p++;
         }
         const char *line_end = p;
-        bool has_newline = (*p == '\n');
+        line++;
 
+        bool keep = emit;
         const char *trim = line_start;
         while (trim < line_end && (*trim == ' ' || *trim == '\t')) {
             trim++;
         }
 
-        if (trim < line_end && *trim == '#') {
+        if (trim < line_end && *trim == '#' && !comment.kind) {
             trim++;
             while (trim < line_end && isspace((unsigned char)*trim)) {
                 trim++;
@@ -212,97 +283,60 @@ char *preprocessConditionals(const char *source, const char **defines, int defin
             while (trim < line_end && isalpha((unsigned char)*trim)) {
                 trim++;
             }
-            size_t wlen = (size_t)(trim - word_start);
-            char directive[16];
-            if (wlen >= sizeof(directive)) {
-                wlen = sizeof(directive) - 1;
-            }
-            memcpy(directive, word_start, wlen);
-            directive[wlen] = '\0';
-
-            if (!isPreprocDirectiveName(directive)) {
-                if (emit) {
-                    size_t copy_len = (size_t)(line_end - line_start);
-                    memcpy(out + out_pos, line_start, copy_len);
-                    out_pos += copy_len;
-                }
-                goto line_done;
+            static const char *const words[] = {"ifdef", "ifndef", "if", "elif", "elseif", "else", "endif", NULL};
+            const char *directive = NULL; /* NULL: `#import`, or a character of Pascal's such as #13 */
+            for (int i = 0; words[i] && !directive; i++) {
+                if (strlen(words[i]) == (size_t)(trim - word_start) &&
+                    strncmp(words[i], word_start, (size_t)(trim - word_start)) == 0) directive = words[i];
             }
 
-            while (trim < line_end && isspace((unsigned char)*trim)) {
-                trim++;
-            }
-            size_t arg_len = (size_t)(line_end - trim);
-            char *arg = NULL;
-            if (arg_len > 0) {
-                arg = (char *)malloc(arg_len + 1);
-                if (arg) {
-                    memcpy(arg, trim, arg_len);
-                    arg[arg_len] = '\0';
-                }
-            }
-            const char *arg_text = arg ? arg : "";
-
-            if (strcmp(directive, "ifdef") == 0) {
-                bool cond = preprocConditionHolds(arg_text, defines, define_count);
-                pushIf(&ifs, emit, cond && emit);
-                emit = cond && emit;
-            } else if (strcmp(directive, "ifndef") == 0) {
-                bool cond = !preprocConditionHolds(arg_text, defines, define_count);
-                pushIf(&ifs, emit, cond && emit);
-                emit = cond && emit;
-            } else if (strcmp(directive, "elif") == 0 || strcmp(directive, "elseif") == 0) {
-                if (ifs.depth > 0) {
-                    IfState *st = &ifs.levels[ifs.depth - 1];
-                    if (!st->outer_active || st->branch_taken) {
-                        emit = false;
-                    } else {
-                        bool cond = preprocConditionHolds(arg_text, defines, define_count);
-                        emit = st->outer_active && cond;
-                        if (emit) {
-                            st->branch_taken = true;
-                        }
-                    }
-                }
-            } else if (strcmp(directive, "else") == 0) {
-                if (ifs.depth > 0) {
-                    IfState *st = &ifs.levels[ifs.depth - 1];
-                    if (!st->outer_active || st->branch_taken) {
-                        emit = false;
-                    } else {
-                        emit = true;
-                        st->branch_taken = true;
-                    }
-                }
-            } else if (strcmp(directive, "endif") == 0) {
-                if (ifs.depth > 0) {
-                    IfState st = ifs.levels[--ifs.depth];
-                    emit = st.outer_active;
-                }
-            } else if (strcmp(directive, "import") == 0) {
-                if (emit) {
-                    size_t copy_len = (size_t)(line_end - line_start);
-                    memcpy(out + out_pos, line_start, copy_len);
-                    out_pos += copy_len;
-                }
-            }
-
+            char *arg = directive ? (char *)malloc((size_t)(line_end - trim) + 1) : NULL;
             if (arg) {
+                memcpy(arg, trim, (size_t)(line_end - trim));
+                arg[line_end - trim] = '\0';
+                keep = false;
+                bool opens = directive[0] == 'i';
+                bool tests = opens || strcmp(directive, "elif") == 0 || strcmp(directive, "elseif") == 0;
+                IfState *st = !opens && ifs.depth > 0 ? &ifs.levels[ifs.depth - 1] : NULL;
+                char why[sizeof(fault->text)];
+                if (strcmp(directive, "if") == 0) {
+                    noteFault(fault, line, "#%s is not supported: use #ifdef or #ifndef", directive);
+                } else if (tests && preprocConditionIsWrong(directive, arg, why, sizeof(why))) {
+                    noteFault(fault, line, "%s", why);
+                }
+                if (opens) {
+                    bool cond = emit && preprocConditionHolds(arg, defines, define_count) == (directive[2] == 'd');
+                    pushIf(&ifs, emit, cond, line, directive);
+                    emit = cond;
+                } else if (!st) {
+                    noteFault(fault, line, "no #ifdef for this #%s", directive);
+                } else if (strcmp(directive, "endif") == 0) {
+                    emit = st->outer_active;
+                    ifs.depth--;
+                } else {
+                    if (st->seen_else) noteFault(fault, line, "a second #else, or a branch after it: #%s", directive);
+                    st->seen_else = !tests;
+                    emit = st->outer_active && !st->branch_taken &&
+                           (!tests || preprocConditionHolds(arg, defines, define_count));
+                    if (emit) st->branch_taken = true;
+                }
                 free(arg);
             }
-        } else {
-            if (emit) {
-                size_t copy_len = (size_t)(line_end - line_start);
-                memcpy(out + out_pos, line_start, copy_len);
-                out_pos += copy_len;
-            }
         }
-
-line_done:
-        if (has_newline) {
+        if (keep) {
+            size_t copy_len = (size_t)(line_end - line_start);
+            memcpy(out + out_pos, line_start, copy_len);
+            out_pos += copy_len;
+        }
+        scanComments(line_start, line_end, &comment);
+        if (*p == '\n') {
             out[out_pos++] = '\n';
             p++;
         }
+    }
+    if (ifs.depth > 0) {
+        const IfState *st = &ifs.levels[ifs.depth - 1];
+        noteFault(fault, st->line, "this #%s has no #endif", st->opened_by);
     }
 
     out[out_pos] = '\0';
@@ -666,17 +700,42 @@ static size_t pasCommentEnd(const char *source, size_t len, size_t open, bool br
 #define PAS_MAX_INCLUDE_DEPTH 16 /* as in Free Pascal */
 static PSCAL_THREAD_LOCAL bool gPasIncludesTooDeep = false;
 
+/* The line that source[at] is on, by the marks in the text. */
+static int pasLineAt(const char *source, size_t at) {
+    int line = 1, column;
+    for (size_t i = 0; i < at;) {
+        size_t mark = pscalReadPlaceMark(source + i, &line, &column);
+        if (!mark) line += source[i] == '\n';
+        i += mark ? mark : 1;
+    }
+    return line;
+}
+
 /* A {$I file} still there when the includes have been put in, in text that is compiled. */
 static void pasReportInclude(const char *file, const char *source, size_t at) {
-    int line = 1;
-    for (size_t i = 0; i < at; i++) line += source[i] == '\n';
     int len = (int)strlen(file);
     if (len >= 2 && file[0] == '\'' && file[len - 1] == '\'') {
         file++;
         len -= 2;
     }
-    fprintf(stderr, "Parser error at line %d: cannot include '%.*s': the file cannot be opened%s.\n", line, len, file,
+    fprintf(stderr, "Parser error at %s: cannot include '%.*s': the file cannot be opened%s.\n",
+            pscalPlaceName(pasLineAt(source, at), 0), len, file,
             gPasIncludesTooDeep ? ", or is nested more than 16 deep" : "");
+    pascal_parser_error_count++;
+}
+
+/* The first conditional directive that is wrong where it stands. */
+typedef struct {
+    size_t at;
+    const char *what; /* NULL: none so far */
+} PasFault;
+
+static void pasNoteFault(PasFault *fault, size_t at, const char *what) {
+    if (!fault->what) *fault = (PasFault){at, what};
+}
+
+static void pasReportConditional(const char *source, size_t at, const char *what) {
+    fprintf(stderr, "Parser error at %s: %s.\n", pscalPlaceName(pasLineAt(source, at), 0), what);
     pascal_parser_error_count++;
 }
 
@@ -693,6 +752,7 @@ char *preprocessPascalDirectives(const char *source) {
     bool active = true;
     bool changed = false;
     size_t active_from = 0; /* start of the active text not yet scanned for constants */
+    PasFault fault = {0};
 
     size_t i = 0;
     while (i < len) {
@@ -761,32 +821,35 @@ char *preprocessPascalDirectives(const char *source) {
                 } else if (strcmp(name, "ifopt") == 0) {
                     cond = false;
                 } else {
+                    if (idlen == 0) pasNoteFault(&fault, start, "this {$IFDEF} needs a name to look for");
                     char lname[64];
                     pasLower(lname, arg, idlen, sizeof(lname));
                     bool def = pasFind(defs.macros, defs.count, lname) != NULL;
                     cond = (name[2] == 'd') ? def : !def;
                 }
             }
-            pushIf(&ifs, active, active && cond);
+            pushIf(&ifs, active, active && cond, 0, source + start);
             active = active && cond;
+        } else if (ifs.depth == 0 && (strcmp(name, "elseif") == 0 || strcmp(name, "else") == 0 ||
+                                      strcmp(name, "endif") == 0 || strcmp(name, "ifend") == 0)) {
+            pasNoteFault(&fault, start, "this {$ELSE} or {$ENDIF} belongs to no {$IFDEF}");
         } else if (strcmp(name, "elseif") == 0) {
-            if (ifs.depth > 0) {
-                IfState *st = &ifs.levels[ifs.depth - 1];
-                if (!st->outer_active || st->branch_taken) {
-                    active = false;
-                } else {
-                    active = pasEvalIf(arg, &defs, source, start);
-                    if (active) st->branch_taken = true;
-                }
-            }
-        } else if (strcmp(name, "else") == 0) {
-            if (ifs.depth > 0) {
-                IfState *st = &ifs.levels[ifs.depth - 1];
-                active = st->outer_active && !st->branch_taken;
+            IfState *st = &ifs.levels[ifs.depth - 1];
+            if (st->seen_else) pasNoteFault(&fault, start, "this {$ELSEIF} comes after the {$ELSE}");
+            if (!st->outer_active || st->branch_taken) {
+                active = false;
+            } else {
+                active = pasEvalIf(arg, &defs, source, start);
                 if (active) st->branch_taken = true;
             }
+        } else if (strcmp(name, "else") == 0) {
+            IfState *st = &ifs.levels[ifs.depth - 1];
+            if (st->seen_else) pasNoteFault(&fault, start, "this is a second {$ELSE}");
+            st->seen_else = true;
+            active = st->outer_active && !st->branch_taken;
+            if (active) st->branch_taken = true;
         } else if (strcmp(name, "endif") == 0 || strcmp(name, "ifend") == 0) {
-            if (ifs.depth > 0) active = ifs.levels[--ifs.depth].outer_active;
+            active = ifs.levels[--ifs.depth].outer_active;
         } else if (strcmp(name, "define") == 0) {
             if (active && idlen) {
                 const char *val = "";
@@ -858,6 +921,15 @@ char *preprocessPascalDirectives(const char *source) {
         active_from = i;
     }
 
+    if (ifs.depth > 0) {
+        pasNoteFault(&fault, (size_t)(ifs.levels[ifs.depth - 1].opened_by - source), "this {$IFDEF} has no {$ENDIF}");
+    }
+    if (fault.what) pasReportConditional(source, fault.at, fault.what);
+    for (const char *mark = strchr(source, PSCAL_PLACE_MARK); mark; mark = strchr(mark + 1, PSCAL_PLACE_MARK)) {
+        int line, column; /* A part that is left out keeps its marks */
+        size_t length = pscalReadPlaceMark(mark, &line, &column);
+        if (length) memcpy(out + (mark - source), mark, length);
+    }
     free(ifs.levels);
     free(defs.macros);
     free(defs.consts);
@@ -925,11 +997,20 @@ typedef struct {
     void *ctx;
 } PasIncludeHook;
 
-static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir, int depth, bool *changed,
+static bool pasMarkPlace(PasBuf *out, int line, int column) {
+    char mark[PSCAL_PLACE_MARK_SIZE];
+    pscalPlaceMark(mark, line, column);
+    return pasBufAdd(out, mark, strlen(mark));
+}
+
+/* `file` is the one that `source` is from, NULL for the program's own. */
+static bool pasExpandInto(PasBuf *out, const char *source, const char *file, const char *base_dir, int depth, bool *changed,
                           const PasIncludeHook *hook) {
     size_t len = strlen(source);
     size_t i = 0;
     size_t copied = 0; /* source[copied..i) not yet in out */
+    int line = pscalLineIn(file, 1), column = 1; /* of source[counted] */
+    size_t counted = 0;
     while (i < len) {
         char c = source[i];
         if (c == '\'') {
@@ -986,17 +1067,16 @@ static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir,
         char *text = pasReadInclude(name, base_dir, &path);
         char *inc_dir = path ? pasDirOf(path) : NULL;
         if (path && hook->on_file) hook->on_file(path, hook->ctx);
-        free(path);
         if (!text || !inc_dir) {
             free(text);
             free(inc_dir);
+            free(path);
             continue;
         }
-        if (!pasBufAdd(out, source + copied, start - copied)) { free(text); free(inc_dir); return false; }
-        bool ok = true;
-        if (depth < PAS_MAX_INCLUDE_DEPTH - 1) {
-            ok = pasExpandInto(out, text, inc_dir, depth + 1, changed, hook);
-        } else {
+        bool ok = pasBufAdd(out, source + copied, start - copied) && pasMarkPlace(out, pscalLineIn(path, 1), 1);
+        if (ok && depth < PAS_MAX_INCLUDE_DEPTH - 1) {
+            ok = pasExpandInto(out, text, path, inc_dir, depth + 1, changed, hook);
+        } else if (ok) {
             gPasIncludesTooDeep = true;
             ok = pasBufAdd(out, text, strlen(text));
         }
@@ -1004,7 +1084,15 @@ static bool pasExpandInto(PasBuf *out, const char *source, const char *base_dir,
         if (ok && out->len > 0 && out->buf[out->len - 1] != '\n') ok = pasBufAdd(out, "\n", 1);
         free(text);
         free(inc_dir);
+        free(path);
         if (!ok) return false;
+        while (counted < after) {
+            size_t mark = pscalReadPlaceMark(source + counted, &line, &column);
+            if (!mark && source[counted] == '\n') line++, column = 1;
+            else if (!mark) column++;
+            counted += mark ? mark : 1;
+        }
+        if (!pasMarkPlace(out, line, column)) return false;
         *changed = true;
         copied = after;
     }
@@ -1018,7 +1106,7 @@ char *expandPascalIncludes(const char *source, const char *base_dir,
     bool changed = false;
     gPasIncludesTooDeep = false;
     PasIncludeHook hook = {on_file, ctx};
-    if (!pasExpandInto(&out, source, base_dir, 0, &changed, &hook) || !changed) {
+    if (!pasExpandInto(&out, source, NULL, base_dir, 0, &changed, &hook) || !changed) {
         free(out.buf);
         return NULL;
     }

@@ -13,6 +13,7 @@
 #include <ctype.h>
 #include <pthread.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -860,6 +861,13 @@ void vmSetVerboseErrors(bool enabled) {
     s_vmVerboseErrors = enabled;
 }
 
+static bool isDumpForced(void) {
+    const char* wish = getenv("PSCAL_VM_DUMP");
+    return wish && *wish && strcmp(wish, "0") != 0;
+}
+
+bool vmDumpsStateOnError(void) { return s_vmVerboseErrors || isDumpForced(); }
+
 // --- VM Helper Functions ---
 static void resetStack(VM* vm) {
     vm->stackTop = vm->stack;
@@ -1249,7 +1257,7 @@ static bool vmStoreShortStringPastLength(VM* vm, Value* sv, size_t raw_index, co
         runtimeError(vm, "Runtime Error: a string cannot hold #0 (s[%zu] := #0).", raw_index);
         return false;
     }
-    valueEnsureUnique(sv);
+    vmOwnCellForWrite(vm, sv);
     pscalStringEnsureObj(sv);
     StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
     size_t len = so->buffer ? strlen(so->buffer) : 0;
@@ -1350,6 +1358,7 @@ static bool vmStringCharPointerStep(VM* vm, const Value* pointer, long long delt
 }
 
 static long long vmArrayElementTotal(const ArrayObj* a);
+static long long vmArraySlotTotal(const ArrayObj* a);
 /* A pointer to a byte of an array kept packed (a byte array's element, or a
  * view of one): its target is raw storage, never read as a Value. */
 static bool vmPointerToRawByte(const Value* v) {
@@ -1359,7 +1368,7 @@ static bool vmPointerToRawByte(const Value* v) {
     ArrayObj* a = po ? po->retained_array : NULL;
     if (!a || !a->is_packed || !a->raw || !po->address || !a->lower_bounds || !a->upper_bounds) return false;
     const uint8_t* at = (const uint8_t*)po->address;
-    return at >= a->raw && at <= a->raw + vmArrayElementTotal(a);
+    return at >= a->raw && at <= a->raw + vmArraySlotTotal(a);
 }
 static bool vmIsStringBytePointer(const Value* v) {
     if (!v || VALUE_TYPE(*v) != TYPE_POINTER || PTR_BASE_TYPE_NODE(*v) != STRING_CHAR_PTR_SENTINEL) return false;
@@ -1402,6 +1411,7 @@ static VarType vmDeclaredViewType(AST* base) {
     return TYPE_UNKNOWN;
 }
 
+/* `p` must be a pointer: what any other value holds is not one of these objects. */
 static inline VarType vmPointerViewType(const Value* p) {
     PointerObj* po = PSCAL_VALUE_PTR(*p, PointerObj);
     return po ? (VarType)po->view_type : TYPE_UNKNOWN;
@@ -1424,13 +1434,7 @@ static uint8_t* vmViewBytes(VM* vm, const Value* p, int width, bool for_write) {
     }
     if (vmPointerToRawByte(p)) {
         uint8_t* at = (uint8_t*)po->address;
-        long long left = -1;
-        ArrayObj* a = po->retained_array;
-        if (a && a->is_packed && a->raw) {
-            left = (long long)((a->raw + vmArrayElementTotal(a)) - at);
-        } else if (po->extent) {
-            left = (long long)po->extent;
-        }
+        long long left = pscalPointerExtent(po);
         if (!at || (left >= 0 && left < width)) {
             runtimeError(vm, "Runtime Error: %s %d bytes through this pointer goes past the end of its byte array.",
                          for_write ? "writing" : "reading", width);
@@ -1547,21 +1551,11 @@ static bool vmViewPointerIndex(VM* vm, const Value* p, long long index, Value* o
 static long long vmArrayPointerPosition(const Value* v, ArrayObj** owner_out) {
     if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return -1;
     PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
-    ArrayObj* a = po ? po->retained_array : NULL;
-    if (!a || !po->address || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return -1;
-    AST* base = po->base_type_node;
-    if (isPointerSentinel(base) && base != BYTE_ARRAY_PTR_SENTINEL) return -1;
-    const char* first = a->is_packed ? (const char*)a->raw : (const char*)a->elements;
-    size_t step = a->is_packed ? 1 : sizeof(Value);
-    long long total = 1;
-    for (int d = 0; d < a->dimensions; d++) {
-        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
-        total *= span > 0 ? span : 0;
-    }
-    const char* at = (const char*)po->address;
-    if (!first || at < first || at > first + (size_t)total * step) return -1;
-    *owner_out = a;
-    return (long long)((size_t)(at - first) / step);
+    if (!po || (isPointerSentinel(po->base_type_node) && po->base_type_node != BYTE_ARRAY_PTR_SENTINEL)) return -1;
+    long long total;
+    long long pos = pscalPointerElement(po, &total);
+    if (pos >= 0) *owner_out = po->retained_array;
+    return pos;
 }
 
 /* p moved `index` steps (each the view's size in bytes) over a string's
@@ -1584,36 +1578,39 @@ static bool vmViewPointerIndex(VM* vm, const Value* p, long long index, Value* o
         *out = makeCopyOfValue(p);
         PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
         npo->address = (Value*)(owner->raw + pos + delta);
-        if (npo->extent) npo->extent = (size_t)(total - (pos + delta));
         return true;
     }
-    if (po && po->address && po->extent && delta >= 0 && (size_t)delta <= po->extent) {
+    long long left = po && po->address ? pscalPointerExtent(po) : -1;
+    if (delta >= 0 && delta <= left) {
         *out = makeCopyOfValue(p);
         PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
         npo->address = (Value*)((uint8_t*)po->address + delta);
-        npo->extent = po->extent - (size_t)delta;
+        pscalPointerSetExtent(npo, left - delta);
         return true;
     }
     runtimeError(vm, "Runtime Error: this pointer cannot be moved %lld bytes: it would leave the bytes it points into.", delta);
     return false;
 }
 
-/* A pointer into an array's elements that is at or past the end (made by
- * @a[High(a)+1] or by stepping): it may be indexed back into the array but
- * not read or written through as it is. */
-static inline __attribute__((always_inline)) bool vmPointerPastArrayEnd(const Value* v) {
+/* A pointer into an array's elements that was moved out of them, before the
+ * first or past the last (made by @a[High(a)+1] or by stepping): it may be
+ * indexed back into the array but not read or written through as it is. */
+static inline __attribute__((always_inline)) bool vmPointerOutsideArray(const Value* v) {
     if (!v || VALUE_TYPE(*v) != TYPE_POINTER) return false;
     PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
     ArrayObj* a = po ? po->retained_array : NULL;
-    if (!a || !po->address || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return false;
+    if (!a || !po->address || po->inside_element || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return false;
     const char* first = a->is_packed ? (const char*)a->raw : (const char*)a->elements;
     if (!first) return false;
     size_t step = a->is_packed ? 1 : sizeof(Value);
     const char* at = (const char*)po->address;
-    /* Exactly one past: a pointer into storage nested in an element (a
-     * record's field, an inner array) keeps the outer array too, and its
-     * address is elsewhere. */
-    return at == first + (size_t)vmArrayElementTotal(a) * step;
+    return (size_t)(at - first) >= (size_t)vmArraySlotTotal(a) * step;
+}
+
+static void vmReportPointerOutsideArray(VM* vm, const Value* v, const char* what) {
+    PointerObj* po = PSCAL_VALUE_PTR(*v, PointerObj);
+    bool before = (const char*)po->address < (const char*)po->retained_array->elements;
+    runtimeError(vm, "Runtime Error: %s through a pointer %s of its array.", what, before ? "before the start" : "past the end");
 }
 
 /* Free Pascal's pointer arithmetic, for a typed pointer into a string's bytes
@@ -1680,10 +1677,6 @@ static int vmPascalPointerArith(VM* vm, int op, const Value* a, const Value* b, 
     PointerObj* npo = PSCAL_VALUE_PTR(*out, PointerObj);
     npo->address = owner->is_packed ? (Value*)((uint8_t*)owner->raw + pos + delta)
                                     : owner->elements + pos + delta;
-    if (owner->is_packed && npo->extent) {
-        long long left = total - (pos + delta);
-        npo->extent = left > 0 ? (size_t)left : 0;
-    }
     return 1;
 }
 
@@ -1819,7 +1812,7 @@ static bool vmSetPascalStringLength(VM* vm, Value* sv, const Value* nv) {
     if (VALUE_TYPE(*nv) == TYPE_CHAR) n = (unsigned char)AS_CHAR(*nv);
     else if (IS_INTLIKE(*nv)) n = AS_INTEGER(*nv);
     else { runtimeError(vm, "Runtime Error: s[0] takes a Char."); return false; }
-    valueEnsureUnique(sv);
+    vmOwnCellForWrite(vm, sv);
     pscalStringEnsureObj(sv);
     StringObj* so = PSCAL_VALUE_PTR(*sv, StringObj);
     const char* cur = so->buffer ? so->buffer : "";
@@ -2313,6 +2306,14 @@ static bool vmResolveStringIndex(VM* vm,
     return true;
 }
 
+// The array a snapshot (copyDynamicArraySnapshotValue) holds, for an address
+// into it: its reference becomes the address's pin.
+static ArrayObj* vmSnapshotOwner(const Value* snapshot) {
+    ArrayObj* a = PSCAL_VALUE_PTR(*snapshot, ArrayObj);
+    pscalStorageCountAsPin(&a->header);
+    return a;
+}
+
 // The dynamic array a derived address must keep alive: the retained owner of
 // the pointer it was derived from (a field or element inside an element of a
 // dynamic array), retained once more for the new pointer. NULL otherwise.
@@ -2333,6 +2334,13 @@ static long long vmArrayElementTotal(const ArrayObj* a) {
     return total;
 }
 
+/* How many slots of `a` an address may lead to: its elements, and what a
+ * shorter SetLength has left behind them (ArrayObj.kept_to). */
+static long long vmArraySlotTotal(const ArrayObj* a) {
+    long long total = vmArrayElementTotal(a);
+    return total > a->kept_to ? total : a->kept_to;
+}
+
 /* p[i] for a typed pointer p into an array (p := @a[k]): Free
  * Pascal's pointer indexing, the element i places on from where p points,
  * a[k + i]. It is done as an index into the array the pointer keeps alive,
@@ -2346,13 +2354,14 @@ static void* vmPointerIndexTarget(VM* vm, const Value* cell, int index, ArrayObj
         runtimeError(vm, "VM Error: Array access through a nil pointer.");
         return NULL;
     }
-    ArrayObj* a = po->retained_array;
+    ArrayObj* a = po->inside_element ? NULL : po->retained_array;
     const char* at = (const char*)po->address;
     const char* first = !a ? NULL : a->is_packed ? (const char*)a->raw : (const char*)a->elements;
     size_t step = a && a->is_packed ? 1 : sizeof(Value);
-    long long total = first && a->dimensions >= 1 && a->lower_bounds && a->upper_bounds ? vmArrayElementTotal(a) : 0;
+    bool bounded = first && a->dimensions >= 1 && a->lower_bounds && a->upper_bounds;
+    long long total = bounded ? vmArrayElementTotal(a) : 0;
     /* p may be just past the last element (p := @a[High(a)+1]; p[-1]). */
-    if (!first || at < first || at > first + (size_t)total * step) {
+    if (!first || at < first || at > first + (size_t)(bounded ? vmArraySlotTotal(a) : 0) * step) {
         runtimeError(vm, "VM Error: Indexing a pointer, p[i], works only for a pointer to an element of an array (p := @a[k]).");
         return NULL;
     }
@@ -2564,15 +2573,10 @@ static AST* vmPointerArrayViewType(const Value* pointer) {
      * elements are arrays too, and storing a whole row there (Aether's
      * `n = n + [a]`) is no view. Only arrays of scalars or records are viewed. */
     if (owner->element_type == TYPE_ARRAY) return NULL;
-    long long total = 1;
-    for (int d = 0; d < owner->dimensions; d++) {
-        long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
-        total *= span > 0 ? span : 0;
-    }
     size_t width = owner->is_packed ? 1 : sizeof(Value);
     const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
     const char* at = (const char*)po->address;
-    if (!first || at < first || at >= first + (size_t)total * width) return NULL;
+    if (!first || at < first || at >= first + (size_t)vmArraySlotTotal(owner) * width) return NULL;
     return base;
 }
 
@@ -3011,6 +3015,7 @@ typedef struct ThreadJob {
     /* The spawner's parameters: they are per thread here, and a worker's code reads them. */
     int paramCount;
     char** paramValues;
+    const char* programPath;
     /* Likewise the conventions of the run it belongs to, since a process can hold several. */
     FrontendKind frontendKind;
     int suppressWriteSpacing;
@@ -3435,6 +3440,7 @@ static ThreadJob* vmThreadJobCreate(VM* vm,
 #if defined(PSCAL_TARGET_IOS)
     job->paramCount = gParamCount;
     job->paramValues = gParamValues;
+    job->programPath = gProgramPath;
     job->frontendKind = frontendGetKind();
     job->suppressWriteSpacing = gSuppressWriteSpacing;
     job->uppercaseBooleans = gUppercaseBooleans;
@@ -3839,6 +3845,12 @@ static inline bool vmCapturesToClose(VM* vm) {
            atomic_load_explicit(&vm->foreignCapturePending, memory_order_relaxed);
 }
 
+// A value that leaves the stack for another place takes no shared storage
+// along: a variable's is shared with values on the stack only (vmOwnSharedCell).
+static void vmOwnLeavingValue(Value* value) {
+    if (VALUE_TYPE(*value) == TYPE_RECORD || VALUE_TYPE(*value) == TYPE_ARRAY) valueEnsureUnique(value);
+}
+
 typedef struct {
     Value* slot;
     ClosureCell* cell;
@@ -3926,6 +3938,7 @@ static void vmCloseCapturesLocked(VM* vm, Value* base) {
                 // at the cell (below): a worker thread running one of these
                 // closures reads through env->slots, and in between it would
                 // read nil.
+                vmOwnLeavingValue(slot);
                 cell = closureCellCreate(*slot);
                 cell->origin = slot;
                 closed[closed_count].slot = slot;
@@ -3988,7 +4001,7 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
     }
 
     if (!parent_frame) {
-        runtimeError(vm, "VM Error: Cannot spawn nested procedure '%s' without active parent frame.", proc_name);
+        runtimeError(vm, "VM Error: Cannot spawn nested procedure '%s' without active parent frame.", pscalPlainName(proc_name));
         return false;
     }
 
@@ -4008,7 +4021,7 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
             }
         }
         if (!parent_frame) {
-            runtimeError(vm, "VM Error: Cannot spawn nested procedure '%s' without active parent frame.", proc_name);
+            runtimeError(vm, "VM Error: Cannot spawn nested procedure '%s' without active parent frame.", pscalPlainName(proc_name));
             return false;
         }
     }
@@ -4040,7 +4053,7 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
         }
 
         if (!slot_ptr) {
-            runtimeError(vm, "VM Error: Failed to capture lexical variable for thread spawn of '%s'.", proc_name);
+            runtimeError(vm, "VM Error: Failed to capture lexical variable for thread spawn of '%s'.", pscalPlainName(proc_name));
             releaseClosureEnv(env);
             return false;
         }
@@ -4121,6 +4134,7 @@ static bool vmThreadPrepareWorkerVm(Thread* thread, VM* owner, ThreadJob* job, i
     if (job) {
         gParamCount = job->paramCount;
         gParamValues = job->paramValues;
+        gProgramPath = job->programPath;
         frontendPushKind(job->frontendKind);
         gSuppressWriteSpacing = job->suppressWriteSpacing;
         gUppercaseBooleans = job->uppercaseBooleans;
@@ -4639,9 +4653,9 @@ static void vmRunWorker(ThreadStartArgs* args) {
         // it is signalled, and the VM that spawned the job (job->parentVm,
         // read here) may then move on to another job or exit.
         bool prepared = vmThreadPrepareWorkerVm(thread, owner, job, threadId);
-        vmThreadJobSignalAssignment(job, thread, threadId, jobGeneration);
 
         if (!prepared) {
+            vmThreadJobSignalAssignment(job, thread, threadId, jobGeneration);
             vmThreadStoreResultDirect(thread, NULL, false);
             vmThreadJobAwaitConsumedAndDestroy(job);
             job = NULL;
@@ -4653,13 +4667,19 @@ static void vmRunWorker(ThreadStartArgs* args) {
             continue;
         }
 
+        VM* workerVm = thread->vm;
+        bool canceled = false;
+        bool killed = false;
+        // Counted before the spawner goes on: whatever it passes by value from
+        // here on is a copy, for this job may write to the variable.
+        atomic_fetch_add(&gVmThreadJobsRunning, 1);
+        pthread_cleanup_push(vmThreadJobRunEnded, NULL);
+        vmThreadJobSignalAssignment(job, thread, threadId, jobGeneration);
+
         if (!vmThreadAwaitResume(thread)) {
             atomic_store(&thread->cancelRequested, true);
         }
 
-        VM* workerVm = thread->vm;
-        bool canceled = false;
-        bool killed = false;
         if (vmHandleGlobalInterrupt(owner)) {
             canceled = true;
             killed = true;
@@ -4695,8 +4715,6 @@ static void vmRunWorker(ThreadStartArgs* args) {
             canceled = true;
         }
 
-        atomic_fetch_add(&gVmThreadJobsRunning, 1);
-        pthread_cleanup_push(vmThreadJobRunEnded, NULL);
         switch (job->kind) {
             case THREAD_JOB_CALLBACK:
                 if (!canceled && !killed && job->callback && workerVm) {
@@ -5020,6 +5038,7 @@ static void vmThreadAbandonClaimedSlot(VM* pool, Thread* assignedThread, int ori
 
 static bool vmConsumeInterruptRequest(VM* vm);
 static bool vmConsumeInterruptFlags(VM* vm);
+static void vmUnshareStack(VM* vm);
 
 static int createThreadJob(VM* vm,
                            ThreadJobKind kind,
@@ -5052,6 +5071,10 @@ static int createThreadJob(VM* vm,
     // and WaitForThread, which joins the root pool, joined an unrelated slot
     // with the same number -- or its own.
     VM* pool = vmThreadPool(vm);
+
+    // (A worker's stack shares nothing, and the one that starts a thread for
+    // the VM it belongs to must not touch that VM's.)
+    if (vm->threadOwner == vm && pthread_equal(vm->runner, pthread_self())) vmUnshareStack(vm);
 
     ThreadJob* job = vmThreadJobCreate(vm, kind, chunk, entry, closureEnv, closureSymbol, argc, argv, callback, cleanup, user_data,
                                        builtin, builtin_id, builtin_name, submitOnly, threadName);
@@ -7261,16 +7284,27 @@ static void assignRealToIntChecked(VM* vm, Value* dest, long double real_val) {
 
 // An argument or a result takes the type its declaration has where one of the
 // two is a real. That goes for Single and Double too, or a Single would carry
-// Single arithmetic into the routine, or out of it.
+// Single arithmetic into the routine, or out of it. So does a text in Pascal,
+// where a string counts bytes and a UnicodeString characters.
 static void vmConvertToDeclared(VM* vm, Value* v, VarType want) {
     VarType have = VALUE_TYPE(*v);
-    if (isRealType(want) && isIntlikeType(have)) {
+    char letter[5];
+    if (isPascalStringType(want)) {
+        const char* text = frontendIsPascal() ? valueText(v, letter) : NULL;
+        if (!text) return;
+        Value declared = want == TYPE_STRING ? makeString(text) : makeUnicodeString(text);
+        freeValue(v);
+        *v = declared;
+    } else if (isRealType(want) && isIntlikeType(have)) {
         Value whole = *v;
         setTypeValue(v, want);
         setRealFrom(v, whole);
     } else if (isRealType(have) && have != want &&
-               (isIntlikeType(want) || (isRealType(want) && (have == TYPE_FLOAT || want == TYPE_FLOAT)))) {
+               (isIntlikeType(want) || (isRealType(want) && (have == TYPE_FLOAT || want == TYPE_FLOAT ||
+                /* only where the two aren't the same */
+                (LDBL_MANT_DIG > DBL_MANT_DIG && (have == TYPE_LONG_DOUBLE || want == TYPE_LONG_DOUBLE)))))) {
         long double x = asLd(*v);
+        freeValue(v);
         setTypeValue(v, want);
         if (isRealType(want)) SET_REAL_VALUE(v, x);
         else assignRealToIntChecked(vm, v, x);
@@ -7285,13 +7319,7 @@ void vmDumpStackInfoDetailed(VM* vm, const char* context_message) {
     (void)context_message;
     return;
 #endif
-    const char *force_dump = getenv("PSCAL_VM_DUMP");
-    if (g_suppress_vm_state_dump) {
-        if (!force_dump || *force_dump == '\0' || *force_dump == '0') {
-            return;
-        }
-    }
-    if (!vm) return; // Safety check
+    if (!vm || (g_suppress_vm_state_dump && !isDumpForced())) return;
 
     fprintf(stderr, "\n--- VM State Dump (%s) ---\n", context_message ? context_message : "Runtime Context");
     ptrdiff_t stack_size = vm->stackTop - vm->stack;
@@ -7517,6 +7545,37 @@ void vmNullifyAliases(VM* vm, uintptr_t disposedAddrValue) {
     }
 }
 
+bool vmProgramHasThreads(const VM* vm) {
+    return vmRunHasThreads(vm);
+}
+
+static uint32_t vmNoteAddressInto(const Value* v, const ArrayObj* a, PointerObj** found, uint32_t count) {
+    PointerObj* po = v && VALUE_TYPE(*v) == TYPE_POINTER ? PSCAL_VALUE_PTR(*v, PointerObj) : NULL;
+    if (!po || po->retained_array != a) return count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (found[i] == po) return count;   // a global with two names
+    }
+    found[count] = po;
+    return count + 1;
+}
+
+uint32_t vmFindAddressesInto(VM* vm, const ArrayObj* a, PointerObj** found, uint32_t room) {
+    uint32_t count = 0;
+    for (const Value* v = vm->stack; v < vm->stackTop && count < room; v++) {
+        count = vmNoteAddressInto(v, a, found, count);
+    }
+    // The pointer that a `with` of the main program works with has no name in the program.
+    bool threads = vmRunHasThreads(vm);
+    if (!vm->vmGlobalSymbols || (threads && vm->owningThread)) return count;
+    for (int i = 0; i < HASHTABLE_SIZE; i++) {
+        for (const Symbol* s = vm->vmGlobalSymbols->buckets[i]; s && count < room; s = s->next) {
+            if (threads && !(s->name && strncmp(s->name, "__with_held_", 12) == 0)) continue;
+            count = vmNoteAddressInto(s->value, a, found, count);
+        }
+    }
+    return count;
+}
+
 static void computeRuntimeLocation(VM* vm, size_t* offset_out, int* line_out) {
     size_t instruction_offset = 0;
     int source_line = 0;
@@ -7539,6 +7598,16 @@ static void computeRuntimeLocation(VM* vm, size_t* offset_out, int* line_out) {
     if (line_out) {
         *line_out = source_line;
     }
+}
+
+/* The file that a run-time error in Pascal or CLike is in, by its name: NULL in the program's own. */
+static const char* vmFileInError(VM* vm) {
+    size_t offset = 0;
+    int line = 0;
+    computeRuntimeLocation(vm, &offset, &line);
+    const char* path = bytecodeFileAt(vm->chunk, offset);
+    const char* slash = path ? strrchr(path, '/') : NULL;
+    return slash ? slash + 1 : path;
 }
 
 static void emitRuntimeLocation(VM* vm, const char* label) {
@@ -7568,10 +7637,12 @@ void runtimeWarning(VM* vm, const char* format, ...) {
     va_start(args, format);
     vsnprintf(message, sizeof(message), format, args);
     va_end(args);
+    const char* file = frontendIsPascal() && vm ? vmFileInError(vm) : NULL;
+    if (file) fprintf(stderr, "%s: ", file);
     write(STDERR_FILENO, message, strlen(message));
     write(STDERR_FILENO, "\n", 1);
 
-    if (s_vmVerboseErrors) {
+    if (s_vmVerboseErrors || frontendIsPascal()) {
         emitRuntimeLocation(vm, "[Warning Location]");
     }
 }
@@ -8535,7 +8606,8 @@ void runtimeError(VM* vm, const char* format, ...) {
         // diagnostics print it. bytecodeDisplayNameForPath shortens test paths
         // for disassembly goldens; here it turned "/tmp/p.aether" into
         // "tmp/p.aether" and ".../Tests/sub/p.aether" into "sub/p.aether".
-        const char* error_path = bytecodeFileAt(vm->chunk, instruction_offset);
+        const char* error_path = frontendIsPascal() || frontendIsClike() ? vmFileInError(vm)
+                                                                         : bytecodeFileAt(vm->chunk, instruction_offset);
         if (error_path && error_line > 0) {
             fprintf(stderr, "%s:%d: %s\n",
                     error_path,
@@ -8556,7 +8628,7 @@ void runtimeError(VM* vm, const char* format, ...) {
         write(STDERR_FILENO, "\n", 1);
     }
 
-    if (s_vmVerboseErrors && vm && !vm->ended_by_fx_denial) {
+    if (vm && !vm->ended_by_fx_denial && vmDumpsStateOnError()) {
         fprintf(stderr, "\n--- VM Crash Context ---\n");
         fprintf(stderr, "Instruction Pointer (IP): %p\n", (void*)vm->ip);
         fprintf(stderr, "Code Base: %p\n", vm->chunk ? (void*)vm->chunk->code : (void*)NULL);
@@ -8772,13 +8844,11 @@ static Value copyValueForStack(const Value* src) {
              * changes single scalars, so the copy is some mix of old and new
              * elements, as any by-value read beside writers is. */
             Value pinned = *src;
-            pscalObjRetain(&arr->header);
-            atomic_fetch_add_explicit(&arr->pins, 1, memory_order_release);
+            pscalStoragePin(&arr->header);
             pthread_mutex_unlock(&value_cell_mutex);
             Value snapshot_copy = makeCopyOfValue(&pinned);
             pthread_mutex_lock(&value_cell_mutex);
-            atomic_fetch_sub_explicit(&arr->pins, 1, memory_order_release);
-            pscalObjRelease(&arr->header);
+            pscalStorageUnpin(&arr->header);
             pthread_mutex_unlock(&value_cell_mutex);
             return snapshot_copy;
         }
@@ -8786,6 +8856,158 @@ static Value copyValueForStack(const Value* src) {
     Value copy = makeCopyOfValue(src);
     pthread_mutex_unlock(&value_cell_mutex);
     return copy;
+}
+
+// How many values beside *v hold the storage of the record, static array or
+// string in it (*held is that storage): its references less v's own and those
+// of addresses into it (pins). A string's only while a character's address is
+// about: no other address leads into one.
+static uint32_t vmStorageSharers(const Value* v, ObjHeader** held) {
+    *held = NULL;
+    switch (VALUE_TYPE(*v)) {
+        case TYPE_ARRAY: {
+            ArrayObj* arr = PSCAL_VALUE_PTR(*v, ArrayObj);
+            if (!arr || arr->is_dynamic) return 0;
+            *held = &arr->header;
+            break;
+        }
+        case TYPE_RECORD: {
+            RecordObj* rec = PSCAL_VALUE_PTR(*v, RecordObj);
+            if (!rec) return 0;
+            *held = &rec->header;
+            break;
+        }
+        case TYPE_STRING:
+        case TYPE_UNICODE_STRING: {
+            StringObj* text = PSCAL_VALUE_PTR(*v, StringObj);
+            if (!text) return 0;
+            *held = &text->header;
+            if (atomic_load_explicit(&text->pins, memory_order_acquire) == 0) return 0;
+            break;
+        }
+        default:
+            return 0;
+    }
+    return pscalStorageShares(*held);
+}
+
+static inline bool vmHoldsStorage(const Value* v, VarType type, const ObjHeader* held) {
+    return VALUE_TYPE(*v) == type && PSCAL_VALUE_PTR(*v, ObjHeader) == held;
+}
+
+/* A write into `cell`, a record or a static array, is about to be made: gives
+ * it storage that nobody shares.
+ *
+ * What a variable shares, it shares with values on the VM's stack
+ * (copyValueForStack): parameters without VAR, const ones, operands. An
+ * assignment copies into the variable's own storage. So when the others that
+ * hold the storage are all found on this VM's stack, above the cell if that is
+ * there as well, the cell is the variable: it keeps its storage, and they get
+ * a copy. valueEnsureUnique gives the copy to the cell, and every address that
+ * leads into the variable (a VAR parameter for g[1], `with`, @g[1]) stays
+ * behind in the old storage, which goes with the last parameter that holds it:
+ *
+ *     procedure Show(const a: TItems); begin inc(Items[2].Seen); ... end;
+ *     procedure Visit(var one: TItem); begin Show(Items); one.Id := 7 end;
+ *     ... Visit(Items[1]) ...                      { one was freed memory }
+ *
+ * A cell whose storage somebody else holds as well is a parameter changed by
+ * its own routine, for the variable is below it or not on the stack: no address
+ * leads into it yet, and it gets the copy.
+ *
+ * A string is the same while a character of it has an address (a VAR parameter
+ * for s[1]). What other threads' stacks share is not seen here: a thread's
+ * start leaves nothing shared (vmUnshareStack). */
+static __attribute__((noinline)) void vmOwnSharedCell(VM* vm, Value* cell) {
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&value_cell_mutex);
+    VarType type = VALUE_TYPE(*cell);
+    ObjHeader* held;
+    uint32_t sharers = vmStorageSharers(cell, &held), found = 0;
+    Value* low = (cell >= vm->stack && cell < vm->stackTop) ? cell + 1 : vm->stack;
+    Value* v = vm->stackTop;
+    while (v > low && found < sharers) {
+        v--;
+        if (vmHoldsStorage(v, type, held)) found++;
+    }
+    if (sharers && found == sharers) {
+        Value copy = makeCopyOfValue(cell);
+        ObjHeader* copied = PSCAL_VALUE_PTR(copy, ObjHeader);
+        for (Value* w = v; w < vm->stackTop; w++) {
+            if (!vmHoldsStorage(w, type, held)) continue;
+            pscalValueSetHeapPtrBits(w, copied);
+            if (--found) pscalObjRetain(copied);
+            pscalObjRelease(held); // never the last: the cell holds it
+        }
+        sharers = 0;
+    }
+    if (lock) pthread_mutex_unlock(&value_cell_mutex);
+    if (sharers || isPascalStringType(type)) valueEnsureUnique(cell);
+}
+
+static inline __attribute__((always_inline)) void vmOwnCell(VM* vm, Value* cell) {
+    VarType type = VALUE_TYPE(*cell);
+    if (type != TYPE_ARRAY && type != TYPE_RECORD && !isPascalStringType(type)) {
+        valueEnsureUnique(cell);
+        return;
+    }
+    // (With other threads about, the count is read under the lock only: see
+    // valueEnsureUnique.)
+    ObjHeader* held = PSCAL_VALUE_PTR(*cell, ObjHeader);
+    if (pscalCellLocksNeeded() ||
+        (held && atomic_load_explicit(&held->refcount, memory_order_acquire) > 1u)) {
+        vmOwnSharedCell(vm, cell);
+    }
+}
+
+/* A thread is about to start: what this VM's stack shares gets storage of its
+ * own, each value for itself. While threads run nothing is shared anew
+ * (copyValueForStack), but what was before would give the variable new storage
+ * at another thread's first write into it, away from the addresses into it
+ * that this thread holds, and that thread cannot look at this stack. */
+static void vmUnshareStack(VM* vm) {
+    pthread_mutex_lock(&value_cell_mutex);
+    for (Value* v = vm->stack; v < vm->stackTop; v++) {
+        ObjHeader* held;
+        uint32_t sharers = vmStorageSharers(v, &held), above = 0;
+        if (!sharers) continue;
+        VarType type = VALUE_TYPE(*v);
+        Value* w = v + 1;
+        for (; w < vm->stackTop && above < sharers; w++) if (vmHoldsStorage(w, type, held)) above++;
+        // All of them on the stack: the lowest is the variable, and keeps it.
+        for (Value* s = above == sharers ? v + 1 : v; s < w; s++) {
+            if (!vmHoldsStorage(s, type, held)) continue;
+            Value copy = makeCopyOfValue(s);
+            pscalValueSetHeapPtrBits(s, PSCAL_VALUE_PTR(copy, ObjHeader));
+            pscalObjRelease(held);
+        }
+    }
+    pthread_mutex_unlock(&value_cell_mutex);
+}
+
+void vmOwnCellForWrite(VM* vm, Value* cell) {
+    if (!cell) return;
+    if (vm) vmOwnCell(vm, cell);
+    else valueEnsureUnique(cell);
+}
+
+/* The same before `target := src` for a whole record or static array, whose
+ * assignment goes into the target's storage only if nobody shares that. */
+static inline void vmOwnTarget(VM* vm, Value* target, const Value* src) {
+    VarType type = VALUE_TYPE(*target);
+    if ((type == TYPE_ARRAY || type == TYPE_RECORD) && VALUE_TYPE(*src) == type &&
+        PSCAL_VALUE_PTR(*target, ObjHeader) != PSCAL_VALUE_PTR(*src, ObjHeader)) {
+        vmOwnCell(vm, target);
+    }
+}
+
+void vmAssignCell(VM* vm, Value* target, const Value* src) {
+    if (!target || !src || target == src) return;
+    if (vm) vmOwnTarget(vm, target, src);
+    if (valueAssignAggregateInPlaceFor(vm, target, src)) return;
+    Value copy = makeCopyOfValue(src);
+    freeValue(target);
+    *target = copy;
 }
 
 // A push that needs more stack: grow it, or report the overflow. Out of line,
@@ -9158,6 +9380,7 @@ static Value vmHostCreateThreadAddr(VM* vm) {
     }
     for (int i = argc - 1; i >= 0; i--) {
         args[i] = pop(vm);
+        vmOwnLeavingValue(&args[i]);
     }
     Value addrVal = pop(vm);
     uint32_t entry = 0;
@@ -9253,6 +9476,7 @@ static Value vmHostBoxLocal(VM* vm) {
         vm->boxedLocals = grown;
         vm->boxedLocalCapacity = cap;
     }
+    vmOwnLeavingValue(slot);
     ClosureCell* cell = closureCellCreate(*slot);  // moves the value
     *slot = makePointer(&cell->value, NULL);
     vm->boxedLocals[vm->boxedLocalCount].slot = slot;
@@ -9299,7 +9523,7 @@ static Value vmHostCreateClosure(VM* vm) {
         }
         runtimeError(vm,
                      "VM Error: Closure capture count mismatch for '%s' (expected %d, got %d).",
-                     proc_symbol->name ? proc_symbol->name : "<anonymous>",
+                     pscalPlainName(proc_symbol->name ? proc_symbol->name : "<anonymous>"),
                      proc_symbol->upvalue_count, capture_count);
         return makeNil();
     }
@@ -10321,6 +10545,16 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
         free(text);
         return out;
     }
+    if (VALUE_TYPE(raw_val) == TYPE_ARRAY && frontendIsPascal()) {
+        char* text = pascalCharArrayText(&raw_val);
+        if (text) {
+            Value chars = makeString(text);
+            free(text);
+            char* out = vmFormatWriteField(chars, no_width ? -1 : width, precision);
+            freeValue(&chars);
+            return out;
+        }
+    }
     if (isRealType(VALUE_TYPE(raw_val))) {
         long double rv = AS_REAL(raw_val);
         int width_int = width;
@@ -10390,6 +10624,18 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
          * field (fpc left-justifies this one type; strings and booleans it
          * right-justifies). It printed `?`. */
         buf = vmFormatAlloc("%*s", width, pscalEnumValueName(&raw_val));
+    } else if (isPascalStringType(VALUE_TYPE(raw_val)) || VALUE_TYPE(raw_val) == TYPE_WIDECHAR) {
+        /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. Its width, and a
+         * wide letter's, counts characters, that of a string its bytes. */
+        char letter[5];
+        const char* text = valueText(&raw_val, letter);
+        size_t bytes = strlen(text);
+        size_t counted = VALUE_TYPE(raw_val) == TYPE_STRING ? bytes : utf8CodepointCount(text, bytes);
+        /* Free Pascal's width is a minimum: a longer string is written
+         * whole (ISO Pascal cuts it to the width). */
+        if (!frontendIsPascal() && width > 0 && (size_t)width < bytes) bytes = (size_t)width;
+        size_t pad = width > 0 && (size_t)width > counted ? (size_t)width - counted : 0;
+        buf = vmFormatAlloc("%*s%.*s", (int)pad, "", (int)bytes, text);
     } else if (isIntlikeType(VALUE_TYPE(raw_val))) {
         if (VALUE_TYPE(raw_val) == TYPE_UINT64 || VALUE_TYPE(raw_val) == TYPE_UINT32 ||
             VALUE_TYPE(raw_val) == TYPE_UINT16 || VALUE_TYPE(raw_val) == TYPE_UINT8 ||
@@ -10405,14 +10651,6 @@ char* vmFormatWriteField(Value raw_val, int width, int precision) {
             if (VALUE_TYPE(raw_val) == TYPE_INT16) s = (int16_t)s;
             buf = vmFormatAlloc("%*lld", width, s);
         }
-    } else if (isPascalStringType(VALUE_TYPE(raw_val))) {
-        /* D33, ungated: a TYPE_UNICODE_STRING printed `?`. */
-        const char* source_str = AS_STRING(raw_val) ? AS_STRING(raw_val) : "";
-        size_t len = strlen(source_str);
-        /* Free Pascal's width is a minimum: a longer string is written
-         * whole (ISO Pascal cuts it to the width). */
-        int prec = (!frontendIsPascal() && width > 0 && (size_t)width < len) ? width : (int)len;
-        buf = vmFormatAlloc("%*.*s", width, prec, source_str);
     } else {
         buf = vmFormatAlloc("%*s", width, "?");
     }
@@ -10610,6 +10848,13 @@ long long vmPrintfTo(VM* vm, FILE* out, const char* fmt, const Value* args, int 
                 break;
             }
             case 'c': {
+                if (type == TYPE_WIDECHAR || isPascalStringType(type)) {   // "x", or a letter of several bytes
+                    char letter[5];
+                    conv[pos++] = 's';
+                    conv[pos] = '\0';
+                    put = fprintf(out, conv, valueText(v, letter));
+                    break;
+                }
                 char ch = (type == TYPE_CHAR) ? (char)AS_CHAR(*v) : isIntlikeType(type) ? (char)AS_INTEGER(*v) : 0;
                 conv[pos++] = 'c';
                 conv[pos] = '\0';
@@ -11280,7 +11525,7 @@ static bool vmBindCallUpvalues(VM* vm, CallFrame* frame, const CallFrame* parent
             continue;
         }
         runtimeError(vm, "VM Error: Upvalue %d of '%s' refers to %s %u, outside its enclosing frame.",
-                     i, name, proc_symbol->upvalues[i].isLocal ? "slot" : "upvalue", index);
+                     i, pscalPlainName(name), proc_symbol->upvalues[i].isLocal ? "slot" : "upvalue", index);
         if (frame->owns_upvalues) {
             free(frame->upvalues);
         }
@@ -11378,7 +11623,7 @@ static bool vmBindNestedCallUpvalues(VM* vm, CallFrame* frame, const Symbol* pro
         frame->upvalues = NULL;
         frame->owns_upvalues = false;
         runtimeError(vm, "VM Error: Enclosing frame not found for '%s'.",
-                     proc_symbol->name ? proc_symbol->name : "<anonymous>");
+                     pscalPlainName(proc_symbol->name ? proc_symbol->name : "<anonymous>"));
         return false;
     }
     return vmBindCallUpvalues(vm, frame, parent_frame, proc_symbol);
@@ -11854,9 +12099,6 @@ static Symbol* createSymbolForVM(const char* name, VarType type, AST* type_def_f
 
     // Call makeValueForType with the (now potentially non-NULL) type_def_for_value_init
     *(sym->value) = makeValueForType(type, type_def_for_value_init, sym);
-    if (sym->name && strcmp(sym->name, "textattr") == 0) {
-        SET_INT_VALUE(sym->value, 7);
-    }
     // (debug logging removed)
 
     sym->is_alias = false;
@@ -11910,7 +12152,7 @@ static const Value* vmTypeDefaultPrototype(VM* vm, VarType type, uint16_t name_i
     }
     AST* type_def = (type_name && type_name[0]) ? vmLookupType(type_name) : NULL;
     if (!type_def) {
-        runtimeError(vm, "VM Error: Type '%s' not found for PUSH_TYPE_DEFAULT.", type_name ? type_name : "?");
+        runtimeError(vm, "VM Error: Type '%s' not found for PUSH_TYPE_DEFAULT.", pscalPlainName(type_name ? type_name : "?"));
         return NULL;
     }
     TypeDefaultProto* built = (TypeDefaultProto*)malloc(sizeof(TypeDefaultProto));
@@ -12026,14 +12268,14 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
                 uint16_t lower_idx = READ_SHORT(vm);
                 uint16_t upper_idx = READ_SHORT(vm);
                 if (lower_idx >= vm->chunk->constants_count || upper_idx >= vm->chunk->constants_count) {
-                    runtimeError(vm, "VM Error: Array bound constant index out of range for '%s'.", varName);
+                    runtimeError(vm, "VM Error: Array bound constant index out of range for '%s'.", pscalPlainName(varName));
                     free(lower_bounds); free(upper_bounds);
                     return INTERPRET_RUNTIME_ERROR;
                 }
                 Value lower_val = vm->chunk->constants[lower_idx];
                 Value upper_val = vm->chunk->constants[upper_idx];
                 if (!isIntlikeType(VALUE_TYPE(lower_val)) || !isIntlikeType(VALUE_TYPE(upper_val))) {
-                    runtimeError(vm, "VM Error: Invalid constant types for array bounds of '%s'.", varName);
+                    runtimeError(vm, "VM Error: Invalid constant types for array bounds of '%s'.", pscalPlainName(varName));
                     free(lower_bounds); free(upper_bounds);
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -12045,7 +12287,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         VarType elem_var_type = (VarType)READ_BYTE();
         uint16_t elem_name_idx = READ_SHORT(vm);
         if (elem_name_idx >= vm->chunk->constants_count) {
-            runtimeError(vm, "VM Error: Array element type constant index out of range for '%s'.", varName);
+            runtimeError(vm, "VM Error: Array element type constant index out of range for '%s'.", pscalPlainName(varName));
             if (lower_bounds) free(lower_bounds);
             if (upper_bounds) free(upper_bounds);
             return INTERPRET_RUNTIME_ERROR;
@@ -12065,7 +12307,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         if (lower_bounds) free(lower_bounds);
         if (upper_bounds) free(upper_bounds);
         if (dimension_count > 0 && ARRAY_DIMENSIONS(array_value) == 0) {
-            runtimeError(vm, "VM Error: Failed to allocate array for global '%s'.", varName);
+            runtimeError(vm, "VM Error: Failed to allocate array for global '%s'.", pscalPlainName(varName));
             freeValue(&array_value);
             return INTERPRET_RUNTIME_ERROR;
         }
@@ -12122,7 +12364,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         if (declaredType == TYPE_STRING) {
             len_idx = READ_SHORT(vm);
             if (len_idx >= vm->chunk->constants_count) {
-                runtimeError(vm, "VM Error: String length constant index out of range for '%s'.", varName);
+                runtimeError(vm, "VM Error: String length constant index out of range for '%s'.", pscalPlainName(varName));
                 return INTERPRET_RUNTIME_ERROR;
             }
             Value len_val = vm->chunk->constants[len_idx];
@@ -12131,7 +12373,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
             }
         }
         if (type_name_idx >= vm->chunk->constants_count) {
-            runtimeError(vm, "VM Error: Type name constant index out of range for '%s'.", varName);
+            runtimeError(vm, "VM Error: Type name constant index out of range for '%s'.", pscalPlainName(varName));
             return INTERPRET_RUNTIME_ERROR;
         }
         Value typeNameVal = vm->chunk->constants[type_name_idx];
@@ -12181,7 +12423,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
             } else {
                 type_def_node = looked;
                 if (declaredType == TYPE_ENUM && type_def_node == NULL) {
-                    runtimeError(vm, "VM Error: Enum type '%s' not found for global '%s'.", AS_STRING(typeNameVal), varName);
+                    runtimeError(vm, "VM Error: Enum type '%s' not found for global '%s'.", AS_STRING(typeNameVal), pscalPlainName(varName));
                     return INTERPRET_RUNTIME_ERROR;
                 }
             }
@@ -12200,7 +12442,7 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
         if (sym == NULL) {
             sym = createSymbolForVM(varName, declaredType, type_def_node);
             if (!sym) {
-                runtimeError(vm, "VM Error: Failed to create symbol for global '%s'.", varName);
+                runtimeError(vm, "VM Error: Failed to create symbol for global '%s'.", pscalPlainName(varName));
                 return INTERPRET_RUNTIME_ERROR;
             }
             hashTableInsert(vm->vmGlobalSymbols, sym);
@@ -12256,6 +12498,12 @@ static InterpretResult handleDefineGlobalSlot(VM* vm, uint16_t slot, int define_
     // Mirror into the per-chunk slot table (non-owning: vm->vmGlobalSymbols
     // remains the sole owner of `sym`). Caller holds the run's lock.
     vm->chunk->global_slots[slot].symbol = sym;
+    // crt's TextAttr holds the colours in force (takeTextAttr in builtin.c). A program's own variable of that name
+    // is called otherwise in Pascal, and crt's is in Rea.
+    if (strcmp(varName, frontendIsPascal() ? "textattr" : "crt.textattr") == 0) {
+        SET_INT_VALUE(sym->value, computeCurrentTextAttr());
+        vm->chunk->global_text_attr_slot = slot;
+    }
     vm->chunk->global_slots[slot].define_pc = define_pc;
     return INTERPRET_OK;
 }
@@ -12282,7 +12530,8 @@ static bool builtinUsesGlobalStructures(const char* name) {
         "paramstr",       "rename",        "reset",         "rewrite",
         "screenrows",     "screencols",    "showcursor",    "textbackground",
         "textbackgrounde","textcolor",     "textcolore",    "underlinetext",
-        "window",         "wherex",        "wherey",
+        "window",         "wherex",        "wherey",        "__remove",
+        "__rename",
     };
 
     for (size_t i = 0; i < sizeof(needs_lock)/sizeof(needs_lock[0]); i++) {
@@ -12594,6 +12843,86 @@ static bool vmStoreThroughAddress(VM* vm, Value* target_lvalue_ptr, AST* declare
     return vmStoreThroughAddressImpl(vm, target_lvalue_ptr, declaredTypeNode, false, NULL, value_to_set);
 }
 
+// Puts a letter into a char: a char itself, a text of one letter, a number. An
+// empty text gives #0.
+static bool vmStoreLetter(VM* vm, Value* target, const Value* value) {
+    const char* to = varTypeToString(VALUE_TYPE(*target));
+    const bool text = isPascalStringType(VALUE_TYPE(*value));
+    int letter = 0;
+    if (!valueLetter(value, &letter)) {
+        if (VALUE_TYPE(*value) == TYPE_INTEGER) {
+            letter = (int)VAL_INT(*value);
+        } else if (text && AS_STRING(*value) && AS_STRING(*value)[0]) {
+            runtimeError(vm, "Type mismatch: Cannot assign multi-character string to %s.", to);
+            return false;
+        } else if (!text) {
+            runtimeError(vm, "Type mismatch: Cannot assign %s to %s.", varTypeToString(VALUE_TYPE(*value)), to);
+            return false;
+        }
+    }
+    SET_CHAR_VALUE(target, letter);
+    return true;
+}
+
+// Puts a text, or one letter, into a string of fixed length: what has room.
+// The buffer is written in place (addresses of its characters stay valid), so
+// this variable has to be its only holder first: GET_* shares a StringObj by
+// reference count, and a by-value parameter or a copy would change too.
+static bool vmStoreFixedString(VM* vm, Value* target, const Value* value) {
+    char letter[5];
+    const char* text = valueText(value, letter);
+    if (!text) {
+        runtimeError(vm, "Type mismatch: Cannot assign %s to string.", varTypeToString(VALUE_TYPE(*value)));
+        return false;
+    }
+    if (text == AS_STRING(*target)) return true; // s := s, or s := a parameter that shares it
+    vmOwnCell(vm, target);
+    size_t room = (size_t)STRING_MAX_LENGTH(*target);
+    strncpy(AS_STRING(*target), text, room);
+    AS_STRING(*target)[room] = '\0';
+    return true;
+}
+
+// Pascal's `chars := s` and `chars := 'c'` (pascalStoreTextInCharArray).
+static bool vmStoreTextInCharArray(VM* vm, Value* target, const Value* text, bool view) {
+    if (isPascalStringType(VALUE_TYPE(*text))) {
+        const char* s = AS_STRING(*text) ? AS_STRING(*text) : "";
+        return pascalStoreTextInCharArray(vm, target, s, strlen(s), view);
+    }
+    if (VALUE_TYPE(*text) == TYPE_CHAR) {
+        char c = (char)AS_CHAR(*text);
+        return pascalStoreTextInCharArray(vm, target, &c, 1, view);
+    }
+    return false;
+}
+
+static bool vmIsNilDynamicArray(const Value* v) {
+    return VALUE_TYPE(*v) == TYPE_ARRAY && frontendIsPascal() && ARRAY_IS_DYNAMIC(*v) && calculateArrayTotalSize(v) <= 0;
+}
+
+// Pascal: a static array of Char beside text in `+` or a comparison stands for
+// the text it holds, and so do two of them. Puts strings in their places; false
+// when the two are anything else.
+static bool vmPascalCharArraysAsText(Value* a, Value* b) {
+    if ((VALUE_TYPE(*a) != TYPE_ARRAY && VALUE_TYPE(*b) != TYPE_ARRAY) || !frontendIsPascal()) return false;
+    Value* side[2] = { a, b };
+    char* text[2] = { NULL, NULL };
+    bool all = true;
+    for (int k = 0; k < 2; k++) {
+        VarType t = VALUE_TYPE(*side[k]);
+        if (t == TYPE_ARRAY) text[k] = pascalCharArrayText(side[k]);
+        if (!text[k] && !isPascalStringType(t) && !isPascalCharType(t)) all = false;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (all && text[k]) {
+            freeValue(side[k]);
+            *side[k] = makeString(text[k]);
+        }
+        free(text[k]);
+    }
+    return all;
+}
+
 // vmStoreThroughAddress, with the declared type already resolved when
 // have_resolved (GET_ELEMENT_ADDRESS's fused store resolves it to decide).
 static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* declaredTypeNode,
@@ -12608,14 +12937,19 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
     }
 
     /* Pascal: a static array of Char assigned to a string stands for the
-     * text it holds (s := chars). */
-    if (frontendIsPascal() && VALUE_TYPE(*value_to_set) == TYPE_ARRAY &&
-        isPascalStringType(VALUE_TYPE(*target_lvalue_ptr))) {
-        char *text = pascalCharArrayText(value_to_set);
-        if (text) {
-            freeValue(value_to_set);
-            *value_to_set = makeString(text);
-            free(text);
+     * text it holds (s := chars), and text assigned to one fills it. */
+    if ((VALUE_TYPE(*value_to_set) == TYPE_ARRAY) != (VALUE_TYPE(*target_lvalue_ptr) == TYPE_ARRAY) &&
+        frontendIsPascal()) {
+        if (isPascalStringType(VALUE_TYPE(*target_lvalue_ptr))) {
+            char *text = pascalCharArrayText(value_to_set);
+            if (text) {
+                freeValue(value_to_set);
+                *value_to_set = makeString(text);
+                free(text);
+            }
+        } else if (vmStoreTextInCharArray(vm, target_lvalue_ptr, value_to_set,
+                                          declaredTypeNode == OWNED_POINTER_SENTINEL)) {
+            return true;
         }
     }
 
@@ -12628,7 +12962,7 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         // through it.
         if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_ARRAY) {
             bool stored = VALUE_TYPE(*value_to_set) == TYPE_ARRAY &&
-                          valueAssignArrayElementsInPlace(target_lvalue_ptr, value_to_set);
+                          valueAssignArrayElementsInPlaceFor(vm, target_lvalue_ptr, value_to_set);
             if (!stored) {
                 runtimeError(vm, "Runtime Error: Cannot assign %s to an array row of a different shape.",
                              VALUE_TYPE(*value_to_set) == TYPE_ARRAY ? "an array" : varTypeToString(VALUE_TYPE(*value_to_set)));
@@ -12731,32 +13065,7 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
         }
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_STRING && STRING_MAX_LENGTH(*target_lvalue_ptr) > 0) {
-        // The fixed buffer is written in place (char
-        // addresses into it stay valid), so first make sure
-        // this variable is its only holder: GET_* shares a
-        // StringObj by reference count, and a by-value
-        // parameter or a copy would otherwise change too.
-        valueEnsureUnique(target_lvalue_ptr);
-        if (isPascalStringType(VALUE_TYPE(*value_to_set)) && AS_STRING(*value_to_set)) {
-            strncpy(AS_STRING(*target_lvalue_ptr), AS_STRING(*value_to_set), STRING_MAX_LENGTH(*target_lvalue_ptr));
-            AS_STRING(*target_lvalue_ptr)[STRING_MAX_LENGTH(*target_lvalue_ptr)] = '\0'; // Ensure null termination
-        } else if (VALUE_TYPE(*value_to_set) == TYPE_CHAR ||
-                   VALUE_TYPE(*value_to_set) == TYPE_WIDECHAR) {
-            char encoded[5] = {0};
-            size_t encoded_len;
-            if (VALUE_TYPE(*value_to_set) == TYPE_CHAR) {
-                encoded[0] = (char)AS_CHAR(*value_to_set);
-                encoded_len = 1;
-            } else {
-                encoded_len = encodeUtf8Codepoint((uint32_t)AS_CHAR(*value_to_set), encoded);
-            }
-            size_t cap = (size_t)STRING_MAX_LENGTH(*target_lvalue_ptr);
-            if (encoded_len > cap) encoded_len = cap;
-            memcpy(AS_STRING(*target_lvalue_ptr), encoded, encoded_len);
-            AS_STRING(*target_lvalue_ptr)[encoded_len] = '\0';
-        } else {
-            runtimeError(vm, "Type mismatch: Cannot assign this type to a fixed-length string.");
-        }
+        vmStoreFixedString(vm, target_lvalue_ptr, value_to_set);
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_POINTER && (VALUE_TYPE(*value_to_set) == TYPE_POINTER || VALUE_TYPE(*value_to_set) == TYPE_NIL)) {
         if (VALUE_TYPE(*value_to_set) == TYPE_NIL) {
@@ -12773,8 +13082,7 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
                 StringObj* old_str = nil_po->retained_string;
                 nil_po->retained_string = NULL;
                 nil_po->string_index = 0;
-                atomic_fetch_sub_explicit(&old_str->pins, 1u, memory_order_relaxed);
-                pscalObjRelease(&old_str->header);
+                pscalStorageUnpin(&old_str->header);
             }
         } else {
             /* The variable's own pointer type, before the address replaces it:
@@ -12833,6 +13141,11 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
              * index it); the array p kept before is let go. */
             PointerObj* dst_po = PSCAL_VALUE_PTR(*target_lvalue_ptr, PointerObj);
             PointerObj* src_po = PSCAL_VALUE_PTR(*value_to_set, PointerObj);
+            if (dst_po && src_po) {
+                dst_po->inside_element = src_po->inside_element;
+                dst_po->extent = src_po->extent;
+                dst_po->extent_known = src_po->extent_known;
+            }
             if (dst_po && src_po && dst_po != src_po && dst_po->retained_array != src_po->retained_array) {
                 ArrayObj* old = dst_po->retained_array;
                 pscalPointerRetainArray(src_po->retained_array);
@@ -12847,17 +13160,11 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
              * it pins and its place in it. */
             if (dst_po && src_po && dst_po != src_po) {
                 StringObj* old_str = dst_po->retained_string;
-                if (src_po->retained_string) {
-                    pscalObjRetain(&src_po->retained_string->header);
-                    atomic_fetch_add_explicit(&src_po->retained_string->pins, 1u, memory_order_relaxed);
-                }
+                if (src_po->retained_string) pscalStoragePin(&src_po->retained_string->header);
                 dst_po->retained_string = src_po->retained_string;
                 dst_po->string_index = src_po->string_index;
                 dst_po->string_index_is_codepoint = src_po->string_index_is_codepoint;
-                if (old_str) {
-                    atomic_fetch_sub_explicit(&old_str->pins, 1u, memory_order_relaxed);
-                    pscalObjRelease(&old_str->header);
-                }
+                if (old_str) pscalStorageUnpin(&old_str->header);
             }
         }
     }
@@ -12907,46 +13214,8 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
          * existing declared width instead. */
         SET_INT_VALUE(target_lvalue_ptr, AS_INTEGER(*value_to_set));
     }
-    else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_CHAR) {
-        if (VALUE_TYPE(*value_to_set) == TYPE_CHAR) {
-            SET_CHAR_VALUE(target_lvalue_ptr, AS_CHAR(*value_to_set));
-        } else if (isPascalStringType(VALUE_TYPE(*value_to_set)) && AS_STRING(*value_to_set)) {
-            size_t len = strlen(AS_STRING(*value_to_set));
-            if (len == 1) {
-                SET_CHAR_VALUE(target_lvalue_ptr, (unsigned char)AS_STRING(*value_to_set)[0]);
-            } else if (len == 0) {
-                SET_CHAR_VALUE(target_lvalue_ptr, '\0');
-            } else {
-                runtimeError(vm, "Type mismatch: Cannot assign multi-character string to CHAR.");
-            }
-        } else if (VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-            SET_CHAR_VALUE(target_lvalue_ptr, (int)VAL_INT(*value_to_set));
-        } else {
-            runtimeError(vm, "Type mismatch: Cannot assign %s to CHAR.", varTypeToString(VALUE_TYPE(*value_to_set)));
-        }
-        SET_INT_VALUE(target_lvalue_ptr, AS_CHAR(*target_lvalue_ptr));
-    }
-    else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_WIDECHAR) {
-        if (VALUE_TYPE(*value_to_set) == TYPE_WIDECHAR || VALUE_TYPE(*value_to_set) == TYPE_CHAR) {
-            SET_CHAR_VALUE(target_lvalue_ptr, AS_CHAR(*value_to_set));
-        } else if (isPascalStringType(VALUE_TYPE(*value_to_set)) && AS_STRING(*value_to_set)) {
-            size_t len = strlen(AS_STRING(*value_to_set));
-            uint32_t codepoint = 0;
-            size_t advance = 0;
-            if (len == 0) {
-                SET_CHAR_VALUE(target_lvalue_ptr, 0);
-            } else if (decodeUtf8Codepoint(AS_STRING(*value_to_set), len, &codepoint, &advance) &&
-                       advance == len) {
-                SET_CHAR_VALUE(target_lvalue_ptr, (int)codepoint);
-            } else {
-                runtimeError(vm, "Type mismatch: Cannot assign multi-character string to WIDECHAR.");
-            }
-        } else if (VALUE_TYPE(*value_to_set) == TYPE_INTEGER) {
-            SET_CHAR_VALUE(target_lvalue_ptr, (int)VAL_INT(*value_to_set));
-        } else {
-            runtimeError(vm, "Type mismatch: Cannot assign %s to WIDECHAR.", varTypeToString(VALUE_TYPE(*value_to_set)));
-        }
-        SET_INT_VALUE(target_lvalue_ptr, AS_CHAR(*target_lvalue_ptr));
+    else if (isPascalCharType(VALUE_TYPE(*target_lvalue_ptr))) {
+        vmStoreLetter(vm, target_lvalue_ptr, value_to_set);
     }
     else if (VALUE_TYPE(*target_lvalue_ptr) == TYPE_ENUM &&
              isIntegerFamilyType(VALUE_TYPE(*value_to_set))) {
@@ -12997,7 +13266,8 @@ static bool vmStoreThroughAddressImpl(VM* vm, Value* target_lvalue_ptr, AST* dec
             Value replacement = *value_to_set;
             pscalObjRetain(&PSCAL_VALUE_PTR(replacement, SetObj)->header);
             replaceValueCell(target_lvalue_ptr, replacement, preserved_base);
-        } else if (!valueAssignAggregateInPlace(target_lvalue_ptr, value_to_set)) {
+        } else if (vmOwnTarget(vm, target_lvalue_ptr, value_to_set),
+                   !valueAssignAggregateInPlaceFor(vm, target_lvalue_ptr, value_to_set)) {
             // (A record or static array assigned over one of
             // the same shape was instead copied into the
             // target's own storage just now: Pascal keeps a
@@ -13269,7 +13539,7 @@ static bool vmFuseLocalPointerField(VM* vm, Value* local) {
     if (!load) {
         // As GET_FIELD_ADDRESS: unshare the record before handing out an
         // address into it.
-        valueEnsureUnique(record_struct_ptr);
+        vmOwnCell(vm, record_struct_ptr);
     }
     FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, name_idx);
     if (!current) {
@@ -13886,12 +14156,12 @@ VM_FUSED_RUNNERS(Imm8, VM_FX_IMM8, 2)
 // a[i].f / a[i, j].f: the element a record (not packed), then
 // LOAD_FIELD_VALUE_BY_NAME's or GET_FIELD_ADDRESS + SET_INDIRECT's work on
 // its field, found as they find it (vmFindRecordField, its per-site hint).
-// `fop` is the field opcode. A store makes the array and then the record
-// their cell's own, as GET_ELEMENT_ADDRESS and GET_FIELD_ADDRESS do, and
-// takes a scalar field only (an array field's address may be a view).
+// `fop` is the field opcode. A store makes the record its cell's own, as
+// GET_FIELD_ADDRESS does (the array was made so before the element's address
+// was taken: vmFusedElementImpl), and takes a scalar field only (an array
+// field's address may be a view).
 static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value* element, const uint8_t* fop,
-                                                                   int mode, Value* array_cell, const Value* base_ptr) {
-    bool store = mode == VM_FE_FIELD_STORE;
+                                                                   int mode, const Value* base_ptr) {
     if (VALUE_TYPE(*element) != TYPE_RECORD) return VM_FUSED_UNFUSED;
     bool wide = (*fop == LOAD_FIELD_VALUE_BY_NAME16 || *fop == GET_FIELD_ADDRESS16);
     uint16_t name_idx = wide ? (uint16_t)((fop[1] << 8) | fop[2]) : fop[1];
@@ -13909,8 +14179,7 @@ static inline __attribute__((always_inline)) int vmFusedFieldImpl(VM* vm, Value*
         vmPushFieldStorageValue(vm, fieldValueStorage(f));
         return VM_FUSED_NEXT;
     }
-    valueEnsureUnique(array_cell);
-    valueEnsureUnique(element);
+    vmOwnCell(vm, element);
     FieldValue* f = vmFindRecordField(vm, element, field_name, name_idx);
     if (!f) return VM_FUSED_UNFUSED;
     Value* storage = fieldValueStorage(f);
@@ -13988,7 +14257,7 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
         // array runs unfused and reports there.
         if (nidx != 1 || frontendIsAether() || vmIsStringBytePointer(cell)) return VM_FUSED_UNFUSED;
         PointerObj* po = PSCAL_VALUE_PTR(*cell, PointerObj);
-        if (!po || !po->address || !po->retained_array) return VM_FUSED_UNFUSED;
+        if (!po || !po->address || !po->retained_array || po->inside_element) return VM_FUSED_UNFUSED;
         // A typed view over bytes (PWord(@b[k])[i]) reads and writes whole
         // views: vmViewPointerIndex's case, unfused, on the condition
         // GET_ELEMENT_ADDRESS tests. A natural view (a PByte over bytes)
@@ -14040,7 +14309,15 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
         // A dynamic array's element address also keeps the array (a
         // snapshot's reference); left to the unfused path.
         if (mode == VM_FE_FIELD_ADDR && arr->is_dynamic) return VM_FUSED_UNFUSED;
-        return vmFusedFieldImpl(vm, &AS_ARRAY(*cell)[off], e + 2, mode, cell, base_ptr);
+        // GET_ELEMENT_ADDRESS's copy on write comes first: it can give the
+        // cell other storage, and an element's address taken before that
+        // lies in the array this one was copied from. A by-value parameter's
+        // x[i].f := v wrote into the caller's array so.
+        if (mode != VM_FE_FIELD_LOAD) {
+            vmOwnCell(vm, cell);
+            if (!AS_ARRAY(*cell)) return VM_FUSED_UNFUSED;
+        }
+        return vmFusedFieldImpl(vm, &AS_ARRAY(*cell)[off], e + 2, mode, base_ptr);
     }
     if (!store) {
         if (ARRAY_IS_PACKED(*cell)) {
@@ -14056,7 +14333,7 @@ static inline __attribute__((always_inline)) int vmFusedElementImpl(VM* vm, int 
     }
     // GET_ELEMENT_ADDRESS makes the array this cell's own before handing out
     // an address into it (copy on write); the copy keeps the bounds.
-    valueEnsureUnique(cell);
+    vmOwnCell(vm, cell);
     AST* element_base_type = ARRAY_ELEMENT_TYPE_DEF(*cell);
     bool stored;
     if (ARRAY_IS_PACKED(*cell)) {
@@ -14170,7 +14447,7 @@ static inline __attribute__((always_inline)) int vmFusedFieldElemImpl(VM* vm, bo
     const uint8_t* eop = fop + (wide ? 3 : 2);
     long long ord;
     if (!tryValueToOrdinal(&vm->stackTop[-1], &ord)) return VM_FUSED_UNFUSED;
-    if (store) valueEnsureUnique(rec);
+    if (store) vmOwnCell(vm, rec);
     FieldValue* f = vmFindRecordField(vm, rec, field_name, name_idx);
     if (!f) return VM_FUSED_UNFUSED;
     Value* cell = fieldValueStorage(f);
@@ -14195,7 +14472,7 @@ static inline __attribute__((always_inline)) int vmFusedFieldElemImpl(VM* vm, bo
         vm->ip = (uint8_t*)eop + 2;
         return VM_FUSED_NEXT;
     }
-    valueEnsureUnique(cell);
+    vmOwnCell(vm, cell);
     AST* element_base_type = ARRAY_ELEMENT_TYPE_DEF(*cell);
     bool stored;
     if (ARRAY_IS_PACKED(*cell)) {
@@ -14261,7 +14538,7 @@ static __attribute__((noinline)) int vmFusedLocalField(VM* vm, bool store) {
     if (store && (vm->pascal_addr_one_past || vm->stackTop <= vm->stack)) return VM_FUSED_UNFUSED;
     if (!vmLocalSlotInFrameQuiet(vm, at[1], store ? 1 : 0)) return VM_FUSED_UNFUSED;
     Value* cell = &vm->frames[vm->frameCount - 1].slots[at[1]];
-    return vmFusedFieldImpl(vm, cell, at + 2, store ? VM_FE_FIELD_STORE : VM_FE_FIELD_LOAD, NULL, NULL);
+    return vmFusedFieldImpl(vm, cell, at + 2, store ? VM_FE_FIELD_STORE : VM_FE_FIELD_LOAD, NULL);
 }
 
 // STORE_LOCAL and DUP_STORE_LOCAL_POP: GET_LOCAL_ADDRESS's one-store path
@@ -14331,7 +14608,7 @@ static InterpretResult vmGetFieldAddressOp(VM* vm, uint8_t field_name_idx) {
     // further field/element chaining, or VAR-param aliasing) --
     // clone the RecordObj here if it's still shared, before
     // resolving the field's storage address.
-    valueEnsureUnique(record_struct_ptr);
+    vmOwnCell(vm, record_struct_ptr);
 
     FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
     if (current) {
@@ -14533,8 +14810,8 @@ static InterpretResult vmLoadElementValueOp(VM* vm, uint8_t dimension_count) {
                 array_val_ptr = &temp_wrapper;
                 using_wrapper = true;
             } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
-                       vmPointerViewType(candidate) != TYPE_UNKNOWN &&
                        (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
+                       vmPointerViewType(candidate) != TYPE_UNKNOWN &&
                        !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
                 /* p[i] for a pointer cast to a wider type over bytes:
                  * the i-th such value from p. */
@@ -15094,13 +15371,13 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
         toLowerString(lookup_name);
 
         if (!vm->procedureTable) {
-            runtimeError(vm, "VM Error: Procedure table not initialized when calling '%s'.", proc_name);
+            runtimeError(vm, "VM Error: Procedure table not initialized when calling '%s'.", pscalPlainName(proc_name));
             return false;
         }
 
         proc_symbol = vmResolveUserProc(vm, lookup_name);
         if (!proc_symbol) {
-            runtimeError(vm, "VM Error: Procedure '%s' not found for CALL_USER_PROC.", proc_name);
+            runtimeError(vm, "VM Error: Procedure '%s' not found for CALL_USER_PROC.", pscalPlainName(proc_name));
             return false;
         }
         if (!proc_symbol->is_defined || proc_symbol->bytecode_address < 0) {
@@ -15393,6 +15670,13 @@ VM_INTERPRET_STORAGE InterpretResult VM_INTERPRET_NAME(VM* vm, BytecodeChunk* ch
     vmPopulateProcedureAddressCache(vm);
 
 native_step_resume:;
+#if defined(PSCAL_TARGET_IOS)
+    // A program looks at its task when any task was sent a signal, and now and then in any case. A shell's
+    // commands have tasks of their own, so it always looks.
+    const bool always_look = frontendIsShell();
+    unsigned signal_news = 0;
+    int passes_to_look = 0;
+#endif
 #if VM_USE_COMPUTED_GOTO
     // VM 2.0 Phase 1a: full 256-entry dispatch table (reserved-range dispatch,
     // plan Docs/pscal_vm2_plan.md §5.1). Unused opcode values (holes in the
@@ -15603,6 +15887,7 @@ native_step_resume:;
                          ((VALUE_TYPE(a_val_popped) == TYPE_POINTER && IS_INTLIKE(b_val_popped)) || \
                           (VALUE_TYPE(b_val_popped) == TYPE_POINTER && IS_INTLIKE(a_val_popped))))) { \
                 /* (Pascal's and CLike's pointer + integer is pointer arithmetic, below.) */ \
+                (void)vmPascalCharArraysAsText(&a_val_popped, &b_val_popped); \
                 /* Optimization: Resolve pointers without deep copying for string/char operands */ \
                 Value* final_a = &a_val_popped; \
                 while (VALUE_TYPE(*final_a) == TYPE_POINTER && AS_POINTER(*final_a)) { \
@@ -16052,13 +16337,6 @@ native_step_resume:;
     }
 #endif
     uint8_t instruction_val;
-#if defined(PSCAL_TARGET_IOS)
-    // A program looks at its task when any task was sent a signal, and now and then in any case. A shell's
-    // commands have tasks of their own, so it always looks.
-    const bool always_look = frontendIsShell();
-    unsigned signal_news = 0;
-    int passes_to_look = 0;
-#endif
     for (;;) {
 #if VM_STEP_MODE
 native_attend_top:;
@@ -16403,7 +16681,7 @@ dispatch_switch:
 
                 // VM 2.0 Phase 4j (Stage B): see the matching comment in
                 // GET_ELEMENT_ADDRESS.
-                valueEnsureUnique(string_val);
+                vmOwnCell(vm, string_val);
 
                 // Pin the character before releasing the base pointer.
                 Value popped_string_ptr = pop(vm);
@@ -16433,7 +16711,7 @@ dispatch_switch:
                     Symbol* sym = vm->chunk->global_slots[slot].symbol;
                     if (!sym || !sym->value) {
                         const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[slot] : "?";
-                        runtimeError(vm, "Runtime Error: Global '%s' not found in symbol table.", name);
+                        runtimeError(vm, "Runtime Error: Global '%s' not found in symbol table.", pscalPlainName(name));
                         return INTERPRET_RUNTIME_ERROR;
                     }
                     global_cell = sym->value;
@@ -16914,7 +17192,8 @@ dispatch_switch:
                         }
                     }
                     comparison_succeeded = true;
-                } else if ((IS_CHAR(a_val) && IS_STRING(b_val)) || (IS_STRING(a_val) && IS_CHAR(b_val))) {
+                } else if (vmPascalCharArraysAsText(&a_val, &b_val), // which are text from here on
+                           (IS_CHAR(a_val) && IS_STRING(b_val)) || (IS_STRING(a_val) && IS_CHAR(b_val))) {
                     char a_text[5] = {0};
                     char b_text[5] = {0};
                     const char *sa = NULL;
@@ -17257,10 +17536,12 @@ dispatch_switch:
                 // type -- ordinal, real, etc. -- not already covered by the
                 // string/char/memorystream/interface/closure/pointer blocks.)
                 else if (VALUE_TYPE(a_val) == TYPE_NIL || VALUE_TYPE(b_val) == TYPE_NIL) {
+                    // (Pascal: a dynamic array without elements is nil.)
+                    bool is_nil = vmIsNilDynamicArray(VALUE_TYPE(a_val) == TYPE_NIL ? &b_val : &a_val);
                     if (instruction_val == EQUAL) {
-                        result_val = makeBoolean(false);
+                        result_val = makeBoolean(is_nil);
                     } else if (instruction_val == NOT_EQUAL) {
-                        result_val = makeBoolean(true);
+                        result_val = makeBoolean(!is_nil);
                     } else {
                         goto comparison_error_label;
                     }
@@ -17351,7 +17632,7 @@ comparison_error_label:
                 // temporary popped just below, and cloning it would leave
                 // the pushed address pointing into a freed clone.
                 if (record_struct_ptr != base_val_ptr) {
-                    valueEnsureUnique(record_struct_ptr);
+                    vmOwnCell(vm, record_struct_ptr);
                 }
 
                 FieldValue* current = findRecordFieldBySlot(record_struct_ptr, field_index);
@@ -17391,7 +17672,7 @@ comparison_error_label:
 
                 // Same clone-on-write as GET_FIELD_OFFSET above.
                 if (record_struct_ptr != base_val_ptr) {
-                    valueEnsureUnique(record_struct_ptr);
+                    vmOwnCell(vm, record_struct_ptr);
                 }
 
                 FieldValue* current = findRecordFieldBySlot(record_struct_ptr, field_index);
@@ -17467,7 +17748,7 @@ comparison_error_label:
                 // further field/element chaining, or VAR-param aliasing) --
                 // clone the RecordObj here if it's still shared, before
                 // resolving the field's storage address.
-                valueEnsureUnique(record_struct_ptr);
+                vmOwnCell(vm, record_struct_ptr);
 
                 FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
@@ -17514,7 +17795,7 @@ comparison_error_label:
                 // further field/element chaining, or VAR-param aliasing) --
                 // clone the RecordObj here if it's still shared, before
                 // resolving the field's storage address.
-                valueEnsureUnique(record_struct_ptr);
+                vmOwnCell(vm, record_struct_ptr);
 
                 FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
@@ -17557,7 +17838,7 @@ comparison_error_label:
                 // further field/element chaining, or VAR-param aliasing) --
                 // clone the RecordObj here if it's still shared, before
                 // resolving the field's storage address.
-                valueEnsureUnique(record_struct_ptr);
+                vmOwnCell(vm, record_struct_ptr);
 
                 FieldValue* current = vmFindRecordField(vm, record_struct_ptr, field_name, field_name_idx);
                 if (current) {
@@ -17651,7 +17932,7 @@ comparison_error_label:
                         // through this pointer can never leak into another
                         // Value that shares the same buffer via 4j's cheap
                         // copyValueForStack retain-share.
-                        valueEnsureUnique(base_val);
+                        vmOwnCell(vm, base_val);
 
                         // A pinned char pointer (makeStringCharPointer),
                         // indexed by code point for a UnicodeString.
@@ -17784,8 +18065,8 @@ comparison_error_label:
                         array_val_ptr = &temp_wrapper;
                         using_wrapper = true;
                     } else if (!raw_target && dimension_count == 1 && !frontendIsAether() &&
-                               vmPointerViewType(candidate) != TYPE_UNKNOWN &&
                                (vmIsStringBytePointer(candidate) || vmPointerToRawByte(candidate)) &&
+                               vmPointerViewType(candidate) != TYPE_UNKNOWN &&
                                !vmViewIsNatural(candidate, vmPointerViewType(candidate))) {
                         /* @p[i] / p[i] := v for a pointer cast to a wider type
                          * over bytes: the i-th such place, still that pointer. */
@@ -17832,12 +18113,7 @@ comparison_error_label:
                             }
                         }
                         pscalPointerRetainArray(owner);
-                        Value element = makeRetainedArrayElementPointer(target, src_po->base_type_node, owner);
-                        if (owner->is_packed) {
-                            PSCAL_VALUE_PTR(element, PointerObj)->extent =
-                                (size_t)(vmArrayElementTotal(owner) - (long long)((uint8_t*)target - owner->raw));
-                        }
-                        push(vm, element);
+                        push(vm, makeRetainedArrayElementPointer(target, src_po->base_type_node, owner));
                         freeValue(&operand);
                         break;
                     } else {
@@ -17890,7 +18166,7 @@ comparison_error_label:
                 // freshly-built, refcount 1) or already uniquely owned;
                 // dynamic arrays are permanently exempt (valueEnsureUnique
                 // itself branches on ArrayObj.is_dynamic).
-                valueEnsureUnique(array_val_ptr);
+                vmOwnCell(vm, array_val_ptr);
 
                 // See the matching comment in LOAD_ELEMENT_VALUE: a dynamic
                 // array's true dimensionality can exceed dimension_count
@@ -18038,17 +18314,16 @@ comparison_error_label:
                     if (using_snapshot) {
                         byte_ptr = makeRetainedArrayElementPointer(&AS_ARRAY_RAW(*array_val_ptr)[offset],
                                                                    BYTE_ARRAY_PTR_SENTINEL,
-                                                                   PSCAL_VALUE_PTR(shared_snapshot, ArrayObj));
+                                                                   vmSnapshotOwner(&shared_snapshot));
                     } else {
                         // A static array inside a dynamic array's element
                         // lives in that array's storage: keep it alive.
-                        byte_ptr = makeRetainedArrayElementPointer(&AS_ARRAY_RAW(*array_val_ptr)[offset],
-                                                                   BYTE_ARRAY_PTR_SENTINEL,
-                                                                   vmRetainPointerOwner(&operand));
+                        byte_ptr = (using_wrapper ? makeRetainedArrayElementPointer : makeInnerElementPointer)(
+                            &AS_ARRAY_RAW(*array_val_ptr)[offset], BYTE_ARRAY_PTR_SENTINEL, vmRetainPointerOwner(&operand));
                     }
                     // How many bytes the pointer may reach (BlockRead and
                     // BlockWrite clamp to it; see PointerObj.extent).
-                    PSCAL_VALUE_PTR(byte_ptr, PointerObj)->extent = (size_t)(total_size - (int)offset);
+                    pscalPointerSetExtent(PSCAL_VALUE_PTR(byte_ptr, PointerObj), total_size - (int)offset);
                     push(vm, byte_ptr);
                 } else {
                     Value* element = &AS_ARRAY(*array_val_ptr)[offset];
@@ -18064,14 +18339,12 @@ comparison_error_label:
                     }
                     Value elem_ptr = using_snapshot
                         ? makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset], element_base_type,
-                                                          PSCAL_VALUE_PTR(shared_snapshot, ArrayObj))
-                        : makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[offset], element_base_type,
-                                                          vmRetainPointerOwner(&operand));
+                                                          vmSnapshotOwner(&shared_snapshot))
+                        : (using_wrapper ? makeRetainedArrayElementPointer : makeInnerElementPointer)(
+                              &AS_ARRAY(*array_val_ptr)[offset], element_base_type, vmRetainPointerOwner(&operand));
                     // The elements it may reach (BlockRead and BlockWrite;
                     // see PointerObj.extent).
-                    if (offset < total_size) {
-                        PSCAL_VALUE_PTR(elem_ptr, PointerObj)->extent = (size_t)(total_size - offset);
-                    }
+                    pscalPointerSetExtent(PSCAL_VALUE_PTR(elem_ptr, PointerObj), total_size - (int)offset);
                     push(vm, elem_ptr);
                 }
 
@@ -18140,7 +18413,7 @@ comparison_error_label:
 
                         // VM 2.0 Phase 4j (Stage B): see the matching comment
                         // in GET_ELEMENT_ADDRESS.
-                        valueEnsureUnique(base_val);
+                        vmOwnCell(vm, base_val);
 
                         // A pinned char pointer, as in GET_ELEMENT_ADDRESS.
                         size_t byte_offset = (unicode && len != byte_len)
@@ -18250,8 +18523,10 @@ comparison_error_label:
                 }
 
                 // VM 2.0 Phase 4j (Stage B): see the matching comment in
-                // GET_ELEMENT_ADDRESS.
-                valueEnsureUnique(array_val_ptr);
+                // GET_ELEMENT_ADDRESS. (An operand that is the array itself
+                // is off the stack: what it shares there is the variable.)
+                if (array_val_ptr == &operand) valueEnsureUnique(array_val_ptr);
+                else vmOwnCell(vm, array_val_ptr);
 
                 int total_size = calculateArrayTotalSize(array_val_ptr);
                 bool one_past_end = false;
@@ -18310,27 +18585,24 @@ comparison_error_label:
                     if (using_snapshot) {
                         byte_ptr = makeRetainedArrayElementPointer(&AS_ARRAY_RAW(*array_val_ptr)[flat_offset],
                                                                    BYTE_ARRAY_PTR_SENTINEL,
-                                                                   PSCAL_VALUE_PTR(shared_snapshot, ArrayObj));
+                                                                   vmSnapshotOwner(&shared_snapshot));
                     } else {
                         // See GET_ELEMENT_ADDRESS: keep an enclosing dynamic
                         // array alive.
-                        byte_ptr = makeRetainedArrayElementPointer(&AS_ARRAY_RAW(*array_val_ptr)[flat_offset],
-                                                                   BYTE_ARRAY_PTR_SENTINEL,
-                                                                   vmRetainPointerOwner(&operand));
+                        byte_ptr = (using_wrapper ? makeRetainedArrayElementPointer : makeInnerElementPointer)(
+                            &AS_ARRAY_RAW(*array_val_ptr)[flat_offset], BYTE_ARRAY_PTR_SENTINEL, vmRetainPointerOwner(&operand));
                     }
                     // How many bytes the pointer may reach (BlockRead and
                     // BlockWrite clamp to it; see PointerObj.extent).
-                    PSCAL_VALUE_PTR(byte_ptr, PointerObj)->extent = (size_t)(total_size - (int)flat_offset);
+                    pscalPointerSetExtent(PSCAL_VALUE_PTR(byte_ptr, PointerObj), total_size - (int)flat_offset);
                     push(vm, byte_ptr);
                 } else {
                     Value elem_ptr = using_snapshot
                         ? makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset], element_base_type,
-                                                          PSCAL_VALUE_PTR(shared_snapshot, ArrayObj))
-                        : makeRetainedArrayElementPointer(&AS_ARRAY(*array_val_ptr)[flat_offset], element_base_type,
-                                                          vmRetainPointerOwner(&operand));
-                    if (flat_offset < (uint32_t)total_size) {
-                        PSCAL_VALUE_PTR(elem_ptr, PointerObj)->extent = (size_t)(total_size - (int)flat_offset);
-                    }
+                                                          vmSnapshotOwner(&shared_snapshot))
+                        : (using_wrapper ? makeRetainedArrayElementPointer : makeInnerElementPointer)(
+                              &AS_ARRAY(*array_val_ptr)[flat_offset], element_base_type, vmRetainPointerOwner(&operand));
+                    pscalPointerSetExtent(PSCAL_VALUE_PTR(elem_ptr, PointerObj), total_size - (int)flat_offset);
                     push(vm, elem_ptr);
                 }
 
@@ -18586,8 +18858,8 @@ comparison_error_label:
                     VM_NEXT_OPT();
                     break;
                 }
-                if (vmPointerPastArrayEnd(&pointer_to_lvalue)) {
-                    runtimeError(vm, "Runtime Error: writing through a pointer past the end of its array.");
+                if (vmPointerOutsideArray(&pointer_to_lvalue)) {
+                    vmReportPointerOutsideArray(vm, &pointer_to_lvalue, "writing");
                     freeValue(&value_to_set);
                     freeValue(&pointer_to_lvalue);
                     return INTERPRET_RUNTIME_ERROR;
@@ -18828,8 +19100,8 @@ comparison_error_label:
                         }
                         push(vm, makeChar(*char_target_addr));
                     }
-                } else if (vmPointerPastArrayEnd(&pointer_val)) {
-                    runtimeError(vm, "Runtime Error: reading through a pointer past the end of its array.");
+                } else if (vmPointerOutsideArray(&pointer_val)) {
+                    vmReportPointerOutsideArray(vm, &pointer_val, "reading");
                     freeValue(&pointer_val);
                     return INTERPRET_RUNTIME_ERROR;
                 } else if (PTR_BASE_TYPE_NODE(pointer_val) == BYTE_ARRAY_PTR_SENTINEL) {
@@ -19035,21 +19307,8 @@ comparison_error_label:
                 Symbol* sym = vm->chunk->global_slots[slot].symbol;
                 if (!sym || !sym->value) {
                     const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[slot] : "?";
-                    runtimeError(vm, "Runtime Error: Undefined global variable '%s'.", name);
+                    runtimeError(vm, "Runtime Error: Undefined global variable '%s'.", pscalPlainName(name));
                     return INTERPRET_RUNTIME_ERROR;
-                }
-
-                // Cheap first-letter test before the four compares: until
-                // TextAttr is first touched (for most programs, never) they
-                // ran on every global read.
-                if (!gTextAttrInitialized && sym->name &&
-                    ((sym->name[0] | 0x20) == 't' || (sym->name[0] | 0x20) == 'c') &&
-                    (strcasecmp(sym->name, "CRT.TextAttr") == 0 ||
-                     strcasecmp(sym->name, "TextAttr") == 0 ||
-                     strcasecmp(sym->name, "crt.textattr") == 0 ||
-                     strcasecmp(sym->name, "textattr") == 0)) {
-                    gTextAttrInitialized = true;
-                    SET_INT_VALUE(sym->value, 7);
                 }
 
                 push(vm, vm->opt_disabled ? copyValueForStack(sym->value) : vmCopyCellForStack(sym->value));
@@ -19075,7 +19334,7 @@ comparison_error_label:
                     Value skipped_value = pop(vm);
                     freeValue(&skipped_value);
                     const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[slot] : "?";
-                    runtimeError(vm, "Runtime Error: Cannot assign to const global '%s'.", name);
+                    runtimeError(vm, "Runtime Error: Cannot assign to const global '%s'.", pscalPlainName(name));
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -19107,7 +19366,7 @@ comparison_error_label:
                 if (!sym) {
                     vmRunUnlock(vm);
                     const char* name = vm->chunk->global_slot_names ? vm->chunk->global_slot_names[slot] : "?";
-                    runtimeError(vm, "Runtime Error: Global variable '%s' not defined for assignment.", name);
+                    runtimeError(vm, "Runtime Error: Global variable '%s' not defined for assignment.", pscalPlainName(name));
                     return INTERPRET_RUNTIME_ERROR;
                 }
 
@@ -19122,7 +19381,15 @@ comparison_error_label:
                 }
 
                 Value value_from_stack = pop(vm);
-                updateSymbolDirect(sym, sym->name, value_from_stack);
+                // (A record or a static array as updateSymbolDirect does it,
+                // but parameters may share the variable or a part of it.)
+                vmOwnTarget(vm, sym->value, &value_from_stack);
+                if ((sym->type == TYPE_RECORD || sym->type == TYPE_ARRAY) && !sym->is_const &&
+                    valueAssignAggregateInPlaceFor(vm, sym->value, &value_from_stack)) {
+                    freeValue(&value_from_stack);
+                } else {
+                    updateSymbolDirect(sym, sym->name, value_from_stack);
+                }
                 vmRunUnlock(vm);
                 break;
             }
@@ -19203,19 +19470,8 @@ comparison_error_label:
                     // type and base_type_node remain unchanged
                 } else if (isPascalStringType(VALUE_TYPE(*target_slot)) && STRING_MAX_LENGTH(*target_slot) <= 0) {
                     VarType destType = VALUE_TYPE(*target_slot);
-                    char encoded[5] = {0};
-                    const char* source_str = NULL;
-
-                    if (VALUE_TYPE(value_from_stack) == TYPE_CHAR) {
-                        encoded[0] = (char)AS_CHAR(value_from_stack);
-                        encoded[1] = '\0';
-                        source_str = encoded;
-                    } else if (VALUE_TYPE(value_from_stack) == TYPE_WIDECHAR) {
-                        encodeUtf8Codepoint((uint32_t)AS_CHAR(value_from_stack), encoded);
-                        source_str = encoded;
-                    } else if (isPascalStringType(VALUE_TYPE(value_from_stack)) && AS_STRING(value_from_stack)) {
-                        source_str = AS_STRING(value_from_stack);
-                    }
+                    char letter[5];
+                    const char* source_str = valueText(&value_from_stack, letter);
 
                     if (!source_str) {
                         runtimeError(vm, "Type mismatch: Cannot assign %s to string.",
@@ -19242,23 +19498,10 @@ comparison_error_label:
                     }
                     STRING_MAX_LENGTH(*target_slot) = -1;
                 } else if (VALUE_TYPE(*target_slot) == TYPE_STRING && STRING_MAX_LENGTH(*target_slot) > 0) {
-                    // Special case: Assignment to a fixed-length string. The
-                    // buffer is written in place, so unshare it first (see
-                    // SET_INDIRECT's fixed-length branch).
-                    valueEnsureUnique(target_slot);
-                    const char* source_str = "";
-                    char char_buf[2] = {0};
-
-                    if (isPascalStringType(VALUE_TYPE(value_from_stack)) && AS_STRING(value_from_stack)) {
-                        source_str = AS_STRING(value_from_stack);
-                    } else if (VALUE_TYPE(value_from_stack) == TYPE_CHAR) {
-                        char_buf[0] = AS_CHAR(value_from_stack);
-                        source_str = char_buf;
+                    if (!vmStoreFixedString(vm, target_slot, &value_from_stack)) {
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
                     }
-                    
-                    strncpy(AS_STRING(*target_slot), source_str, STRING_MAX_LENGTH(*target_slot));
-                    AS_STRING(*target_slot)[STRING_MAX_LENGTH(*target_slot)] = '\0';
-
                 } else if (VALUE_TYPE(*target_slot) == TYPE_CURRENCY && IS_NUMERIC(value_from_stack)) {
                     if (!vmStoreCurrency(vm, target_slot, &value_from_stack)) {
                         freeValue(&value_from_stack);
@@ -19269,6 +19512,11 @@ comparison_error_label:
                         setRealFrom(target_slot, value_from_stack);
                     } else {
                         runtimeError(vm, "Type mismatch: Cannot assign %s to real.", varTypeToString(VALUE_TYPE(value_from_stack)));
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                } else if (isPascalCharType(VALUE_TYPE(*target_slot)) && isPascalStringType(VALUE_TYPE(value_from_stack))) {
+                    if (!vmStoreLetter(vm, target_slot, &value_from_stack)) {
                         freeValue(&value_from_stack);
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -19290,7 +19538,11 @@ comparison_error_label:
                         freeValue(&value_from_stack);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                } else if (valueAssignAggregateInPlace(target_slot, &value_from_stack)) {
+                } else if (VALUE_TYPE(*target_slot) == TYPE_ARRAY && frontendIsPascal() &&
+                           vmStoreTextInCharArray(vm, target_slot, &value_from_stack, false)) {
+                    // chars := 'abc' (see SET_INDIRECT)
+                } else if (vmOwnTarget(vm, target_slot, &value_from_stack),
+                           valueAssignAggregateInPlaceFor(vm, target_slot, &value_from_stack)) {
                     // A whole record or static array, copied into the slot's
                     // own storage so addresses taken into it stay valid (see
                     // SET_INDIRECT).
@@ -19378,17 +19630,10 @@ comparison_error_label:
                     // Preserve pointer metadata when assigning NIL.
                     AS_POINTER(*target_slot) = NULL;
                 } else if (VALUE_TYPE(*target_slot) == TYPE_STRING && STRING_MAX_LENGTH(*target_slot) > 0) {
-                    valueEnsureUnique(target_slot); // in-place write: unshare first
-                    const char* source_str = "";
-                    char char_buf[2] = {0};
-                    if (isPascalStringType(VALUE_TYPE(value_from_stack)) && AS_STRING(value_from_stack)) {
-                        source_str = AS_STRING(value_from_stack);
-                    } else if (VALUE_TYPE(value_from_stack) == TYPE_CHAR) {
-                        char_buf[0] = AS_CHAR(value_from_stack);
-                        source_str = char_buf;
+                    if (!vmStoreFixedString(vm, target_slot, &value_from_stack)) {
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
                     }
-                    strncpy(AS_STRING(*target_slot), source_str, STRING_MAX_LENGTH(*target_slot));
-                    AS_STRING(*target_slot)[STRING_MAX_LENGTH(*target_slot)] = '\0';
                 } else if (VALUE_TYPE(*target_slot) == TYPE_CURRENCY && IS_NUMERIC(value_from_stack)) {
                     if (!vmStoreCurrency(vm, target_slot, &value_from_stack)) {
                         freeValue(&value_from_stack);
@@ -19399,6 +19644,11 @@ comparison_error_label:
                         setRealFrom(target_slot, value_from_stack);
                     } else {
                         runtimeError(vm, "Type mismatch: Cannot assign %s to real.", varTypeToString(VALUE_TYPE(value_from_stack)));
+                        freeValue(&value_from_stack);
+                        return INTERPRET_RUNTIME_ERROR;
+                    }
+                } else if (isPascalCharType(VALUE_TYPE(*target_slot)) && isPascalStringType(VALUE_TYPE(value_from_stack))) {
+                    if (!vmStoreLetter(vm, target_slot, &value_from_stack)) {
                         freeValue(&value_from_stack);
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -19418,7 +19668,11 @@ comparison_error_label:
                         freeValue(&value_from_stack);
                         return INTERPRET_RUNTIME_ERROR;
                     }
-                } else if (valueAssignAggregateInPlace(target_slot, &value_from_stack)) {
+                } else if (VALUE_TYPE(*target_slot) == TYPE_ARRAY && frontendIsPascal() &&
+                           vmStoreTextInCharArray(vm, target_slot, &value_from_stack, false)) {
+                    // chars := 'abc' (see SET_INDIRECT)
+                } else if (vmOwnTarget(vm, target_slot, &value_from_stack),
+                           valueAssignAggregateInPlaceFor(vm, target_slot, &value_from_stack)) {
                     // See SET_LOCAL: a whole record or static array keeps its
                     // storage.
                 } else {
@@ -19563,8 +19817,9 @@ comparison_error_label:
                 *target_slot = array_value;
                 break;
             }
+            case INIT_FIELD_ARRAY16:
             case INIT_FIELD_ARRAY: {
-                uint8_t field_index = READ_BYTE();
+                uint16_t field_index = instruction_val == INIT_FIELD_ARRAY16 ? READ_SHORT(vm) : READ_BYTE();
                 uint8_t dimension_count = READ_BYTE();
                 uint16_t *lower_idx = NULL;
                 uint16_t *upper_idx = NULL;
@@ -20058,7 +20313,7 @@ comparison_error_label:
                     if (captured_env->slot_count != proc_symbol->upvalue_count) {
                         releaseClosureEnv(captured_env);
                         runtimeError(vm, "VM Error: Closure environment mismatch for '%s'.",
-                                     proc_symbol->name ? proc_symbol->name : "<anonymous>");
+                                     pscalPlainName(proc_symbol->name ? proc_symbol->name : "<anonymous>"));
                         vm->frameCount--;
                         return INTERPRET_RUNTIME_ERROR;
                     }
@@ -20303,7 +20558,7 @@ comparison_error_label:
                     if (captured_env->slot_count != proc_symbol->upvalue_count) {
                         releaseClosureEnv(captured_env);
                         runtimeError(vm, "VM Error: Closure environment mismatch for '%s'.",
-                                     proc_symbol->name ? proc_symbol->name : "<anonymous>");
+                                     pscalPlainName(proc_symbol->name ? proc_symbol->name : "<anonymous>"));
                         vm->frameCount--;
                         return INTERPRET_RUNTIME_ERROR;
                     }

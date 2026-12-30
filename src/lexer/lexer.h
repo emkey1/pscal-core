@@ -58,6 +58,17 @@ bool pscalLexerTakeOverflowChecks(void);
 bool pscalLexerOverflowChecksSeen(void);
 bool pscalLexerPackedSets(void);
 void pscalLexerResetPackedSets(void);
+/* What {$packrecords}, {$packenum}, {$packset} and {$mode} have set in the file being read. A Pascal unit starts with
+ * the defaults, and the file that uses it goes on with its own. */
+typedef struct {
+    bool packed_sets;
+    bool bare_routine_values;
+    int pack_records;
+    int pack_enum;
+    unsigned char checks;
+} PascalSwitches;
+PascalSwitches pscalLexerDefaultSwitches(void);
+PascalSwitches pscalLexerExchangeSwitches(PascalSwitches now); /* returns those that were in force */
 bool pscalLexerBareRoutineValues(void);
 void pscalLexerSetRuntimeLayout(bool packedSets, int packEnum);
 int pscalLexerPackRecords(void);

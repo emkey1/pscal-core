@@ -1089,7 +1089,7 @@ static Value vmBuiltinAetherBuiltinInfo(struct VM_s *vm, int arg_count,
   JsonText json;
   const char *name;
 
-  if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+  if (arg_count != 1 || !vmArgIsText(&args[0])) {
     runtimeError(vm, "AetherBuiltinInfo expects one string argument.");
     return makeString("");
   }
@@ -1142,7 +1142,7 @@ static Value vmBuiltinHasExtBuiltin(struct VM_s *vm, int arg_count,
     runtimeError(vm, "HasExtBuiltin expects exactly 2 arguments.");
     return makeBoolean(0);
   }
-  if (!isPascalStringType(VALUE_TYPE(args[0])) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+  if (!vmArgIsText(&args[0]) || !vmArgIsText(&args[1])) {
     runtimeError(vm, "HasExtBuiltin expects string arguments.");
     return makeBoolean(0);
   }
@@ -1287,7 +1287,7 @@ static Value vmBuiltinExtBuiltinCategoryName(struct VM_s *vm, int arg_count,
 static Value vmBuiltinExtBuiltinGroupCount(struct VM_s *vm, int arg_count,
                                           Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+  if (arg_count != 1 || !vmArgIsText(&args[0])) {
     runtimeError(vm,
                  "ExtBuiltinGroupCount expects a single string argument.");
     return makeInt(0);
@@ -1305,7 +1305,7 @@ static Value vmBuiltinExtBuiltinGroupCount(struct VM_s *vm, int arg_count,
 static Value vmBuiltinExtBuiltinGroupName(struct VM_s *vm, int arg_count,
                                          Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 2 || !isPascalStringType(VALUE_TYPE(args[0])) || !IS_INTLIKE(args[1])) {
+  if (arg_count != 2 || !vmArgIsText(&args[0]) || !IS_INTLIKE(args[1])) {
     runtimeError(vm,
                  "ExtBuiltinGroupName expects a string category and integer index.");
     return makeString("");
@@ -1333,7 +1333,7 @@ static Value vmBuiltinExtBuiltinGroupName(struct VM_s *vm, int arg_count,
 static Value vmBuiltinExtBuiltinFunctionCount(struct VM_s *vm, int arg_count,
                                               Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+  if (arg_count != 1 || !vmArgIsText(&args[0])) {
     runtimeError(vm,
                  "ExtBuiltinFunctionCount expects a single string argument.");
     return makeInt(0);
@@ -1348,7 +1348,7 @@ static Value vmBuiltinExtBuiltinFunctionCount(struct VM_s *vm, int arg_count,
 static Value vmBuiltinExtBuiltinFunctionName(struct VM_s *vm, int arg_count,
                                              Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 2 || !isPascalStringType(VALUE_TYPE(args[0])) || !IS_INTLIKE(args[1])) {
+  if (arg_count != 2 || !vmArgIsText(&args[0]) || !IS_INTLIKE(args[1])) {
     runtimeError(
         vm,
         "ExtBuiltinFunctionName expects a string category and integer index.");
@@ -1373,7 +1373,7 @@ static Value vmBuiltinExtBuiltinGroupFunctionCount(struct VM_s *vm,
                                                    int arg_count,
                                                    Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 2 || !isPascalStringType(VALUE_TYPE(args[0])) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+  if (arg_count != 2 || !vmArgIsText(&args[0]) || !vmArgIsText(&args[1])) {
     runtimeError(vm, "ExtBuiltinGroupFunctionCount expects two string arguments.");
     return makeInt(0);
   }
@@ -1391,7 +1391,7 @@ static Value vmBuiltinExtBuiltinGroupFunctionName(struct VM_s *vm,
                                                   int arg_count,
                                                   Value *args) {
   for (int ci = 0; ci < arg_count; ci++) pscalCharArgToString(&args[ci]);
-  if (arg_count != 3 || !isPascalStringType(VALUE_TYPE(args[0])) || !isPascalStringType(VALUE_TYPE(args[1])) ||
+  if (arg_count != 3 || !vmArgIsText(&args[0]) || !vmArgIsText(&args[1]) ||
       !IS_INTLIKE(args[2])) {
     runtimeError(vm, "ExtBuiltinGroupFunctionName expects category, group, and index.");
     return makeString("");

@@ -100,13 +100,14 @@ enum {
 #include "compiler/opcodes.def"
 #undef OP
 };
-_Static_assert(PSCAL_OPCODE_DEF_ENTRY_COUNT == OPCODE_COUNT,
+_Static_assert((int)PSCAL_OPCODE_DEF_ENTRY_COUNT == (int)OPCODE_COUNT,
                "opcodes.def must define every ordinal exactly once (no holes, no duplicates)");
-_Static_assert(OPCODE_COUNT == 0x95,
+_Static_assert(OPCODE_COUNT == 0x96,
                "published opcode page is 0x00-0x69 (0x64-0x67: VM 2.0 Phase 2b slot-"
                "addressed globals; 0x68: PUSH_TYPE_DEFAULT; 0x69: FORMAT_VALUE16), then "
-               "the load-time fused opcodes 0x6A-0x94 (never on disk); "
-               "append new opcodes after CONST_ELEM_LOAD and update this assert deliberately");
+               "the load-time fused opcodes 0x6A-0x94 (never on disk), then 0x95: "
+               "INIT_FIELD_ARRAY16; "
+               "append new opcodes after INIT_FIELD_ARRAY16 and update this assert deliberately");
 // The load-time fused opcodes (see opcodes.def): rejected in loaded bytecode.
 #define PSCAL_FIRST_FUSED_OPCODE LOCAL_LOCAL_OP
 #define PSCAL_LAST_FUSED_OPCODE CONST_ELEM_LOAD
@@ -239,6 +240,7 @@ typedef struct BytecodeChunk_s {
     int global_pas_exc_pending_slot;  // Slot for "__pas_exc_pending", or -1; see vmPasExceptionPending()
     int global_pas_exc_message_slot;  // Slot for "__pas_exc_message", or -1
     int global_pas_exc_class_slot;    // Slot for "__pas_exc_class", or -1
+    int global_text_attr_slot;        // Slot of crt's TextAttr once it is defined, or -1
     bool globals_linked;           // One-time guard: has the link step already run for this chunk?
 
     atomic_bool prepared_for_execution; // One-time-init guard for `caches` allocation (and, in PSCAL_VM_CODE_PROTECT
@@ -251,7 +253,7 @@ typedef struct BytecodeChunk_s {
     char* source_path;     // Owning source path label for human-facing diagnostics
     // Where the code of another source file (a module) starts, in order; a NULL
     // path is the chunk's own. Empty for a program of one file.
-    struct BytecodeFileSpan { int start; char* path; }* file_spans;
+    struct BytecodeFileSpan { int start; const char* path; }* file_spans; // paths are interned
     int file_span_count;
     const char* emit_file; // what writeBytecodeChunk last saw (not owned)
     int* lines;         // Array storing the source line number for each byte of code

@@ -744,12 +744,12 @@ static void shellEnvironmentAddCommandValues(const ShellCommand *cmd) {
     }
     for (size_t i = 0; cmd && i < cmd->assignment_count; ++i) {
         const char *text = cmd->assignments[i].text;
-        const char *eq = text ? strchr(text, '=') : NULL;
+        const char *eq = text && !cmd->assignments[i].is_element ? strchr(text, '=') : NULL;
         if (eq && !cmd->assignments[i].is_array_literal) {
             char *name = strndup(text, (size_t)(eq - text));
             if (name) {
                 /* A readonly one was refused. Attributes do not reach a prefix. */
-                if (!strchr(name, '[') && !shellReadonlyContains(name)) {
+                if (!shellReadonlyContains(name)) {
                     setenv(name, eq + 1, 1);
                 }
                 free(name);
@@ -940,86 +940,91 @@ static bool shellLookupForExec(const char *name, char **out_found, bool always_s
 }
 
 /* set -x: a word needs quotes if the shell would read anything into it. */
-static void shellTraceWord(const char *word) {
-    bool plain = *word != '\0';
-    for (const char *cursor = word; *cursor && plain; ++cursor) {
-        unsigned char c = (unsigned char)*cursor;
-        plain = isalnum(c) || strchr("_@%+=:,./-", c) || c >= 0x80;
-    }
-    if (plain) {
-        fputs(word, stderr);
-        return;
-    }
-    fputc('\'', stderr);
-    for (const char *cursor = word; *cursor; ++cursor) {
-        if (*cursor == '\'') {
-            fputs("'\\''", stderr);
-        } else {
-            fputc(*cursor, stderr);
-        }
-    }
-    fputc('\'', stderr);
-}
-
-static void shellTraceCommand(const ShellCommand *cmd) {
-    if (cmd->argc == 0 && cmd->assignment_count == 0) {
-        return;
-    }
+/* What stands before a traced command: PS4, expanded, with its first character once more for each level. */
+static void shellTracePrompt(void) {
     bool is_set = false;
     char *prompt = shellLookupParameterValueInternal("PS4", 3, &is_set);
-    fputs((is_set && prompt) ? prompt : "+ ", stderr);
-    bool first = true;
-    /* An assignment gets a line of its own. */
-    const char *line_prompt = (is_set && prompt) ? prompt : "+ ";
-    for (size_t i = 0; i < cmd->assignment_count; ++i) {
-        const char *text = cmd->assignments[i].text;
-        const char *eq = text ? strchr(text, '=') : NULL;
-        if (!first) {
-            fputs(line_prompt, stderr);
+    if (prompt && strpbrk(prompt, "$`\\")) {
+        /* What runs in it isn't shown, and leaves $? as it was. */
+        const int status = gShellRuntime.last_status;
+        const ShellWordContext outer = gShellWordContext;
+        gShellWordContext.nounset_suppressed = true;
+        gShellRuntime.xtrace_enabled = false;
+        char *expanded = shellParamExpandWord(prompt, strlen(prompt), true, NULL, NULL);
+        gShellRuntime.xtrace_enabled = true;
+        gShellWordContext = outer;
+        gShellRuntime.last_status = status;
+        if (expanded) {
+            free(prompt);
+            prompt = expanded;
         }
-        first = false;
-        if (eq) {
-            fwrite(text, 1, (size_t)(eq - text) + 1, stderr);
-            if (cmd->assignments[i].is_array_literal) {
-                fputs(eq + 1, stderr);
-            } else if (*(eq + 1)) {
-                shellTraceWord(eq + 1);
+    }
+    if (prompt && *prompt) {
+        size_t first = 1;
+        while (((unsigned char)prompt[first] & 0xC0) == 0x80) {
+            first++;
+        }
+        for (int i = 0; i < gShellRuntime.trace_level; ++i) {
+            fwrite(prompt, 1, first, stderr);
+        }
+        fputs(prompt, stderr);
+    }
+    free(prompt);
+}
+
+/* A line of its own for what is no simple command. */
+static void shellTraceLine(const char *format, ...) {
+    if (!gShellRuntime.xtrace_enabled) {
+        return;
+    }
+    fflush(stdout);
+    shellTracePrompt();
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void shellTraceWord(const char *word) {
+    char *quoted = shellTraceQuote(word);
+    fputs(quoted ? quoted : word, stderr);
+    free(quoted);
+}
+
+/* [[ ]] shows itself, a test at a time. */
+static void shellTraceCommand(const ShellCommand *cmd) {
+    const char *name = cmd->argc > 0 && cmd->argv[0] ? cmd->argv[0] : NULL;
+    fflush(stdout);
+    /* An assignment gets a line of its own. */
+    for (size_t i = 0; i < cmd->assignment_count; ++i) {
+        const ShellAssignmentEntry *entry = &cmd->assignments[i];
+        const char *text = entry->text ? entry->text : "";
+        const char *value = entry->is_element ? text + strcspn(text, "[") + 1 + entry->key_len + 1 : strchr(text, '=');
+        shellTracePrompt();
+        if (entry->shown) {
+            fputs(entry->shown, stderr);
+        } else if (value) {
+            fwrite(text, 1, (size_t)(value - text) + 1, stderr);
+            if (value[1]) {
+                shellTraceWord(value + 1);
             }
         }
         fputc('\n', stderr);
     }
-    if (cmd->argc == 0 && !first) {
-        free(prompt);
-        fflush(stderr);
-        return;
-    }
-    if (!first) {
-        fputs(line_prompt, stderr);
-        first = true;
-    }
-    if (cmd->argc == 2 && strcmp(cmd->argv[0], "__shell_arithmetic") == 0) {
-        fprintf(stderr, "(( %s ))\n", cmd->argv[1]);
-        free(prompt);
-        fflush(stderr);
-        return;
-    }
-    bool double_bracket = cmd->argc > 0 && cmd->argv[0] && strcmp(cmd->argv[0], "__shell_double_bracket") == 0;
-    for (size_t i = 0; i < cmd->argc; ++i) {
-        if (!first) {
-            fputc(' ', stderr);
-        }
-        first = false;
-        if (i == 0 && double_bracket) {
-            fputs("[[", stderr);
-        } else {
+    if (name && cmd->argc == 2 && strcmp(name, "__shell_arithmetic") == 0) {
+        shellTraceLine("(( %s ))", cmd->argv[1]);
+    } else if (name && strcmp(name, "__shell_double_bracket") != 0) {
+        shellTracePrompt();
+        for (size_t i = 0; i < cmd->argc; ++i) {
+            if (i > 0) {
+                fputc(' ', stderr);
+            }
             shellTraceWord(cmd->argv[i] ? cmd->argv[i] : "");
         }
+        fputc('\n', stderr);
     }
-    if (double_bracket) {
-        fputs(" ]]", stderr);
-    }
-    fputc('\n', stderr);
-    free(prompt);
     fflush(stderr);
 }
 
@@ -2895,6 +2900,9 @@ static ShellCommand *shellCloneCommandForBackground(const ShellCommand *src) {
         }
         for (size_t i = 0; i < dst->assignment_count; ++i) {
             dst->assignments[i].is_array_literal = src->assignments[i].is_array_literal;
+            dst->assignments[i].is_element = src->assignments[i].is_element;
+            dst->assignments[i].key_len = src->assignments[i].key_len;
+            dst->assignments[i].shown = src->assignments[i].shown ? strdup(src->assignments[i].shown) : NULL;
             if (src->assignments[i].text) {
                 dst->assignments[i].text = strdup(src->assignments[i].text);
                 if (!dst->assignments[i].text) {
@@ -4503,8 +4511,9 @@ static int shellSleepUntilReadable(int fd, double seconds, uint64_t signals) {
         struct pollfd one = {.fd = fd, .events = POLLIN, .revents = 0};
         return seconds < 0 ? 1 : poll(&one, 1, (int)(seconds * 1000) + 1);
     }
-    if (fd < 0 || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))) {
-        return 1; /* It has no wait in it. */
+    /* A file has no wait in it, and one that isn't open, pselect of Linux would wait for. */
+    if (fd < 0 || fstat(fd, &st) != 0 || S_ISREG(st.st_mode)) {
+        return 1;
     }
     sigset_t all;
     sigset_t before;
@@ -6872,8 +6881,9 @@ static bool shellExecParseOptions(VM *vm, char ***argv, const char **out_arg0, b
                 break;
             } else {
                 if (vm) {
-                    runtimeError(vm, *flag == 'a' ? "exec: -a: option requires an argument" : "exec: -%c: invalid option", *flag);
-                    shellUpdateStatus(2);
+                    shellReportRecoverableError(vm, true, "exec: -%c: %s", *flag,
+                                                *flag == 'a' ? "option requires an argument" : "invalid option");
+                    shellUsage(vm, "exec");
                 }
                 return false;
             }
@@ -7412,7 +7422,7 @@ static Value shellRunExpandedCommand(VM *vm, ShellCommand *cmd) {
                     runtimeError(vm, "shell exec: invalid assignment '%s'",
                                  failed_assignment ? failed_assignment : "<assignment>");
                     shellUpdateStatus(1);
-                } else if (shellReadonlyGetErrorName()) {
+                } else if (*shellReadonlyGetErrorName()) {
                     /* The rest of the line is dropped, as under bash, and the script goes on. */
                     shellReportReadonly(shellReadonlyGetErrorName());
                     shellArithmeticExpansionFail();

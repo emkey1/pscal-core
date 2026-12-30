@@ -1296,7 +1296,7 @@ PSCAL_DEFINE_IOS_GL_BUILTIN(vmBuiltinGlsaveframebufferpng) {
     if (!ensureGlContext(vm, name)) {
         return makeBoolean(false);
     }
-    if (!isPascalStringType(VALUE_TYPE(args[0])) || !AS_STRING(args[0])) {
+    if (!vmArgIsText(&args[0]) || !AS_STRING(args[0])) {
         runtimeError(vm, "%s expects the first argument to be a file path string.", name);
         return makeBoolean(false);
     }

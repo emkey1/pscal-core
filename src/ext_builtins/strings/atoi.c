@@ -7,7 +7,7 @@ static Value vmBuiltinAtoi(struct VM_s* vm, int arg_count, Value* args) {
         runtimeError(vm, "atoi expects exactly 1 argument.");
         return makeInt(0);
     }
-    if (VALUE_TYPE(args[0]) != TYPE_STRING && VALUE_TYPE(args[0]) != TYPE_UNICODE_STRING) {
+    if (!vmArgIsText(&args[0])) {
         runtimeError(vm, "atoi argument must be a string.");
         return makeInt(0);
     }

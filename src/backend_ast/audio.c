@@ -326,13 +326,12 @@ Value vmBuiltinLoadsound(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "LoadSound expects 1 argument (FileName: String).");
         return makeInt(-1);
     }
-    Value fileNameVal = args[0];
-    if (!isPascalStringType(VALUE_TYPE(fileNameVal)) || AS_STRING(fileNameVal) == NULL) {
-        runtimeError(vm, "LoadSound argument must be a valid String. Got %s.", varTypeToString(VALUE_TYPE(fileNameVal)));
+    if (!vmArgIsText(&args[0]) || AS_STRING(args[0]) == NULL) {
+        runtimeError(vm, "LoadSound argument must be a valid String. Got %s.", varTypeToString(VALUE_TYPE(args[0])));
         return makeInt(-1);
     }
 
-    int soundID = audioLoadSound(AS_STRING(fileNameVal));
+    int soundID = audioLoadSound(AS_STRING(args[0]));
     return makeInt(soundID);
 }
 

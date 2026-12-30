@@ -127,7 +127,7 @@ static bool verifyInstructionStream(VCtx* ctx) {
 // ================== Pass 2: operand / payload validation ===================
 
 // Re-walks a DEFINE_GLOBAL/DEFINE_GLOBAL16/DEFINE_GLOBAL_SLOT/
-// INIT_LOCAL_ARRAY/INIT_FIELD_ARRAY payload (whose bytes are already known
+// INIT_LOCAL_ARRAY/INIT_FIELD_ARRAY(16) payload (whose bytes are already known
 // in-bounds from pass 1) to validate every embedded constant-pool index
 // and, for the array-shaped opcodes, count dimensions using the
 // runtime-computed-bound sentinel (lo==hi==0xFFFF) -- each such dimension
@@ -188,8 +188,8 @@ static bool walkVariablePayload(VCtx* ctx, int pc, int* out_dynamic_dims) {
     }
 
     // INIT_LOCAL_ARRAY / INIT_FIELD_ARRAY: [slot-or-field:b][dims:b]
-    // { [lo:K][hi:K] }*dims [elem_type:b][elem_name:K]
-    int cursor = pc + 2; // past opcode + slot/field byte
+    // { [lo:K][hi:K] }*dims [elem_type:b][elem_name:K]; INIT_FIELD_ARRAY16 has [field:w]
+    int cursor = pc + (opcode == INIT_FIELD_ARRAY16 ? 3 : 2); // past opcode + slot/field
     uint8_t dims = code[cursor++];
     int dynamic = 0;
     for (uint8_t d = 0; d < dims; d++) {
@@ -530,6 +530,7 @@ static bool classifyInstruction(VCtx* ctx, int pc, int len, const OpcodeInfo* in
             eff->delta = -dynamic;
             return true;
         }
+        case INIT_FIELD_ARRAY16:
         case INIT_FIELD_ARRAY: {
             int dynamic = 0;
             if (!walkVariablePayload(ctx, pc, &dynamic)) return false;

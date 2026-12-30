@@ -46,7 +46,6 @@ void pascalPushGlobalState(PascalGlobalState *state) {
     state->gCurrentTextBlink = gCurrentTextBlink;
     state->gConsoleAttrDirty = gConsoleAttrDirty;
     state->gConsoleAttrDirtyFromReset = gConsoleAttrDirtyFromReset;
-    state->gTextAttrInitialized = gTextAttrInitialized;
     state->gWindowLeft = gWindowLeft;
     state->gWindowTop = gWindowTop;
     state->gWindowRight = gWindowRight;
@@ -61,11 +60,10 @@ void pascalPushGlobalState(PascalGlobalState *state) {
     gCurrentTextBlink = false;
     gConsoleAttrDirty = false;
     gConsoleAttrDirtyFromReset = false;
-    gTextAttrInitialized = false;
     gWindowLeft = 1;
     gWindowTop = 1;
-    gWindowRight = 80;
-    gWindowBottom = 24;
+    gWindowRight = 0;
+    gWindowBottom = 0;
 
     state->last_io_error = last_io_error;
     state->typeWarn = typeWarn;
@@ -124,7 +122,6 @@ void pascalPopGlobalState(PascalGlobalState *state) {
     gCurrentTextBlink = state->gCurrentTextBlink;
     gConsoleAttrDirty = state->gConsoleAttrDirty;
     gConsoleAttrDirtyFromReset = state->gConsoleAttrDirtyFromReset;
-    gTextAttrInitialized = state->gTextAttrInitialized;
     gWindowLeft = state->gWindowLeft;
     gWindowTop = state->gWindowTop;
     gWindowRight = state->gWindowRight;

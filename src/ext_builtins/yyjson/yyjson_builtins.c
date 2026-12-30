@@ -331,7 +331,7 @@ static const char *jsonFindSuggestedArrayField(yyjson_val *val) {
 
 static Value vmBuiltinYyjsonRead(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count > 0) pscalCharArgToString(&args[0]);
-    if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+    if (arg_count != 1 || !vmArgIsText(&args[0])) {
         runtimeError(vm, "YyjsonRead expects a single string argument.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
@@ -383,7 +383,7 @@ static yyjson_doc *jsonReadFile(struct VM_s *vm, const char *path, yyjson_read_e
 
 static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count > 0) pscalCharArgToString(&args[0]);
-    if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+    if (arg_count != 1 || !vmArgIsText(&args[0])) {
         runtimeError(vm, "YyjsonReadFile expects a single string argument.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
@@ -414,7 +414,7 @@ static Value vmBuiltinYyjsonReadFile(struct VM_s *vm, int arg_count, Value *args
 static Value vmBuiltinAetherTryToonReadFile(struct VM_s *vm, int arg_count, Value *args) {
     pscalAetherSetLastIoOk(false);
     if (arg_count > 0) pscalCharArgToString(&args[0]);
-    if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+    if (arg_count != 1 || !vmArgIsText(&args[0])) {
         runtimeError(vm, "try_toon_parse_file expects a single Text path.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
@@ -536,7 +536,7 @@ static yyjson_val *jsonResolveKeyPath(yyjson_val *val, const char *key) {
 
 static Value vmBuiltinYyjsonGetKey(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count > 1) pscalCharArgToString(&args[1]);
-    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "[AETH-RUNTIME-TOON-KEY-ARGS] toon_key expects (node: ToonNode, key: Text).\nhint: pass a node from toon_root/toon_at/toon_key, not a ToonDoc -- use toon_root(doc) first.");
         return makeInt(YYJSON_UNUSED_HANDLE);
     }
@@ -633,7 +633,7 @@ cleanup:
 
 static Value vmBuiltinYyjsonHasKey(struct VM_s *vm, int arg_count, Value *args) {
     if (arg_count > 1) pscalCharArgToString(&args[1]);
-    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "YyjsonHasKey expects (value_handle:int, key:string).");
         return makeInt(0);
     }
@@ -991,7 +991,7 @@ static Value jsonGetOrFallback(JsonGetOrKind kind, Value fallback) {
 static Value jsonGetOrCommon(struct VM_s *vm, int arg_count, Value *args,
                              JsonGetOrKind kind, const char *name) {
     if (arg_count > 1) pscalCharArgToString(&args[1]);
-    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "%s expects (node: ToonNode, key: Text, fallback).", name);
         return arg_count >= 3 ? jsonGetOrFallback(kind, args[2]) : jsonGetOrFallback(kind, makeInt(0));
     }

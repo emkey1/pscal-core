@@ -203,7 +203,7 @@ static int pscalNativePtrCellFieldStore(VM* vm, Value* local, uint32_t field_pc)
     Value* rec = resolveRecord(local, &invalid_type);
     if (invalid_type || !rec || VALUE_TYPE(*rec) != TYPE_RECORD) return 0;
     if (vmPasExceptionPending(vm)) return 0;
-    valueEnsureUnique(rec);
+    vmOwnCell(vm, rec);
     FieldValue* fv = vmFindRecordField(vm, rec, field_name, name_idx);
     if (!fv || fv->overlay_index || (fv->type_def && isPointerSentinel(fv->type_def))) return 0;
     vm->lastInstruction = (uint8_t*)at + (wide ? 4 : 3); // SET_INDIRECT
@@ -391,6 +391,14 @@ bool pscalNativeCharFromString(VM* vm) {
     return true;
 }
 
+// Whether a write to the string in `cell` is the VM's: values on its stack
+// share it while a character of it has an address, and are to be given a copy
+// (vmOwnSharedCell), whose text translated code may have at hand.
+static bool pscalNativeStrSharedPinned(const Value* cell) {
+    ObjHeader* held;
+    return vmStorageSharers(cell, &held) != 0;
+}
+
 // [c] GET_LOCAL_ADDRESS s; GET_LOCAL i; GET_CHAR_ADDRESS; SWAP; SET_INDIRECT
 // (s[i] := c) for a byte string local and a Char: the character written in
 // place after the string is made unique, as the VM's character address and
@@ -402,7 +410,7 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
     Value* slots = vm->frames[vm->frameCount - 1].slots;
     Value* str_val = &slots[s_slot];
     if (VALUE_TYPE(*str_val) != TYPE_STRING || !AS_STRING(*str_val)) return false;
-    if (vmPasExceptionPending(vm)) return false;
+    if (vmPasExceptionPending(vm) || pscalNativeStrSharedPinned(str_val)) return false;
     long off = pscalNativeCharOffset(vm, &slots[i_slot], AS_STRING(*str_val));
     if (off < 0) return false;
     valueEnsureUnique(str_val);
@@ -418,7 +426,7 @@ bool pscalNativeLocalCharStore(VM* vm, uint8_t s_slot, uint8_t i_slot) {
 // NULL where they cannot be (the VM then runs the store).
 char* pscalNativeStrWritable(VM* vm, Value* cell) {
     if (vm->opt_disabled || vmPasExceptionPending(vm)) return NULL;
-    if (VALUE_TYPE(*cell) != TYPE_STRING || !AS_STRING(*cell)) return NULL;
+    if (VALUE_TYPE(*cell) != TYPE_STRING || !AS_STRING(*cell) || pscalNativeStrSharedPinned(cell)) return NULL;
     valueEnsureUnique(cell);
     aetherTextCell(cell);
     if (VALUE_TYPE(*cell) != TYPE_STRING || !AS_STRING(*cell)) return NULL;
@@ -726,7 +734,8 @@ bool pscalNativeSetLocalRecord(VM* vm, uint8_t slot) {
     }
     if ((VALUE_TYPE(*target) != TYPE_RECORD && VALUE_TYPE(*target) != TYPE_NIL) || VALUE_TYPE(*src) != TYPE_RECORD) return false;
     if (vmPasExceptionPending(vm)) return false;
-    if (!valueAssignAggregateInPlace(target, src)) {
+    vmOwnTarget(vm, target, src);
+    if (!valueAssignAggregateInPlaceFor(vm, target, src)) {
         // The cell taken over by a copy (a local just reset to nil, or a
         // record whose storage is shared): SET_LOCAL's last case.
         Value replacement = makeCopyOfValue(src);
@@ -2383,12 +2392,10 @@ static void vmNativeEmitInstr(FILE* f, BytecodeChunk* chunk, const BytecodeChunk
         }
         case GET_GSLOT: {
             // An inline scalar global, copied as GET_GSLOT copies it.
-            // Myself and TextAttr (first read sets it) stay in the VM.
+            // Myself stays in the VM.
             int g = (code[pc + 1] << 8) | code[pc + 2];
             const char* gname = (chunk->global_slot_names && g < chunk->global_slot_count) ? chunk->global_slot_names[g] : NULL;
             if (g == chunk->global_myself_slot || vmNativeIsPasExcSlot(chunk, g) || !gname) break;
-            const char* dot = strrchr(gname, '.');
-            if (strcasecmp(dot ? dot + 1 : gname, "textattr") == 0) break;
             fprintf(f, "    { ROOM(%d); Symbol* s_ = %d < vm->chunk->global_slot_count ? vm->chunk->global_slots[%d].symbol : NULL;\n"
                        "      if (s_ && s_->value && INLINE_T(VALUE_TYPE(*s_->value))) { SP[0] = *s_->value; SP++; }\n"
                        "      else if (s_ && s_->value && !vm->opt_disabled) { *SP++ = pscalNativeCopyCell(s_->value); } else STEP(%d); }\n",
@@ -2670,15 +2677,12 @@ static void ttPropose(TTCtx* c, int sl, uint8_t v) {
 
 // A global the region may read or store: an inline scalar of a type it
 // handles, and not one the VM treats specially (Myself, the Pascal exception
-// globals, TextAttr).
+// globals).
 static bool ttGlobalOk(const TTCtx* c, int g) {
     BytecodeChunk* chunk = c->chunk;
     if (g < 0 || g >= chunk->global_slot_count || !c->gtype || !c->gtype[g]) return false;
     if (g == chunk->global_myself_slot || vmNativeIsPasExcSlot(chunk, g)) return false;
-    const char* gname = chunk->global_slot_names ? chunk->global_slot_names[g] : NULL;
-    if (!gname) return false;
-    const char* dot = strrchr(gname, '.');
-    return strcasecmp(dot ? dot + 1 : gname, "textattr") != 0;
+    return chunk->global_slot_names && chunk->global_slot_names[g];
 }
 
 // An element access regions do in C, starting at pc: the array's base

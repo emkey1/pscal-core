@@ -190,6 +190,7 @@ Value vmBuiltinScreenrows(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinSqr(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinChr(struct VM_s* vm, int arg_count, Value* args);
 Value pscalEnumNeighbour(Value member, int step);
+bool pascalOrdinalTypeRange(AST *type, long long *first, long long *last, int depth);
 Value vmBuiltinSucc(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinUpcase(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPos(struct VM_s* vm, int arg_count, Value* args);
@@ -201,6 +202,7 @@ Value vmBuiltinFclose(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinFilesize(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinCopy(struct VM_s* vm, int arg_count, Value* args);
 char *pascalCharArrayText(const Value *v);
+bool pascalStoreTextInCharArray(struct VM_s *vm, Value *target, const char *text, size_t len, bool view);
 // Pascal's standard routines, seen only by Pascal (see vmBuiltinHiddenFromFrontend).
 Value vmBuiltinPascalDelete(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalInsert(struct VM_s* vm, int arg_count, Value* args);
@@ -265,6 +267,7 @@ Value vmBuiltinPascalRandSeed(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalMtRandom(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalMtRandomReal(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalOpenArrayValue(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinPascalCharsOfText(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalIfThen(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalFmtSettings(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinPascalPCharToString(struct VM_s* vm, int arg_count, Value* args);
@@ -477,10 +480,7 @@ Value vmBuiltinShellTabStartupCommand(struct VM_s* vm, int arg_count, Value* arg
 #endif
 #ifdef PSCAL_TARGET_IOS
 Value vmBuiltinShellLs(struct VM_s* vm, int arg_count, Value* args);
-Value vmBuiltinShellCat(struct VM_s* vm, int arg_count, Value* args);
-Value vmBuiltinShellClear(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinShellPascal(struct VM_s* vm, int arg_count, Value* args);
-Value vmBuiltinShellChmod(struct VM_s* vm, int arg_count, Value* args);
 #ifdef BUILD_DASCAL
 Value vmBuiltinShellDascal(struct VM_s* vm, int arg_count, Value* args);
 #endif
@@ -532,6 +532,7 @@ void shellRuntimeSubstitutionTrapsBack(void *saved);
 bool shellRuntimeAliasExpands(const char *name);
 bool shellRuntimeSetParameters(char *const *values, int count);
 bool shellRuntimeSetOption(const char *name, bool enable);
+bool shellRuntimeOptionIsOn(const char *name);
 bool shellRuntimeSetOptionLetter(char letter, bool enable);
 bool shellRuntimeSetShopt(const char *name, bool enable);
 void shellRuntimeSetCommandsFrom(char letter);
@@ -641,6 +642,8 @@ Value vmBuiltinAppend(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinClose(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinRename(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinErase(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinRemovePath(struct VM_s* vm, int arg_count, Value* args);
+Value vmBuiltinRenamePath(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinBlockread(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinBlockwrite(struct VM_s* vm, int arg_count, Value* args);
 Value vmBuiltinRead(struct VM_s* vm, int arg_count, Value* args);

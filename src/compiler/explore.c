@@ -95,6 +95,7 @@ static void writeKeyString(const char *key, const char *text) {
 }
 
 static void writePlace(int line, int column) {
+    if (pscalFileOfLine(line)) return; // not in the text that is shown
     if (line > 0) fprintf(s_explore.out, ",\"line\":%d", line);
     if (line > 0 && column > 0) fprintf(s_explore.out, ",\"column\":%d", column);
 }
@@ -124,6 +125,7 @@ void pscalExploreKeepLocals(void) {
 
 void pscalExploreLocal(int routine, int slot, const char *name, int line) {
     if (!s_locals.keep || !name || strncmp(name, "__", 2) == 0) return;
+    line = pscalPlainLine(line);
     // CLike gives a routine's variables slots ahead of time, and again where they are declared:
     // the later one is the one its code uses.
     for (int i = s_locals.count - 1; i >= 0 && s_locals.all[i].routine == routine; i--) {
@@ -139,7 +141,7 @@ void pscalExploreLocal(int routine, int slot, const char *name, int line) {
         s_locals.all = all;
         s_locals.capacity = capacity;
     }
-    char *copy = strdup(name);
+    char *copy = strdup(pscalPlainName(name));
     if (copy) s_locals.all[s_locals.count++] = (ExploreLocal){routine, slot, line, copy};
 }
 
@@ -399,7 +401,7 @@ void pscalExploreCode(BytecodeChunk *chunk, HashTable *procedures) {
     fputs("],\"routines\":[", out);
     s_explore.first = true;
     for (int offset = 0; offset < chunk->count;) {
-        const char *name = pscalRoutineNameAt(procedures, offset);
+        const char *name = pscalPlainName(pscalRoutineNameAt(procedures, offset));
         if (name) {
             nextItem();
             fprintf(out, "{\"at\":%d", offset);
@@ -428,7 +430,7 @@ void pscalExploreCode(BytecodeChunk *chunk, HashTable *procedures) {
     fputs("],\"globals\":[", out);
     s_explore.first = true;
     for (int i = 0; i < chunk->global_slot_count; i++) {
-        const char *name = chunk->global_slot_names ? chunk->global_slot_names[i] : NULL;
+        const char *name = chunk->global_slot_names ? pscalPlainName(chunk->global_slot_names[i]) : NULL;
         nextItem();
         writeString(name ? name : "", name ? strlen(name) : 0);
     }

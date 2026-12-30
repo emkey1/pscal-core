@@ -276,17 +276,6 @@ static const char *pathVirtualizedResolveAgainstVirtualCwd(const char *path,
     return resolved;
 }
 
-static void pathVirtualizedTrimTrailingSlash(char *path) {
-    if (!path) {
-        return;
-    }
-    size_t len = strlen(path);
-    while (len > 1 && path[len - 1] == '/') {
-        path[len - 1] = '\0';
-        len--;
-    }
-}
-
 int pscalPathVirtualized_chdir(const char *path) {
     if (pathVirtualizedIsVprocDevicePath(path)) {
         return vprocChdirShim(path);
@@ -562,113 +551,76 @@ int pscalPathVirtualized_closedir(DIR *dir) {
     return closedir(dir);
 }
 
-/* A pattern that ends in a slash takes only directories, and they keep the slash, as with glob(3).
- * Resolving the pattern and stripping the matches both drop it. */
-static const char *pathVirtualizedKeepSlash(const char *path, bool wants_slash, char *buffer, size_t size) {
-    size_t len = path ? strlen(path) : 0;
-    if (!wants_slash || len == 0 || path[len - 1] == '/' || len + 2 > size) {
-        return path;
+/* How much of a pattern only says where to look: all in front of the first name with a special character. */
+static size_t pathVirtualizedGlobFolderLength(const char *pattern) {
+    size_t length = 0;
+    for (size_t i = 0; pattern[i] && !strchr("*?[", pattern[i]); ++i) {
+        if (pattern[i] == '/') {
+            length = i + 1;
+        } else if (pattern[i] == '\\' && pattern[i + 1]) {
+            ++i;
+        }
     }
-    memcpy(buffer, path, len);
-    buffer[len] = '/';
-    buffer[len + 1] = '\0';
-    return buffer;
+    return length;
 }
 
+/* Only the folder is a path to translate. What the pattern says itself stays in what is found: `./` keeps a file
+ * named -rf from being an option, and `dd/.` is not `dd`. */
 int pscalPathVirtualized_glob(const char *pattern,
                               int flags,
                               int (*errfunc)(const char *, int),
                               glob_t *pglob) {
-    if (!pathVirtualizationActive()) {
+    if (!pattern || !*pattern || !pglob || !pathVirtualizationActive()) {
         return glob(pattern, flags, errfunc, pglob);
     }
-    size_t pattern_len = pattern ? strlen(pattern) : 0;
-    bool wants_dirs = pattern_len > 0 && pattern[pattern_len - 1] == '/';
-
-    char resolved_pattern[PATH_MAX];
-    bool relative_pattern = (pattern && pattern[0] && pattern[0] != '/');
-    const char *resolved_input =
-        pathVirtualizedResolveAgainstVirtualCwd(pattern, resolved_pattern, sizeof(resolved_pattern));
-
-    char expanded_pattern[PATH_MAX];
-    const char *target = pathVirtualizedExpand(resolved_input, expanded_pattern, sizeof(expanded_pattern));
-    char dir_pattern[PATH_MAX];
-    target = pathVirtualizedKeepSlash(target ? target : pattern, wants_dirs, dir_pattern, sizeof(dir_pattern));
-    int result = glob(target, flags, errfunc, pglob);
-    if (result == GLOB_NOMATCH && relative_pattern && pattern && pattern[0] != '~') {
-        const char *pwd = pathVirtualizedPwd();
-        if (pwd && pwd[0] == '/') {
-            char resolved_from_pwd[PATH_MAX];
-            int written = snprintf(resolved_from_pwd,
-                                   sizeof(resolved_from_pwd),
-                                   "%s%s%s",
-                                   pwd,
-                                   (pwd[0] != '\0' && pwd[strlen(pwd) - 1] == '/') ? "" : "/",
-                                   pattern);
-            if (written > 0 && (size_t)written < sizeof(resolved_from_pwd)) {
-                char expanded_from_pwd[PATH_MAX];
-                const char *pwd_target =
-                    pathVirtualizedExpand(resolved_from_pwd, expanded_from_pwd, sizeof(expanded_from_pwd));
-                pwd_target = pathVirtualizedKeepSlash(pwd_target ? pwd_target : resolved_from_pwd, wants_dirs,
-                                                      dir_pattern, sizeof(dir_pattern));
-                result = glob(pwd_target, flags, errfunc, pglob);
-            }
-        }
+    const size_t folder_length = pathVirtualizedGlobFolderLength(pattern);
+    char folder[PATH_MAX];
+    size_t length = 0;
+    for (size_t i = 0; i < folder_length && length + 1 < sizeof(folder); ++i) {
+        i += pattern[i] == '\\' && i + 1 < folder_length ? 1 : 0;
+        folder[length++] = pattern[i];
     }
-    if (result != 0 || !pglob || !pglob->gl_pathv) {
-        return result;
+    folder[length] = '\0';
+
+    char resolved[PATH_MAX];
+    char expanded[PATH_MAX];
+    const char *host = pathVirtualizedResolveAgainstVirtualCwd(length ? folder : ".", resolved, sizeof(resolved));
+    host = pathVirtualizedExpand(host, expanded, sizeof(expanded));
+    size_t host_length = strlen(host);
+    while (host_length > 0 && host[host_length - 1] == '/') {
+        host_length--;
     }
+    /* /proc has a task's files from the time that a path or a pattern names them. */
+    char whole[PATH_MAX];
+    char ignored[PATH_MAX];
+    (void)pathVirtualizedExpand(pathVirtualizedResolveAgainstVirtualCwd(pattern, whole, sizeof(whole)), ignored, sizeof(ignored));
 
-    char cwd[PATH_MAX] = {0};
-    size_t cwd_len = 0;
-    bool have_cwd = false;
-    if (relative_pattern && pathVirtualizedGetCwd(cwd, sizeof(cwd)) && cwd[0] == '/') {
-        pathVirtualizedTrimTrailingSlash(cwd);
-        cwd_len = strlen(cwd);
-        have_cwd = cwd_len > 0;
+    char *target = (char *)malloc(host_length * 2 + 1 + strlen(pattern + folder_length) + 1);
+    if (!target) {
+        return GLOB_NOSPACE;
     }
-
-    for (size_t i = 0; i < pglob->gl_pathc; ++i) {
-        const char *match = pglob->gl_pathv[i];
-        if (!match) {
-            continue;
+    char *at = target;
+    for (size_t i = 0; i < host_length; ++i) {
+        if (strchr("*?[\\", host[i])) {
+            *at++ = '\\';
         }
-        char stripped[PATH_MAX];
-        if (!pathTruncateStrip(match, stripped, sizeof(stripped))) {
-            continue;
+        *at++ = host[i];
+    }
+    *at++ = '/';
+    strcpy(at, pattern + folder_length);
+    const int result = glob(target, flags, errfunc, pglob);
+    free(target);
+    for (size_t i = 0; result == 0 && i < pglob->gl_pathc; ++i) {
+        const char *found = pglob->gl_pathv[i] + host_length + 1;
+        char *path = (char *)malloc(length + strlen(found) + 1);
+        if (!path) {
+            globfree(pglob);
+            return GLOB_NOSPACE;
         }
-
-        const char *final_path = stripped;
-        if (have_cwd && stripped[0] == '/') {
-            if (cwd_len == 1 && cwd[0] == '/') {
-                final_path = stripped + 1;
-            } else if (strncmp(stripped, cwd, cwd_len) == 0 && stripped[cwd_len] == '/') {
-                final_path = stripped + cwd_len + 1;
-            } else if (strcmp(stripped, cwd) == 0) {
-                final_path = ".";
-            } else {
-                /* `.*` matches `..` too, and expanding the path resolved it. */
-                const char *cut = strrchr(cwd, '/');
-                size_t parent_len = cut ? (size_t)(cut - cwd) : 0;
-                if (parent_len == 0 ? strcmp(stripped, "/") == 0
-                                    : (strlen(stripped) == parent_len &&
-                                       strncmp(stripped, cwd, parent_len) == 0)) {
-                    final_path = "..";
-                }
-            }
-            if (!final_path || final_path[0] == '\0') {
-                final_path = ".";
-            }
-        }
-
-        char with_slash[PATH_MAX];
-        final_path = pathVirtualizedKeepSlash(final_path, wants_dirs, with_slash, sizeof(with_slash));
-        char *copy = strdup(final_path);
-        if (!copy) {
-            continue;
-        }
+        memcpy(path, folder, length);
+        strcpy(path + length, found);
         free(pglob->gl_pathv[i]);
-        pglob->gl_pathv[i] = copy;
+        pglob->gl_pathv[i] = path;
     }
     return result;
 }

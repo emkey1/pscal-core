@@ -326,7 +326,7 @@ Symbol *lookupSymbolOptional(const char *name) {
 Symbol *lookupSymbol(const char *name) {
     Symbol *sym = lookupSymbolOptional(name);
     if (!sym) {
-        fprintf(stderr, "Runtime error: Symbol '%s' not found.\n", name);
+        fprintf(stderr, "Runtime error: Symbol '%s' not found.\n", pscalPlainName(name));
 #ifdef DEBUG
         dumpSymbolTable();
 #endif
@@ -1117,19 +1117,20 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
     }
     if (sym->is_const) {
         fprintf(stderr, "Runtime error: Cannot assign to constant '%s'.\n",
-                name ? name : (sym->name ? sym->name : "<unnamed>"));
+                pscalPlainName(name ? name : (sym->name ? sym->name : "<unnamed>")));
         freeValue(&val);
         EXIT_FAILURE_HANDLER();
     }
     if (!sym->value) {
         fprintf(stderr, "Runtime error: Symbol '%s' has NULL value pointer during assignment.\n",
-                name ? name : (sym->name ? sym->name : "<unnamed>"));
+                pscalPlainName(name ? name : (sym->name ? sym->name : "<unnamed>")));
         freeValue(&val);
         EXIT_FAILURE_HANDLER();
     }
 
     // --- Type Compatibility Check ---
     bool types_compatible = false;
+    int letter = 0;
     if (sym->type == VALUE_TYPE(val)) {
         types_compatible = true; // Exact type match
     } else {
@@ -1139,14 +1140,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
         else if (isIntlikeType(sym->type) && isIntlikeType(VALUE_TYPE(val))) types_compatible = true;
         else if (isPascalStringType(sym->type) && isPascalStringType(VALUE_TYPE(val))) types_compatible = true;
         else if (isPascalStringType(sym->type) && isPascalCharType(VALUE_TYPE(val))) types_compatible = true;
-        else if (sym->type == TYPE_CHAR && isPascalStringType(VALUE_TYPE(val)) && AS_STRING(val) && strlen(AS_STRING(val)) == 1) types_compatible = true;
-        else if (sym->type == TYPE_WIDECHAR && isPascalStringType(VALUE_TYPE(val)) && AS_STRING(val)) {
-            uint32_t codepoint = 0;
-            size_t advance = 0;
-            size_t len = strlen(AS_STRING(val));
-            types_compatible = decodeUtf8Codepoint(AS_STRING(val), len, &codepoint, &advance) &&
-                               advance == len;
-        }
+        else if (isPascalCharType(sym->type) && valueLetter(&val, &letter)) types_compatible = true;
         else if (sym->type == TYPE_ENUM && VALUE_TYPE(val) == TYPE_ENUM) {
              if ((AS_ENUM(*sym->value).enum_name == NULL && AS_ENUM(val).enum_name == NULL) ||
                  (AS_ENUM(*sym->value).enum_name != NULL && AS_ENUM(val).enum_name != NULL &&
@@ -1166,39 +1160,19 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
         else if (sym->type == TYPE_SET && VALUE_TYPE(val) == TYPE_SET) types_compatible = true;
         else if (sym->type == TYPE_MEMORYSTREAM && VALUE_TYPE(val) == TYPE_MEMORYSTREAM) types_compatible = true;
         else if (sym->type == TYPE_FILE && VALUE_TYPE(val) == TYPE_FILE) types_compatible = true;
+        else if (sym->type == TYPE_UNKNOWN) types_compatible = true; // Rea's variable for a value of any type
     }
 
     if (!types_compatible) {
                 fprintf(stderr, "Runtime error: Type mismatch. Cannot assign %s to %s for symbol '%s'.\n",
                         varTypeToString(VALUE_TYPE(val)), varTypeToString(sym->type),
-                        name ? name : (sym->name ? sym->name : "<unnamed>"));
+                        pscalPlainName(name ? name : (sym->name ? sym->name : "<unnamed>")));
                 freeValue(&val);
                 EXIT_FAILURE_HANDLER();
     }
     // --- End Type Compatibility Check ---
 
 
-    bool isTextAttrSymbol = false;
-    if (sym->name) {
-        if (strcasecmp(sym->name, "crt.textattr") == 0) {
-            isTextAttrSymbol = true;
-        }
-    }
-    if (!isTextAttrSymbol && name) {
-        if (strcasecmp(name, "crt.textattr") == 0) {
-            isTextAttrSymbol = true;
-        }
-    }
-    if (isTextAttrSymbol && !gTextAttrInitialized) {
-        gTextAttrInitialized = true;
-        if (isIntlikeType(VALUE_TYPE(val)) && asI64(val) == 0) {
-            freeValue(sym->value);
-            SET_INT_VALUE(sym->value, 7);
-            setCurrentTextAttrFromByte(7);
-            freeValue(&val);
-            return;
-        }
-    }
 
     // A whole record or static array is copied into the variable's own
     // storage when the shapes match: Pascal keeps a variable's storage across
@@ -1274,7 +1248,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
                                                            : (long long)(int16_t)tmp;
                 if (wrapped != tmp) {
                     fprintf(stderr, "Runtime warning: Assignment to %s variable '%s' out of range. Value %lld will be truncated.\n",
-                            varTypeToString(sym->type), name, tmp);
+                            varTypeToString(sym->type), pscalPlainName(name), tmp);
                 }
                 SET_INT_VALUE(sym->value, wrapped);
             }
@@ -1312,7 +1286,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             if (isIntlikeType(VALUE_TYPE(val))) {
                 long long tmp = asI64(val);
                 if (tmp < 0 || tmp > 255) {
-                    fprintf(stderr, "Runtime warning: Assignment to BYTE variable '%s' out of range (0-255). Value %lld will be truncated.\n", name, tmp);
+                    fprintf(stderr, "Runtime warning: Assignment to BYTE variable '%s' out of range (0-255). Value %lld will be truncated.\n", pscalPlainName(name), tmp);
                 }
                 SET_INT_VALUE(sym->value, (tmp & 0xFF));
             }
@@ -1325,10 +1299,10 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
                 long long signedTmp = asI64(val);
                 unsigned long long raw = srcUnsigned ? VAL_UINT(val) : (unsigned long long)signedTmp;
                 if (!srcUnsigned && signedTmp < 0) {
-                    fprintf(stderr, "Runtime warning: Assignment to UINT8 variable '%s' with negative value %lld will wrap.\n", name, signedTmp);
+                    fprintf(stderr, "Runtime warning: Assignment to UINT8 variable '%s' with negative value %lld will wrap.\n", pscalPlainName(name), signedTmp);
                 } else if (raw > UINT8_MAX) {
                     fprintf(stderr, "Runtime warning: Assignment to UINT8 variable '%s' out of range (0-%u). Value %llu will be truncated.\n",
-                            name, (unsigned)UINT8_MAX, raw);
+                            pscalPlainName(name), (unsigned)UINT8_MAX, raw);
                 }
                 SET_INT_VALUE(sym->value, (raw & 0xFFULL));
             }
@@ -1339,7 +1313,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             if (isIntlikeType(VALUE_TYPE(val))) {
                 long long tmp = asI64(val);
                 if (tmp < 0 || tmp > 65535) {
-                    fprintf(stderr, "Runtime warning: Assignment to WORD variable '%s' out of range (0-65535). Value %lld will be truncated.\n", name, tmp);
+                    fprintf(stderr, "Runtime warning: Assignment to WORD variable '%s' out of range (0-65535). Value %lld will be truncated.\n", pscalPlainName(name), tmp);
                 }
                 SET_INT_VALUE(sym->value, (tmp & 0xFFFF));
             }
@@ -1352,10 +1326,10 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
                 long long signedTmp = asI64(val);
                 unsigned long long raw = srcUnsigned ? VAL_UINT(val) : (unsigned long long)signedTmp;
                 if (!srcUnsigned && signedTmp < 0) {
-                    fprintf(stderr, "Runtime warning: Assignment to UINT16 variable '%s' with negative value %lld will wrap.\n", name, signedTmp);
+                    fprintf(stderr, "Runtime warning: Assignment to UINT16 variable '%s' with negative value %lld will wrap.\n", pscalPlainName(name), signedTmp);
                 } else if (raw > UINT16_MAX) {
                     fprintf(stderr, "Runtime warning: Assignment to UINT16 variable '%s' out of range (0-%u). Value %llu will be truncated.\n",
-                            name, (unsigned)UINT16_MAX, raw);
+                            pscalPlainName(name), (unsigned)UINT16_MAX, raw);
                 }
                 SET_INT_VALUE(sym->value, (raw & 0xFFFFULL));
             }
@@ -1368,10 +1342,10 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
                 long long signedTmp = asI64(val);
                 unsigned long long raw = srcUnsigned ? VAL_UINT(val) : (unsigned long long)signedTmp;
                 if (!srcUnsigned && signedTmp < 0) {
-                    fprintf(stderr, "Runtime warning: Assignment to UINT32 variable '%s' with negative value %lld will wrap.\n", name, signedTmp);
+                    fprintf(stderr, "Runtime warning: Assignment to UINT32 variable '%s' with negative value %lld will wrap.\n", pscalPlainName(name), signedTmp);
                 } else if (raw > UINT32_MAX) {
                     fprintf(stderr, "Runtime warning: Assignment to UINT32 variable '%s' out of range (0-%u). Value %llu will be truncated.\n",
-                            name, (unsigned)UINT32_MAX, raw);
+                            pscalPlainName(name), (unsigned)UINT32_MAX, raw);
                 }
                 SET_INT_VALUE(sym->value, (raw & 0xFFFFFFFFULL));
             }
@@ -1384,7 +1358,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
                 long long signedTmp = asI64(val);
                 unsigned long long raw = srcUnsigned ? VAL_UINT(val) : (unsigned long long)signedTmp;
                 if (!srcUnsigned && signedTmp < 0) {
-                    fprintf(stderr, "Runtime warning: Assignment to UINT64 variable '%s' with negative value %lld will wrap.\n", name, signedTmp);
+                    fprintf(stderr, "Runtime warning: Assignment to UINT64 variable '%s' with negative value %lld will wrap.\n", pscalPlainName(name), signedTmp);
                 }
                 SET_INT_VALUE(sym->value, raw);
             }
@@ -1439,6 +1413,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
         case TYPE_RECORD:
         case TYPE_ARRAY:
         case TYPE_SET:
+        case TYPE_UNKNOWN:
             *(sym->value) = makeCopyOfValue(&val);
             break;
 
@@ -1465,25 +1440,11 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             break;
 
         case TYPE_CHAR:
-            if (isIntlikeType(VALUE_TYPE(val))) {
-                SET_CHAR_VALUE(sym->value, (int)asI64(val));
-            } else if (isPascalStringType(VALUE_TYPE(val)) && AS_STRING(val) && strlen(AS_STRING(val)) == 1) {
-                SET_CHAR_VALUE(sym->value, AS_STRING(val)[0]);
-            }
-            break;
-
         case TYPE_WIDECHAR:
-            if (VALUE_TYPE(val) == TYPE_WIDECHAR || VALUE_TYPE(val) == TYPE_CHAR || isIntlikeType(VALUE_TYPE(val))) {
+            if (valueLetter(&val, &letter)) {
+                SET_CHAR_VALUE(sym->value, letter);
+            } else if (isIntlikeType(VALUE_TYPE(val))) {
                 SET_CHAR_VALUE(sym->value, (int)asI64(val));
-            } else if (isPascalStringType(VALUE_TYPE(val)) && AS_STRING(val)) {
-                size_t len = strlen(AS_STRING(val));
-                uint32_t codepoint = 0;
-                size_t advance = 0;
-                if (len == 0) {
-                    SET_CHAR_VALUE(sym->value, 0);
-                } else if (decodeUtf8Codepoint(AS_STRING(val), len, &codepoint, &advance) && advance == len) {
-                    SET_CHAR_VALUE(sym->value, (int)codepoint);
-                }
             }
             break;
 
@@ -1512,7 +1473,7 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
 
                 long long v = asI64(val);
                 if (maxOrdinal != -1 && (v < 0 || v > maxOrdinal)) {
-                    fprintf(stderr, "Runtime warning: Assignment to ENUM variable '%s' out of range (0..%lld). Value %lld is invalid.\n", name, maxOrdinal, v);
+                    fprintf(stderr, "Runtime warning: Assignment to ENUM variable '%s' out of range (0..%lld). Value %lld is invalid.\n", pscalPlainName(name), maxOrdinal, v);
                 }
                 AS_ENUM(*sym->value).ordinal = (int)v;
             }
@@ -1527,20 +1488,15 @@ static void updateSymbolInternal(Symbol *sym, const char *name, Value val) {
             break;
 
         case TYPE_VOID:
-            fprintf(stderr, "Runtime error: Attempted assignment to VOID type symbol '%s'.\n", name);
+            fprintf(stderr, "Runtime error: Attempted assignment to VOID type symbol '%s'.\n", pscalPlainName(name));
             EXIT_FAILURE_HANDLER();
             break;
 
         default:
             fprintf(stderr, "Runtime error: Unhandled target type (%s) in updateSymbol assignment logic for '%s'.\n",
-                    varTypeToString(sym->type), name);
+                    varTypeToString(sym->type), pscalPlainName(name));
             EXIT_FAILURE_HANDLER();
             break;
-    }
-
-    if (isTextAttrSymbol) {
-        uint8_t attr_byte = (uint8_t)(VAL_INT(*sym->value) & 0xFF);
-        setCurrentTextAttrFromByte(attr_byte);
     }
 
     // Free the incoming temporary Value's contents now that its data has been used.

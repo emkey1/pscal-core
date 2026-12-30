@@ -311,6 +311,12 @@ typedef struct ArrayObj {
     // resizeDynamicArrayValue's "in-place amortized growth" fast path and
     // arrayObjDestroy's use of max(capacity, logical total) when freeing.
     int capacity;
+    // What a shorter SetLength cut off stays in its slots, up to this one,
+    // while addresses lead into the array (a VAR parameter, a pointer, what
+    // a `with` works on). 0 when nothing is kept.
+    int kept_to;
+    // What was in such slots when a longer SetLength needed them again.
+    struct ArrayObj *cut_off;
     // VM 2.0 Phase 4e/4f: non-NULL marks this ArrayObj as a lightweight
     // VIEW produced by makeDynamicArraySliceValue's flat-multi-dimensional
     // case (a partial index into a static array[..,..] yields a sub-array
@@ -323,11 +329,12 @@ typedef struct ArrayObj {
     // releases view_of and frees only the view struct itself instead of
     // running the normal full teardown.
     struct ArrayObj *view_of;
-    // References that keep this array alive without sharing its value: a
-    // reader on one thread copying the elements while VM threads run (vm.c's
+    // References that keep this array alive without sharing its value:
+    // addresses into it (PointerObj.retained_array), and a reader on one
+    // thread copying the elements while VM threads run (vm.c's
     // copyValueForStack). valueEnsureUnique leaves them out of its shared
     // test, as it does a string's pins, so a writer never clones the array
-    // away from other writers because of them.
+    // away from other writers because of them, and so does SetLength.
     _Atomic uint32_t pins;
 } ArrayObj;
 
@@ -481,6 +488,11 @@ typedef struct PointerObj {
     // carry the real element type AST for chained indexing/field access,
     // so this can't reuse that field the way the sentinels do.
     struct ArrayObj *retained_array;
+    // `address` is not that of one of retained_array's elements but lies in
+    // storage of its own inside one: a record's field, an element of an inner
+    // array. Such storage can begin exactly where the elements end, so the
+    // address alone doesn't tell it from one just past them.
+    bool inside_element;
     // The same idea for a STRING_CHAR_PTR_SENTINEL address made by
     // GET_ELEMENT_ADDRESS(_CONST)/GET_CHAR_ADDRESS: one retained (and
     // pinned, see StringObj.pins) reference on the StringObj the character
@@ -495,15 +507,14 @@ typedef struct PointerObj {
     struct StringObj *retained_string;
     size_t string_index;
     bool string_index_is_codepoint;
-    // For a BYTE_ARRAY_PTR_SENTINEL pointer (the address of an element of a
-    // packed byte array, `buf[0]`): the number of bytes from `address` to the
-    // end of that array, so BlockRead/BlockWrite through the pointer cannot
-    // run past it. For the address of an element of an array of any other
-    // type (`buf[0]` of an array of DWord): the number of elements from
-    // `address` to the end of the array, which BlockRead and BlockWrite
-    // read and write as untyped memory, as Free Pascal does. 0 = not
-    // recorded.
-    size_t extent;
+    // For the address of an element of an array (`buf[0]`) that the pointer
+    // does not keep alive: how many elements there are from `address` to the
+    // array's end, so that what reads and writes them as untyped memory
+    // through the pointer (BlockRead) cannot run past it. Negative once the
+    // pointer was moved past it, and of no meaning without extent_known. Ask
+    // pscalPointerExtent (utils.h), which knows the array where there is one.
+    long long extent;
+    bool extent_known;
     // A typed pointer over bytes (Free Pascal's PWord(@s[i]), PUInt64(@buf[k]),
     // or pw := @b[k] for a pw: ^Word): the VarType it reads and writes, that
     // many bytes, little-endian, at a string-byte or raw-byte address.

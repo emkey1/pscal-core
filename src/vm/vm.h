@@ -578,6 +578,18 @@ bool vmStepInterrupted(VM* vm);              // While --step waits: whether the 
 bool vmRunWasInterrupted(const VM* vm);    // Ctrl-C or a kill ended the run, rather than its end or an error
 void vmResetExecutionState(VM* vm); // Reset stack/frames so a VM can be reused
 
+/* Before a write into `cell` in place, from a builtin with an address into a
+ * variable: the storage becomes the variable's own, and what shares it on the
+ * VM's stack (a by-value parameter) gets a copy. The variable stays where it
+ * was, unlike with valueEnsureUnique, which moves it away from other addresses
+ * into it. A builtin's own arguments are on the stack as well, so a pointer
+ * into one of them is to be read after this call. `vm` may be NULL. */
+void vmOwnCellForWrite(VM* vm, Value* cell);
+/* `*target` becomes a copy of `*src`. A record or a static array of the same
+ * shape is copied into the target's own storage, as an assignment is, so that
+ * addresses into it see what it holds now. */
+void vmAssignCell(VM* vm, Value* target, const Value* src);
+
 // Main function to interpret a chunk of bytecode
 // Takes a BytecodeChunk that was successfully compiled.
 char* vmFormatWriteField(Value raw_val, int width, int precision);
@@ -634,6 +646,12 @@ InterpretResult interpretBytecode(VM* vm, BytecodeChunk* chunk, HashTable* globa
 // code; `runs`, zeroed and chunk->count long, gets each one's length at its first byte.
 void vmFusedCopy(const BytecodeChunk* chunk, uint8_t* code, int* runs);
 void vmNullifyAliases(VM* vm, uintptr_t disposedAddrValue);
+// The pointers into the dynamic array `a` that the program's variables hold,
+// at most `room` of them: on the VM's stack, and in the global variables that
+// no other thread can be using. Returns how many it put into `found`.
+uint32_t vmFindAddressesInto(VM* vm, const ArrayObj* a, PointerObj** found, uint32_t room);
+// Whether the program runs other threads than this VM's.
+bool vmProgramHasThreads(const VM* vm);
 // dispose()'s second half: frees what the heap cell `cell` holds and turns it
 // into a tombstone (vmValueIsDisposed) instead of freeing it, so a surviving
 // copy of the pointer reports a dangling-pointer error rather than touching
@@ -762,6 +780,8 @@ void vmDumpStackInfo(VM* vm);
 void vmDumpStackInfoDetailed(VM* vm, const char* context_message);
 void vmSetSuppressStateDump(bool suppress);
 void vmSetVerboseErrors(bool enabled);
+// Whether a run-time error comes with the VM's state: exsh's -d, or PSCAL_VM_DUMP=1 for every front end.
+bool vmDumpsStateOnError(void);
 void vmOpcodeProfileDump(void);
 bool vmOpcodeProfileIsEnabled(void);
 void vmProfileShellBuiltin(const char *name);

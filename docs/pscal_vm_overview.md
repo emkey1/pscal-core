@@ -5,6 +5,27 @@ encoding and stack effect, is the
 [PSCAL VM Technical Manual](https://github.com/emkey1/pscal/blob/main/Docs/pscal_vm_manual/pscal_vm_manual.md)
 in the umbrella repository; where the two differ, the manual is right.
 
+### **Running a bytecode file**
+
+Each front end has the VM built in and runs the bytecode it makes. `pscalvm` runs a bytecode
+file that something else wrote: `clike --emit-bytecode`, `pscaljson2bc`, `pscalasm` or a
+compiler of your own.
+
+```sh
+pscalvm [options] program.bc [arguments for the program]
+```
+
+| Option | |
+| --- | --- |
+| `--native` | Translates the program to C, compiles that with the system's C compiler and runs it. If a step fails, the program runs in the VM, with a notice. |
+| `--deny LIST` | Refuses built-in functions of these kinds: `io`, `net`, `proc`, `clock`, `random`, `ext`, `sys` or `all`. |
+| `--fx-record FILE`, `--fx-replay FILE` | Record what built-in functions with effects return, and give the same again in a later run. |
+| `--ext FILE` | Loads more built-in functions from a shared library. |
+| `-h`, `--help`, `-v`, `--version` | Print the options; the version, the number of the bytecode's version and that of the file format. |
+
+A file made by an older version is refused when either number has changed since: compile the
+program again.
+
 ### **Pscal VM Architecture**
 
 The Pscal VM is a **stack-based virtual machine**. This means that it uses a stack data structure to store and manipulate data during program execution. Instead of operating on registers like a physical CPU, most instructions (opcodes) operate on values at the top of the stack.
@@ -344,8 +365,8 @@ disassembles.
 * **`INIT_LOCAL_STRING`**:
     * **Operands:** 1-byte slot index, 1-byte fixed length.
     * **Action:** Initializes a local fixed-length string variable at the specified slot with the given maximum length. Allocates a buffer of `length + 1` bytes (null-terminated). Used for Pascal-style `string[N]` declarations.
-* **`INIT_FIELD_ARRAY`**:
-    * **Operands:** 1-byte field index, 1-byte dimension count, then pairs of `[lower_idx][upper_idx]` per dimension.
+* **`INIT_FIELD_ARRAY`** / **`INIT_FIELD_ARRAY16`**:
+    * **Operands:** 1-byte or 2-byte field index, 1-byte dimension count, then pairs of `[lower_idx][upper_idx]` per dimension.
     * **Action:** Initializes an array field within an existing object/record. Similar to `INIT_LOCAL_ARRAY` but targets a specific field by index rather than a local slot.
 * **`PUSH_TYPE_DEFAULT`**:
     * **Operands:** 1-byte `VarType`, 2-byte constant index of a type name.
@@ -560,7 +581,7 @@ end.
 | **Global Variables** | `DEFINE_GLOBAL_SLOT`, `GET_GSLOT`, `SET_GSLOT`, `GET_GSLOT_ADDRESS` |
 | **Local Variables** | `GET_LOCAL`, `SET_LOCAL`, `GET_LOCAL_ADDRESS`, `INC_LOCAL`, `DEC_LOCAL`, `RESET_LOCAL` |
 | **Upvalues (Closures)** | `GET_UPVALUE`, `SET_UPVALUE`, `GET_UPVALUE_ADDRESS` |
-| **Initialization** | `INIT_LOCAL_ARRAY`, `INIT_LOCAL_FILE`, `INIT_LOCAL_POINTER`, `INIT_LOCAL_STRING`, `INIT_FIELD_ARRAY`, `PUSH_TYPE_DEFAULT` |
+| **Initialization** | `INIT_LOCAL_ARRAY`, `INIT_LOCAL_FILE`, `INIT_LOCAL_POINTER`, `INIT_LOCAL_STRING`, `INIT_FIELD_ARRAY`, `INIT_FIELD_ARRAY16`, `PUSH_TYPE_DEFAULT` |
 | **Objects** | `ALLOC_OBJECT`, `ALLOC_OBJECT16`, `GET_FIELD_ADDRESS`, `GET_FIELD_ADDRESS16`, `GET_FIELD_ADDRESS_KEEP`, `GET_FIELD_ADDRESS_KEEP16`, `GET_FIELD_OFFSET`, `GET_FIELD_OFFSET16`, `LOAD_FIELD_VALUE`, `LOAD_FIELD_VALUE16`, `LOAD_FIELD_VALUE_BY_NAME`, `LOAD_FIELD_VALUE_BY_NAME16` |
 | **Arrays / Strings** | `GET_ELEMENT_ADDRESS`, `GET_ELEMENT_ADDRESS_CONST`, `LOAD_ELEMENT_VALUE`, `LOAD_ELEMENT_VALUE_CONST`, `GET_CHAR_ADDRESS`, `GET_CHAR_FROM_STRING` |
 | **Pointer Access** | `SET_INDIRECT`, `GET_INDIRECT` |

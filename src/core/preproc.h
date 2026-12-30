@@ -2,11 +2,24 @@
 #define CORE_PREPROC_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
-char *preprocessConditionals(const char *source, const char **defines, int define_count);
+/* What is wrong with a source's `#ifdef` lines: the first fault's line and what to say of it. */
+typedef struct {
+    int line; /* 0: nothing is */
+    char text[160];
+} PreprocFault;
+
+/* Rea's and Pascal's `#ifdef`, `#ifndef`, `#elif` (or `#elseif`), `#else` and `#endif`: these lines
+ * and the text of a branch that is off become blanks, so line numbers do not move. In a comment
+ * they are text. `fault` may be NULL. Returns malloc'd text. */
+char *preprocessConditionals(const char *source, const char **defines, int define_count, PreprocFault *fault);
 
 /* Whether `#ifdef <arg>` holds: a defined name, or `extended <category> [<function>]`. */
 bool preprocConditionHolds(const char *arg, const char **defines, int define_count);
+
+/* Whether <arg> is neither of these; `text` gets what is wrong with it, for a message on `#<directive>`. */
+bool preprocConditionIsWrong(const char *directive, const char *arg, char *text, size_t size);
 
 /* Free Pascal's conditional compilation, {$IFDEF}, {$IFNDEF}, {$IF},
  * {$ELSEIF}, {$ELSE}, {$ENDIF}/{$IFEND}, {$DEFINE}, {$UNDEF} and {$IFOPT}

@@ -8,7 +8,9 @@
 
 ```sh
 pscalasm <assembly.txt|-> <output.pbc>
-pscalasm --help
+pscalasm -h | --help | -v | --version
+pscald [--emit-asm] [-a | --asm] <input.pbc>
+pscald -h | --help | -v | --version
 ```
 
 ## Description
@@ -20,6 +22,12 @@ pscalasm --help
 
 Use `pscald --emit-asm` to export canonical text assembly that round-trips via
 `pscalasm`.
+
+`pscald` is the way back. It prints a bytecode file's instructions, with their lines and
+constants, on standard error, and with
+
+- `--emit-asm` the program's text for `pscalasm` as well, on standard output;
+- `-a`, `--asm` the file's bytes in hexadecimal as well, on standard error.
 
 ## Canonical Workflow
 

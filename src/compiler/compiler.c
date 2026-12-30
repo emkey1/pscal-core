@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h> // For strcmp, strdup, atoll
+#include <float.h>
 #include <math.h>
 #include <ctype.h>
 #include <errno.h>
@@ -54,7 +55,7 @@ static void reportTooManyConstants(int line, int index) {
     compiler_had_error = true;
     if (compiler_reported_constant_limit) return;
     compiler_reported_constant_limit = true;
-    fprintf(stderr, "L%d: Compiler error: too many constants (%d). Limit is 65535.\n", line, index);
+    fprintf(stderr, "%s: Compiler error: too many constants (%d). Limit is 65535.\n", pscalLineName(line), index);
 }
 
 /* Every level of a program comes through compileNode, compileStatement, compileRValue or
@@ -62,11 +63,17 @@ static void reportTooManyConstants(int line, int index) {
  * part that was left out is compiled to its end. */
 static PSCAL_THREAD_LOCAL bool compiler_reported_nesting = false;
 
+/* The mistakes in constant expressions that have been told, and how often one was met. */
+enum { MISTAKES_KEPT = 32 };
+static PSCAL_THREAD_LOCAL struct { int line, column; const char* format; } gTold[MISTAKES_KEPT];
+static PSCAL_THREAD_LOCAL unsigned gToldCount = 0;
+static PSCAL_THREAD_LOCAL unsigned gConstantMistakes = 0;
+
 static void reportNestedTooDeeply(int line) {
     compiler_had_error = true;
     if (compiler_reported_nesting) return;
     compiler_reported_nesting = true;
-    fprintf(stderr, "L%d: Compiler error: " PSCAL_NESTED_TOO_DEEPLY ".\n", line);
+    fprintf(stderr, "%s: Compiler error: " PSCAL_NESTED_TOO_DEEPLY ".\n", pscalLineName(line));
 }
 
 /* A part of the tree was left out, or a pass had no room to look into it. */
@@ -144,6 +151,7 @@ static InterfaceBoxingResult maybeAutoBoxInterfaceForType(AST* interfaceType,
                                                           bool recoverWithNil,
                                                           bool strictRecord);
 static const char* getSerializablePointerBaseTypeName(AST* type_node);
+static const char* anonymousPointerTypeName(AST* pointer_type);
 static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const char* fieldName);
 static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const char* fieldName);
 static bool closureLiteralEscapesCurrentRoutine(AST *expr_node);
@@ -397,6 +405,10 @@ void compilerSetCurrentUnitName(const char *name) {
     current_compilation_unit_name = name;
 }
 
+const char *compilerCurrentUnitName(void) {
+    return current_compilation_unit_name;
+}
+
 static bool astNodeIsDescendant(AST* ancestor, AST* node) {
     if (!ancestor || !node) return false;
     for (AST* cur = node; cur != NULL; cur = cur->parent) {
@@ -412,6 +424,7 @@ static void emitConstantIndex16(BytecodeChunk* chunk, int constant_index, int li
 static void emitGlobalNameIdx(BytecodeChunk* chunk, OpCode op8, OpCode op16,
                               int name_idx, int line);
 static bool recordTypeHasVTable(AST* recordType);
+static int slotsBeforeFields(AST* recordType);
 static bool emitDirectStoreForVariable(AST* lvalue, BytecodeChunk* chunk, int line);
 static bool resolveUnitQualifiedGlobal(AST* node, char* outName, size_t outSize, Symbol** outSymbol);
 static void queueDeferredGlobalInitializer(AST* var_decl);
@@ -428,6 +441,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
 static void noteGlobalDeclared(const char* name);
 static bool valueToOrdinal(const Value* value, long long* out);
 static AST* resolveTypeAlias(AST* typeNode);
+static bool isReaTypeParameter(const AST* type);
 
 typedef struct {
     char* name;
@@ -782,9 +796,11 @@ static int addIntConstant(BytecodeChunk* chunk, long long intValue);
 static void noteLocalSlotUse(FunctionCompilerState* fc, int slot);
 static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool is_ref);
 static int resolveLocal(FunctionCompilerState* fc, const char* name);
+static void keepInlineBody(AST* held, const AST* decl, bool nested);
 #define PASCAL_SHADOWED_RESULT_LOCAL "__result_of_shadowed_function"
 static AST* resolveTypeAlias(AST* type_node);
 static const char* ensureSerializableTypeName(AST* type_node);
+static long long pascalShortStringCap(AST* td);
 static int addArrayElemTypeNameConstant(BytecodeChunk* chunk, AST* arrayType, AST* elemType);
 static void emitDefaultValue(BytecodeChunk* chunk, VarType type, AST* type_node, int line);
 static void recordInlineRoutineExitJump(int jump_opcode_offset);
@@ -805,6 +821,14 @@ static void recordInlineRoutineExitJump(int jump_opcode_offset) {
         inline_routine_exit_capacity = new_capacity;
     }
     inline_routine_exit_jumps[inline_routine_exit_count++] = jump_opcode_offset;
+}
+
+/* The function gives a routine back (`function f: TCallback`). */
+static bool pascalResultIsRoutine(const FunctionCompilerState* fc) {
+    AST* decl = (fc && fc->function_symbol) ? fc->function_symbol->type_def : NULL;
+    AST* t = (decl && decl->type == AST_FUNCTION_DECL) ? resolveTypeAlias(decl->right) : NULL;
+    if (t && t->type == AST_TYPE_DECL && t->left) t = resolveTypeAlias(t->left);
+    return t && t->type == AST_PROC_PTR_TYPE;
 }
 
 static bool isCurrentFunctionResultIdentifier(const FunctionCompilerState* fc, const char* name) {
@@ -894,7 +918,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
     if (actual_type_def_node->var_type == TYPE_ARRAY) {
         int dimension_count = actual_type_def_node->child_count;
         if (dimension_count > 255) {
-            fprintf(stderr, "L%d: Compiler error: Maximum array dimensions (255) exceeded.\n", line);
+            fprintf(stderr, "%s: Compiler error: Maximum array dimensions (255) exceeded.\n", pscalLineName(line));
             compiler_had_error = true;
             return;
         }
@@ -915,7 +939,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
                 if (valueToOrdinal(&lower_b, &lower_ord)) {
                     emitConstantIndex16(chunk, addIntConstant(chunk, lower_ord), line);
                 } else {
-                    fprintf(stderr, "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n", line);
+                    fprintf(stderr, "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 freeValue(&lower_b);
@@ -923,12 +947,12 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
                 if (valueToOrdinal(&upper_b, &upper_ord)) {
                     emitConstantIndex16(chunk, addIntConstant(chunk, upper_ord), line);
                 } else {
-                    fprintf(stderr, "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n", line);
+                    fprintf(stderr, "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 freeValue(&upper_b);
             } else {
-                fprintf(stderr, "L%d: Compiler error: Malformed array return type.\n", line);
+                fprintf(stderr, "%s: Compiler error: Malformed array return type.\n", pscalLineName(line));
                 compiler_had_error = true;
                 emitShort(chunk, 0, line);
                 emitShort(chunk, 0, line);
@@ -959,12 +983,12 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
             if (VALUE_TYPE(len_val) == TYPE_INTEGER) {
                 len = (int)VAL_INT(len_val);
                 if (len < 0 || len > 255) {
-                    fprintf(stderr, "L%d: Compiler error: Fixed string length out of range (0-255).\n", line);
+                    fprintf(stderr, "%s: Compiler error: Fixed string length out of range (0-255).\n", pscalLineName(line));
                     compiler_had_error = true;
                     len = 0;
                 }
             } else {
-                fprintf(stderr, "L%d: Compiler error: String length did not evaluate to a constant integer.\n", line);
+                fprintf(stderr, "%s: Compiler error: String length did not evaluate to a constant integer.\n", pscalLineName(line));
                 compiler_had_error = true;
             }
             freeValue(&len_val);
@@ -1274,13 +1298,6 @@ static int addStringConstant(BytecodeChunk* chunk, const char* str) {
     return index;
 }
 
-static int addStringConstantLen(BytecodeChunk* chunk, const char* str, size_t len) {
-    Value val = makeStringLen(str, len);
-    int index = addConstantToChunk(chunk, &val);
-    freeValue(&val);
-    return index;
-}
-
 static int ensureBuiltinStringConstants(BytecodeChunk* chunk, const char* original_name, int* out_lower_index) {
     if (!original_name) {
         original_name = "";
@@ -1348,7 +1365,7 @@ static void emitBuiltinProcedureCall(BytecodeChunk* chunk, const char* name, uin
     int name_index = ensureBuiltinStringConstants(chunk, name, NULL);
     int builtin_id = getBuiltinIDForCompiler(name);
     if (builtin_id < 0) {
-        fprintf(stderr, "L%d: Compiler Error: Unknown built-in procedure '%s'.\n", line, name);
+        fprintf(stderr, "%s: Compiler Error: Unknown built-in procedure '%s'.\n", pscalLineName(line), pscalPlainName(name));
         compiler_had_error = true;
 
         writeBytecodeChunk(chunk, CALL_BUILTIN, line);
@@ -1445,7 +1462,7 @@ static bool compileReaStringMethodCall(AST* node, BytecodeChunk* chunk, int line
     if (!builtin) return false;
     const char* method = node->token->value;
     if (node->child_count != 3) {
-        fprintf(stderr, "L%d: Compiler error: '%s' takes two arguments: %s.\n", line, method,
+        fprintf(stderr, "%s: Compiler error: '%s' takes two arguments: %s.\n", pscalLineName(line), method,
                 strcmp(builtin, "strinsert") == 0 ? "a position and the text to insert"
                                                   : "a position and a count");
         compiler_had_error = true;
@@ -1455,8 +1472,8 @@ static bool compileReaStringMethodCall(AST* node, BytecodeChunk* chunk, int line
     if (recv->type != AST_VARIABLE && recv->type != AST_FIELD_ACCESS &&
         recv->type != AST_ARRAY_ACCESS && recv->type != AST_DEREFERENCE) {
         fprintf(stderr,
-                "L%d: Compiler error: '%s' changes a string variable; use %s() for a new string.\n",
-                line, method, builtin);
+                "%s: Compiler error: '%s' changes a string variable; use %s() for a new string.\n",
+                pscalLineName(line), method, builtin);
         compiler_had_error = true;
         return true;
     }
@@ -1659,17 +1676,17 @@ static void finalizeLabelTable(LabelTableState* table, const char* context_name)
         if (info->name && info->bytecode_offset < 0) {
             fprintf(stderr,
                     "Compiler Error: label '%s' declared on line %d in %s was never defined.\n",
-                    info->name,
-                    info->declared_line,
+                    pscalPlainName(info->name),
+                    pscalPlainLine(info->declared_line),
                     ctx);
             compiler_had_error = true;
         }
         if (info->patch_count > 0 && info->bytecode_offset < 0) {
             int report_line = info->patches[0].line > 0 ? info->patches[0].line : info->declared_line;
             fprintf(stderr,
-                    "L%d: Compiler Error: goto target '%s' is not defined in %s.\n",
-                    report_line,
-                    info->name ? info->name : "label",
+                    "%s: Compiler Error: goto target '%s' is not defined in %s.\n",
+                    pscalLineName(report_line),
+                    pscalPlainName(info->name ? info->name : "label"),
                     ctx);
             compiler_had_error = true;
         }
@@ -1695,10 +1712,10 @@ static void declareLabel(Token* token) {
     LabelInfo* existing = findLabelInfo(current_label_table, token->value);
     if (existing) {
         fprintf(stderr,
-                "L%d: Compiler Error: label '%s' is declared more than once (first declared at line %d).\n",
-                token->line,
-                existing->name ? existing->name : token->value,
-                existing->declared_line);
+                "%s: Compiler Error: label '%s' is declared more than once (first declared at line %d).\n",
+                pscalLineName(token->line),
+                pscalPlainName(existing->name ? existing->name : token->value),
+                pscalPlainLine(existing->declared_line));
         compiler_had_error = true;
         return;
     }
@@ -1748,18 +1765,18 @@ static void defineLabel(Token* token, BytecodeChunk* chunk, int line) {
     LabelInfo* info = findLabelInfo(current_label_table, token->value);
     if (!info) {
         fprintf(stderr,
-                "L%d: Compiler Error: label '%s' is not declared in this routine.\n",
-                report_line,
-                token->value);
+                "%s: Compiler Error: label '%s' is not declared in this routine.\n",
+                pscalLineName(report_line),
+                pscalPlainName(token->value));
         compiler_had_error = true;
         return;
     }
     if (info->bytecode_offset >= 0) {
         fprintf(stderr,
-                "L%d: Compiler Error: label '%s' is defined more than once (previous definition at line %d).\n",
-                report_line,
-                token->value,
-                info->defined_line);
+                "%s: Compiler Error: label '%s' is defined more than once (previous definition at line %d).\n",
+                pscalLineName(report_line),
+                pscalPlainName(token->value),
+                pscalPlainLine(info->defined_line));
         compiler_had_error = true;
         return;
     }
@@ -1784,8 +1801,8 @@ static void compileGotoStatement(AST* node, BytecodeChunk* chunk, int line) {
     if (!node || !node->token || !node->token->value) return;
     if (!current_label_table) {
         fprintf(stderr,
-                "L%d: Compiler Error: goto statements are not permitted in this context.\n",
-                line);
+                "%s: Compiler Error: goto statements are not permitted in this context.\n",
+                pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -1815,17 +1832,17 @@ static void compileGotoStatement(AST* node, BytecodeChunk* chunk, int line) {
         }
         if (enclosing) {
             fprintf(stderr,
-                    "L%d: Compiler Error: goto %s leaves this routine for a label of an enclosing one "
+                    "%s: Compiler Error: goto %s leaves this routine for a label of an enclosing one "
                     "(a non-local goto), which PSCAL does not support; raise an exception or return "
                     "a flag to unwind instead.\n",
-                    report_line, node->token->value);
+                    pscalLineName(report_line), pscalPlainName(node->token->value));
             compiler_had_error = true;
             return;
         }
         fprintf(stderr,
-                "L%d: Compiler Error: goto target '%s' is not declared in this routine.\n",
-                report_line,
-                node->token->value);
+                "%s: Compiler Error: goto target '%s' is not declared in this routine.\n",
+                pscalLineName(report_line),
+                pscalPlainName(node->token->value));
         compiler_had_error = true;
         return;
     }
@@ -1942,8 +1959,9 @@ static void emitVTablesFor(BytecodeChunk* chunk, const char* only_class) {
                  * ("stack.stack.push" beside "stack.push"), and the copy is never compiled.
                  * In `mod stack { type Stack { ... } }` the copies counted as methods of the
                  * class `stack`, so its table had holes and was not written: the first
-                 * `new Stack` stopped with "Global 'stack_vtable' not found". */
-                if (dot && frontendIsAether() && strchr(dot + 1, '.')) {
+                 * `new Stack` stopped with "Global 'stack_vtable' not found". The same
+                 * goes for Rea's `module Stack { class Stack { ... } }`. */
+                if (dot && (frontendIsAether() || frontendIsRea()) && strchr(dot + 1, '.')) {
                     sym = sym->next;
                     continue;
                 }
@@ -2166,7 +2184,7 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
     captureForLiteralCallees(psym);
     int capture_count = psym->upvalue_count;
     if (capture_count > 0 && !current_function_compiler) {
-        fprintf(stderr, "L%d: Compiler error: capturing closure cannot escape global scope.\n", line);
+        fprintf(stderr, "%s: Compiler error: capturing closure cannot escape global scope.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
@@ -2194,7 +2212,7 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
         if (depth > 0) {
             int via = captureThroughPath(path, depth, isLocal, slot_index, source_is_ref);
             if (via < 0) {
-                fprintf(stderr, "L%d: Compiler error: Too many upvalues in function.\n", line);
+                fprintf(stderr, "%s: Compiler error: Too many upvalues in function.\n", pscalLineName(line));
                 compiler_had_error = true;
                 return false;
             }
@@ -2331,6 +2349,7 @@ static void queueDeferredGlobalInitializer(AST* var_decl) {
 static bool arrayLiteralRequiresRuntimeInit(AST* arrayLiteral);
 static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, BytecodeChunk* chunk,
                                           int line);
+static void fillGlobalArray(AST* arrayLiteral, Value array, int name_idx, BytecodeChunk* chunk, int line);
 
 /* Pascal typed array constants and initialised arrays, built from their
  * initializer at compile time: `((1, 2, 3), (4, 5, 6))` against the declared
@@ -2342,6 +2361,9 @@ static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, Bytec
  * with an error printed, when an element is not a constant or a row's length
  * does not fit a static dimension. */
 static bool buildPascalArrayLiteral(AST* arrayType, AST* literal, int line, Value* out);
+static void pascalElementTakesString(Value* value, AST* type);
+static bool pascalValueIsOfType(const char* what, const Value* value, AST* type, int line);
+static const char* pascalEnumBaseName(AST* t);
 
 static bool pascalArrayLeafValue(AST* elemType, AST* leaf, int line, Value* out) {
     AST* et = resolveTypeAlias(elemType);
@@ -2351,10 +2373,15 @@ static bool pascalArrayLeafValue(AST* elemType, AST* leaf, int line, Value* out)
     Value ev = evaluateCompileTimeValue(leaf);
     if (VALUE_TYPE(ev) == TYPE_VOID || VALUE_TYPE(ev) == TYPE_UNKNOWN) {
         freeValue(&ev);
-        fprintf(stderr, "L%d: Compiler error: an array constant's element must be a constant.\n", line);
+        fprintf(stderr, "%s: Compiler error: an array constant's element must be a constant.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
+    if (!pascalValueIsOfType("an element of the array", &ev, elemType, line)) {
+        freeValue(&ev);
+        return false;
+    }
+    pascalElementTakesString(&ev, elemType);
     VarType target = et ? et->var_type : (elemType ? elemType->var_type : TYPE_UNKNOWN);
     if (isRealType(target) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev)) && VALUE_TYPE(ev) != target) {
         Value rv;
@@ -2404,8 +2431,8 @@ static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, 
         if (isChar || chars) {
             int len = isChar ? 1 : (int)strlen(chars);
             if (len > extent) {
-                fprintf(stderr, "L%d: Compiler error: a string of %d characters does not fit an array of %d.\n",
-                        line, len, extent);
+                fprintf(stderr, "%s: Compiler error: a string of %d characters does not fit an array of %d.\n",
+                        pscalLineName(line), len, extent);
                 compiler_had_error = true;
                 freeValue(&text);
                 return false;
@@ -2422,8 +2449,8 @@ static bool pascalFillStaticLiteral(AST* lit, int dim, int dims, const int* lb, 
     }
     int count = isList ? lit->child_count : 1;
     if (count != extent) {
-        fprintf(stderr, "L%d: Compiler error: an array constant's row has %d elements where its type has %d.\n",
-                line, count, extent);
+        fprintf(stderr, "%s: Compiler error: an array constant's row has %d elements where its type has %d.\n",
+                pscalLineName(line), count, extent);
         compiler_had_error = true;
         return false;
     }
@@ -2539,6 +2566,40 @@ static bool pascalArrayLiteralNeedsBuilder(AST* arrayType) {
     return at->child_count != 1 || (et && et->type == AST_ARRAY_TYPE);
 }
 
+/* The array that a declaration's literal fills: its type is the declared one, and every element still has that
+ * type's default value. In Rea it may have several dimensions, whose values the literal gives one after the
+ * other, or none, `int a[] = [1, 2]`. False if the literal alone says what the array is. */
+static bool makeArrayForLiteral(AST* array_type, AST* literal, Value* out) {
+    int lower[255], upper[255];
+    int dimensions = array_type && array_type->type == AST_ARRAY_TYPE ? array_type->child_count : -1;
+    if (dimensions == 0 && frontendIsRea() && literal->child_count > 0) {
+        for (int i = 0; i < literal->child_count; i++) {
+            if (literal->children[i] && literal->children[i]->type == AST_ARRAY_LITERAL) return false;
+        }
+        lower[0] = 0;
+        upper[0] = literal->child_count - 1;
+        dimensions = 1;
+    } else if (dimensions == 1 || (dimensions > 1 && dimensions <= 255 && frontendIsRea())) {
+        for (int i = 0; i < dimensions; i++) {
+            AST* bounds = array_type->children[i];
+            long long low = 0, high = -1;
+            Value low_v = evaluateCompileTimeValue(bounds->left);
+            Value high_v = evaluateCompileTimeValue(bounds->right);
+            valueToOrdinal(&low_v, &low);
+            valueToOrdinal(&high_v, &high);
+            freeValue(&low_v);
+            freeValue(&high_v);
+            lower[i] = (int)low;
+            upper[i] = (int)high;
+        }
+    } else {
+        return false;
+    }
+    AST* element = array_type->right;
+    *out = makeArrayND(dimensions, lower, upper, element ? element->var_type : TYPE_VOID, element);
+    return true;
+}
+
 static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, int line) {
     if (!arr_val || VALUE_TYPE(*arr_val) != TYPE_ARRAY || !array_literal ||
         array_literal->type != AST_ARRAY_LITERAL) {
@@ -2548,12 +2609,18 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
     int total = calculateArrayTotalSize(arr_val);
     for (int j = 0; j < total && j < array_literal->child_count; j++) {
         Value ev = evaluateCompileTimeValue(array_literal->children[j]);
+        AST* element_type = PSCAL_VALUE_PTR(*arr_val, ArrayObj)->element_type_def;
+        if (!pascalValueIsOfType("an element of the array", &ev, element_type, line)) {
+            freeValue(&ev);
+            return false;
+        }
+        pascalElementTakesString(&ev, element_type);
         if (ARRAY_IS_PACKED(*arr_val)) {
             long long ordinal = 0;
             if (!valueToOrdinal(&ev, &ordinal)) {
                 fprintf(stderr,
-                        "L%d: Compiler error: Packed byte array initializer element must be ordinal.\n",
-                        line);
+                        "%s: Compiler error: Packed byte array initializer element must be ordinal.\n",
+                        pscalLineName(line));
                 compiler_had_error = true;
                 freeValue(&ev);
                 return false;
@@ -2564,9 +2631,10 @@ static bool populateCompileTimeArrayLiteral(Value* arr_val, AST* array_literal, 
             AS_ARRAY(*arr_val)[j] = makeCopyOfValue(&ev);
             /* Pascal: an element takes its array's element type, as fpc
              * stores it: 0.5 in an array of Double is a Double (not the
-             * Single the literal alone would be), 1 is 1.0. */
+             * Single the literal alone would be), 1 is 1.0. Rea does the
+             * same where an element is set as the program runs. */
             VarType elem_vt = ARRAY_ELEMENT_TYPE(*arr_val);
-            if (frontendIsPascal() && elem_vt != VALUE_TYPE(ev)) {
+            if ((frontendIsPascal() || frontendIsRea()) && elem_vt != VALUE_TYPE(ev)) {
                 Value* cell = &AS_ARRAY(*arr_val)[j];
                 if (isRealType(elem_vt) && (isRealType(VALUE_TYPE(ev)) || IS_INTLIKE(ev))) {
                     freeValue(cell);
@@ -2615,6 +2683,7 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
         AST* array_type = actual_type_def_node;
         int dimension_count = array_type ? array_type->child_count : 0;
             Value built;
+            Value arr_val;
             if (pascalArrayLiteralNeedsBuilder(array_type)) {
                 if (!buildPascalArrayLiteral(array_type, initializer, getLine(initializer), &built)) {
                     return;
@@ -2622,22 +2691,14 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
                 int constIdx = addConstantToChunk(chunk, &built);
                 freeValue(&built);
                 emitConstant(chunk, constIdx, getLine(var_decl));
-            } else if (dimension_count == 1) {
-            AST* sub = array_type->children[0];
-            Value low_v = evaluateCompileTimeValue(sub->left);
-            Value high_v = evaluateCompileTimeValue(sub->right);
-            long long low_ord = 0, high_ord = -1;
-            valueToOrdinal(&low_v, &low_ord);
-            valueToOrdinal(&high_v, &high_ord);
-            int low = (int)low_ord;
-            int high = (int)high_ord;
-            freeValue(&low_v);
-            freeValue(&high_v);
-            int lb[1] = { low };
-            int ub[1] = { high };
-            AST* elem_type_node = array_type->right;
-            VarType elem_type = elem_type_node ? elem_type_node->var_type : TYPE_VOID;
-            Value arr_val = makeArrayND(1, lb, ub, elem_type, elem_type_node);
+            } else if (makeArrayForLiteral(array_type, initializer, &arr_val)) {
+            if (!frontendIsPascal() && arrayLiteralRequiresRuntimeInit(initializer)) {
+                /* `int a[2] = [x, new P()];`: the elements get their values as the program runs. */
+                int name_idx = addStringConstant(chunk,
+                                                 topLevelBlockSlotName(varNameNode->token->value, varNameNode));
+                fillGlobalArray(initializer, arr_val, name_idx, chunk, getLine(initializer));
+                return;
+            }
             if (!populateCompileTimeArrayLiteral(&arr_val, initializer, getLine(initializer))) {
                 freeValue(&arr_val);
                 return;
@@ -2645,7 +2706,7 @@ static void emitGlobalInitializerForVar(AST* var_decl, AST* varNameNode,
             int constIdx = addConstantToChunk(chunk, &arr_val);
             freeValue(&arr_val);
             emitConstant(chunk, constIdx, getLine(var_decl));
-            } else if (frontendIsAether() && dimension_count == 0 && initializer->child_count > 0 &&
+            } else if (!frontendIsPascal() && dimension_count == 0 && initializer->child_count > 0 &&
                        arrayLiteralRequiresRuntimeInit(initializer)) {
                 int name_idx = addStringConstant(chunk,
                                                  topLevelBlockSlotName(varNameNode->token->value, varNameNode));
@@ -2737,7 +2798,7 @@ static void emitGlobalVarDefinition(AST* var_decl,
     if (var_decl->var_type == TYPE_ARRAY) {
         int dimension_count = actual_type_def_node ? actual_type_def_node->child_count : 0;
         if (dimension_count > 255) {
-            fprintf(stderr, "L%d: Compiler error: Maximum array dimensions (255) exceeded.\n", line);
+            fprintf(stderr, "%s: Compiler error: Maximum array dimensions (255) exceeded.\n", pscalLineName(line));
             compiler_had_error = true;
             return;
         }
@@ -2757,8 +2818,8 @@ static void emitGlobalVarDefinition(AST* var_decl,
                                         line);
                 } else {
                     fprintf(stderr,
-                            "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n",
-                            line);
+                            "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n",
+                            pscalLineName(line));
                     compiler_had_error = true;
                 }
                 freeValue(&lower_b);
@@ -2769,17 +2830,17 @@ static void emitGlobalVarDefinition(AST* var_decl,
                                         line);
                 } else {
                     fprintf(stderr,
-                            "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n",
-                            line);
+                            "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n",
+                            pscalLineName(line));
                     compiler_had_error = true;
                 }
                 freeValue(&upper_b);
 
             } else {
                 fprintf(stderr,
-                        "L%d: Compiler error: Malformed array definition for '%s'.\n",
-                        line,
-                        varNameNode->token->value);
+                        "%s: Compiler error: Malformed array definition for '%s'.\n",
+                        pscalLineName(line),
+                        pscalPlainName(varNameNode->token->value));
                 compiler_had_error = true;
                 emitShort(chunk, 0, line);
                 emitShort(chunk, 0, line);
@@ -2838,29 +2899,53 @@ static void emitGlobalVarDefinition(AST* var_decl,
     }
 }
 
+static bool isOrderedGlobalSlotDecl(AST* decl);
+static void compileStatement(AST* node, BytecodeChunk* chunk, int current_line_approx);
+
+/* Whether a part of a module does something when the module is loaded. In a module of Rea that stands among the
+ * declarations, in the order of the source: `int x = 1; x = 5; int y = x;`. */
+static bool runsWhenLoaded(const AST* part) {
+    switch (part->type) {
+        case AST_TYPE_DECL:
+        case AST_CONST_DECL:
+        case AST_PROCEDURE_DECL:
+        case AST_FUNCTION_DECL:
+        case AST_USES_CLAUSE:
+        case AST_IMPORT:
+        case AST_MODULE:
+            return false;
+        default:
+            return true;
+    }
+}
+
 static void emitDeferredGlobalInitializers(BytecodeChunk* chunk) {
     for (int i = 0; i < deferred_global_initializer_count; i++) {
         AST* decl = deferred_global_initializers[i];
         if (!decl) continue;
+        if (decl->type != AST_VAR_DECL || isOrderedGlobalSlotDecl(decl)) { // of a module of Rea
+            compileStatement(decl, chunk, getLine(decl));
+            continue;
+        }
         AST* type_specifier_node = decl->right;
         AST* actual_type_def_node = type_specifier_node;
         if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
             AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
             if (resolved_node) {
                 actual_type_def_node = resolved_node;
-            } else {
+            } else if (!isReaTypeParameter(actual_type_def_node)) {
                 fprintf(stderr,
-                        "L%d: identifier '%s' not in scope.\n",
-                        getLine(actual_type_def_node),
-                        actual_type_def_node->token ? actual_type_def_node->token->value : "?");
+                        "%s: identifier '%s' not in scope.\n",
+                        pscalLineName(getLine(actual_type_def_node)),
+                        pscalPlainName(actual_type_def_node->token ? actual_type_def_node->token->value : "?"));
                 compiler_had_error = true;
                 continue;
             }
         }
         if (!actual_type_def_node) {
             fprintf(stderr,
-                    "L%d: Compiler error: Could not determine type definition for a variable declaration.\n",
-                    getLine(decl));
+                    "%s: Compiler error: Could not determine type definition for a variable declaration.\n",
+                    pscalLineName(getLine(decl)));
             compiler_had_error = true;
             continue;
         }
@@ -3110,7 +3195,7 @@ static bool emitImmediateConstant(BytecodeChunk* chunk, int constant_index, int 
 
 static void emitConstant(BytecodeChunk* chunk, int constant_index, int line) {
     if (constant_index < 0) {
-        fprintf(stderr, "L%d: Compiler error: negative constant index.\n", line);
+        fprintf(stderr, "%s: Compiler error: negative constant index.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -3130,7 +3215,7 @@ static void emitConstant(BytecodeChunk* chunk, int constant_index, int line) {
 
 static void emitConstantNoImmediate(BytecodeChunk* chunk, int constant_index, int line) {
     if (constant_index < 0) {
-        fprintf(stderr, "L%d: Compiler error: negative constant index.\n", line);
+        fprintf(stderr, "%s: Compiler error: negative constant index.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -3148,7 +3233,7 @@ static void emitConstantNoImmediate(BytecodeChunk* chunk, int constant_index, in
 // Emits a 16-bit constant pool index without selecting an opcode.
 static void emitConstantIndex16(BytecodeChunk* chunk, int constant_index, int line) {
     if (constant_index < 0 || constant_index > 0xFFFF) {
-        fprintf(stderr, "L%d: Compiler error: constant index out of range (%d).\n", line, constant_index);
+        fprintf(stderr, "%s: Compiler error: constant index out of range (%d).\n", pscalLineName(line), constant_index);
         compiler_had_error = true;
         return;
     }
@@ -3172,7 +3257,7 @@ static void emitConstantIndex16(BytecodeChunk* chunk, int constant_index, int li
 static void emitGlobalNameIdx(BytecodeChunk* chunk, OpCode op8, OpCode op16,
                               int name_idx, int line) {
     if (name_idx < 0) {
-        fprintf(stderr, "L%d: Compiler error: negative name index.\n", line);
+        fprintf(stderr, "%s: Compiler error: negative name index.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -3204,6 +3289,17 @@ static void emitDefineGlobal(BytecodeChunk* chunk, int name_idx, int line) {
 }
 
 static const char* ensureSerializableTypeName(AST* type_node) {
+    if (frontendIsPascal() && type_node && type_node->type == AST_VARIABLE && type_node->var_type == TYPE_STRING) {
+        /* string[N] by that name. A plain `string`, which holds 255, keeps its own: room for so many in each
+         * element of an array costs more than the cut of a longer text is worth. */
+        long long room = pascalShortStringCap(type_node);
+        if (room > 0 && room < 255) {
+            char name[16];
+            snprintf(name, sizeof(name), "string[%lld]", room);
+            if (!findTypeEntry(name)) insertType(name, type_node);
+            return findTypeEntry(name)->name;
+        }
+    }
     if (type_node && type_node->token && type_node->token->value &&
         type_node->token->value[0] != '\0' &&
         (type_node->type == AST_TYPE_DECL ||
@@ -3278,6 +3374,14 @@ static const char* getSerializablePointerBaseTypeName(AST* type_node) {
         ptr_ast = resolveTypeAlias(ptr_ast->left);
     }
     if (ptr_ast && ptr_ast->type == AST_POINTER_TYPE && ptr_ast->right) {
+        /* The base is a pointer type itself (`p: ^PInteger`): by its name the VM
+         * would take it for the type of p, so p's type gets a name instead. */
+        AST* base = resolveTypeAlias(ptr_ast->right);
+        if (base && base->type == AST_TYPE_DECL && base->left) base = resolveTypeAlias(base->left);
+        if (base && base->type == AST_POINTER_TYPE && base != ptr_ast) {
+            const char* own = anonymousPointerTypeName(ptr_ast);
+            return own ? own : ensureSerializableTypeName(ptr_ast);
+        }
         return ensureSerializableTypeName(ptr_ast->right);
     }
     return "";
@@ -3864,12 +3968,12 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
         const char* kind_iface = (ifaceMethod->type == AST_FUNCTION_DECL) ? "function" : "procedure";
         const char* kind_record = (recordMethod->type == AST_FUNCTION_DECL) ? "function" : "procedure";
         fprintf(stderr,
-                "L%d: Compiler Error: Method '%s' on record '%s' must be a %s to satisfy interface '%s' (found %s).\n",
-                line,
-                ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>",
-                recordName,
+                "%s: Compiler Error: Method '%s' on record '%s' must be a %s to satisfy interface '%s' (found %s).\n",
+                pscalLineName(line),
+                pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"),
+                pscalPlainName(recordName),
                 kind_iface,
-                interfaceName,
+                pscalPlainName(interfaceName),
                 kind_record);
         compiler_had_error = true;
         return false;
@@ -3889,12 +3993,12 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
 
     if (ifaceParamCount != recordParamCount) {
         fprintf(stderr,
-                "L%d: Compiler Error: Method '%s' on record '%s' must take %d parameter(s) to satisfy interface '%s' (found %d).\n",
-                line,
-                ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>",
-                recordName,
+                "%s: Compiler Error: Method '%s' on record '%s' must take %d parameter(s) to satisfy interface '%s' (found %d).\n",
+                pscalLineName(line),
+                pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"),
+                pscalPlainName(recordName),
                 ifaceParamCount,
-                interfaceName,
+                pscalPlainName(interfaceName),
                 recordParamCount);
         compiler_had_error = true;
         free(ifaceParams);
@@ -3909,10 +4013,10 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
 
         if (!ifaceGroup || !recordGroup) {
             fprintf(stderr,
-                    "L%d: Compiler Error: Internal error validating parameter %d for method '%s'.\n",
-                    line,
+                    "%s: Compiler Error: Internal error validating parameter %d for method '%s'.\n",
+                    pscalLineName(line),
                     i + 1,
-                    ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>");
+                    pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"));
             compiler_had_error = true;
             success = false;
             break;
@@ -3920,13 +4024,13 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
 
         if ((ifaceGroup->by_ref ? 1 : 0) != (recordGroup->by_ref ? 1 : 0)) {
             fprintf(stderr,
-                    "L%d: Compiler Error: Parameter %d of method '%s' on record '%s' must %sbe VAR to satisfy interface '%s'.\n",
-                    line,
+                    "%s: Compiler Error: Parameter %d of method '%s' on record '%s' must %sbe VAR to satisfy interface '%s'.\n",
+                    pscalLineName(line),
                     i + 1,
-                    ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>",
-                    recordName,
+                    pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"),
+                    pscalPlainName(recordName),
                     ifaceGroup->by_ref ? "" : "not ",
-                    interfaceName);
+                    pscalPlainName(interfaceName));
             compiler_had_error = true;
             success = false;
             break;
@@ -3938,13 +4042,13 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
             const char* expected = ifaceType ? varTypeToString(ifaceType->var_type) : "UNKNOWN";
             const char* got = recordType ? varTypeToString(recordType->var_type) : "UNKNOWN";
             fprintf(stderr,
-                    "L%d: Compiler Error: Parameter %d of method '%s' on record '%s' must be type %s to satisfy interface '%s' (found %s).\n",
-                    line,
+                    "%s: Compiler Error: Parameter %d of method '%s' on record '%s' must be type %s to satisfy interface '%s' (found %s).\n",
+                    pscalLineName(line),
                     i + 1,
-                    ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>",
-                    recordName,
+                    pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"),
+                    pscalPlainName(recordName),
                     expected,
-                    interfaceName,
+                    pscalPlainName(interfaceName),
                     got);
             compiler_had_error = true;
             success = false;
@@ -3959,12 +4063,12 @@ static bool compareMethodSignatures(AST* ifaceMethod, AST* recordMethod,
             const char* expected = ifaceReturn ? varTypeToString(ifaceReturn->var_type) : "UNKNOWN";
             const char* got = recordReturn ? varTypeToString(recordReturn->var_type) : "UNKNOWN";
             fprintf(stderr,
-                    "L%d: Compiler Error: Function '%s' on record '%s' must return %s to satisfy interface '%s' (found %s).\n",
-                    line,
-                    ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>",
-                    recordName,
+                    "%s: Compiler Error: Function '%s' on record '%s' must return %s to satisfy interface '%s' (found %s).\n",
+                    pscalLineName(line),
+                    pscalPlainName(ifaceMethod->token && ifaceMethod->token->value ? ifaceMethod->token->value : "<anonymous>"),
+                    pscalPlainName(recordName),
                     expected,
-                    interfaceName,
+                    pscalPlainName(interfaceName),
                     got);
             compiler_had_error = true;
             success = false;
@@ -4010,7 +4114,7 @@ static bool validateInterfaceImplementation(AST* recordType, AST* interfaceType,
     recordType = resolveRecordAST(recordType);
 
     if (!interfaceType || !recordType) {
-        fprintf(stderr, "L%d: Compiler Error: Invalid interface or record type in cast.\n", line);
+        fprintf(stderr, "%s: Compiler Error: Invalid interface or record type in cast.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
@@ -4050,7 +4154,7 @@ static bool validateInterfaceImplementation(AST* recordType, AST* interfaceType,
         AST* ifaceMethod = ifaceMethods[i];
         const char* methodName = (ifaceMethod && ifaceMethod->token) ? ifaceMethod->token->value : NULL;
         if (!ifaceMethod || !methodName) {
-            fprintf(stderr, "L%d: Compiler Error: Interface method missing name during validation.\n", line);
+            fprintf(stderr, "%s: Compiler Error: Interface method missing name during validation.\n", pscalLineName(line));
             compiler_had_error = true;
             success = false;
             break;
@@ -4059,11 +4163,11 @@ static bool validateInterfaceImplementation(AST* recordType, AST* interfaceType,
         AST* recordMethod = findRecordMethodInHierarchy(recordType, methodName);
         if (!recordMethod) {
             fprintf(stderr,
-                    "L%d: Compiler Error: Record '%s' is missing virtual method '%s' required by interface '%s'.\n",
-                    line,
-                    recordName,
-                    methodName,
-                    interfaceName);
+                    "%s: Compiler Error: Record '%s' is missing virtual method '%s' required by interface '%s'.\n",
+                    pscalLineName(line),
+                    pscalPlainName(recordName),
+                    pscalPlainName(methodName),
+                    pscalPlainName(interfaceName));
             compiler_had_error = true;
             success = false;
             break;
@@ -4071,11 +4175,11 @@ static bool validateInterfaceImplementation(AST* recordType, AST* interfaceType,
 
         if (!recordMethod->is_virtual) {
             fprintf(stderr,
-                    "L%d: Compiler Error: Method '%s' on record '%s' must be declared virtual to satisfy interface '%s'.\n",
-                    line,
-                    methodName,
-                    recordName,
-                    interfaceName);
+                    "%s: Compiler Error: Method '%s' on record '%s' must be declared virtual to satisfy interface '%s'.\n",
+                    pscalLineName(line),
+                    pscalPlainName(methodName),
+                    pscalPlainName(recordName),
+                    pscalPlainName(interfaceName));
             compiler_had_error = true;
             success = false;
             break;
@@ -4175,9 +4279,9 @@ static InterfaceBoxingResult autoBoxInterfaceValue(AST* interfaceAst,
         if (strictRecord) {
             const char* ifaceName = getReadableTypeName(interfaceType);
             fprintf(stderr,
-                    "L%d: Compiler Error: Expression cannot be converted to interface '%s'.\n",
-                    line,
-                    ifaceName);
+                    "%s: Compiler Error: Expression cannot be converted to interface '%s'.\n",
+                    pscalLineName(line),
+                    pscalPlainName(ifaceName));
             compiler_had_error = true;
             if (recoverWithNil) {
                 writeBytecodeChunk(chunk, POP, line);
@@ -4192,10 +4296,10 @@ static InterfaceBoxingResult autoBoxInterfaceValue(AST* interfaceAst,
         const char* ifaceName = getReadableTypeName(interfaceType);
         const char* recordName = getReadableTypeName(recordType);
         fprintf(stderr,
-                "L%d: Compiler Error: Only class records with virtual methods can be assigned to interface '%s' (record '%s').\n",
-                line,
-                ifaceName,
-                recordName);
+                "%s: Compiler Error: Only class records with virtual methods can be assigned to interface '%s' (record '%s').\n",
+                pscalLineName(line),
+                pscalPlainName(ifaceName),
+                pscalPlainName(recordName));
         compiler_had_error = true;
         if (recoverWithNil) {
             writeBytecodeChunk(chunk, POP, line);
@@ -4580,9 +4684,9 @@ static VarType resolveArrayLiteralElementType(AST* arrayLiteral, AST** out_type_
 // literal's own elements, which can disagree (e.g. an Aether integer
 // literal's compile-time-value type vs. the declared element's runtime
 // type) and previously corrupted the array.
-static bool emitArrayLiteralRuntimeWithType(AST* arrayLiteral, VarType elemType, AST* elemTypeNode,
-                                             int lower, int upper, BytecodeChunk* chunk, int line) {
+static bool emitArrayLiteralRuntimeInto(AST* arrayLiteral, Value arrVal, BytecodeChunk* chunk, int line) {
     if (!current_function_compiler) {
+        freeValue(&arrVal);
         return false;
     }
 
@@ -4592,6 +4696,7 @@ static bool emitArrayLiteralRuntimeWithType(AST* arrayLiteral, VarType elemType,
     int slot = current_function_compiler->local_count;
     addLocal(current_function_compiler, "__array_literal_tmp", line, false);
     if (current_function_compiler->local_count <= slot) {
+        freeValue(&arrVal);
         return false; // addLocal failed (e.g. too many locals)
     }
 
@@ -4612,9 +4717,8 @@ static bool emitArrayLiteralRuntimeWithType(AST* arrayLiteral, VarType elemType,
     writeBytecodeChunk(chunk, RESET_LOCAL, line);
     writeBytecodeChunk(chunk, (uint8_t)slot, line);
 
-    // Allocate the backing array (N default-initialized slots of elemType) and
-    // store it into the scratch local.
-    Value arrVal = makeArrayND(1, &lower, &upper, elemType, elemTypeNode);
+    // Store the backing array, its elements at their default values, into the
+    // scratch local.
     int constIdx = addConstantToChunk(chunk, &arrVal);
     freeValue(&arrVal);
     emitConstant(chunk, constIdx, line);
@@ -4627,13 +4731,13 @@ static bool emitArrayLiteralRuntimeWithType(AST* arrayLiteral, VarType elemType,
         AST* element = arrayLiteral->children[i];
         int elem_line = element ? getLine(element) : line;
 
-        // Push index, then the array base address, then resolve &arr[i].
-        emitConstant(chunk, addIntConstant(chunk, i), elem_line);
+        // The array's address, then that of the i-th element it holds, in
+        // whatever number of dimensions.
         noteLocalSlotUse(current_function_compiler, slot);
         writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, elem_line);
         writeBytecodeChunk(chunk, (uint8_t)slot, elem_line);
-        writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS, elem_line);
-        writeBytecodeChunk(chunk, (uint8_t)1, elem_line);
+        writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS_CONST, elem_line);
+        emitInt32(chunk, (uint32_t)i, elem_line);
 
         // Evaluate the element with full r-value semantics and store it.
         compileRValue(element, chunk, elem_line);
@@ -4652,7 +4756,8 @@ static bool emitArrayLiteralRuntime(AST* arrayLiteral, BytecodeChunk* chunk, int
     VarType elemType = resolveArrayLiteralElementType(arrayLiteral, &elemTypeNode);
     int lower = 0;
     int upper = arrayLiteral->child_count - 1;
-    return emitArrayLiteralRuntimeWithType(arrayLiteral, elemType, elemTypeNode, lower, upper, chunk, line);
+    return emitArrayLiteralRuntimeInto(arrayLiteral, makeArrayND(1, &lower, &upper, elemType, elemTypeNode), chunk,
+                                       line);
 }
 
 /* A global's array literal whose elements are not all compile-time values
@@ -4661,7 +4766,7 @@ static bool emitArrayLiteralRuntime(AST* arrayLiteral, BytecodeChunk* chunk, int
  * constant whose such elements were VOID: `rs[0].v` stopped with "Cannot access
  * field on a non-record/non-pointer type" and `grid[1][0]` with
  * INDEX-NOT-ARRAY (a model tester, 2026-12-02). Built the way
- * emitArrayLiteralRuntimeWithType builds a local one, with the global's own
+ * emitArrayLiteralRuntimeInto builds a local one, with the global's own
  * slot as the scratch: store the backing array, then write each element
  * through the global's element address. Leaves nothing on the stack. */
 static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, BytecodeChunk* chunk,
@@ -4670,18 +4775,21 @@ static void emitGlobalArrayLiteralRuntime(AST* arrayLiteral, int name_idx, Bytec
     VarType elemType = resolveArrayLiteralElementType(arrayLiteral, &elemTypeNode);
     int lower = 0;
     int upper = arrayLiteral->child_count - 1;
-    Value arrVal = makeArrayND(1, &lower, &upper, elemType, elemTypeNode);
-    int constIdx = addConstantToChunk(chunk, &arrVal);
-    freeValue(&arrVal);
+    fillGlobalArray(arrayLiteral, makeArrayND(1, &lower, &upper, elemType, elemTypeNode), name_idx, chunk, line);
+}
+
+/* The global gets `array`, and then each value of the literal in its place. */
+static void fillGlobalArray(AST* arrayLiteral, Value array, int name_idx, BytecodeChunk* chunk, int line) {
+    int constIdx = addConstantToChunk(chunk, &array);
+    freeValue(&array);
     emitConstant(chunk, constIdx, line);
     emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, name_idx, line);
     for (int i = 0; i < arrayLiteral->child_count; i++) {
         AST* element = arrayLiteral->children[i];
         int elem_line = element ? getLine(element) : line;
-        emitConstant(chunk, addIntConstant(chunk, i), elem_line);
         emitGlobalNameIdx(chunk, GET_GSLOT_ADDRESS, GET_GSLOT_ADDRESS, name_idx, elem_line);
-        writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS, elem_line);
-        writeBytecodeChunk(chunk, (uint8_t)1, elem_line);
+        writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS_CONST, elem_line);
+        emitInt32(chunk, (uint32_t)i, elem_line);
         compileRValue(element, chunk, elem_line);
         writeBytecodeChunk(chunk, SET_INDIRECT, elem_line);
     }
@@ -4726,9 +4834,8 @@ static bool emitArrayLiteralConstant(AST* arrayLiteral, BytecodeChunk* chunk, in
     if (current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
         return emitArrayLiteralRuntime(arrayLiteral, chunk, line);
     }
-    /* Pascal too: Max([x, 7]) in the main program has a variable in it. */
-    if ((frontendIsAether() || frontendIsPascal()) && !current_function_compiler &&
-        arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
+    /* Max([x, 7]) in the main program has a variable in it. */
+    if (!current_function_compiler && arrayLiteralRequiresRuntimeInit(arrayLiteral)) {
         return emitTopLevelArrayLiteral(arrayLiteral, chunk, line);
     }
 
@@ -4788,6 +4895,11 @@ static int getRecordFieldCount(AST* recordType) {
     return count;
 }
 
+/* The front ends whose names don't differ by case fold them while they read a program; Rea keeps them as written. */
+static bool sameFieldName(const char* a, const char* b) {
+    return (frontendIsRea() ? strcasecmp(a, b) : strcmp(a, b)) == 0;
+}
+
 // Retrieve zero-based offset of a field within a record hierarchy.
 static int getRecordFieldOffset(AST* recordType, const char* fieldName) {
     recordType = resolveTypeAlias(recordType);
@@ -4809,7 +4921,7 @@ static int getRecordFieldOffset(AST* recordType, const char* fieldName) {
         if (decl->type == AST_VAR_DECL) {
             for (int j = 0; j < decl->child_count; j++) {
                 AST* var = decl->children[j];
-                if (var && var->token && strcmp(var->token->value, fieldName) == 0) {
+                if (var && var->token && sameFieldName(var->token->value, fieldName)) {
                     return useExplicitSlots ? (parentCount + var->i_val) : offset;
                 }
                 if (!useExplicitSlots) {
@@ -4817,7 +4929,7 @@ static int getRecordFieldOffset(AST* recordType, const char* fieldName) {
                 }
             }
         } else if (decl->token && decl->type != AST_PROCEDURE_DECL && decl->type != AST_FUNCTION_DECL) {
-            if (strcmp(decl->token->value, fieldName) == 0) {
+            if (sameFieldName(decl->token->value, fieldName)) {
                 return offset;
             }
             offset++;
@@ -4855,13 +4967,14 @@ static AST* findRecordTypeByFieldName(const char* fieldName) {
 
 // Emit initialization code for array fields within a record/class.
 // Assumes the object instance is on top of the VM stack.
-static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line, bool hasVTable) {
+static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line) {
     recordType = resolveTypeAlias(recordType);
     if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) return;
+    int hidden = slotsBeforeFields(recordType);
 
     if (recordType->extra && recordType->extra->token && recordType->extra->token->value) {
         AST* parent = lookupType(recordType->extra->token->value);
-        emitArrayFieldInitializers(parent, chunk, line, recordTypeHasVTable(parent));
+        emitArrayFieldInitializers(parent, chunk, line);
     }
 
     for (int i = 0; i < recordType->child_count; i++) {
@@ -4881,10 +4994,11 @@ static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, in
                 AST* varNode = decl->children[j];
                 if (!varNode || !varNode->token) continue;
                 int offset = getRecordFieldOffset(recordType, varNode->token->value);
-                if (hasVTable) offset++;
                 if (offset < 0) continue;
-                writeBytecodeChunk(chunk, INIT_FIELD_ARRAY, line);
-                writeBytecodeChunk(chunk, (uint8_t)offset, line);
+                offset += hidden;
+                writeBytecodeChunk(chunk, offset > 0xFF ? INIT_FIELD_ARRAY16 : INIT_FIELD_ARRAY, line);
+                if (offset > 0xFF) emitShort(chunk, (uint16_t)offset, line);
+                else writeBytecodeChunk(chunk, (uint8_t)offset, line);
                 writeBytecodeChunk(chunk, (uint8_t)dim_count, line);
                 for (int d = 0; d < dim_count; d++) {
                     AST* sub = actual_type->children[d];
@@ -4912,13 +5026,14 @@ static void emitArrayFieldInitializers(AST* recordType, BytecodeChunk* chunk, in
 
 // Emit default initialization code for non-array fields within a record/class.
 // Assumes the object instance is on top of the VM stack.
-static void emitDefaultFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line, bool hasVTable) {
+static void emitDefaultFieldInitializers(AST* recordType, BytecodeChunk* chunk, int line) {
     recordType = resolveTypeAlias(recordType);
     if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) return;
+    int hidden = slotsBeforeFields(recordType);
 
     if (recordType->extra && recordType->extra->token && recordType->extra->token->value) {
         AST* parent = lookupType(recordType->extra->token->value);
-        emitDefaultFieldInitializers(parent, chunk, line, recordTypeHasVTable(parent));
+        emitDefaultFieldInitializers(parent, chunk, line);
     }
 
     for (int i = 0; i < recordType->child_count; i++) {
@@ -4937,10 +5052,12 @@ static void emitDefaultFieldInitializers(AST* recordType, BytecodeChunk* chunk, 
             int offset;
 
             if (!varNode || !varNode->token || !varNode->token->value) continue;
+            /* The place of the class's table, which AST_NEW has filled in. */
+            if (frontendIsRea() && strcmp(varNode->token->value, "__vtable") == 0) continue;
 
             offset = getRecordFieldOffset(recordType, varNode->token->value);
-            if (hasVTable) offset++;
             if (offset < 0) continue;
+            offset += hidden;
 
             // Type-zero the field from its declared type. This establishes the field's
             // runtime type and (for strings) its dynamic capacity, which the stores
@@ -4967,6 +5084,7 @@ static void emitDefaultFieldInitializers(AST* recordType, BytecodeChunk* chunk, 
             // the field VAR_DECL's `left` and has verified it is a compile-time constant of
             // a matching type.
             if (decl->left) {
+                if (frontendIsRea() && decl->var_type == TYPE_LONG_DOUBLE) becomeExtended(decl->left);
                 writeBytecodeChunk(chunk, DUP, line);
                 if (offset <= UINT8_MAX) {
                     writeBytecodeChunk(chunk, GET_FIELD_OFFSET, line);
@@ -5049,6 +5167,33 @@ static const char* resolveConstructorCallName(const char* lowerClassName) {
     return NULL;
 }
 
+// Call the constructor of the object on top of the stack, if its class has one. The object stays
+// there: what a constructor returns doesn't count.
+static void emitConstructorCall(AST* node, const char* lowerClassName, BytecodeChunk* chunk, int line) {
+    const char* name = resolveConstructorCallName(lowerClassName);
+    if (!name && node->child_count == 0) return;
+    // No constructor but arguments were supplied: keep emitting a call so the
+    // "no such procedure" diagnostic still fires, but name the constructor we
+    // wanted rather than the bare class name, which a same-named free function
+    // would otherwise answer.
+    char missing[MAX_SYMBOL_LENGTH];
+    if (!name) {
+        const char* simple = strrchr(lowerClassName, '.');
+        simple = simple ? simple + 1 : lowerClassName;
+        snprintf(missing, sizeof(missing), "%s.%s", lowerClassName, simple);
+        name = missing;
+    }
+    writeBytecodeChunk(chunk, DUP, line);
+    for (int i = 0; i < node->child_count; i++) {
+        compileRValue(node->children[i], chunk, getLine(node->children[i]));
+    }
+    writeBytecodeChunk(chunk, CALL_USER_PROC, line);
+    emitShort(chunk, (uint16_t)addStringConstant(chunk, name), line);
+    writeBytecodeChunk(chunk, (uint8_t)(node->child_count + 1), line);
+    Symbol* constructor = resolveSymbolAlias(lookupProcedure(name));
+    if (constructor && constructor->type != TYPE_VOID) writeBytecodeChunk(chunk, POP, line);
+}
+
 // Emit the field-setting bytecode for a record-literal initializer attached to an
 // AST_NEW node (`new T { field: value, ... }`). The freshly constructed object is
 // already on top of the stack when this is called; for each named field we emit
@@ -5058,32 +5203,32 @@ static const char* resolveConstructorCallName(const char* lowerClassName) {
 // heap object created by `new` resolves to a numeric slot offset (the runtime record
 // is not keyed by field name), so partial sets simply leave the remaining slots at
 // their default-constructed values. Offsets are taken from `classType` by field name
-// and shifted by one when the class carries a hidden __vtable slot at offset 0. The
+// and shifted past a hidden slot for the class's table (slotsBeforeFields). The
 // initializers live on the node's `extra` slot as an AST_COMPOUND of
 // AST_ASSIGN(left = bare field-name AST_VARIABLE, right = value).
-static void emitNewFieldInitializers(AST* node, AST* classType, bool hasVTable,
-                                     BytecodeChunk* chunk, int line) {
+static void emitNewFieldInitializers(AST* node, AST* classType, BytecodeChunk* chunk, int line) {
     if (!node || !node->extra) return;
     AST* inits = node->extra;
     if (inits->type != AST_COMPOUND) return;
+    int hidden = slotsBeforeFields(classType);
     for (int i = 0; i < inits->child_count; i++) {
         AST* fieldAssign = inits->children[i];
         if (!fieldAssign || fieldAssign->type != AST_ASSIGN ||
             !fieldAssign->left || !fieldAssign->right ||
             !fieldAssign->left->token || !fieldAssign->left->token->value) {
-            fprintf(stderr, "L%d: Compiler error: malformed field initializer in 'new' record literal.\n", line);
+            fprintf(stderr, "%s: Compiler error: malformed field initializer in 'new' record literal.\n", pscalLineName(line));
             compiler_had_error = true;
             continue;
         }
         const char* fieldName = fieldAssign->left->token->value;
         int offset = getRecordFieldOffset(classType, fieldName);
         if (offset < 0) {
-            fprintf(stderr, "L%d: Compiler error: field '%s' not found in record initializer for '%s'.\n",
-                    line, fieldName, (node->token && node->token->value) ? node->token->value : "?");
+            fprintf(stderr, "%s: Compiler error: field '%s' not found in record initializer for '%s'.\n",
+                    pscalLineName(line), pscalPlainName(fieldName), pscalPlainName((node->token && node->token->value) ? node->token->value : "?"));
             compiler_had_error = true;
             continue;
         }
-        if (hasVTable) offset++;
+        offset += hidden;
         writeBytecodeChunk(chunk, DUP, line);
         if (offset <= UINT8_MAX) {
             writeBytecodeChunk(chunk, GET_FIELD_OFFSET, line);
@@ -5107,6 +5252,9 @@ static AST* getRecordTypeFromExpr(AST* expr) {
          strcasecmp(expr->token->value, "my") == 0) &&
         current_class_record_type && current_class_record_type->type == AST_RECORD_TYPE) {
         return current_class_record_type;
+    }
+    if (expr->type == AST_NEW && !expr->type_def && expr->token && expr->token->value) {
+        return resolveTypeAlias(lookupType(expr->token->value)); /* new A().x */
     }
     if (frontendIsClike() && expr->type_def) {
         /* CLike's translator gives every expression its type. */
@@ -5378,6 +5526,15 @@ static bool recordTypeHasVTable(AST* recordType) {
     return false;
 }
 
+/* How many slots of an object stand before its fields: one for the table of its
+ * methods, if it has any. A class of Rea declares that slot as its first field,
+ * with methods or without them, so a field has the same place in a class and in
+ * those that extend it. (A class without methods had no slot and one that extended
+ * it had, so what the first one's code wrote stood one place off in the second.) */
+static int slotsBeforeFields(AST* recordType) {
+    return !frontendIsRea() && recordTypeHasVTable(recordType) ? 1 : 0;
+}
+
 static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const char* fieldName) {
     if (!chunk || !fieldName || !current_class_record_type) {
         return false;
@@ -5392,9 +5549,7 @@ static bool emitImplicitMyselfFieldValue(BytecodeChunk* chunk, int line, const c
     if (fieldOffset < 0) {
         return false;
     }
-    if (recordTypeHasVTable(recordType)) {
-        fieldOffset++;
-    }
+    fieldOffset += slotsBeforeFields(recordType);
 
     int myself_idx = ensureMyselfGlobalNameIndex(chunk);
     emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
@@ -5416,7 +5571,7 @@ static bool emitImplicitMyselfFieldAddress(BytecodeChunk* chunk, int line, const
     if (!recordType || recordType->type != AST_RECORD_TYPE) return false;
     int fieldOffset = getRecordFieldOffset(recordType, fieldName);
     if (fieldOffset < 0) return false;
-    if (recordTypeHasVTable(recordType)) fieldOffset++;
+    fieldOffset += slotsBeforeFields(recordType);
     int myself_idx = ensureMyselfGlobalNameIndex(chunk);
     emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
     if (fieldOffset <= UINT8_MAX) {
@@ -5543,8 +5698,8 @@ static void pascalWarnConstantArgRange(AST* param_type, AST* arg, int line) {
     if (isIntlikeType(VALUE_TYPE(c)) && VALUE_TYPE(c) != TYPE_BOOLEAN && VALUE_TYPE(c) != TYPE_CHAR) {
         long long v = VAL_INT(c);
         if (v < lo || v > hi) {
-            fprintf(stderr, "L%d: Compiler warning: range check error while evaluating constants (%lld must be between %lld and %lld)\n",
-                    line, v, lo, hi);
+            fprintf(stderr, "%s: Compiler warning: range check error while evaluating constants (%lld must be between %lld and %lld)\n",
+                    pscalLineName(line), v, lo, hi);
         }
     }
     freeValue(&c);
@@ -5661,8 +5816,8 @@ static bool reportRecordArgumentMismatch(int line, long long argNo, const char* 
     if (!pa || pa->var_type != TYPE_RECORD || avt != TYPE_RECORD) return false;
     const char* pn = recordTypeDisplayName(param_type);
     const char* an = recordTypeDisplayName(argType);
-    fprintf(stderr, "L%d: Compiler Error: argument %lld to '%s' expects record type %s but got %s.\n",
-            line, argNo, callee, pn ? pn : "RECORD", an ? an : "a different record type");
+    fprintf(stderr, "%s: Compiler Error: argument %lld to '%s' expects record type %s but got %s.\n",
+            pscalLineName(line), argNo, pscalPlainName(callee), pscalPlainName(pn ? pn : "RECORD"), pscalPlainName(an ? an : "a different record type"));
     return true;
 }
 
@@ -6031,7 +6186,7 @@ static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int lin
     if (!frontendIsPascal() || !node || node->token || !node->left) return false;
     AST* ptype = node->left->type_def ? resolveTypeAlias(node->left->type_def) : NULL;
     if (!ptype || ptype->type != AST_PROC_PTR_TYPE) {
-        fprintf(stderr, "L%d: Compiler error: only a routine can be called.\n", line);
+        fprintf(stderr, "%s: Compiler error: only a routine can be called.\n", pscalLineName(line));
         compiler_had_error = true;
         if (want_value) emitConstant(chunk, addNilConstant(chunk), line);
         return true;
@@ -6039,8 +6194,8 @@ static bool compilePascalExpressionCall(AST* node, BytecodeChunk* chunk, int lin
     AST* params = ptype->child_count > 0 ? ptype->children[0] : NULL;
     int expected = params ? params->child_count : 0;
     if (expected != node->child_count) {
-        fprintf(stderr, "L%d: Compiler error: the routine takes %d argument(s), got %d.\n",
-                line, expected, node->child_count);
+        fprintf(stderr, "%s: Compiler error: the routine takes %d argument(s), got %d.\n",
+                pscalLineName(line), expected, node->child_count);
         compiler_had_error = true;
         if (want_value) emitConstant(chunk, addNilConstant(chunk), line);
         return true;
@@ -6109,7 +6264,7 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
 
     Symbol* as = resolveProcedureSymbolInScope(aname, arg_node, gCurrentProgramRoot);
     if (!as || !as->type_def) {
-        fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", aname);
+        fprintf(stderr, "Type error: '@%s' does not name a known procedure or function.\n", pscalPlainName(aname));
         compiler_had_error = true;
         return false;
     }
@@ -6124,7 +6279,7 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
     }
     if (expectedCount != actualCount) {
         fprintf(stderr, "Type error: proc pointer arity mismatch for '%s' (expected %d, got %d).\n",
-                aname, expectedCount, actualCount);
+                pscalPlainName(aname), expectedCount, actualCount);
         compiler_had_error = true;
         return false;
     }
@@ -6140,7 +6295,7 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
         if (expectedByRef != actualByRef) {
             fprintf(stderr,
                     "Type error: proc pointer param %lld passing convention mismatch for '%s' (expected %s, got %s).\n",
-                    (long long)j + 1, aname,
+                    (long long)j + 1, pscalPlainName(aname),
                     expectedByRef ? "VAR/OUT" : "value",
                     actualByRef ? "VAR/OUT" : "value");
             compiler_had_error = true;
@@ -6151,7 +6306,7 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
         if (expectedType != actualType) {
             fprintf(stderr,
                     "Type error: proc pointer param %lld type mismatch for '%s' (expected %s, got %s).\n",
-                    (long long)j + 1, aname,
+                    (long long)j + 1, pscalPlainName(aname),
                     varTypeToString(expectedType),
                     varTypeToString(actualType));
             compiler_had_error = true;
@@ -6166,7 +6321,7 @@ static bool validateCompilerProcPointerArgument(AST* expectedProcPtr, AST* arg_n
     if (expectedRetType != actualRetType) {
         fprintf(stderr,
                 "Type error: proc pointer return type mismatch for '%s' (expected %s, got %s).\n",
-                aname,
+                pscalPlainName(aname),
                 varTypeToString(expectedRetType),
                 varTypeToString(actualRetType));
         compiler_had_error = true;
@@ -6216,7 +6371,7 @@ static void compileProcedureReferenceArgument(AST* arg_node, BytecodeChunk* chun
 static bool fieldBaseIsValueOnly(AST* base);
 static void compileArrayReadBase(AST* base, BytecodeChunk* chunk, int line) {
     if (!base) {
-        fprintf(stderr, "L%d: Compiler error: Array access missing base expression.\n", line);
+        fprintf(stderr, "%s: Compiler error: Array access missing base expression.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -6329,6 +6484,7 @@ void compilerConstantsLeaveRoutine(int outer) {
         free(compilerConstants[compilerConstantCount].scope);
         compilerConstants[compilerConstantCount].scope = NULL;
         freeValue(&compilerConstants[compilerConstantCount].value);
+        freeAST(compilerConstants[compilerConstantCount].text);
     }
     compilerConstantRoutineBase = outer < compilerConstantCount ? outer : compilerConstantCount;
 }
@@ -6393,8 +6549,8 @@ static void registerVarDeclLocals(AST* varDecl, bool emitError) {
                 continue;
             }
             if (emitError && !(frontendIsAether() && current_function_compiler->locals_full)) {
-                fprintf(stderr, "L%d: duplicate variable '%s' in this scope.\n",
-                        getLine(varNameNode), name);
+                fprintf(stderr, "%s: duplicate variable '%s' in this scope.\n",
+                        pscalLineName(getLine(varNameNode)), pscalPlainName(name));
                 compiler_had_error = true;
             }
         } else {
@@ -6437,7 +6593,7 @@ static bool startLoop(int start_address) {
 
 static void addBreakJump(BytecodeChunk* chunk, int line) {
     if (loop_depth < 0) {
-        fprintf(stderr, "L%d: Compiler error: 'break' statement outside of a loop.\n", line);
+        fprintf(stderr, "%s: Compiler error: 'break' statement outside of a loop.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -6445,7 +6601,7 @@ static void addBreakJump(BytecodeChunk* chunk, int line) {
     current_loop->break_count++;
     int* temp = realloc(current_loop->break_jumps, sizeof(int) * current_loop->break_count);
     if (!temp) {
-        fprintf(stderr, "L%d: Compiler error: memory allocation failed for break jumps.\\n", line);
+        fprintf(stderr, "%s: Compiler error: memory allocation failed for break jumps.\\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -6477,7 +6633,7 @@ static void addContinueJump(BytecodeChunk* chunk, int line) {
     int depth = loop_depth;
     while (depth >= 0 && loop_stack[depth].is_switch) depth--;
     if (depth < 0) {
-        fprintf(stderr, "L%d: Compiler error: 'continue' statement outside of a loop.\n", line);
+        fprintf(stderr, "%s: Compiler error: 'continue' statement outside of a loop.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -6492,7 +6648,7 @@ static void addContinueJump(BytecodeChunk* chunk, int line) {
         current_loop->continue_count++;
         int* temp = realloc(current_loop->continue_jumps, sizeof(int) * current_loop->continue_count);
         if (!temp) {
-            fprintf(stderr, "L%d: Compiler error: memory allocation failed for continue jumps.\\n", line);
+            fprintf(stderr, "%s: Compiler error: memory allocation failed for continue jumps.\\n", pscalLineName(line));
             compiler_had_error = true;
             return;
         }
@@ -6675,14 +6831,31 @@ static void reportReadOnlyLoopControlError(int line, const LoopControlTarget* ta
 
     if (target->is_field) {
         fprintf(stderr,
-                "L%d: Compiler error: cannot %s FOR loop control variable '%s.%s' inside the loop body.\n",
-                line, action, target->base_name, target->field_name);
+                "%s: Compiler error: cannot %s FOR loop control variable '%s.%s' inside the loop body.\n",
+                pscalLineName(line), action, pscalPlainName(target->base_name), pscalPlainName(target->field_name));
     } else {
         fprintf(stderr,
-                "L%d: Compiler error: cannot %s FOR loop control variable '%s' inside the loop body.\n",
-                line, action, target->base_name);
+                "%s: Compiler error: cannot %s FOR loop control variable '%s' inside the loop body.\n",
+                pscalLineName(line), action, pscalPlainName(target->base_name));
     }
     compiler_had_error = true;
+}
+
+/* The first and last value of an integer type; false for a QWord, whose last
+ * an Int64 can't hold, and for any other type. */
+static bool integerTypeRange(VarType vt, long long* lo, long long* hi) {
+    switch (vt) {
+        case TYPE_INT8:   *lo = INT8_MIN;  *hi = INT8_MAX;   return true;
+        case TYPE_UINT8:
+        case TYPE_BYTE:   *lo = 0;         *hi = UINT8_MAX;  return true;
+        case TYPE_INT16:  *lo = INT16_MIN; *hi = INT16_MAX;  return true;
+        case TYPE_UINT16:
+        case TYPE_WORD:   *lo = 0;         *hi = UINT16_MAX; return true;
+        case TYPE_INT32:  *lo = INT32_MIN; *hi = INT32_MAX;  return true;
+        case TYPE_UINT32: *lo = 0;         *hi = UINT32_MAX; return true;
+        case TYPE_INT64:  *lo = LLONG_MIN; *hi = LLONG_MAX;  return true;
+        default: return false;
+    }
 }
 
 // Pushes the last value a for-loop control variable can take in the loop's
@@ -6691,16 +6864,8 @@ static void reportReadOnlyLoopControlError(int line, const LoopControlTarget* ta
 // with no chunk it only answers whether it is.
 static bool emitForLoopTypeLimit(AST* var_node, bool is_downto, BytecodeChunk* chunk, int line) {
     long long lo = 0, hi = 0;
-    switch (var_node ? var_node->var_type : TYPE_UNKNOWN) {
-        case TYPE_INT8:   lo = INT8_MIN;  hi = INT8_MAX;   break;
-        case TYPE_UINT8:
-        case TYPE_BYTE:   lo = 0;         hi = UINT8_MAX;  break;
-        case TYPE_INT16:  lo = INT16_MIN; hi = INT16_MAX;  break;
-        case TYPE_UINT16:
-        case TYPE_WORD:   lo = 0;         hi = UINT16_MAX; break;
-        case TYPE_INT32:  lo = INT32_MIN; hi = INT32_MAX;  break;
-        case TYPE_UINT32: lo = 0;         hi = UINT32_MAX; break;
-        case TYPE_INT64:  lo = LLONG_MIN; hi = LLONG_MAX;  break;
+    VarType vt = var_node ? var_node->var_type : TYPE_UNKNOWN;
+    if (!integerTypeRange(vt, &lo, &hi)) switch (vt) {
         case TYPE_CHAR:   lo = 0;         hi = 255;        break;
         case TYPE_UINT64:
             if (!is_downto) {
@@ -6749,7 +6914,7 @@ static bool emitForLoopTypeLimit(AST* var_node, bool is_downto, BytecodeChunk* c
 
 static bool validateForLoopControlTarget(AST* node, int line) {
     if (!node) {
-        fprintf(stderr, "L%d: Compiler error: missing FOR loop control variable.\n", line);
+        fprintf(stderr, "%s: Compiler error: missing FOR loop control variable.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
@@ -6757,8 +6922,8 @@ static bool validateForLoopControlTarget(AST* node, int line) {
     LoopControlTarget target;
     if (!initLoopControlTargetFromAST(node, &target)) {
         fprintf(stderr,
-                "L%d: Compiler error: FOR loop control variable must be a simple variable or a single record field selector.\n",
-                line);
+                "%s: Compiler error: FOR loop control variable must be a simple variable or a single record field selector.\n",
+                pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
@@ -6770,8 +6935,8 @@ static bool validateForLoopControlTarget(AST* node, int line) {
             target_desc[sizeof(target_desc) - 1] = '\0';
         }
         fprintf(stderr,
-                "L%d: Compiler error: FOR loop control variable '%s' must have an ordinal type.\n",
-                line, target_desc);
+                "%s: Compiler error: FOR loop control variable '%s' must have an ordinal type.\n",
+                pscalLineName(line), pscalPlainName(target_desc));
         compiler_had_error = true;
         return false;
     }
@@ -6808,15 +6973,81 @@ static bool forBoundIsLiteral(AST* e) {
     return e->type == AST_STRING && e->token->value[0] && !e->token->value[1];
 }
 
+static bool pascalHasQWord(AST* e) {
+    if (!e || astNoRoomFor(e)) return e != NULL;
+    AST* type = resolveTypeAlias(e->type_def);
+    if ((type ? type->var_type : e->var_type) == TYPE_UINT64 || e->var_type == TYPE_UINT64) return true;
+    if (pascalHasQWord(e->left) || pascalHasQWord(e->right)) return true;
+    for (int i = 0; i < e->child_count; i++) {
+        if (pascalHasQWord(e->children[i])) return true;
+    }
+    Value c = evaluateCompileTimeValue(e);
+    bool is = VALUE_TYPE(c) == TYPE_UINT64;
+    freeValue(&c);
+    return is;
+}
+
+/* The least and the greatest value the integer expression can have, as far as
+ * its form tells: a constant's own, a variable's type's, and those of a sum or
+ * a difference of such. */
+static bool pascalValueBounds(AST* e, long long* lo, long long* hi, int depth) {
+    if (!e || depth > 8) return false;
+    if (e->type == AST_BINARY_OP && e->token && (e->token->type == TOKEN_PLUS || e->token->type == TOKEN_MINUS)) {
+        long long a = 0, b = 0, c = 0, d = 0;
+        if (!pascalValueBounds(e->left, &a, &b, depth + 1) || !pascalValueBounds(e->right, &c, &d, depth + 1)) return false;
+        if (e->token->type == TOKEN_PLUS) return !__builtin_add_overflow(a, c, lo) && !__builtin_add_overflow(b, d, hi);
+        return !__builtin_sub_overflow(a, d, lo) && !__builtin_sub_overflow(b, c, hi);
+    }
+    Value c = evaluateCompileTimeValue(e);
+    VarType vt = VALUE_TYPE(c);
+    bool constant = isIntlikeType(vt) && vt != TYPE_UINT64;
+    if (constant) *lo = *hi = VAL_INT(c);
+    freeValue(&c);
+    if (constant) return true;
+    if (e->type != AST_VARIABLE && e->type != AST_FIELD_ACCESS && e->type != AST_ARRAY_ACCESS && e->type != AST_DEREFERENCE) return false;
+    AST* type = resolveTypeAlias(e->type_def);
+    return integerTypeRange(type && type->var_type != TYPE_VOID && type->var_type != TYPE_UNKNOWN ? type->var_type : e->var_type, lo, hi);
+}
+
+/* A FOR loop takes those values of its variable's type that lie between its
+ * bounds. Where `bound`, its upper or its lower one, can be outside the type,
+ * the variable would never come to it. Says so, and puts the type's last or
+ * first value in the place of such a bound on the stack. */
+static bool forBoundInType(AST* var_node, AST* bound, bool upper, BytecodeChunk* chunk, int line) {
+    long long lo = 0, hi = 0, least = 0, greatest = 0;
+    VarType vt = var_node ? var_node->var_type : TYPE_UNKNOWN;
+    if (vt == TYPE_UINT64) {
+        if (upper || pascalHasQWord(bound)) return false;
+    } else if (!integerTypeRange(vt, &lo, &hi) || (vt == TYPE_INT64 && !(upper && pascalHasQWord(bound)))) {
+        return false;
+    }
+    if (pascalValueBounds(bound, &least, &greatest, 0) && (upper ? greatest <= hi : least >= lo)) return false;
+    if (!chunk) return true;
+    int limit = addIntConstant(chunk, upper ? hi : lo);
+    writeBytecodeChunk(chunk, DUP, line);
+    emitConstant(chunk, limit, line);
+    writeBytecodeChunk(chunk, upper ? GREATER : LESS, line);
+    writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
+    int inside = chunk->count;
+    emitInt32(chunk, 0xFFFFFFFF, line);
+    writeBytecodeChunk(chunk, POP, line);
+    emitConstant(chunk, limit, line);
+    patchInt32(chunk, inside, (uint32_t)(chunk->count - (inside + 4)));
+    return true;
+}
+
 // The hidden global's declared type: one that holds every value the bound
 // can have (a Pascal bound is assignment-compatible with the variable).
-static bool forBoundGlobalType(AST* var_node, VarType* type, const char** name) {
+static bool forBoundGlobalType(AST* var_node, AST* end_node, VarType* type, const char** name) {
     VarType vt = var_node ? var_node->var_type : TYPE_UNKNOWN;
     switch (vt) {
         case TYPE_INT8: case TYPE_UINT8: case TYPE_BYTE: case TYPE_INT16: case TYPE_UINT16:
         case TYPE_WORD: case TYPE_INT32: case TYPE_UINT32: case TYPE_INT64:
             *type = TYPE_INT64; *name = "int64"; return true;
-        case TYPE_UINT64: *type = TYPE_UINT64; *name = "uint64"; return true;
+        case TYPE_UINT64:
+            *type = pascalHasQWord(end_node) ? TYPE_UINT64 : TYPE_INT64;
+            *name = *type == TYPE_UINT64 ? "uint64" : "int64";
+            return true;
         case TYPE_CHAR: *type = TYPE_CHAR; *name = "char"; return true;
         case TYPE_BOOLEAN: *type = TYPE_BOOLEAN; *name = "boolean"; return true;
         case TYPE_ENUM: {
@@ -6838,10 +7069,11 @@ static bool forBoundGlobalType(AST* var_node, VarType* type, const char** name) 
 
 // Evaluates the bound once into its place (nothing for a literal); returns
 // false when there is no place for it, and the loop then reads it each time.
-static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, BytecodeChunk* chunk, int line) {
+// `checked`: a bound outside the variable's type is to be an error.
+static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, bool is_downto, bool checked, BytecodeChunk* chunk, int line) {
     b->mode = 0;
     b->end_node = end_node;
-    if (forBoundIsLiteral(end_node)) return true;
+    if (forBoundIsLiteral(end_node) && (checked || !forBoundInType(var_node, end_node, !is_downto, NULL, line))) return true;
     if (current_function_compiler) {
         int slot = current_function_compiler->local_count;
         addLocal(current_function_compiler, "__for_bound", line, false);
@@ -6852,6 +7084,7 @@ static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, BytecodeChu
         writeBytecodeChunk(chunk, RESET_LOCAL, line);
         writeBytecodeChunk(chunk, (uint8_t)slot, line);
         compileRValue(end_node, chunk, getLine(end_node));
+        if (!checked) forBoundInType(var_node, end_node, !is_downto, chunk, line);
         noteLocalSlotUse(current_function_compiler, slot);
         writeBytecodeChunk(chunk, SET_LOCAL, line);
         writeBytecodeChunk(chunk, (uint8_t)slot, line);
@@ -6861,7 +7094,7 @@ static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, BytecodeChu
     }
     VarType gt;
     const char* gname;
-    if (!forBoundGlobalType(var_node, &gt, &gname)) return false;
+    if (!forBoundGlobalType(var_node, end_node, &gt, &gname)) return false;
     char name[64];
     snprintf(name, sizeof(name), "__for_bound_%d", chunk->count);
     int name_idx = addStringConstant(chunk, name);
@@ -6869,6 +7102,7 @@ static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, BytecodeChu
     writeBytecodeChunk(chunk, (uint8_t)gt, line);
     emitConstantIndex16(chunk, addStringConstant(chunk, gname), line);
     compileRValue(end_node, chunk, getLine(end_node));
+    if (!checked) forBoundInType(var_node, end_node, !is_downto, chunk, line);
     emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, name_idx, line);
     b->mode = 2;
     b->name_idx = name_idx;
@@ -6955,11 +7189,11 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
         /* Every further variable would say the same, and a variable of the
          * routine's own block is added twice, so Aether says it once. */
         if (!frontendIsAether()) {
-            fprintf(stderr, "L%d: Compiler error: Too many local variables in one function.\n", line);
+            fprintf(stderr, "%s: Compiler error: Too many local variables in one function.\n", pscalLineName(line));
         } else if (!fc->locals_full) {
-            fprintf(stderr, "L%d: Compiler error: Too many variables in one function: it can hold about %d.\n"
+            fprintf(stderr, "%s: Compiler error: Too many variables in one function: it can hold about %d.\n"
                             "hint: move a part of its work into a function of its own, or keep the values in a list\n",
-                    line, MAX_LOCALS / 2);
+                    pscalLineName(line), MAX_LOCALS / 2);
         }
         fc->locals_full = true;
         compiler_had_error = true;
@@ -7103,13 +7337,46 @@ static int resolveUpvalue(FunctionCompilerState* fc, const char* name) {
     return -1;
 }
 
+/* Gives a constant of Rea what a variable of `type` would hold after an assignment, where kinds may be mixed: a
+ * character is a number too, any number but 0 is true. False if there is nothing to do, or no such value. */
+static bool reaConvertConstant(Value* value, VarType type) {
+    VarType have = VALUE_TYPE(*value);
+    bool text = isPascalStringType(have), letter = have == TYPE_CHAR || have == TYPE_WIDECHAR;
+    bool number = isIntegerFamilyType(have);
+    Value typed;
+    if (isIntegerFamilyType(type) && (letter || have == TYPE_BOOLEAN)) {
+        typed = makeInt64(letter ? (long long)AS_CHAR(*value) : VAL_INT(*value) != 0);
+    } else if (type == TYPE_BOOLEAN && (number || letter)) {
+        typed = makeBoolean(letter ? AS_CHAR(*value) != 0 : AS_INTEGER(*value) != 0);
+    } else if (isPascalCharType(type) && number && AS_INTEGER(*value) >= 0 && AS_INTEGER(*value) <= 0x10FFFF) {
+        typed = AS_INTEGER(*value) > 127 ? makeWideChar((int)AS_INTEGER(*value)) : makeChar((char)AS_INTEGER(*value));
+    } else if (isPascalCharType(type) && text && AS_STRING(*value)) {
+        uint32_t codepoint = 0;
+        size_t length = strlen(AS_STRING(*value)), taken = 0;
+        if (length == 1) typed = makeChar(AS_STRING(*value)[0]);
+        else if (length > 1 && decodeUtf8Codepoint(AS_STRING(*value), length, &codepoint, &taken) && taken == length) typed = makeWideChar((int)codepoint);
+        else return false;
+    } else if (isPascalStringType(type) && letter) {
+        char bytes[5] = {(char)AS_CHAR(*value)};
+        if (have == TYPE_WIDECHAR) bytes[encodeUtf8Codepoint((uint32_t)AS_CHAR(*value), bytes)] = '\0';
+        typed = makeString(bytes);
+    } else {
+        return false;
+    }
+    freeValue(value);
+    *value = typed;
+    return true;
+}
+
 /* `expr` is the constant's expression: a Currency takes a literal's digits exactly. */
 static void constantTakesType(Value* value, VarType type, const AST* expr) {
     VarType have = VALUE_TYPE(*value);
+    if (frontendIsRea() && have != type && reaConvertConstant(value, type)) return;
     /* What an Aether constant's declared type does is part of the language's decisions (D140). */
     if (have == type || frontendIsAether()) return;
     Value typed;
-    if (isRealType(type) && IS_NUMERIC(*value)) {
+    bool number = isRealType(have) || isIntegerFamilyType(have);
+    if (isRealType(type) && (frontendIsPascal() ? number : IS_NUMERIC(*value))) {
         memset(&typed, 0, sizeof(typed));
         SET_VALUE_TYPE(&typed, type);
         bool negative = false;
@@ -7142,6 +7409,7 @@ static void constantTakesType(Value* value, VarType type, const AST* expr) {
 static PSCAL_THREAD_LOCAL bool gSlashIsReal = false;
 
 Value evaluateConstantDeclaration(AST* expr, VarType type) {
+    if (type == TYPE_LONG_DOUBLE && (frontendIsPascal() || frontendIsRea())) becomeExtended(expr);
     bool outer = gSlashIsReal;
     gSlashIsReal = frontendIsRea() && !isIntlikeType(type);
     Value value = evaluateCompileTimeValue(expr);
@@ -7150,9 +7418,155 @@ Value evaluateConstantDeclaration(AST* expr, VarType type) {
     return value;
 }
 
-/* The same for the declaration `node`, whose type may be an alias. */
+/* What Pascal declares as a string is one: 'x' alone is a character, and a string[3] keeps three. */
+static void pascalConstantTakesString(Value* value, AST* type) {
+    AST* actual = frontendIsPascal() && type ? resolveTypeAlias(type) : NULL;
+    if (!actual || actual->var_type != TYPE_STRING) return;
+    char letter[2] = {VALUE_TYPE(*value) == TYPE_CHAR ? (char)AS_CHAR(*value) : '\0', '\0'};
+    const char* text = letter[0] ? letter : VALUE_TYPE(*value) == TYPE_STRING ? AS_STRING(*value) : NULL;
+    long long room = pascalShortStringCap(type);
+    if (!text || (text != letter && (room <= 0 || strlen(text) <= (size_t)room))) return;
+    Value typed = makeStringLen(text, room > 0 && strlen(text) > (size_t)room ? (size_t)room : strlen(text));
+    freeValue(value);
+    *value = typed;
+}
+
+/* An array's element also keeps its length: the program may write a longer text there. */
+static void pascalElementTakesString(Value* value, AST* type) {
+    pascalConstantTakesString(value, type);
+    long long room = frontendIsPascal() && VALUE_TYPE(*value) == TYPE_STRING ? pascalShortStringCap(type) : 0;
+    StringObj* string = room > 0 && room < 255 ? PSCAL_VALUE_PTR(*value, StringObj) : NULL;
+    char* wider = string ? realloc(string->buffer, (size_t)room + 1) : NULL;
+    if (!wider) return;
+    string->buffer = wider;
+    string->max_length = (int)room;
+}
+
+/* A whole number that its type has no room for wraps, as Free Pascal stores it. */
+static void pascalConstantWraps(Value* value, AST* type) {
+    VarType kind = TYPE_VOID;
+    long long low = 0, high = 0;
+    if (!frontendIsPascal() || !type || !isIntegerFamilyType(VALUE_TYPE(*value)) || resolveTypeAlias(type)->type == AST_SUBRANGE ||
+        !pascalOrdinalParamRange(type, &kind, &low, &high) || !isIntegerFamilyType(kind)) return;
+    long long number = AS_INTEGER(*value);
+    if (number >= low && number <= high) return;
+    SET_VALUE_TYPE(value, kind);
+    SET_INT_VALUE(value, number);
+}
+
+/* Pascal: whether a constant, or an element of one, is given a value of its type. If not, an error is printed. */
+static bool pascalValueIsOfType(const char* what, const Value* value, AST* type, int line) {
+    AST* wanted = frontendIsPascal() && type ? resolveTypeAlias(type) : NULL;
+    if (!wanted) return true;
+    VarType want = wanted->var_type, have = VALUE_TYPE(*value);
+    const char* enumeration = want == TYPE_ENUM ? pascalEnumBaseName(type) : NULL;
+    const char* found = have == TYPE_ENUM ? AS_ENUM(*value).enum_name : NULL;
+    bool fits = true;
+    if (want == TYPE_ENUM) fits = have == want && (!enumeration || !found || strcasecmp(enumeration, found) == 0);
+    else if (want == TYPE_BOOLEAN || want == TYPE_CHAR) fits = have == want;
+    else if (isIntegerFamilyType(want)) fits = isIntegerFamilyType(have);
+    else if (isRealType(want)) fits = isRealType(have) || isIntegerFamilyType(have);
+    else if (isPascalStringType(want)) fits = isPascalStringType(have) || isPascalCharType(have);
+    if (fits) return true;
+    fprintf(stderr, "%s: Compiler Error: %s expects type %s but got %s.\n", pscalLineName(line), what,
+            enumeration ? pscalPlainName(enumeration) : varTypeToString(want), found ? pscalPlainName(found) : varTypeToString(have));
+    compiler_had_error = true;
+    return false;
+}
+
+/* The same for the type as the declaration has it, which may be an alias or missing. */
+Value evaluateTypedConstant(AST* expr, AST* type) {
+    Value value = evaluateConstantDeclaration(expr, type ? resolveTypeAlias(type)->var_type : TYPE_UNKNOWN);
+    pascalConstantTakesString(&value, type);
+    pascalConstantWraps(&value, type);
+    return value;
+}
+
+/* Turns `node` into the literal that stands for `value` in a program's text. For a value that has none, as an
+ * array, nothing is done and the result is false. */
+bool becomeLiteral(AST* node, const Value* value) {
+    char number[64];
+    char bytes[5] = {0};
+    Token literal = {.type = TOKEN_INTEGER_CONST, .value = number, .line = node->token ? node->token->line : getLine(node)};
+    ASTNodeType kind = AST_NUMBER;
+    VarType type = VALUE_TYPE(*value);
+    int i_val = 0;
+    if (isRealType(type)) {
+        literal.type = TOKEN_REAL_CONST;
+        snprintf(number, sizeof(number), "%.*Lg", type == TYPE_LONG_DOUBLE ? LDBL_DECIMAL_DIG : 17, VAL_REAL_LD(*value));
+    } else if (type == TYPE_BOOLEAN) {
+        kind = AST_BOOLEAN;
+        i_val = VAL_INT(*value) != 0;
+        literal.type = i_val ? TOKEN_TRUE : TOKEN_FALSE;
+        literal.value = i_val ? "true" : "false";
+    } else if (type == TYPE_CHAR || type == TYPE_WIDECHAR) {
+        kind = AST_STRING;
+        literal.type = TOKEN_STRING_CONST;
+        literal.value = bytes;
+        if (type == TYPE_CHAR) bytes[0] = (char)AS_CHAR(*value);
+        i_val = type == TYPE_CHAR ? 1 : (int)encodeUtf8Codepoint((uint32_t)AS_CHAR(*value), bytes);
+        literal.length = (size_t)i_val;
+    } else if (isPascalStringType(type)) {
+        const StringObj* string = PSCAL_VALUE_PTR(*value, StringObj);
+        kind = AST_STRING;
+        literal.type = TOKEN_STRING_CONST;
+        literal.value = string && string->buffer ? string->buffer : "";
+        i_val = (int)strlen(literal.value);
+    } else if (type == TYPE_ENUM) {
+        const EnumObj* choice = PSCAL_VALUE_PTR(*value, EnumObj);
+        if (!choice || !choice->enum_name) return false;
+        kind = AST_ENUM_VALUE;
+        literal.type = TOKEN_IDENTIFIER;
+        literal.value = (char*)choice->enum_name;
+        i_val = choice->ordinal;
+    } else if (type == TYPE_NIL) {
+        kind = AST_NIL;
+        literal.type = TOKEN_NIL;
+        literal.value = "nil";
+    } else if (isIntlikeType(type)) {
+        if (type == TYPE_UINT64) snprintf(number, sizeof(number), "%llu", (unsigned long long)VAL_UINT(*value));
+        else snprintf(number, sizeof(number), "%lld", (long long)VAL_INT(*value));
+    } else {
+        return false;
+    }
+    if (!literal.length) literal.length = strlen(literal.value);
+    Token* token = copyToken(&literal);
+    freeAST(astOwnLeft(node));
+    freeAST(node->right);
+    freeAST(node->extra);
+    for (int i = 0; i < node->child_count; i++) freeAST(node->children[i]);
+    free(node->children);
+    freeToken(node->token);
+    node->left = node->right = node->extra = node->type_def = NULL;
+    node->children = NULL;
+    node->child_count = node->child_capacity = 0;
+    node->token = token;
+    node->type = kind;
+    node->i_val = i_val;
+    setTypeAST(node, type);
+    return true;
+}
+
 static Value constDeclValue(AST* node) {
-    return evaluateConstantDeclaration(node->left, node->right ? resolveTypeAlias(node->right)->var_type : TYPE_UNKNOWN);
+    return evaluateTypedConstant(node->left, node->right);
+}
+
+/* False, with an error printed, when a declaration gives its constant no value, or in Pascal one of another type.
+ * `mistakes` is what gConstantMistakes was before its value was worked out: a mistake has been told already. */
+static bool constantHasValue(AST* node, const Value* value, unsigned mistakes) {
+    const char* name = pscalPlainName(node->token->value);
+    if (VALUE_TYPE(*value) == TYPE_VOID || VALUE_TYPE(*value) == TYPE_UNKNOWN) {
+        if (gConstantMistakes == mistakes) {
+            fprintf(stderr, "%s: Constant '%s' must be compile-time evaluable.\n", pscalLineName(getLine(node)), name);
+        }
+        compiler_had_error = true;
+        return false;
+    }
+    char what[MAX_SYMBOL_LENGTH + 16];
+    snprintf(what, sizeof(what), "constant '%s'", name);
+    if (!pascalValueIsOfType(what, value, node->right, getLine(node))) return false;
+    pascalWarnConstantArgRange(node->right, node->left, getLine(node));
+    return true;
 }
 
 // Helper to add a constant during compilation
@@ -7161,7 +7575,7 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
         int capacity = compilerConstantCapacity ? compilerConstantCapacity * 2 : 64;
         CompilerConstant* grown = realloc(compilerConstants, sizeof(CompilerConstant) * (size_t)capacity);
         if (!grown) {
-            fprintf(stderr, "L%d: Compiler error: Out of memory for a constant.\n", line);
+            fprintf(stderr, "%s: Compiler error: Out of memory for a constant.\n", pscalLineName(line));
             // Do not free value; caller is responsible.
             compiler_had_error = true;
             return;
@@ -7184,13 +7598,15 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
             /* Aether reports a const declared twice itself (NAME-001); two
              * modules each exporting `shared` is legal, used qualified, and
              * this uncoded line printed on that valid program, with an `L2`
-             * from neither file (a model tester, 2026-11-30). */
-            if (!frontendIsAether())
-                fprintf(stderr, "L%d: Compiler warning: Constant '%s' redefined.\n", line, name_original_case);
+             * from neither file (a model tester, 2026-11-30). Rea reports it, too. */
+            if (!frontendIsAether() && !frontendIsRea())
+                fprintf(stderr, "%s: Compiler warning: Constant '%s' redefined.\n", pscalLineName(line), pscalPlainName(name_original_case));
             freeValue(&compilerConstants[i].value);
             
             // <<<< FIX: Pass 'value' directly, not its address. >>>>
             compilerConstants[i].value = makeCopyOfValue(value);
+            freeAST(compilerConstants[i].text);
+            compilerConstants[i].text = NULL;
 
             // <<<< FIX: Remove this free. Caller is responsible. >>>>
             // freeValue(&value);
@@ -7204,6 +7620,7 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
     
     // <<<< FIX: Pass 'value' directly, not its address. >>>>
     compilerConstants[compilerConstantCount].value = makeCopyOfValue(value);
+    compilerConstants[compilerConstantCount].text = NULL;
     
     compilerConstantCount++;
     
@@ -7211,32 +7628,50 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
     // freeValue(&value);
 }
 
-// Helper to find a compile-time constant
-Value* findCompilerConstant(const char* name_original_case) {
-    char canonical_name[MAX_SYMBOL_LENGTH];
-    strncpy(canonical_name, name_original_case, MAX_SYMBOL_LENGTH - 1);
-    canonical_name[MAX_SYMBOL_LENGTH - 1] = '\0';
-    toLowerString(canonical_name);
-    if (current_class_const_table) {
-        Symbol* sym = hashTableLookup(current_class_const_table, canonical_name);
-        if (sym && sym->value) {
-            return sym->value;
-        }
-    }
-    /* This file's own, then one that belongs to every file, then any file's: the
-     * last keeps what a name meant before constants had a file. */
-    Value* any = NULL;
-    Value* shared = NULL;
+static void constantKey(const char* name, char key[MAX_SYMBOL_LENGTH]) {
+    snprintf(key, MAX_SYMBOL_LENGTH, "%s", name);
+    toLowerString(key);
+}
+
+/* This file's own, then one that belongs to every file, then any file's: the
+ * last keeps what a name meant before constants had a file. */
+static CompilerConstant* findConstantEntry(const char* name) {
+    char key[MAX_SYMBOL_LENGTH];
+    constantKey(name, key);
+    CompilerConstant *any = NULL, *shared = NULL;
     /* Newest first: a routine's constant hides an outer one. */
     for (int i = compilerConstantCount - 1; i >= 0; --i) {
-        if (!compilerConstants[i].name || strcmp(compilerConstants[i].name, canonical_name) != 0) continue;
-        if (sameConstantScope(compilerConstants[i].scope, compilerConstantScope)) {
-            return &compilerConstants[i].value;
-        }
-        if (!compilerConstants[i].scope && !shared) shared = &compilerConstants[i].value;
-        if (!any) any = &compilerConstants[i].value;
+        CompilerConstant* constant = &compilerConstants[i];
+        if (!constant->name || strcmp(constant->name, key) != 0) continue;
+        if (sameConstantScope(constant->scope, compilerConstantScope)) return constant;
+        if (!constant->scope && !shared) shared = constant;
+        if (!any) any = constant;
     }
     return shared ? shared : any;
+}
+
+// Helper to find a compile-time constant
+Value* findCompilerConstant(const char* name_original_case) {
+    if (current_class_const_table) {
+        char key[MAX_SYMBOL_LENGTH];
+        constantKey(name_original_case, key);
+        Symbol* sym = hashTableLookup(current_class_const_table, key);
+        if (sym && sym->value) return sym->value;
+    }
+    CompilerConstant* constant = findConstantEntry(name_original_case);
+    return constant ? &constant->value : NULL;
+}
+
+void setCompilerConstantText(const char* name, AST* text) {
+    CompilerConstant* constant = findConstantEntry(name);
+    if (!constant) return;
+    freeAST(constant->text);
+    constant->text = copyAST(text);
+}
+
+AST* compilerConstantText(const char* name) {
+    CompilerConstant* constant = findConstantEntry(name);
+    return constant ? constant->text : NULL;
 }
 
 // New function for parser/compiler to evaluate simple constant expressions
@@ -7298,11 +7733,10 @@ static Value foldCompileTimeStringConcat(const Value *left_val, const Value *rig
 
 // A Pascal decimal integer literal past INT64_MAX that fits 64 bits
 // unsigned (18446744073709551615, qword's high): its value as a UINT64.
-// atoll() clamped it to INT64_MAX. Only Pascal and CLike have an unsigned
-// 64-bit type to hold one; Rea and Aether literals are Int (int64) and keep
-// the old reading.
+// atoll() clamped it to INT64_MAX. Aether has no unsigned 64-bit type to hold
+// one, and its parser refuses such a number.
 static bool decimalLiteralAboveInt64(const char* text, unsigned long long* out) {
-    if (!frontendHasMachineArithmetic() || !text || !isdigit((unsigned char)text[0])) {
+    if (frontendIsAether() || !text || !isdigit((unsigned char)text[0])) {
         return false;
     }
     errno = 0;
@@ -7315,6 +7749,23 @@ static bool decimalLiteralAboveInt64(const char* text, unsigned long long* out) 
         *out = v;
     }
     return true;
+}
+
+/* A mistake in a constant expression is told once: the parser works the expression out, and the compiler again. */
+static void reportConstantMistake(const AST* node, const char* format, const char* what) {
+    int line = node->token ? node->token->line : 0;
+    int column = node->token ? node->token->column : 0;
+    gConstantMistakes++;
+    for (unsigned i = 0; i < gToldCount && i < MISTAKES_KEPT; i++) {
+        if (gTold[i].line == line && gTold[i].column == column && gTold[i].format == format) return;
+    }
+    gTold[gToldCount % MISTAKES_KEPT].line = line;
+    gTold[gToldCount % MISTAKES_KEPT].column = column;
+    gTold[gToldCount++ % MISTAKES_KEPT].format = format;
+    if (line > 0) fprintf(stderr, "%s: ", pscalLineName(line));
+    fputs("Compile-time Error: ", stderr);
+    fprintf(stderr, format, what);
+    fputs(" in constant expression.\n", stderr);
 }
 
 /* Free Pascal's functions that fold in a constant expression: Sqr, Abs, Odd,
@@ -7392,7 +7843,7 @@ static bool pascalFoldConstantCall(const char* name, AST* node, Value* out) {
             v = tolower((unsigned char)name[0]) == 't' ? truncl(v) : nearbyintl(v);
             ok = v >= -9223372036854775808.0L && v < 9223372036854775808.0L;
             if (ok) *out = pscalIntResultNarrow((long long)v);
-            else fprintf(stderr, "Compile-time Error: %s does not fit an Int64 in constant expression.\n", name);
+            else reportConstantMistake(node, "%s does not fit an Int64", pscalPlainName(name));
         } else if (strcasecmp(name, "frac") == 0) {
             *out = makeDouble((double)(v - truncl(v)));
             ok = true;
@@ -7566,12 +8017,39 @@ static VarType pasBitOpWidth(AST *n) {
     return own;
 }
 
+/* The value of a literal between quotes. One letter is a char, of one byte or wide, unless the front end
+ * says it is a string, as "x" is in Rea and CLike. */
+static Value literalText(const AST* node) {
+    const char* text = node->token->value;
+    size_t length = node->i_val > 0 ? (size_t)node->i_val : strlen(text);
+    if (node->i_val <= 0 && node->token->length > length) length = node->token->length; // it holds #0
+    const bool string = isPascalStringType(node->var_type);
+    uint32_t codepoint = 0;
+    size_t taken = 0;
+    if (!string && length == 1) return makeChar((unsigned char)text[0]);
+    if (!string && length > 1 && decodeUtf8Codepoint(text, length, &codepoint, &taken) && taken == length) {
+        return makeWideChar((int)codepoint);
+    }
+    if (node->var_type == TYPE_UNICODE_STRING ||
+        (isValidUtf8Bytes(text, length) && utf8CodepointCount(text, length) < length)) {
+        return makeUnicodeStringLen(text, length);
+    }
+    return makeStringLen(text, length);
+}
+
 static bool andOrIsBitwise(AST* node) {
     if (!node || !node->left) return false;
-    VarType l = node->left->var_type;
+    const VarType l = node->left->var_type, r = node->right ? node->right->var_type : TYPE_VOID;
     if (node->var_type != TYPE_BOOLEAN && isIntlikeType(l)) return true;
-    if (frontendIsPascal() && isIntegerFamilyType(l) &&
-        (!node->right || node->right->var_type != TYPE_BOOLEAN)) return true;
+    if (frontendIsPascal() && isIntegerFamilyType(l) && r != TYPE_BOOLEAN) return true;
+    /* What a built-in function gives isn't always known here (getfattr(name) and 16). In Pascal the other
+     * side tells. In Rea the operator does: & and | take whole numbers or two bools, && and || bools. */
+    const bool l_unknown = l == TYPE_VOID || l == TYPE_UNKNOWN, r_unknown = r == TYPE_VOID || r == TYPE_UNKNOWN;
+    if (frontendIsPascal()) return l_unknown && isIntegerFamilyType(r);
+    const char* op = frontendIsRea() && node->token ? node->token->value : NULL;
+    if (op && strcmp(op, "&&") != 0 && strcmp(op, "||") != 0) {
+        return (l_unknown && r != TYPE_BOOLEAN) || (r_unknown && l != TYPE_BOOLEAN);
+    }
     return false;
 }
 
@@ -7620,6 +8098,17 @@ bool pscalFoldIntegers(TokenType op, Value left, Value right, Value* out, bool* 
     return true;
 }
 
+/* Whether `var`'s name is that of a variable, parameter or constant where it stands. */
+static bool nameIsDeclaredHere(AST* var) {
+    return var && var->token && var->token->value &&
+           findStaticDeclarationInAST(var->token->value, var, gCurrentProgramRoot) != NULL;
+}
+
+/* Whether it means a type there: a parameter `a` hides a type `A`. */
+static bool nameMeansTypeHere(AST* var) {
+    return var && var->token && var->token->value && lookupType(var->token->value) && !nameIsDeclaredHere(var);
+}
+
 Value evaluateCompileTimeValue(AST* node) {
     Value folded;
     /* Too deep to look into is not a constant. That is kept, so a parser doesn't blame the expression for it. */
@@ -7631,6 +8120,8 @@ Value evaluateCompileTimeValue(AST* node) {
                 if (node->var_type == TYPE_FLOAT && frontendHasMachineArithmetic()) {
                     /* A Single literal (Free Pascal types 1.0 and 0.5 Single, C 1.0f). */
                     return makeFloat((float)atof(node->token->value));
+                } else if (node->var_type == TYPE_LONG_DOUBLE) {
+                    return makeLongDouble(strtold(node->token->value, NULL));
                 } else if (node->var_type == TYPE_REAL || (node->token->type == TOKEN_REAL_CONST)) {
                     return makeReal(atof(node->token->value));
                 } else if (node->token->type == TOKEN_HEX_CONST) {
@@ -7647,7 +8138,7 @@ Value evaluateCompileTimeValue(AST* node) {
                            decimalLiteralAboveInt64(node->token->value, NULL)) {
                     unsigned long long big = strtoull(node->token->value, NULL, 10);
                     return makeUInt64(big);
-                } else if (node->var_type == TYPE_UINT64 && frontendIsClike()) {
+                } else if (node->var_type == TYPE_UINT64 && (frontendIsClike() || frontendIsRea())) {
                     return makeUInt64(strtoull(node->token->value, NULL, 10));
                 } else if (node->var_type == TYPE_INT64 || node->var_type == TYPE_UINT64) {
                     /*
@@ -7668,33 +8159,7 @@ Value evaluateCompileTimeValue(AST* node) {
             }
             break;
         case AST_STRING:
-            if (node->token && node->token->value) {
-                size_t len = (node->i_val > 0) ? (size_t)node->i_val
-                                               : strlen(node->token->value);
-                /* #0 / ^@: the token keeps the length strlen misses. */
-                if (node->i_val <= 0 && node->token->length > len) {
-                    len = node->token->length;
-                }
-                uint32_t codepoint = 0;
-                size_t advance = 0;
-                if (len > 1 &&
-                    decodeUtf8Codepoint(node->token->value, len, &codepoint, &advance) &&
-                    advance == len) {
-                    return makeWideChar((int)codepoint);
-                }
-                /* A length-1 literal the frontend parser already typed as a string
-                 * (a double-quoted "x" in rea/aether) stays a string; an untyped or
-                 * char-typed one (Pascal/clike 'x') is a Char as before. */
-                if (len == 1 && !isPascalStringType(node->var_type)) {
-                    return makeChar((unsigned char)node->token->value[0]);
-                }
-                if (node->var_type == TYPE_UNICODE_STRING ||
-                    (isValidUtf8Bytes(node->token->value, len) &&
-                     utf8CodepointCount(node->token->value, len) < len)) {
-                    return makeUnicodeStringLen(node->token->value, len);
-                }
-                return makeStringLen(node->token->value, len);
-            }
+            if (node->token && node->token->value) return literalText(node);
             break;
         case AST_BOOLEAN:
             return makeBoolean(node->i_val);
@@ -7705,7 +8170,7 @@ Value evaluateCompileTimeValue(AST* node) {
                 /* A local or parameter of the routine being compiled (or of
                  * one it is nested in) hides a global constant of its name:
                  * a[n] in function F(n: Integer) is not a[N]. */
-                if (frontendIsPascal()) {
+                if (frontendIsPascal() || frontendIsRea()) {
                     for (FunctionCompilerState* fc = current_function_compiler; fc; fc = fc->enclosing) {
                         if (resolveLocal(fc, node->token->value) >= 0) return makeVoid();
                     }
@@ -7790,7 +8255,8 @@ Value evaluateCompileTimeValue(AST* node) {
                         node->child_count == 1 && node->children[0] && node->children[0]->token &&
                         (node->children[0]->type == AST_VARIABLE ||
                          /* Byte, Char: a bare type name that is also a conversion builtin */
-                         (node->children[0]->type == AST_PROCEDURE_CALL && node->children[0]->child_count == 0))) {
+                         (node->children[0]->type == AST_PROCEDURE_CALL && node->children[0]->child_count == 0)) &&
+                        !nameIsDeclaredHere(node->children[0])) {
 
                         const char* typeName = node->children[0]->token->value;
                         AST* typeDef = lookupType(typeName);
@@ -7925,8 +8391,7 @@ Value evaluateCompileTimeValue(AST* node) {
                      isPascalCharType(left_val.type) || isPascalCharType(right_val.type))) {
                     result = foldCompileTimeStringConcat(&left_val, &right_val);
                 } else if (op_requires_int && (left_is_real || right_is_real)) {
-                    fprintf(stderr, "Compile-time Error: '%s' operands must be integers in constant expressions.\n",
-                            op_is_int_div ? "div" : "mod");
+                    reportConstantMistake(node, "'%s' needs integers", op_is_int_div ? "div" : "mod");
                 } else if ((left_is_real && right_is_real) ||
                            ((left_is_real || right_is_real) &&
                             (left_is_real || (IS_INTLIKE(left_val) && left_val.type != TYPE_BOOLEAN &&
@@ -7936,6 +8401,8 @@ Value evaluateCompileTimeValue(AST* node) {
                     /* An integer beside a real is taken as a real, as at run time
                      * (4 * Sqr(Pi)). */
                     double a = asDbl(left_val), b = asDbl(right_val);
+                    long double wide_a = asLd(left_val), wide_b = asLd(right_val);
+                    bool wide = left_val.type == TYPE_LONG_DOUBLE || right_val.type == TYPE_LONG_DOUBLE;
                     /* Free Pascal: Single with Single or an integer is Single. */
                     bool single = frontendIsPascal() &&
                                   (left_val.type == TYPE_FLOAT || right_val.type == TYPE_FLOAT) &&
@@ -7944,13 +8411,13 @@ Value evaluateCompileTimeValue(AST* node) {
                     float fa = asFlt(left_val), fb = asFlt(right_val);
                     switch (node->token->type) {
                         case TOKEN_PLUS:
-                            result = single ? makeFloat(fa + fb) : makeReal(a + b);
+                            result = wide ? makeLongDouble(wide_a + wide_b) : single ? makeFloat(fa + fb) : makeReal(a + b);
                             break;
                         case TOKEN_MINUS:
-                            result = single ? makeFloat(fa - fb) : makeReal(a - b);
+                            result = wide ? makeLongDouble(wide_a - wide_b) : single ? makeFloat(fa - fb) : makeReal(a - b);
                             break;
                         case TOKEN_MUL:
-                            result = single ? makeFloat(fa * fb) : makeReal(a * b);
+                            result = wide ? makeLongDouble(wide_a * wide_b) : single ? makeFloat(fa * fb) : makeReal(a * b);
                             break;
                         case TOKEN_SLASH:
                             /* A real divided by zero is the IEEE value in
@@ -7958,16 +8425,16 @@ Value evaluateCompileTimeValue(AST* node) {
                              * 1.0/0.0); other front ends refuse it. */
                             if (b == 0.0 && !frontendIsPascal()) {
                                 /* Aether names it, with a code, at the const (an Aether test campaign, 2026-12-16). */
-                                if (!frontendIsAether()) fprintf(stderr, "Compile-time Error: Division by zero in constant expression.\n");
+                                if (!frontendIsAether()) reportConstantMistake(node, "%s", "Division by zero");
                             } else {
-                                result = single ? makeFloat(fa / fb) : makeReal(a / b);
+                                result = wide ? makeLongDouble(wide_a / wide_b) : single ? makeFloat(fa / fb) : makeReal(a / b);
                             }
                             break;
                         default:
                             break;
                     }
                 } else if (left_is_real || right_is_real) {
-                    fprintf(stderr, "Compile-time Error: Mixing real and integer in constant expression.\n");
+                    reportConstantMistake(node, "%s", "Mixing real and integer");
                 } else { // Both operands are integers
                     long long a = VAL_INT(left_val);
                     long long b = VAL_INT(right_val);
@@ -7990,8 +8457,7 @@ Value evaluateCompileTimeValue(AST* node) {
                             /* Aether names what is wrong, with a code, at the const (an Aether test campaign, 2026-12-16). */
                             if (!pscalFoldIntegers(node->token->type, left_val, right_val, &result, &overflows) &&
                                 !frontendIsAether()) {
-                                fprintf(stderr, "Compile-time Error: %s in constant expression.\n",
-                                        overflows ? "Integer overflow" : "Division by zero");
+                                reportConstantMistake(node, "%s", overflows ? "Integer overflow" : "Division by zero");
                             }
                             break;
                         /* const Mask = (1 shl 1) or (1 shl 3): bitwise on two
@@ -8026,6 +8492,19 @@ Value evaluateCompileTimeValue(AST* node) {
                                     default:        r = a ^ b; break;
                                 }
                                 if (folded) result = makeInt(r);
+                            } else if (frontendIsRea() && isIntegerFamilyType(VALUE_TYPE(left_val)) &&
+                                       isIntegerFamilyType(VALUE_TYPE(right_val))) {
+                                unsigned long long ua = (unsigned long long)a;
+                                bool no_sign = VALUE_TYPE(left_val) == TYPE_UINT64;
+                                long long r = a ^ b;
+                                if (node->token->type == TOKEN_AND) r = a & b;
+                                if (node->token->type == TOKEN_OR) r = a | b;
+                                if (node->token->type == TOKEN_SHL) r = b > 63 ? 0 : (long long)(ua << (b & 63));
+                                if (node->token->type == TOKEN_SHR && no_sign) r = b > 63 ? 0 : (long long)(ua >> (b & 63));
+                                if (node->token->type == TOKEN_SHR && !no_sign) r = a >> (b > 63 ? 63 : (b & 63));
+                                bool shifts = node->token->type == TOKEN_SHL || node->token->type == TOKEN_SHR;
+                                // A negative count stops the program when it runs
+                                if (!shifts || b >= 0) result = pscalIntResultLike2(left_val, right_val, r);
                             } else if (frontendIsPascal() && isIntegerFamilyType(VALUE_TYPE(left_val)) &&
                                 isIntegerFamilyType(VALUE_TYPE(right_val))) {
                                 unsigned long long ua = (unsigned long long)a;
@@ -8075,13 +8554,16 @@ Value evaluateCompileTimeValue(AST* node) {
                         // through the macro, silently corrupting u_val/bits.
                         // (Unsigned, as the smallest Int64 has no positive counterpart.)
                         long long negated = (long long)(0ULL - (unsigned long long)VAL_INT(operand_val));
+                        /* 9223372036854775808 alone is unsigned; with the minus it is the smallest Int64. */
+                        if (VALUE_TYPE(operand_val) == TYPE_UINT64 && !frontendIsClike()) return makeInt64(negated);
                         SET_INT_VALUE(&operand_val, negated);
                         return operand_val; // Return the modified value
                     } else if (isRealType(operand_val.type)) {
-                        double tmp = -(double)AS_REAL(operand_val);
-                        bool single = operand_val.type == TYPE_FLOAT && frontendIsPascal();
+                        long double negated = -AS_REAL(operand_val);
+                        VarType kind = operand_val.type;
                         freeValue(&operand_val);
-                        return single ? makeFloat((float)tmp) : makeReal(tmp);
+                        if (kind == TYPE_LONG_DOUBLE) return makeLongDouble(negated);
+                        return kind == TYPE_FLOAT && frontendIsPascal() ? makeFloat((float)negated) : makeReal((double)negated);
                     }
                 } else if (node->token->type == TOKEN_PLUS) {
                     // Unary plus is a no-op, just return the operand's value.
@@ -8107,6 +8589,7 @@ void resetCompilerConstants(void) {
         free(compilerConstants[i].scope);
         compilerConstants[i].scope = NULL;
         freeValue(&compilerConstants[i].value);
+        freeAST(compilerConstants[i].text);
     }
     compilerConstantCount = 0;
     free(compilerConstants);
@@ -8237,7 +8720,7 @@ static bool pascalSizeOfTypeArgument(AST* call, const char** out_name) {
     }
     const char* name = arg->token->value;
     if (current_function_compiler && resolveLocal(current_function_compiler, name) != -1) return false;
-    if (globalVariableExists(name)) return false;
+    if (globalVariableExists(name) || nameIsDeclaredHere(arg)) return false;
     static const char* const scalar_types[] = {
         "integer", "longint", "real", "float", "char", "boolean", "byte", "word",
     };
@@ -8279,6 +8762,11 @@ static bool resolveUnitQualifiedGlobal(AST* node, char* outName, size_t outSize,
     }
 
     if (!node->token || !node->token->value) {
+        return false;
+    }
+
+    /* Pascal's parser has resolved `ua.total` where `ua` is a unit; what has a type is a variable of that name. */
+    if (frontendIsPascal() && base->var_type != TYPE_VOID && base->var_type != TYPE_UNKNOWN) {
         return false;
     }
 
@@ -8516,26 +9004,6 @@ static AST* buildNestedArrayAccessChain(AST* node) {
     return root;
 }
 
-static bool shouldDereferenceByRefArrayArgument(AST* node) {
-    if (!node || node->type != AST_VARIABLE || node->var_type != TYPE_ARRAY ||
-        !node->token || !node->token->value || !current_function_compiler) {
-        return false;
-    }
-
-    const char* varName = node->token->value;
-    int local_slot = resolveLocal(current_function_compiler, varName);
-    if (local_slot != -1) {
-        return current_function_compiler->locals[local_slot].is_ref;
-    }
-
-    int upvalue_slot = resolveUpvalue(current_function_compiler, varName);
-    if (upvalue_slot != -1) {
-        return false;
-    }
-
-    return false;
-}
-
 static void emitPascalCastBuiltin(BytecodeChunk* chunk, const char* name, int argc, int line) {
     int nameIndex = ensureBuiltinStringConstants(chunk, name, NULL);
     writeBytecodeChunk(chunk, CALL_BUILTIN, line);
@@ -8560,10 +9028,23 @@ static bool pascalOverflowChecked(AST* node) {
     return frontendIsPascal() && node && (node->pas_checks & PSCAL_LEXER_CHECK_OVERFLOW);
 }
 
+/* The first and last ordinal of a Char, a Boolean or an enumeration, or of a subrange of one. */
+static bool pascalMemberRange(AST* type_def, VarType vt, long long* lo, long long* hi) {
+    AST* actual = resolveTypeAlias(type_def);
+    if (actual && actual->var_type != TYPE_VOID && actual->var_type != TYPE_UNKNOWN) vt = actual->var_type;
+    if (vt != TYPE_CHAR && vt != TYPE_BOOLEAN && vt != TYPE_ENUM) return false;
+    if (actual && pascalOrdinalTypeRange(actual, lo, hi, 0)) return true;
+    *lo = 0;
+    *hi = vt == TYPE_CHAR ? 255 : 1;
+    return vt != TYPE_ENUM;
+}
+
 /* The range of an ordinal variable or parameter of this type: kind 0 is
- * lo..hi, 1 a QWord, 2 an Int64. False for a type with nothing to check (a
- * Char, Boolean, enumeration, real...). */
+ * lo..hi, 1 a QWord, 2 an Int64, 3 lo..hi of a Char, Boolean or enumeration.
+ * False for a type with nothing to check (a real...). */
 static bool pascalStoreRange(AST* type_def, VarType vt, long long* lo, long long* hi, int* kind) {
+    *kind = 3;
+    if (pascalMemberRange(type_def, vt, lo, hi)) return true;
     *kind = 0;
     AST* actual = resolveTypeAlias(type_def);
     if (actual) {
@@ -8591,13 +9072,21 @@ static bool pascalIsUnsignedOrdinal(VarType t) {
 
 /* Whether a store of `value` into the range needs the check: not for a
  * constant inside it, nor for a plain read of a variable whose own type is
- * inside it. */
+ * inside it, nor for any letter or member whose type is. */
 static bool pascalStoreNeedsRangeCheck(AST* value, long long lo, long long hi, int kind) {
     if (!value) return false;
     AST* vdef = resolveTypeAlias(value->type_def);
     VarType vt = (vdef && vdef->var_type != TYPE_VOID && vdef->var_type != TYPE_UNKNOWN)
                  ? vdef->var_type : value->var_type;
-    if (vt == TYPE_CHAR || vt == TYPE_BOOLEAN || vt == TYPE_ENUM || isRealType(vt) ||
+    if (kind == 3 && (vt == TYPE_CHAR || vt == TYPE_BOOLEAN || vt == TYPE_ENUM)) {
+        Value c = evaluateCompileTimeValue(value);
+        long long n = 0, first = 0, last = 0;
+        bool constant = valueToOrdinal(&c, &n);
+        freeValue(&c);
+        if (constant) return n < lo || n > hi;
+        return !pascalMemberRange(value->type_def, vt, &first, &last) || first < lo || last > hi;
+    }
+    if (kind == 3 || vt == TYPE_CHAR || vt == TYPE_BOOLEAN || vt == TYPE_ENUM || isRealType(vt) ||
         vt == TYPE_STRING || vt == TYPE_POINTER) {
         return false;
     }
@@ -8628,17 +9117,23 @@ static bool pascalStoreNeedsRangeCheck(AST* value, long long lo, long long hi, i
     return true;
 }
 
-/* {$R+}: the value on top of the stack is about to go into a variable or
- * parameter of this type. */
-static void emitPascalRangeCheck(AST* type_def, VarType vt, AST* value, BytecodeChunk* chunk, int line) {
-    long long lo = 0, hi = 0;
-    int kind = 0;
-    if (!pascalStoreRange(type_def, vt, &lo, &hi, &kind)) return;
-    if (!pascalStoreNeedsRangeCheck(value, lo, hi, kind)) return;
+static void emitPascalRange(long long lo, long long hi, int kind, BytecodeChunk* chunk, int line) {
     emitConstant(chunk, addIntConstant(chunk, lo), line);
     emitConstant(chunk, addIntConstant(chunk, hi), line);
     emitConstant(chunk, addIntConstant(chunk, kind), line);
     emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+}
+
+/* {$R+}: the value on top of the stack is about to go into a variable or
+ * parameter of this type. False when that needs no check; with no chunk it
+ * only answers that. */
+static bool emitPascalRangeCheck(AST* type_def, VarType vt, AST* value, BytecodeChunk* chunk, int line) {
+    long long lo = 0, hi = 0;
+    int kind = 0;
+    if (!pascalStoreRange(type_def, vt, &lo, &hi, &kind)) return false;
+    if (!pascalStoreNeedsRangeCheck(value, lo, hi, kind)) return false;
+    if (chunk) emitPascalRange(lo, hi, kind, chunk, line);
+    return true;
 }
 
 static bool pascalIs64BitInt(AST* node) {
@@ -8751,13 +9246,21 @@ static bool pascalIsPCharExpr(AST* n) {
     return n->type_def && pascalIsCharPointerType(n->type_def);
 }
 
+/* `T` of Rea's `T pick<T>(T a, T b)`, or the type of a value that only the run can tell: what has it
+ * takes a value of any type. */
+static bool isReaTypeParameter(const AST* type) {
+    return frontendIsRea() && type && type->type == AST_TYPE_REFERENCE && type->var_type == TYPE_UNKNOWN;
+}
+
 static bool pascalIsCharPointerType(AST* t);
 static bool pascalIsPCharSource(AST* n);
+static AST* pascalCharArrayType(AST* type, bool open);
 /* A value argument a PChar parameter takes (a string, a Char, an array of
  * Char or another PChar), or a PChar a string parameter takes. */
 static bool pascalPCharArgMatches(AST* param_type, AST* param_node, AST* arg) {
     if (!frontendIsPascal() || !param_type || !arg || (param_node && param_node->by_ref)) return false;
     if (pascalIsCharPointerType(param_type)) return pascalIsPCharExpr(arg) || pascalIsPCharSource(arg);
+    if (arg->type == AST_STRING && pascalCharArrayType(param_type, true)) return true;   /* p('abc'), p(c: array of Char) */
     AST* pt = resolveTypeAlias(param_type);
     return pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) && pascalIsPCharExpr(arg);
 }
@@ -8769,6 +9272,68 @@ static bool pascalIsPCharSource(AST* n) {
     if (n->var_type == TYPE_STRING || n->var_type == TYPE_CHAR) return true;
     if (n->var_type == TYPE_ARRAY) return true;
     return false;
+}
+
+/* The type `array[low..high] of Char`, one dimension; with `open` the open
+ * array parameter `array of Char` too. */
+static AST* pascalCharArrayType(AST* type, bool open) {
+    AST* t = (type && frontendIsPascal()) ? resolveTypeAlias(type) : NULL;
+    if (t && t->type == AST_TYPE_DECL && t->left) t = resolveTypeAlias(t->left);
+    if (!t || t->type != AST_ARRAY_TYPE || t->var_type == TYPE_SET || !t->right) return NULL;
+    if (t->child_count != 1 && !(open && t->child_count == 0)) return NULL;
+    AST* element = resolveTypeAlias(t->right);
+    return element && element->var_type == TYPE_CHAR ? t : NULL;
+}
+
+/* An array of Char used as a value where text is wanted: in Pascal it stands
+ * for the text it holds. */
+static bool pascalIsCharArrayExpr(AST* n) {
+    return n && n->var_type == TYPE_ARRAY && pascalCharArrayType(n->type_def, true) != NULL;
+}
+
+/* f('abc') for f(c: TChars), TChars = array[1..4] of Char: the string on the
+ * stack becomes such an array. */
+static void emitPascalCharsOfText(BytecodeChunk* chunk, AST* array_type, int line) {
+    AST* range = array_type->child_count == 1 ? array_type->children[0] : NULL;
+    int argc = 1;
+    if (range) {
+        AST* bounds = resolveTypeAlias(range);
+        if (bounds && bounds->type == AST_SUBRANGE) range = bounds;
+        Value low = range->left ? evaluateCompileTimeValue(range->left) : makeVoid();
+        Value high = range->right ? evaluateCompileTimeValue(range->right) : makeVoid();
+        if (IS_INTLIKE(low) && IS_INTLIKE(high)) {
+            emitConstant(chunk, addIntConstant(chunk, AS_INTEGER(low)), line);
+            emitConstant(chunk, addIntConstant(chunk, AS_INTEGER(high)), line);
+            argc = 3;
+        }
+        freeValue(&low);
+        freeValue(&high);
+    }
+    emitPascalCastBuiltin(chunk, "__pas_chars_of_text", argc, line);
+}
+
+/* A built-in that takes an array of Char as the array it is, or that turns it
+ * into text itself. */
+static bool pascalBuiltinTakesCharArray(const char* name) {
+    static const char* const names[] = {
+        "length", "high", "low", "sizeof", "bitsizeof", "copy", "setlength", "write", "writeln", "read", "readln",
+        "fillchar", "move", "blockread", "blockwrite", "fileread", "filewrite", "pchar", "pansichar", "swap",
+        "new", "dispose", "addr", "assigned", "pos", "strpas", "strlen", "strcopy", "strpcopy", "strlcopy", "strplcopy",
+        "strcat", "strcomp", "stricomp", "strlcomp", "strlicomp", "strend", "strscan", "strpos", "strupper", "strlower",
+        "strnew", "strdispose"
+    };
+    if (strncasecmp(name, "__pas_", 6) == 0 || strncasecmp(name, "thread", 6) == 0 ||
+        strcasecmp(name, "createthread") == 0) return true;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcasecmp(name, names[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* The argument of a built-in, on the stack: an array of Char as its text. */
+static void emitPascalTextArgument(const char* builtin, AST* arg, BytecodeChunk* chunk, int line) {
+    if (!builtin || !pascalIsCharArrayExpr(arg) || pascalBuiltinTakesCharArray(builtin)) return;
+    emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
 }
 
 /* The argument (already on the stack) as a PChar: __pas_to_pchar(x, fresh),
@@ -8804,13 +9369,6 @@ static void emitPascalElementPointerOwner(AST* element, BytecodeChunk* chunk, in
     if (nested) freeAST(nested);
 }
 
-static void compileCallArgumentRValue(AST* node, BytecodeChunk* chunk, int current_line_approx) {
-    compileRValue(node, chunk, current_line_approx);
-    if (shouldDereferenceByRefArrayArgument(node)) {
-        writeBytecodeChunk(chunk, GET_INDIRECT, getLine(node) > 0 ? getLine(node) : current_line_approx);
-    }
-}
-
 // A bare `[]` handed to a typed slot -- a parameter, a function's return value
 // -- takes that slot's element type, as a declaration's initializer and an
 // assignment's right-hand side already do. Built untyped (TYPE_UNKNOWN), the
@@ -8829,8 +9387,8 @@ static bool isEmptyArrayLiteral(AST* node) {
 static bool compilePascalThreadCall(AST* node, const char* name, BytecodeChunk* chunk, int line, bool as_value) {
     if (strcasecmp(name, "beginthread") == 0) {
         if (node->child_count < 1 || node->child_count > 4) {
-            fprintf(stderr, "L%d: Compiler Error: BeginThread expects (function, parameter, var thread id, stack size), "
-                            "the last three optional.\n", line);
+            fprintf(stderr, "%s: Compiler Error: BeginThread expects (function, parameter, var thread id, stack size), "
+                            "the last three optional.\n", pscalLineName(line));
             compiler_had_error = true;
             return true;
         }
@@ -8865,7 +9423,7 @@ static bool compilePascalThreadCall(AST* node, const char* name, BytecodeChunk* 
     for (size_t i = 0; !as_value && i < sizeof(kSections) / sizeof(kSections[0]); i++) {
         if (strcasecmp(name, kSections[i].name) != 0) continue;
         if (node->child_count != 1) {
-            fprintf(stderr, "L%d: Compiler Error: '%s' expects a TRTLCriticalSection variable.\n", line, name);
+            fprintf(stderr, "%s: Compiler Error: '%s' expects a TRTLCriticalSection variable.\n", pscalLineName(line), pscalPlainName(name));
             compiler_had_error = true;
             return true;
         }
@@ -8885,9 +9443,10 @@ static bool compilePascalThreadCall(AST* node, const char* name, BytecodeChunk* 
 /* A static array or a record on the stack for a by-value parameter: the
  * parameter may not go on sharing the variable's storage where the program
  * takes addresses inside such variables (__pas_value_array). A `const`
- * parameter is not written, and stays shared. */
-static void emitPascalValueAggregate(AST* param_type, AST* arg, BytecodeChunk* chunk, int line) {
-    if (!frontendIsPascal() || !arg || arg->type == AST_PROCEDURE_CALL) return;
+ * parameter of Pascal's may be the variable itself, and stays shared; C's is a
+ * copy like any other. What a function of C returns may be a variable's. */
+static void emitPascalValueAggregate(AST* param_type, bool is_const, AST* arg, BytecodeChunk* chunk, int line) {
+    if (!arg || !(frontendIsClike() || (frontendIsPascal() && !is_const && arg->type != AST_PROCEDURE_CALL))) return;
     AST* type = resolveTypeAlias(param_type);
     if (type && ((type->type == AST_ARRAY_TYPE && type->child_count > 0) || type->type == AST_RECORD_TYPE)) {
         emitPascalCastBuiltin(chunk, "__pas_value_array", 1, getLine(arg) > 0 ? getLine(arg) : line);
@@ -8898,10 +9457,90 @@ static void emitPascalValueAggregate(AST* param_type, AST* arg, BytecodeChunk* c
 static PSCAL_THREAD_LOCAL bool pascal_interior_refs = false;
 
 static bool pascalIsInteriorLValue(const AST* node) {
+    if (frontendIsClike()) {
+        /* Only a struct is passed by value there, not an array. */
+        while (node && node->type == AST_ARRAY_ACCESS) node = node->left;
+        return node && node->type == AST_FIELD_ACCESS;
+    }
     return node && (node->type == AST_ARRAY_ACCESS || node->type == AST_FIELD_ACCESS);
 }
 
 /* A user routine's var argument. */
+/* Whether the built-in routine `name` changes the variable that it is given as argument `index` of `count`. */
+bool builtinChangesArgument(const char* name, int index, int count, const AST* arg) {
+    if (strcasecmp(name, "read") == 0 || strcasecmp(name, "__scanf") == 0) return index > 0 || arg->var_type != TYPE_FILE;
+    return (
+        (index == 0 && (strcasecmp(name, "new") == 0 || strcasecmp(name, "dispose") == 0 || strcasecmp(name, "assign") == 0 || strcasecmp(name, "reset") == 0 || strcasecmp(name, "rewrite") == 0 || strcasecmp(name, "append") == 0 || strcasecmp(name, "close") == 0 || strcasecmp(name, "rename") == 0 || strcasecmp(name, "erase") == 0 || strcasecmp(name, "inc") == 0 || strcasecmp(name, "dec") == 0 || strcasecmp(name, "setlength") == 0 || strcasecmp(name, "mstreamloadfromfile") == 0 || strcasecmp(name, "mstreamsavetofile") == 0 || strcasecmp(name, "mstreamfree") == 0 || strcasecmp(name, "eof") == 0 || strcasecmp(name, "eoln") == 0 || strcasecmp(name, "seekeof") == 0 || strcasecmp(name, "seekeoln") == 0 || strcasecmp(name, "readkey") == 0)) ||
+        ((strcasecmp(name, "blockread") == 0 || strcasecmp(name, "blockwrite") == 0) && (index == 0 || index == 1 || index == 3)) ||
+        /* GetMem(var p, size) (not GetMem(size)); SetTextBuf(var f, var buf). */
+        (index == 0 && count == 2 &&
+         (strcasecmp(name, "getmem") == 0 || strcasecmp(name, "allocmem") == 0)) ||
+        (index <= 1 && strcasecmp(name, "settextbuf") == 0) ||
+        /* Swap(var A, var B); Swap(X) with one argument is a function. */
+        (index <= 1 && count == 2 &&
+         strcasecmp(name, "swap") == 0) ||
+        (index == 0 && strncasecmp(name, "interlocked", 11) == 0) ||
+        (index == 1 && (strcasecmp(name, "fileread") == 0 ||
+                              strcasecmp(name, "__pas_md5_into") == 0)) ||
+        (strcasecmp(name, "readln") == 0 && (index > 0 || (index == 0 && arg->var_type != TYPE_FILE))) ||
+        ((strcasecmp(name, "val") == 0 || strcasecmp(name, "valreal") == 0) && index >= 1) ||
+        /* Pascal's Delete(var S; ...) and Insert(Source; var S; ...). */
+        (frontendIsPascal() && index == 0 && strcasecmp(name, "delete") == 0) ||
+        (frontendIsPascal() && index == 1 && strcasecmp(name, "insert") == 0) ||
+        // VM 2.0 Phase 5b checkpoint 5b-i (Docs/pscal_vm2_plan.md
+        // Sec 6.2): ChannelTryReceive(channel, var status, var
+        // outValue) needs two genuine var out-parameters -- unlike
+        // HttpTryAwait's "out: mstream" (works only because MStream
+        // is itself a heap handle mutated in place), a channel's
+        // payload can be ANY Value type, and a record-return was
+        // tried first and found not to work: Pascal's compiler
+        // requires a compile-time-known record shape for `.field`
+        // access, which a generic builtin's dynamically-shaped
+        // return can't provide (confirmed empirically). A THIRD
+        // attempt tried a single `var outValue` with the status as
+        // this call's ordinary return value, but this whole
+        // is_var_param table only applies when the call is
+        // compiled as a bare statement (its return value
+        // discarded) -- exactly Val's/Str's own calling shape,
+        // confirmed by testing -- not when used inside an
+        // assignment/expression, so the status had to become a
+        // second var-param too, matching Val's own
+        // (input, var-out1, var-out2) shape exactly, called as
+        // ChannelTryReceive(channel, status, outValue);
+        ((strcasecmp(name, "channeltryreceive") == 0) && index >= 1) ||
+        // Aether maps (D68): the writers update the caller's
+        // map in place; take/put also move a value through a
+        // variable (the third argument).
+        ((strcasecmp(name, "aether_map_set") == 0 ||
+          strcasecmp(name, "aether_map_remove") == 0) && index == 0) ||
+        ((strcasecmp(name, "aether_map_take") == 0 ||
+          strcasecmp(name, "aether_map_put") == 0) &&
+         (index == 0 || index == 2)) ||
+        (strcasecmp(name, "getmousestate") == 0) ||
+        (strcasecmp(name, "getscreensize") == 0 && index <= 1) ||
+        (strcasecmp(name, "gettextsize") == 0 && index > 0) ||
+        (strcasecmp(name, "str") == 0 && index == 1) ||
+        (strcasecmp(name, "dosgetdate") == 0) ||
+        (strcasecmp(name, "dosgettime") == 0) ||
+        /* Dos' GetFAttr(F, Attr): the file and the result by reference. */
+        (strcasecmp(name, "getfattr") == 0 && count == 2) ||
+        (strcasecmp(name, "getdate") == 0) ||
+        (strcasecmp(name, "gettime") == 0) ||
+        ((strcasecmp(name, "mandelbrotrow") == 0 ||
+          strcasecmp(name, "MandelbrotRow") == 0) && index == 5) ||
+        ((strcasecmp(name, "bouncingballs3dstep") == 0 ||
+          strcasecmp(name, "BouncingBalls3DStep") == 0) && index >= 12) ||
+        ((strcasecmp(name, "bouncingballs3dstepultra") == 0 ||
+          strcasecmp(name, "BouncingBalls3DStepUltra") == 0) && index >= 12) ||
+        ((strcasecmp(name, "bouncingballs3dstepadvanced") == 0 ||
+          strcasecmp(name, "BouncingBalls3DStepAdvanced") == 0) && index >= 15) ||
+        ((strcasecmp(name, "bouncingballs3dstepultraadvanced") == 0 ||
+          strcasecmp(name, "BouncingBalls3DStepUltraAdvanced") == 0) && index >= 15) ||
+        ((strcasecmp(name, "bouncingballs3daccelerate") == 0 ||
+          strcasecmp(name, "BouncingBalls3DAccelerate") == 0) && index <= 5)
+    );
+}
+
 static void compileVarArgument(AST* arg, BytecodeChunk* chunk, int line, bool user_routine) {
     if (user_routine && pascalIsInteriorLValue(arg)) pascal_interior_refs = true;
     compileLValue(arg, chunk, line);
@@ -9059,8 +9698,8 @@ static void pascalCheckWriteArgs(AST* node, int payloadStart, int line) {
         if (arg && arg->type == AST_FORMATTED_EXPR && arg->left) arg = arg->left;
         if (!arg || arg->var_type != TYPE_POINTER || pascalIsPCharExpr(arg)) continue;
         if (arg->type == AST_NIL) continue;
-        fprintf(stderr, "L%d: Compiler Error: Write and WriteLn cannot write a pointer (Free Pascal refuses it too); write what it points to, or PtrUInt(p) for its address.\n",
-                getLine(arg) > 0 ? getLine(arg) : line);
+        fprintf(stderr, "%s: Compiler Error: Write and WriteLn cannot write a pointer (Free Pascal refuses it too); write what it points to, or PtrUInt(p) for its address.\n",
+                pscalLineName(getLine(arg) > 0 ? getLine(arg) : line));
         compiler_had_error = true;
         return;
     }
@@ -9074,7 +9713,7 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
                                      getLine(node) > 0 ? getLine(node) : current_line_approx);
         return;
     }
-    compileCallArgumentRValue(node, chunk, current_line_approx);
+    compileRValue(node, chunk, current_line_approx);
     if (frontendIsPascal() && param_type_hint && node) {
         int pline = getLine(node) > 0 ? getLine(node) : current_line_approx;
         AST* pt = resolveTypeAlias(param_type_hint);
@@ -9082,8 +9721,15 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
             emitPascalToPChar(chunk, node, pline);   /* f('text'), f(buf) for f(p: PChar) */
             return;
         }
-        if (pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) && pascalIsPCharExpr(node)) {
-            emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, pline);   /* g(p) for g(s: string) */
+        if (pt && (pt->var_type == TYPE_STRING || pt->var_type == TYPE_UNICODE_STRING) &&
+            (pascalIsPCharExpr(node) || node->var_type == TYPE_ARRAY)) {
+            emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, pline);   /* g(p), g(chars) for g(s: string) */
+            return;
+        }
+        AST* chars = isPascalStringType(node->var_type) || node->var_type == TYPE_CHAR
+                         ? pascalCharArrayType(param_type_hint, true) : NULL;
+        if (chars) {
+            emitPascalCharsOfText(chunk, chars, pline);
             return;
         }
         if (pt && pt->var_type == TYPE_STRING && node->var_type == TYPE_CHAR) {
@@ -9117,7 +9763,7 @@ static void compileCallArgumentRValueForParam(AST* node, AST* param_type_hint, b
             return;
         }
     }
-    if (!is_const) emitPascalValueAggregate(param_type_hint, node, chunk, current_line_approx);
+    emitPascalValueAggregate(param_type_hint, is_const, node, chunk, current_line_approx);
     if (param_type_hint && pascalRangeChecked(node)) {
         emitPascalRangeCheck(param_type_hint, param_type_hint->var_type, node, chunk,
                              getLine(node) > 0 ? getLine(node) : current_line_approx);
@@ -9170,7 +9816,7 @@ static void compileFormatOpenArrayArgs(AST* node, BytecodeChunk* chunk, int rece
     }
     AST* fmt_arg = node->children[receiver_offset];
     AST* set_arg = node->children[receiver_offset + 1];
-    compileCallArgumentRValue(fmt_arg, chunk, getLine(fmt_arg));
+    compileRValue(fmt_arg, chunk, getLine(fmt_arg));
     if (!set_arg) {
         return;
     }
@@ -9179,7 +9825,8 @@ static void compileFormatOpenArrayArgs(AST* node, BytecodeChunk* chunk, int rece
         if (child && child->type == AST_FORMATTED_EXPR && child->left) {
             child = child->left;
         }
-        compileCallArgumentRValue(child, chunk, getLine(child));
+        compileRValue(child, chunk, getLine(child));
+        emitPascalTextArgument("format", child, chunk, getLine(child));
     }
 }
 
@@ -9411,14 +10058,14 @@ static bool fieldBaseIsValueOnly(AST* base) {
 
 static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int line, int* outFieldOffset, AST** outRecordType) {
     if (!node || node->type != AST_FIELD_ACCESS) {
-        fprintf(stderr, "L%d: Compiler error: Invalid field access expression.\n", line);
+        fprintf(stderr, "%s: Compiler error: Invalid field access expression.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
 
     AST* base = node->left;
     if (!base) {
-        fprintf(stderr, "L%d: Compiler error: Field access missing base expression.\n", line);
+        fprintf(stderr, "%s: Compiler error: Field access missing base expression.\n", pscalLineName(line));
         compiler_had_error = true;
         return false;
     }
@@ -9502,11 +10149,11 @@ static bool pushFieldBaseAndResolveOffset(AST* node, BytecodeChunk* chunk, int l
         }
     }
 
-    if (fieldOffset >= 0 && recordTypeHasVTable(recType)) fieldOffset++;
+    if (fieldOffset >= 0) fieldOffset += slotsBeforeFields(recType);
 
     if (fieldOffset < 0) {
-        fprintf(stderr, "L%d: Compiler error: Unknown field '%s'.\n", line,
-                node->token ? node->token->value : "<null>");
+        fprintf(stderr, "%s: Compiler error: Unknown field '%s'.\n", pscalLineName(line),
+                pscalPlainName(node->token ? node->token->value : "<null>"));
         compiler_had_error = true;
         return false;
     }
@@ -9611,13 +10258,13 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 } else {
                     const char* slotName = topLevelBlockSlotName(varName, node);
                     if (!globalVariableExists(slotName) && !lookupGlobalSymbol(slotName)) {
-                        fprintf(stderr, "L%d: Undefined variable '%s'.\n", line, varName);
+                        fprintf(stderr, "%s: Undefined variable '%s'.\n", pscalLineName(line), pscalPlainName(varName));
                         if (compiler_debug && current_function_compiler && current_function_compiler->name) {
                             DBG_PRINTF("[dbg] in function '%s', locals=", current_function_compiler->name);
                             for (int li = 0; li < current_function_compiler->local_count; li++) {
                                 const char* lname = current_function_compiler->locals[li].name;
                                 if (!lname) continue;
-                                fprintf(stderr, "%s%s", li==0?"":" ,", lname);
+                                fprintf(stderr, "%s%s", li==0?"":" ,", pscalPlainName(lname));
                             }
                             fprintf(stderr, "\n");
                         }
@@ -9636,7 +10283,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             Symbol* resolved_symbol = NULL;
             if (resolveUnitQualifiedGlobal(node, qualified_name, sizeof(qualified_name), &resolved_symbol)) {
                 if (resolved_symbol && resolved_symbol->is_const) {
-                    fprintf(stderr, "L%d: Compiler error: Cannot assign to constant '%s'.\n", line, qualified_name);
+                    fprintf(stderr, "%s: Compiler error: Cannot assign to constant '%s'.\n", pscalLineName(line), pscalPlainName(qualified_name));
                     compiler_had_error = true;
                     break;
                 }
@@ -9651,8 +10298,8 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 Value* const_ptr = findCompilerConstant(node->token->value);
                 if (const_ptr) {
                     fprintf(stderr,
-                            "L%d: Compiler error: Cannot take address of constant field '%s'.\n",
-                            line, node->token->value);
+                            "%s: Compiler error: Cannot take address of constant field '%s'.\n",
+                            pscalLineName(line), pscalPlainName(node->token->value));
                     compiler_had_error = true;
                     break;
                 }
@@ -9732,7 +10379,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             AST* classType = lookupType(lowerClassName);
 
             bool hasVTable = recordTypeHasVTable(classType);
-            int fieldCount = getRecordFieldCount(classType) + (hasVTable ? 1 : 0);
+            int fieldCount = getRecordFieldCount(classType) + slotsBeforeFields(classType);
             bool defer_vtable = compiling_global_var_init && global_init_new_depth == 1;
 
             if (fieldCount <= 0xFF) {
@@ -9761,35 +10408,13 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 writeBytecodeChunk(chunk, SET_INDIRECT, line);
             }
 
-            emitDefaultFieldInitializers(classType, chunk, line, hasVTable);
-            emitArrayFieldInitializers(classType, chunk, line, hasVTable);
+            emitDefaultFieldInitializers(classType, chunk, line);
+            emitArrayFieldInitializers(classType, chunk, line);
 
-            const char* ctorLookupName = resolveConstructorCallName(lowerClassName);
-
-            if (ctorLookupName || node->child_count > 0) {
-                // No constructor but arguments were supplied: keep emitting a call so the
-                // "no such procedure" diagnostic still fires, but name the constructor we
-                // wanted rather than the bare class name, which a same-named free function
-                // would otherwise answer.
-                char missingCtor[MAX_SYMBOL_LENGTH];
-                if (!ctorLookupName) {
-                    const char* simple = strrchr(lowerClassName, '.');
-                    simple = simple ? simple + 1 : lowerClassName;
-                    snprintf(missingCtor, sizeof(missingCtor), "%s.%s", lowerClassName, simple);
-                    ctorLookupName = missingCtor;
-                }
-                writeBytecodeChunk(chunk, DUP, line);
-                for (int i = 0; i < node->child_count; i++) {
-                    compileRValue(node->children[i], chunk, getLine(node->children[i]));
-                }
-                int ctorNameIdx = addStringConstant(chunk, ctorLookupName);
-                writeBytecodeChunk(chunk, CALL_USER_PROC, line);
-                emitShort(chunk, (uint16_t)ctorNameIdx, line);
-                writeBytecodeChunk(chunk, (uint8_t)(node->child_count + 1), line);
-            }
+            emitConstructorCall(node, lowerClassName, chunk, line);
             // Record-literal initializer (`new T { field: value, ... }`): set the
             // named fields on the constructed object, which is left on the stack.
-            emitNewFieldInitializers(node, classType, hasVTable, chunk, line);
+            emitNewFieldInitializers(node, classType, chunk, line);
             global_init_new_depth--;
             break;
         }
@@ -9804,7 +10429,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
             // reference to bind is the operand's address, which is exactly
             // the operand's own L-Value (matching this node's R-Value case).
             if (!node->left) {
-                fprintf(stderr, "L%d: Compiler error: '&' requires an addressable operand.\n", line);
+                fprintf(stderr, "%s: Compiler error: '&' requires an addressable operand.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -9837,7 +10462,7 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 } else {
                     int nameIdx = addStringConstant(chunk, "__recv_tmp");
                     if (!compiler_defined_recv_tmp_global) {
-                        fprintf(stderr, "L%d: Compiler error: internal: no receiver temporary in this scope.\n", line);
+                        fprintf(stderr, "%s: Compiler error: internal: no receiver temporary in this scope.\n", pscalLineName(line));
                         compiler_had_error = true;
                         break;
                     }
@@ -9847,8 +10472,8 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     break;
                 }
             }
-            fprintf(stderr, "L%d: Compiler error: Invalid expression cannot be used as a variable reference (L-Value).\n",
-                    line);
+            fprintf(stderr, "%s: Compiler error: Invalid expression cannot be used as a variable reference (L-Value).\n",
+                    pscalLineName(line));
             compiler_had_error = true;
             break;
     }
@@ -10297,11 +10922,16 @@ static void applyPeepholeOptimizations(BytecodeChunk* chunk) {
     chunk->lines = optimized_lines;
     chunk->count = write_index;
     chunk->capacity = write_index;
+    int spans = 0;
     for (int i = 0; i < chunk->file_span_count; ++i) {
-        int at = chunk->file_spans[i].start;
-        while (at < original_count && offset_map[at] < 0) at++;
-        chunk->file_spans[i].start = at < original_count ? offset_map[at] : write_index;
+        struct BytecodeFileSpan span = chunk->file_spans[i];
+        while (span.start < original_count && offset_map[span.start] < 0) span.start++;
+        if (span.start >= original_count) break;
+        span.start = offset_map[span.start];
+        if (spans > 0 && chunk->file_spans[spans - 1].start == span.start) spans--; // nothing is left of that one
+        if ((spans > 0 ? chunk->file_spans[spans - 1].path : NULL) != span.path) chunk->file_spans[spans++] = span;
     }
+    chunk->file_span_count = spans;
 
     if (procedure_table) {
         for (int bucket = 0; bucket < HASHTABLE_SIZE; ++bucket) {
@@ -10556,6 +11186,7 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
 }
 
 void compilerResetState(void) {
+    pscalForgetLineFiles();
     resetNestedCallCaptures();
     current_compilation_unit_name = NULL;
     gCurrentProgramRoot = NULL;
@@ -10571,6 +11202,7 @@ void compilerResetState(void) {
     compiler_had_error = false;
     compiler_reported_constant_limit = false;
     compiler_reported_nesting = false;
+    gToldCount = 0;
     postpone_global_initializers = false;
     resetAddressConstantTracking();
     if (address_constant_entries) {
@@ -10791,6 +11423,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
             AST* declarations = (node->child_count > 0) ? node->children[0] : NULL;
             AST* statements = (node->child_count > 1) ? node->children[1] : NULL;
             bool at_program_level = node->parent && node->parent->type == AST_PROGRAM;
+            bool in_rea_module = frontendIsRea() && node->parent && node->parent->type == AST_MODULE;
 
             registerLabelDeclarations(declarations);
 
@@ -10801,6 +11434,10 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 for (int i = 0; i < declarations->child_count; i++) {
                     AST* decl_child = declarations->children[i];
                     if (!decl_child) continue;
+                    if (in_rea_module && runsWhenLoaded(decl_child)) {
+                        queueDeferredGlobalInitializer(decl_child);
+                        continue;
+                    }
                     if (decl_child->type == AST_COMPOUND) {
                         for (int j = 0; j < decl_child->child_count; j++) {
                             AST* nested = decl_child->children[j];
@@ -10843,11 +11480,13 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     // Before any routine is compiled, so that a body naming one
                     // of these globals resolves it.
                     hoistStatementGlobalSlots(statements, chunk);
+                } else if (in_rea_module) {
+                    hoistStatementGlobalSlots(declarations, chunk);
                 }
                 // Pass 2: Compile routines from the declaration block.
                 for (int i = 0; i < declarations->child_count; i++) {
                     AST* decl_child = declarations->children[i];
-                    if (!decl_child) continue;
+                    if (!decl_child || (in_rea_module && runsWhenLoaded(decl_child))) continue;
                     if (decl_child->type == AST_COMPOUND) {
                         for (int j = 0; j < decl_child->child_count; j++) {
                             AST* nested = decl_child->children[j];
@@ -10894,7 +11533,8 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 // call above has already handled every other case.
                 hoistStatementGlobalSlots(statements, chunk);
 
-                if (frontendIsPascal() && (pascal_interior_refs || pascalTakesInteriorRef(statements))) {
+                if ((frontendIsPascal() || frontendIsClike()) &&
+                    (pascal_interior_refs || pascalTakesInteriorRef(statements))) {
                     emitPascalCastBuiltin(chunk, "__pas_interior_refs", 0, 0);
                 }
                 if (frontendIsPascal() && pscalLexerTakeOverflowChecks()) {
@@ -10938,15 +11578,15 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
                     if (resolved_node) {
                         actual_type_def_node = resolved_node; // This now points to the AST_ARRAY_TYPE node
-                    } else {
-                        fprintf(stderr, "L%d: identifier '%s' not in scope.\n", getLine(actual_type_def_node), actual_type_def_node->token->value);
+                    } else if (!isReaTypeParameter(actual_type_def_node)) {
+                        fprintf(stderr, "%s: identifier '%s' not in scope.\n", pscalLineName(getLine(actual_type_def_node)), pscalPlainName(actual_type_def_node->token->value));
                         compiler_had_error = true;
                         break;
                     }
                 }
 
                 if (!actual_type_def_node) {
-                    fprintf(stderr, "L%d: Compiler error: Could not determine type definition for a variable declaration.\n", getLine(node));
+                    fprintf(stderr, "%s: Compiler error: Could not determine type definition for a variable declaration.\n", pscalLineName(getLine(node)));
                     compiler_had_error = true;
                     break;
                 }
@@ -11006,15 +11646,15 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     AST* resolved_node = lookupTypeChain(actual_type_def_node->token->value);
                     if (resolved_node) {
                         actual_type_def_node = resolved_node;
-                    } else {
-                        fprintf(stderr, "L%d: identifier '%s' not in scope.\n", getLine(actual_type_def_node), actual_type_def_node->token->value);
+                    } else if (!isReaTypeParameter(actual_type_def_node)) {
+                        fprintf(stderr, "%s: identifier '%s' not in scope.\n", pscalLineName(getLine(actual_type_def_node)), pscalPlainName(actual_type_def_node->token->value));
                         compiler_had_error = true;
                         break;
                     }
                 }
 
                 if (!actual_type_def_node) {
-                    fprintf(stderr, "L%d: Compiler error: Could not determine type definition for a variable declaration.\n", getLine(node));
+                    fprintf(stderr, "%s: Compiler error: Could not determine type definition for a variable declaration.\n", pscalLineName(getLine(node)));
                     compiler_had_error = true;
                     break;
                 }
@@ -11025,7 +11665,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     int slot = resolveLocal(current_function_compiler, varNameNode->token->value);
                     if (slot < 0) {
                         if (!current_function_compiler || !frontendIsAether() || !current_function_compiler->locals_full)
-                            fprintf(stderr, "L%d: Compiler error: Local variable '%s' not found in scope.\n", getLine(varNameNode), varNameNode->token->value);
+                            fprintf(stderr, "%s: Compiler error: Local variable '%s' not found in scope.\n", pscalLineName(getLine(varNameNode)), pscalPlainName(varNameNode->token->value));
                         compiler_had_error = true;
                         continue;
                     }
@@ -11048,13 +11688,13 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
 
                     if (node->var_type == TYPE_ARRAY) {
                         if (actual_type_def_node->type != AST_ARRAY_TYPE) {
-                            fprintf(stderr, "L%d: Compiler error: Malformed array definition for '%s'.\n", getLine(varNameNode), varNameNode->token->value);
+                            fprintf(stderr, "%s: Compiler error: Malformed array definition for '%s'.\n", pscalLineName(getLine(varNameNode)), pscalPlainName(varNameNode->token->value));
                             compiler_had_error = true;
                             break;
                         }
                         int dimension_count = actual_type_def_node->child_count;
                         if (dimension_count > 255) {
-                            fprintf(stderr, "L%d: Compiler error: Maximum array dimensions (255) exceeded.\n", getLine(varNameNode));
+                            fprintf(stderr, "%s: Compiler error: Maximum array dimensions (255) exceeded.\n", pscalLineName(getLine(varNameNode)));
                             compiler_had_error = true;
                             break;
                         }
@@ -11075,7 +11715,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                                 if (valueToOrdinal(&lower_b, &lower_ord)) {
                                     emitConstantIndex16(chunk, addIntConstant(chunk, lower_ord), getLine(varNameNode));
                                 } else {
-                                    fprintf(stderr, "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n", getLine(varNameNode));
+                                    fprintf(stderr, "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n", pscalLineName(getLine(varNameNode)));
                                     compiler_had_error = true;
                                 }
                                 freeValue(&lower_b);
@@ -11083,13 +11723,13 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                                 if (valueToOrdinal(&upper_b, &upper_ord)) {
                                     emitConstantIndex16(chunk, addIntConstant(chunk, upper_ord), getLine(varNameNode));
                                 } else {
-                                    fprintf(stderr, "L%d: Compiler error: Array bound did not evaluate to a constant ordinal.\n", getLine(varNameNode));
+                                    fprintf(stderr, "%s: Compiler error: Array bound did not evaluate to a constant ordinal.\n", pscalLineName(getLine(varNameNode)));
                                     compiler_had_error = true;
                                 }
                                 freeValue(&upper_b);
 
                             } else {
-                                fprintf(stderr, "L%d: Compiler error: Malformed array definition for '%s'.\n", getLine(varNameNode), varNameNode->token->value);
+                                fprintf(stderr, "%s: Compiler error: Malformed array definition for '%s'.\n", pscalLineName(getLine(varNameNode)), pscalPlainName(varNameNode->token->value));
                                 compiler_had_error = true;
                                 emitShort(chunk, 0, getLine(varNameNode));
                                 emitShort(chunk, 0, getLine(varNameNode));
@@ -11113,12 +11753,12 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                             if (VALUE_TYPE(len_val) == TYPE_INTEGER) {
                                 len = (int)VAL_INT(len_val);
                                 if (len < 0 || len > 255) {
-                                    fprintf(stderr, "L%d: Compiler error: Fixed string length out of range (0-255).\n", getLine(varNameNode));
+                                    fprintf(stderr, "%s: Compiler error: Fixed string length out of range (0-255).\n", pscalLineName(getLine(varNameNode)));
                                     compiler_had_error = true;
                                     len = 0;
                                 }
                             } else {
-                                fprintf(stderr, "L%d: Compiler error: String length did not evaluate to a constant integer.\n", getLine(varNameNode));
+                                fprintf(stderr, "%s: Compiler error: String length did not evaluate to a constant integer.\n", pscalLineName(getLine(varNameNode)));
                                 compiler_had_error = true;
                             }
                             freeValue(&len_val);
@@ -11162,7 +11802,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                             }
                         }
                         emitConstantIndex16(chunk, addStringConstant(chunk, type_name), getLine(varNameNode));
-                    } else {
+                    } else if (!isReaTypeParameter(actual_type_def_node)) { // whose variable stays nil
                         emitDefaultValue(chunk, node->var_type, actual_type_def_node, getLine(varNameNode));
                         noteLocalSlotUse(current_function_compiler, slot);
                         writeBytecodeChunk(chunk, SET_LOCAL, getLine(varNameNode));
@@ -11186,8 +11826,8 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     if (node->left && !skipEmptyArrayInit) {
                         if (node->var_type == TYPE_ARRAY && node->left->type == AST_ARRAY_LITERAL) {
                             AST* array_type = actual_type_def_node;
-                            int dimension_count = array_type->child_count;
                             Value built;
+                            Value arr_val;
                             if (pascalArrayLiteralNeedsBuilder(array_type)) {
                                 if (!buildPascalArrayLiteral(array_type, node->left, getLine(node->left), &built)) {
                                     break;
@@ -11195,21 +11835,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                                 int constIdx = addConstantToChunk(chunk, &built);
                                 freeValue(&built);
                                 emitConstant(chunk, constIdx, getLine(node));
-                            } else if (dimension_count == 1) {
-                                AST* sub = array_type->children[0];
-                                Value low_v = evaluateCompileTimeValue(sub->left);
-                                Value high_v = evaluateCompileTimeValue(sub->right);
-                                // Bounds nodes are tagged TYPE_INT64 by the front
-                                // ends, so use valueToOrdinal (like the no-init path)
-                                // rather than an exact TYPE_INTEGER/TYPE_INT32 check.
-                                long long low_ord = 0, high_ord = -1;
-                                valueToOrdinal(&low_v, &low_ord);
-                                valueToOrdinal(&high_v, &high_ord);
-                                int low = (int)low_ord;
-                                int high = (int)high_ord;
-                                freeValue(&low_v); freeValue(&high_v);
-                                AST* elem_type_node = array_type->right;
-                                VarType elem_type = elem_type_node->var_type;
+                            } else if (makeArrayForLiteral(array_type, node->left, &arr_val)) {
                                 // A non-constant element (bare variable,
                                 // expression, call result) must not take the
                                 // compile-time-constant path below -- it would
@@ -11221,14 +11847,11 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                                 // an integer literal's compile-time-value type
                                 // vs. the declared element type, and corrupt
                                 // the array).
-                                if (arrayLiteralRequiresRuntimeInit(node->left) &&
-                                    emitArrayLiteralRuntimeWithType(node->left, elem_type, elem_type_node,
-                                                                     low, high, chunk, getLine(node->left))) {
-                                    // Element assignment already emitted; nothing more to do here.
+                                if (arrayLiteralRequiresRuntimeInit(node->left)) {
+                                    if (!emitArrayLiteralRuntimeInto(node->left, arr_val, chunk, getLine(node->left))) {
+                                        break; // too many locals, which has been reported
+                                    }
                                 } else {
-                                    int lb[1] = { low };
-                                    int ub[1] = { high };
-                                    Value arr_val = makeArrayND(1, lb, ub, elem_type, elem_type_node);
                                     if (!populateCompileTimeArrayLiteral(&arr_val, node->left, getLine(node->left))) {
                                         freeValue(&arr_val);
                                         break;
@@ -11259,6 +11882,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
             }
 
             Value const_val = makeVoid();
+            unsigned mistakes = gConstantMistakes;
             AST* type_specifier_node = node->right;
             AST* actual_type_def_node = type_specifier_node;
             if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE) {
@@ -11271,32 +11895,19 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                                pascalCharArrayFromString(actual_type_def_node, node->left))) {
                 if (!buildPascalArrayLiteral(actual_type_def_node, node->left, line, &const_val)) {
                     const_val = makeVoid();
+                    gConstantMistakes++; // It has printed one
                 }
             } else if (node->var_type == TYPE_ARRAY && node->left && node->left->type == AST_ARRAY_LITERAL && actual_type_def_node) {
                 if (actual_type_def_node->type == AST_ARRAY_TYPE) {
-                    int dimension_count = actual_type_def_node->child_count;
                     // If any element isn't actually compile-time constant,
                     // fall through to evaluateCompileTimeValue(node->left)
                     // below, which yields TYPE_VOID for an AST_ARRAY_LITERAL
                     // and trips the "must be compile-time evaluable" error
                     // just below -- instead of silently storing TYPE_VOID
                     // per non-constant element (pscal-core#4).
-                    if (dimension_count == 1 && !arrayLiteralRequiresRuntimeInit(node->left)) {
-                        AST* sub = actual_type_def_node->children[0];
-                        Value low_v = evaluateCompileTimeValue(sub->left);
-                        Value high_v = evaluateCompileTimeValue(sub->right);
-                        long long low_ord = 0, high_ord = -1;
-                        valueToOrdinal(&low_v, &low_ord);
-                        valueToOrdinal(&high_v, &high_ord);
-                        int low = (int)low_ord;
-                        int high = (int)high_ord;
-                        freeValue(&low_v);
-                        freeValue(&high_v);
-                        int lb[1] = { low };
-                        int ub[1] = { high };
-                        AST* elem_type_node = actual_type_def_node->right;
-                        VarType elem_type = elem_type_node ? elem_type_node->var_type : TYPE_UNKNOWN;
-                        Value arr_val = makeArrayND(1, lb, ub, elem_type, elem_type_node);
+                    Value arr_val;
+                    if (!arrayLiteralRequiresRuntimeInit(node->left) &&
+                        makeArrayForLiteral(actual_type_def_node, node->left, &arr_val)) {
                         if (!populateCompileTimeArrayLiteral(&arr_val, node->left, getLine(node->left))) {
                             freeValue(&arr_val);
                             break;
@@ -11312,9 +11923,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                 const_val = constDeclValue(node);
             }
 
-            if (VALUE_TYPE(const_val) == TYPE_VOID || VALUE_TYPE(const_val) == TYPE_UNKNOWN) {
-                fprintf(stderr, "L%d: Constant '%s' must be compile-time evaluable.\n", line, node->token->value);
-                compiler_had_error = true;
+            if (!constantHasValue(node, &const_val, mistakes)) {
                 freeValue(&const_val);
                 break;
             }
@@ -11334,6 +11943,10 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                         sym->is_const = true;
                     }
                     insertConstGlobalSymbol(node->token->value, const_val);
+                    // Rea's parser has entered those of the program itself, but not one of a block
+                    if (frontendIsRea() && inTopLevelBlockScope()) {
+                        addCompilerConstant(node->token->value, &const_val, line);
+                    }
                 }
             } else {
                 AST* type_for_symbol = actual_type_def_node ? actual_type_def_node : type_specifier_node;
@@ -11403,9 +12016,13 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
             break;
         }
         case AST_MODULE: {
+            const char* outer_name = current_compilation_unit_name;
+            // Its functions bear its name, also where it stands in the program's own file.
+            if (frontendIsRea() && node->token) current_compilation_unit_name = node->token->value;
             if (node->right) {
                 compileNode(node->right, chunk, getLine(node->right));
             }
+            current_compilation_unit_name = outer_name;
             break;
         }
         case AST_COMPOUND: {
@@ -11773,8 +12390,8 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     int levels = 1;
     for (FunctionCompilerState* outer = current_function_compiler; outer; outer = outer->enclosing) levels++;
     if (levels > MAX_ROUTINE_LEVELS) {
-        fprintf(stderr, "L%d: Compiler error: routines are declared inside one another more than %d deep.\n",
-                line, MAX_ROUTINE_LEVELS);
+        fprintf(stderr, "%s: Compiler error: routines are declared inside one another more than %d deep.\n",
+                pscalLineName(line), MAX_ROUTINE_LEVELS);
         compiler_had_error = true;
         return;
     }
@@ -11845,8 +12462,10 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     // ("module.class.method"), leaving the canonical one with no bytecode address --
     // so the class's vtable was emitted under the module's name (or skipped as
     // unresolved) and any dispatch through it died with "Global '<class>_vtable' not
-    // found". Only unqualified routine names get the unit prefix.
-    if (current_compilation_unit_name && strchr(func_name, '.') == NULL) {
+    // found". Only unqualified routine names get the unit prefix, and of Rea's not `inner@7`, which stands inside a
+    // function or a block and is called by that name (`@helper` stands beside the module and gets it).
+    bool inner_routine = frontendIsRea() && func_name[0] && strchr(func_name + 1, '@') != NULL;
+    if (current_compilation_unit_name && !inner_routine && strchr(func_name, '.') == NULL) {
         snprintf(name_for_lookup, sizeof(name_for_lookup), "%s.%s", current_compilation_unit_name, func_name);
         toLowerString(name_for_lookup);
     } else {
@@ -11892,7 +12511,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     }
 
     if (!proc_symbol) {
-        fprintf(stderr, "L%d: Compiler Error: Procedure implementation for '%s' (looked up as '%s') does not have a corresponding interface declaration.\n", line, func_name, name_for_lookup);
+        fprintf(stderr, "%s: Compiler Error: Procedure implementation for '%s' (looked up as '%s') does not have a corresponding interface declaration.\n", pscalLineName(line), pscalPlainName(func_name), pscalPlainName(name_for_lookup));
         compiler_had_error = true;
         current_class_const_table = saved_class_const_table;
         current_class_record_type = saved_class_record_type;
@@ -11912,6 +12531,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     if ((func_decl_node->type == AST_PROCEDURE_DECL) ? (func_decl_node->right != NULL)
                                                      : (func_decl_node->extra != NULL)) {
         proc_symbol->is_body_compiled = true;
+        if (func_decl_node->is_inline && proc_symbol->type_def) keepInlineBody(proc_symbol->type_def, func_decl_node, fc.enclosing != NULL);
     }
     // Mark a value-less routine VOID on whichever symbol we ended up with, not just
     // the one materialized above: a pre-existing symbol (methods, which the semantic
@@ -12082,7 +12702,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                     }
                     fprintf(stderr,
                             "Compiler error: Invalid instruction layout while validating jumps in '%s'.\n",
-                            func_name);
+                            pscalPlainName(func_name));
                     compiler_had_error = true;
 #ifndef NDEBUG
                     assert(!"invalid instruction length during jump validation");
@@ -12123,7 +12743,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                                     fprintf(stderr,
                                             "Compiler error: Jump at byte %d in '%s' targets invalid offset %d.\n",
                                             scan_offset - func_code_start,
-                                            func_name,
+                                            pscalPlainName(func_name),
                                             dest - func_code_start);
                                     compiler_had_error = true;
 #ifndef NDEBUG
@@ -12142,7 +12762,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                             fprintf(stderr,
                                     "Compiler error: Jump at byte %d in '%s' targets out-of-range offset %d.\n",
                                     scan_offset - func_code_start,
-                                    func_name,
+                                    pscalPlainName(func_name),
                                     dest - func_code_start);
                             compiler_had_error = true;
 #ifndef NDEBUG
@@ -12216,27 +12836,112 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
 static PSCAL_THREAD_LOCAL Symbol* inline_routine_stack[MAX_INLINE_NESTING];
 static PSCAL_THREAD_LOCAL int inline_routine_depth = 0;
 
-/* A statement the front end lowers before compiling (Pascal's WITH and
- * FOR ... IN) still in a routine's declaration: the copy the routine's symbol
- * holds was taken before that lowering, so it cannot be inlined from. */
-static bool inlineBodyHasUnloweredStatement(const AST* node) {
-    if (!node || astNoRoomFor(node)) return false;
-    if (node->type == AST_WITH || node->type == AST_FOR_IN) return true;
-    if (inlineBodyHasUnloweredStatement(astOwnLeft(node)) ||
-        inlineBodyHasUnloweredStatement(node->right) ||
-        inlineBodyHasUnloweredStatement(node->extra)) {
-        return true;
+/* A Pascal routine marked `inline` is compiled where it is called if that is
+ * sure to do the same: it has a body of plain statements and declares nothing,
+ * and no name in the body means something else at the call. Any other is
+ * called, as Free Pascal does with one it can't put in line. */
+static bool inlineIsPlain(const AST* node) {
+    if (!node) return true;
+    if (astNoRoomFor(node)) return false;
+    switch (node->type) {
+        case AST_COMPOUND: case AST_ASSIGN: case AST_IF: case AST_WHILE: case AST_REPEAT: case AST_NOOP:
+        case AST_BREAK: case AST_CONTINUE: case AST_WRITE: case AST_WRITELN: case AST_FORMATTED_EXPR:
+        case AST_VARIABLE: case AST_NUMBER: case AST_STRING: case AST_BOOLEAN: case AST_NIL:
+        case AST_BINARY_OP: case AST_UNARY_OP: case AST_FIELD_ACCESS: case AST_ARRAY_ACCESS: case AST_DEREFERENCE:
+            break;
+        case AST_PROCEDURE_CALL:
+            if (!node->token || !node->token->value || strncmp(node->token->value, "__pas", 5) == 0) return false;
+            break;
+        default:
+            return false;
     }
+    if (!inlineIsPlain(astOwnLeft(node)) || !inlineIsPlain(node->right) || !inlineIsPlain(node->extra)) return false;
     for (int i = 0; i < node->child_count; i++) {
-        if (inlineBodyHasUnloweredStatement(node->children[i])) return true;
+        if (!inlineIsPlain(node->children[i])) return false;
+    }
+    return true;
+}
+
+static AST* routineBlock(const AST* decl) {
+    return decl->type == AST_FUNCTION_DECL ? decl->extra : decl->right;
+}
+
+/* The bare name `node` stands for a parameter or the result of `decl`. */
+static bool inlineNamesOwn(const AST* node, const AST* decl) {
+    const char* name = node->token->value;
+    if (decl->type == AST_FUNCTION_DECL && node->type == AST_VARIABLE &&
+        (strcasecmp(name, "result") == 0 || (decl->token && strcasecmp(name, decl->token->value) == 0))) return true;
+    for (int i = 0; i < decl->child_count; i++) {
+        for (int j = 0; j < decl->children[i]->child_count; j++) {
+            const AST* param = decl->children[i]->children[j];
+            if (param && param->token && strcasecmp(name, param->token->value) == 0) return true;
+        }
     }
     return false;
+}
+
+static bool astHasName(const AST* node, const char* name) {
+    if (!node || astNoRoomFor(node)) return false;
+    if (node->token && node->token->value && strcasecmp(node->token->value, name) == 0) return true;
+    if (astHasName(astOwnLeft(node), name) || astHasName(node->right, name) || astHasName(node->extra, name)) return true;
+    for (int i = 0; i < node->child_count; i++) {
+        if (astHasName(node->children[i], name)) return true;
+    }
+    return false;
+}
+
+/* The routine being compiled, or one around it, declares `name`. */
+static bool nameIsCallers(const char* name) {
+    for (FunctionCompilerState* fc = current_function_compiler; fc; fc = fc->enclosing) {
+        if (resolveLocal(fc, name) >= 0) return true;
+        const AST* decl = fc->function_symbol ? fc->function_symbol->type_def : NULL;
+        const AST* block = decl ? routineBlock(decl) : NULL;
+        if (block && block->type == AST_BLOCK && block->child_count > 0 && astHasName(block->children[0], name)) return true;
+    }
+    return false;
+}
+
+/* A name in the body `node` of `decl` is not its own; with `at_call`, and
+ * means something of the caller's. */
+static bool inlineNamesOther(const AST* node, const AST* decl, bool at_call) {
+    if (!node) return false;
+    if ((node->type == AST_VARIABLE || (node->type == AST_PROCEDURE_CALL && !node->left)) && node->token &&
+        node->token->value && !inlineNamesOwn(node, decl) && (!at_call || nameIsCallers(node->token->value))) return true;
+    if (inlineNamesOther(astOwnLeft(node), decl, at_call) || inlineNamesOther(node->right, decl, at_call) ||
+        inlineNamesOther(node->extra, decl, at_call)) return true;
+    for (int i = 0; i < node->child_count; i++) {
+        if (inlineNamesOther(node->children[i], decl, at_call)) return true;
+    }
+    return false;
+}
+
+/* `held`, the copy of an inline routine's declaration that its symbol has, was
+ * made as soon as the routine was read. Now that `decl` itself is ready to be
+ * compiled, the copy takes its body, or is no longer to be put in line. */
+static void keepInlineBody(AST* held, const AST* decl, bool nested) {
+    const AST* block = routineBlock(decl);
+    held->is_inline = !nested && block && block->type == AST_BLOCK && block->child_count == 2 && block->children[0] &&
+                      block->children[0]->child_count == 0 && inlineIsPlain(block->children[1]);
+    for (int i = 0; held->is_inline && i < decl->child_count; i++) {
+        const AST* param = decl->children[i];
+        const AST* type = param ? resolveTypeAlias(param->right) : NULL;
+        held->is_inline = param && !param->untyped_param && type &&
+                          !(type->type == AST_ARRAY_TYPE && type->child_count == 0);
+    }
+    /* A unit's names are not the program's. */
+    if (held->is_inline && current_compilation_unit_name) held->is_inline = !inlineNamesOther(block->children[1], decl, false);
+    if (!held->is_inline || held == decl) return;
+    AST* old = routineBlock(held);
+    AST* body = copyAST((AST*)block);
+    if (held->type == AST_FUNCTION_DECL) setExtra(held, body);
+    else setRight(held, body);
+    freeAST(old);
 }
 
 static bool inlineRoutineAllowed(Symbol* sym) {
     if (!sym || !current_function_compiler) return false;
     Symbol* target = sym->is_alias && sym->real_symbol ? sym->real_symbol : sym;
-    if (inlineBodyHasUnloweredStatement(target->type_def)) return false;
+    if (!target->is_body_compiled || inlineNamesOther(routineBlock(target->type_def)->children[1], target->type_def, true)) return false;
     Symbol* cur = current_function_compiler->function_symbol;
     if (cur && (cur == sym || cur == target ||
                 (cur->type_def && cur->type_def == target->type_def))) {
@@ -12373,10 +13078,8 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
             if (by_ref) {
                 compileVarArgument(arg_node, chunk, getLine(arg_node), true);
             } else {
-                compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
-                if (!param_group->is_const_param) {
-                    emitPascalValueAggregate(param_type_node, arg_node, chunk, getLine(arg_node));
-                }
+                compileRValue(arg_node, chunk, getLine(arg_node));
+                emitPascalValueAggregate(param_type_node, param_group->is_const_param, arg_node, chunk, getLine(arg_node));
             }
             if (!pname) continue;
             bindings[binding_count].name = pname;
@@ -12578,16 +13281,17 @@ static bool compileIncDecChecked(AST* node, BytecodeChunk* chunk, int line) {
         return false;
     }
     AST* arg = node->children[0];
-    bool is_char = arg && arg->var_type == TYPE_CHAR && (node->pas_checks & PSCAL_LEXER_CHECK_RANGE);
-    if (!arg || !(is_char || pascalIsIntOperand(arg)) || findReadOnlyLoopControlTarget(arg)) {
+    long long first = 0, last = 0;
+    bool member = arg && (node->pas_checks & PSCAL_LEXER_CHECK_RANGE) && pascalMemberRange(arg->type_def, arg->var_type, &first, &last);
+    if (!arg || !(member || pascalIsIntOperand(arg)) || findReadOnlyLoopControlTarget(arg)) {
         return false;
     }
     AST* delta = node->child_count == 2 ? node->children[1] : NULL;
     if (delta && !pascalIsIntOperand(delta)) {
         return false;
     }
-    if (is_char) {
-        /* A Char: its ordinal moved, then checked against 0..255. */
+    if (member) {
+        /* A Char, a Boolean or an enumeration's value: its ordinal moved, then checked. */
         compileLValue(arg, chunk, line);
         writeBytecodeChunk(chunk, DUP, line);
         writeBytecodeChunk(chunk, GET_INDIRECT, line);
@@ -12595,12 +13299,9 @@ static bool compileIncDecChecked(AST* node, BytecodeChunk* chunk, int line) {
         if (delta) compileRValue(delta, chunk, getLine(delta));
         else emitConstant(chunk, addIntConstant(chunk, 1), line);
         writeBytecodeChunk(chunk, is_inc ? ADD : SUBTRACT, line);
-        emitConstant(chunk, addIntConstant(chunk, 0), line);
-        emitConstant(chunk, addIntConstant(chunk, 255), line);
-        emitConstant(chunk, addIntConstant(chunk, 0), line);
-        emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
-        emitPascalCastBuiltin(chunk, "chr", 1, line);
-        writeBytecodeChunk(chunk, SET_INDIRECT, line);
+        emitPascalRange(first, last, 0, chunk, line);
+        if (arg->var_type == TYPE_CHAR) emitPascalCastBuiltin(chunk, "chr", 1, line);
+        writeBytecodeChunk(chunk, SET_INDIRECT, line); /* a number is the member's or the Boolean's ordinal there */
         return true;
     }
     compileLValue(arg, chunk, line);
@@ -12618,10 +13319,7 @@ static bool compileIncDecChecked(AST* node, BytecodeChunk* chunk, int line) {
         long long lo = 0, hi = 0;
         int kind = 0;
         if (pascalStoreRange(arg->type_def, arg->var_type, &lo, &hi, &kind) && kind != 2) {
-            emitConstant(chunk, addIntConstant(chunk, lo), line);
-            emitConstant(chunk, addIntConstant(chunk, hi), line);
-            emitConstant(chunk, addIntConstant(chunk, kind), line);
-            emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+            emitPascalRange(lo, hi, kind, chunk, line);
         }
     }
     writeBytecodeChunk(chunk, SET_INDIRECT, line);
@@ -12737,7 +13435,7 @@ static void compileCSwitch(AST* node, BytecodeChunk* chunk, int line) {
     int branches = node->child_count;
     int* entry_jumps = (int*)malloc(sizeof(int) * (size_t)(branches > 0 ? branches : 1));
     if (!entry_jumps) {
-        fprintf(stderr, "L%d: Compiler error: memory allocation failed for a switch.\n", line);
+        fprintf(stderr, "%s: Compiler error: memory allocation failed for a switch.\n", pscalLineName(line));
         compiler_had_error = true;
         return;
     }
@@ -12954,6 +13652,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             // in the local symbol table so they can be referenced in subsequent
             // expressions within the same scope.
             if (current_function_compiler != NULL && node->token) {
+                unsigned mistakes = gConstantMistakes;
                 AST *type_node = node->right ? node->right : node->left;
                 AST *actual_type_def_node = type_node;
                 if (actual_type_def_node && actual_type_def_node->type == AST_TYPE_REFERENCE &&
@@ -12973,25 +13672,12 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                    pascalCharArrayFromString(actual_type_def_node, node->left))) {
                     if (!buildPascalArrayLiteral(actual_type_def_node, node->left, getLine(node), &const_val)) {
                         const_val = makeVoid();
+                        gConstantMistakes++;
                     }
                 } else if (node->var_type == TYPE_ARRAY && node->left &&
                     node->left->type == AST_ARRAY_LITERAL &&
-                    actual_type_def_node && actual_type_def_node->type == AST_ARRAY_TYPE &&
-                    actual_type_def_node->child_count == 1 &&
-                    !arrayLiteralRequiresRuntimeInit(node->left)) {
-                    AST *sub = actual_type_def_node->children[0];
-                    Value low_v = evaluateCompileTimeValue(sub->left);
-                    Value high_v = evaluateCompileTimeValue(sub->right);
-                    long long low_ord = 0, high_ord = -1;
-                    valueToOrdinal(&low_v, &low_ord);
-                    valueToOrdinal(&high_v, &high_ord);
-                    freeValue(&low_v);
-                    freeValue(&high_v);
-                    int lb[1] = { (int)low_ord };
-                    int ub[1] = { (int)high_ord };
-                    AST *elem_type_node = actual_type_def_node->right;
-                    VarType elem_type = elem_type_node ? elem_type_node->var_type : TYPE_UNKNOWN;
-                    const_val = makeArrayND(1, lb, ub, elem_type, elem_type_node);
+                    !arrayLiteralRequiresRuntimeInit(node->left) &&
+                    makeArrayForLiteral(actual_type_def_node, node->left, &const_val)) {
                     if (!populateCompileTimeArrayLiteral(&const_val, node->left, getLine(node->left))) {
                         freeValue(&const_val);
                         break;
@@ -13006,10 +13692,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     const_val = constDeclValue(node);
                 }
 
-                if (VALUE_TYPE(const_val) == TYPE_VOID || VALUE_TYPE(const_val) == TYPE_UNKNOWN) {
-                    fprintf(stderr, "L%d: Constant '%s' must be compile-time evaluable.\n",
-                            getLine(node), node->token->value);
-                    compiler_had_error = true;
+                if (!constantHasValue(node, &const_val, mistakes)) {
                     freeValue(&const_val);
                     break;
                 }
@@ -13024,6 +13707,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     sym->is_const = true;
                 }
                 freeValue(&const_val);
+            } else if (frontendIsRea() && inTopLevelBlockScope()) {
+                compileNode(node, chunk, line);
             }
             break;
         }
@@ -13428,8 +14113,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                  * ordinary FPC program compiles without this line. */
                 if (rrank > lrank && !frontendHasMachineArithmetic() &&
                     !constantFitsInIntType(rvalue, lvalue->var_type)) {
-                    fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
-                            line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
+                    fprintf(stderr, "%s: Compiler warning: assigning %s to %s may lose precision.\n",
+                            pscalLineName(line), varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
             }
 
@@ -13472,12 +14157,6 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     emitEmptyArrayLiteralForType(lvalue->type_def, chunk, getLine(rvalue));
                 } else {
                     compileRValue(rvalue, chunk, getLine(rvalue));
-                    /* A := B where B is a var or const array parameter: the
-                     * read leaves B's address (indexing wants it); the store
-                     * wants B's elements, or A would hold a pointer. */
-                    if (lvalue->var_type == TYPE_ARRAY && shouldDereferenceByRefArrayArgument(rvalue)) {
-                        writeBytecodeChunk(chunk, GET_INDIRECT, line);
-                    }
                     if (pascalRangeChecked(node)) {
                         AST* checkType = lvalue->type_def;
                         /* `F := x` inside function F stores the result, whose
@@ -13515,13 +14194,20 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     isCurrentFunctionResultIdentifier(current_function_compiler, lvalue->token->value)) {
 
                     int return_slot = resolveFunctionResultLocal(current_function_compiler);
-                    if (return_slot != -1) {
+                    if (return_slot != -1 && pascalResultIsRoutine(current_function_compiler)) {
+                        /* A routine's address is a number, which nil can follow: as in a variable of the type. */
+                        noteLocalSlotUse(current_function_compiler, return_slot);
+                        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
+                        writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
+                        writeBytecodeChunk(chunk, SWAP, line);
+                        writeBytecodeChunk(chunk, SET_INDIRECT, line);
+                    } else if (return_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, return_slot);
                         writeBytecodeChunk(chunk, SET_LOCAL, line);
                         writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
                         // The POP instruction that was here has been removed.
                     } else {
-                        fprintf(stderr, "L%d: Compiler internal error: could not resolve slot for function return value '%s'.\n", line, current_function_compiler->name);
+                        fprintf(stderr, "%s: Compiler internal error: could not resolve slot for function return value '%s'.\n", pscalLineName(line), pscalPlainName(current_function_compiler->name));
                         compiler_had_error = true;
                     }
                 } else {
@@ -13588,10 +14274,15 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 // Free Pascal's loop: the bounds are evaluated once, a loop
                 // that runs no times leaves the variable as it was, and one
                 // that runs to its bound leaves it at the bound (break and
-                // exit leave it where they were).
+                // exit leave it where they were). Under {$R+} a bound outside
+                // the variable's type is an error, once the loop runs.
+                bool checked = pascalRangeChecked(node);
+                pascalWarnConstantArgRange(var_node->type_def, start_node, getLine(start_node));
+                pascalWarnConstantArgRange(var_node->type_def, end_node, getLine(end_node));
                 compileRValue(start_node, chunk, getLine(start_node));
+                if (!checked) forBoundInType(var_node, start_node, is_downto, chunk, line);
                 ForBound bound;
-                if (!forBoundSetup(&bound, var_node, end_node, chunk, line)) {
+                if (!forBoundSetup(&bound, var_node, end_node, is_downto, checked, chunk, line)) {
                     bound.mode = 0;
                     bound.end_node = end_node;
                 }
@@ -13601,6 +14292,12 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 writeBytecodeChunk(chunk, JUMP_IF_FALSE, line);
                 int noPassJump = chunk->count;
                 emitInt32(chunk, 0xFFFFFFFF, line);
+                if (checked) emitPascalRangeCheck(var_node->type_def, var_node->var_type, start_node, chunk, line);
+                if (checked && emitPascalRangeCheck(var_node->type_def, var_node->var_type, end_node, NULL, line)) {
+                    forBoundLoad(&bound, chunk, line);
+                    emitPascalRangeCheck(var_node->type_def, var_node->var_type, end_node, chunk, line);
+                    writeBytecodeChunk(chunk, POP, line);
+                }
                 compileLoopControlStore(var_node, chunk, line);
 
                 if (!startLoop(-1)) break;
@@ -14080,7 +14777,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (strcasecmp(calleeName, "lock") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: lock expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -14091,7 +14788,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (strcasecmp(calleeName, "unlock") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: unlock expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -14102,7 +14799,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (strcasecmp(calleeName, "destroy") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: destroy expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -14113,7 +14810,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (strcasecmp(calleeName, "mutex") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
-                    fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: mutex expects no arguments.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
@@ -14123,7 +14820,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (strcasecmp(calleeName, "rcmutex") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(calleeName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
-                    fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: rcmutex expects no arguments.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
@@ -14188,8 +14885,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 int expected = procPtrParams ? procPtrParams->child_count : 0;
                 if (arg_count != expected) {
                     fprintf(stderr,
-                            "L%d: Compiler Error: '%s' expects %d argument(s) but %d were provided.\n",
-                            line, pointerName, expected, arg_count);
+                            "%s: Compiler Error: '%s' expects %d argument(s) but %d were provided.\n",
+                            pscalLineName(line), pscalPlainName(pointerName), expected, arg_count);
                     compiler_had_error = true;
                     param_mismatch = true;
                 }
@@ -14213,7 +14910,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                         if (isInterfaceParameterNode(param_node, param_type)) {
                             continue;
                         }
-                        bool match = typesMatch(param_type, arg_node, false) ||
+                        bool match = typesMatch(param_type, arg_node, false) || isReaTypeParameter(param_actual) ||
                                  pascalPCharArgMatches(param_type, param_node, arg_node);
                         if (!match && frontendIsPascal() && arg_node) {
                             /* Craft(Sword) for Craft(what: TMade), TMade = Sword..Ring:
@@ -14248,13 +14945,13 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                             if (param_actual && arg_actual) {
                                 if (param_actual->var_type == TYPE_ARRAY && arg_actual->var_type != TYPE_ARRAY) {
                                     fprintf(stderr,
-                                            "L%d: Compiler Error: argument %lld to '%s' expects an array but got %s.\n",
-                                            line, (long long)i + 1, pointerName,
+                                            "%s: Compiler Error: argument %lld to '%s' expects an array but got %s.\n",
+                                            pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName),
                                             varTypeToString(arg_actual->var_type));
                                 } else if (param_actual->var_type != TYPE_ARRAY && arg_actual->var_type == TYPE_ARRAY) {
                                     fprintf(stderr,
-                                            "L%d: Compiler Error: argument %lld to '%s' expects %s but got an array.\n",
-                                            line, (long long)i + 1, pointerName,
+                                            "%s: Compiler Error: argument %lld to '%s' expects %s but got an array.\n",
+                                            pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName),
                                             varTypeToString(param_actual->var_type));
                                 } else if (param_actual->var_type == TYPE_ARRAY && arg_actual->var_type == TYPE_ARRAY) {
                                     AST* param_elem = resolveTypeAlias(param_actual->right);
@@ -14262,14 +14959,14 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                     const char* exp_str = param_elem ? varTypeToString(param_elem->var_type) : "UNKNOWN";
                                     const char* got_str = arg_elem ? varTypeToString(arg_elem->var_type) : "UNKNOWN";
                                     fprintf(stderr,
-                                            "L%d: Compiler Error: argument %lld to '%s' expects type ARRAY OF %s but got ARRAY OF %s.\n",
-                                            line, (long long)i + 1, pointerName,
+                                            "%s: Compiler Error: argument %lld to '%s' expects type ARRAY OF %s but got ARRAY OF %s.\n",
+                                            pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName),
                                             exp_str,
                                             got_str);
                                 } else {
                                     fprintf(stderr,
-                                            "L%d: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
-                                            line, (long long)i + 1, pointerName,
+                                            "%s: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
+                                            pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName),
                                             varTypeToString(param_actual->var_type),
                                             varTypeToString(arg_actual->var_type));
                                 }
@@ -14277,8 +14974,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                 VarType expected_vt = param_actual ? param_actual->var_type : param_type->var_type;
                                 VarType actual_vt   = arg_actual ? arg_actual->var_type : arg_node->var_type;
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
-                                        line, (long long)i + 1, pointerName,
+                                        "%s: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName),
                                         varTypeToString(expected_vt),
                                         varTypeToString(actual_vt));
                             }
@@ -14294,8 +14991,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                               arg_node->type == AST_DEREFERENCE);
                             if (!is_lvalue) {
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' must be a variable (VAR parameter).\n",
-                                        line, (long long)i + 1, pointerName);
+                                        "%s: Compiler Error: argument %lld to '%s' must be a variable (VAR parameter).\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(pointerName));
                                 compiler_had_error = true;
                                 param_mismatch = true;
                                 break;
@@ -14329,8 +15026,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 }
                 if (is_inc_dec) {
                     if (!(arg_count == 1 || arg_count == 2)) {
-                        fprintf(stderr, "L%d: Compiler Error: '%s' expects 1 or 2 argument(s) but %d were provided.\n",
-                                line, calleeName, arg_count);
+                        fprintf(stderr, "%s: Compiler Error: '%s' expects 1 or 2 argument(s) but %d were provided.\n",
+                                pscalLineName(line), pscalPlainName(calleeName), arg_count);
                         compiler_had_error = true;
                         param_mismatch = true;
                     }
@@ -14344,14 +15041,14 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     }
                 } else if (is_halt) {
                     if (!(arg_count == 0 || arg_count == 1)) {
-                        fprintf(stderr, "L%d: Compiler Error: '%s' expects 0 or 1 argument(s) but %d were provided.\n",
-                                line, calleeName, arg_count);
+                        fprintf(stderr, "%s: Compiler Error: '%s' expects 0 or 1 argument(s) but %d were provided.\n",
+                                pscalLineName(line), pscalPlainName(calleeName), arg_count);
                         compiler_had_error = true;
                         param_mismatch = true;
                     }
                 } else if (arg_count != expected) {
-                    fprintf(stderr, "L%d: Compiler Error: '%s' expects %d argument(s) but %d were provided.\n",
-                            line, calleeName, expected, arg_count);
+                    fprintf(stderr, "%s: Compiler Error: '%s' expects %d argument(s) but %d were provided.\n",
+                            pscalLineName(line), pscalPlainName(calleeName), expected, arg_count);
                     compiler_had_error = true;
                     param_mismatch = true;
                 }
@@ -14378,7 +15075,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     if (!param_node->by_ref && !callee_is_builtin) {
                         pascalWarnConstantArgRange(param_type, arg_node, line);
                     }
-                    bool match = typesMatch(param_type, arg_node, callee_is_builtin) ||
+                    bool match = typesMatch(param_type, arg_node, callee_is_builtin) || isReaTypeParameter(param_actual) ||
                                  pascalPCharArgMatches(param_type, param_node, arg_node);
                     /* Aether: `show(quarter(p));` and `show(split(t, ","));`. A list
                      * from another call carries no declared type here, so the statement
@@ -14448,13 +15145,13 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                             if (param_actual && arg_actual) {
                                 if (param_actual->var_type == TYPE_ARRAY && arg_actual->var_type != TYPE_ARRAY) {
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' expects an array but got %s.\n",
-                                        line, (long long)i + 1, calleeName,
+                                        "%s: Compiler Error: argument %lld to '%s' expects an array but got %s.\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName),
                                         varTypeToString(arg_actual->var_type));
                                 } else if (param_actual->var_type != TYPE_ARRAY && arg_actual->var_type == TYPE_ARRAY) {
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' expects %s but got an array.\n",
-                                        line, (long long)i + 1, calleeName,
+                                        "%s: Compiler Error: argument %lld to '%s' expects %s but got an array.\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName),
                                         varTypeToString(param_actual->var_type));
                                 } else if (param_actual->var_type == TYPE_ARRAY && arg_actual->var_type == TYPE_ARRAY) {
                                     AST* param_elem = resolveTypeAlias(param_actual->right);
@@ -14462,15 +15159,15 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                     const char* exp_str = param_elem ? varTypeToString(param_elem->var_type) : "UNKNOWN";
                                     const char* got_str = arg_elem ? varTypeToString(arg_elem->var_type) : "UNKNOWN";
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' expects type ARRAY OF %s but got ARRAY OF %s.\n",
-                                        line, (long long)i + 1, calleeName,
+                                        "%s: Compiler Error: argument %lld to '%s' expects type ARRAY OF %s but got ARRAY OF %s.\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName),
                                         exp_str,
                                         got_str);
                                 } else if (!reportRecordArgumentMismatch(line, (long long)i + 1, calleeName,
                                                                          param_type, arg_node)) {
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
-                                        line, (long long)i + 1, calleeName,
+                                        "%s: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName),
                                         varTypeToString(param_actual->var_type),
                                         varTypeToString(arg_actual->var_type));
                                 }
@@ -14479,8 +15176,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                 VarType expected_vt = param_actual ? param_actual->var_type : param_type->var_type;
                                 VarType actual_vt   = arg_actual ? arg_actual->var_type : arg_node->var_type;
                             fprintf(stderr,
-                                    "L%d: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
-                                    line, (long long)i + 1, calleeName,
+                                    "%s: Compiler Error: argument %lld to '%s' expects type %s but got %s.\n",
+                                    pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName),
                                     varTypeToString(expected_vt),
                                     varTypeToString(actual_vt));
                             }
@@ -14495,8 +15192,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                                               arg_node->type == AST_DEREFERENCE);
                             if (!is_lvalue) {
                                 fprintf(stderr,
-                                        "L%d: Compiler Error: argument %lld to '%s' must be a variable (VAR parameter).\n",
-                                        line, (long long)i + 1, calleeName);
+                                        "%s: Compiler Error: argument %lld to '%s' must be a variable (VAR parameter).\n",
+                                        pscalLineName(line), (long long)i + 1, pscalPlainName(calleeName));
                                 compiler_had_error = true;
                                 param_mismatch = true;
                                 break;
@@ -14555,7 +15252,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     if (is_var_param) {
                         compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                     } else {
-                        compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
+                        compileRValue(arg_node, chunk, getLine(arg_node));
                     }
                     writeBytecodeChunk(chunk, SWAP, line);
                 }
@@ -14608,8 +15305,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
 
                 if (method_slot < 0) {
                     fprintf(stderr,
-                            "L%d: Compiler Error: Interface method '%s' missing slot index.\n",
-                            line, calleeName ? calleeName : "<anonymous>");
+                            "%s: Compiler Error: Interface method '%s' missing slot index.\n",
+                            pscalLineName(line), pscalPlainName(calleeName ? calleeName : "<anonymous>"));
                     compiler_had_error = true;
                     break;
                 }
@@ -14725,76 +15422,8 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     if (is_read_proc && (param_index > 0 || (param_index == 0 && arg_node->var_type != TYPE_FILE))) {
                         is_var_param = true;
                     }
-                    else if (calleeName && !proc_symbol && (
-                        (param_index == 0 && (strcasecmp(calleeName, "new") == 0 || strcasecmp(calleeName, "dispose") == 0 || strcasecmp(calleeName, "assign") == 0 || strcasecmp(calleeName, "reset") == 0 || strcasecmp(calleeName, "rewrite") == 0 || strcasecmp(calleeName, "append") == 0 || strcasecmp(calleeName, "close") == 0 || strcasecmp(calleeName, "rename") == 0 || strcasecmp(calleeName, "erase") == 0 || strcasecmp(calleeName, "inc") == 0 || strcasecmp(calleeName, "dec") == 0 || strcasecmp(calleeName, "setlength") == 0 || strcasecmp(calleeName, "mstreamloadfromfile") == 0 || strcasecmp(calleeName, "mstreamsavetofile") == 0 || strcasecmp(calleeName, "mstreamfree") == 0 || strcasecmp(calleeName, "eof") == 0 || strcasecmp(calleeName, "eoln") == 0 || strcasecmp(calleeName, "seekeof") == 0 || strcasecmp(calleeName, "seekeoln") == 0 || strcasecmp(calleeName, "readkey") == 0)) ||
-                        ((strcasecmp(calleeName, "blockread") == 0 || strcasecmp(calleeName, "blockwrite") == 0) && (param_index == 0 || param_index == 1 || param_index == 3)) ||
-                        /* GetMem(var p, size) (not GetMem(size)); SetTextBuf(var f, var buf). */
-                        (param_index == 0 && node->child_count - receiver_offset == 2 &&
-                         (strcasecmp(calleeName, "getmem") == 0 || strcasecmp(calleeName, "allocmem") == 0)) ||
-                        (param_index <= 1 && strcasecmp(calleeName, "settextbuf") == 0) ||
-                        /* Swap(var A, var B); Swap(X) with one argument is a function. */
-                        (param_index <= 1 && node->child_count - receiver_offset == 2 &&
-                         strcasecmp(calleeName, "swap") == 0) ||
-                        (param_index == 0 && strncasecmp(calleeName, "interlocked", 11) == 0) ||
-                        (param_index == 1 && (strcasecmp(calleeName, "fileread") == 0 ||
-                                              strcasecmp(calleeName, "__pas_md5_into") == 0)) ||
-                        (strcasecmp(calleeName, "readln") == 0 && (param_index > 0 || (param_index == 0 && arg_node->var_type != TYPE_FILE))) ||
-                        ((strcasecmp(calleeName, "val") == 0 || strcasecmp(calleeName, "valreal") == 0) && param_index >= 1) ||
-                        /* Pascal's Delete(var S; ...) and Insert(Source; var S; ...). */
-                        (frontendIsPascal() && param_index == 0 && strcasecmp(calleeName, "delete") == 0) ||
-                        (frontendIsPascal() && param_index == 1 && strcasecmp(calleeName, "insert") == 0) ||
-                        // VM 2.0 Phase 5b checkpoint 5b-i (Docs/pscal_vm2_plan.md
-                        // Sec 6.2): ChannelTryReceive(channel, var status, var
-                        // outValue) needs two genuine var out-parameters -- unlike
-                        // HttpTryAwait's "out: mstream" (works only because MStream
-                        // is itself a heap handle mutated in place), a channel's
-                        // payload can be ANY Value type, and a record-return was
-                        // tried first and found not to work: Pascal's compiler
-                        // requires a compile-time-known record shape for `.field`
-                        // access, which a generic builtin's dynamically-shaped
-                        // return can't provide (confirmed empirically). A THIRD
-                        // attempt tried a single `var outValue` with the status as
-                        // this call's ordinary return value, but this whole
-                        // is_var_param table only applies when the call is
-                        // compiled as a bare statement (its return value
-                        // discarded) -- exactly Val's/Str's own calling shape,
-                        // confirmed by testing -- not when used inside an
-                        // assignment/expression, so the status had to become a
-                        // second var-param too, matching Val's own
-                        // (input, var-out1, var-out2) shape exactly, called as
-                        // ChannelTryReceive(channel, status, outValue);
-                        ((strcasecmp(calleeName, "channeltryreceive") == 0) && param_index >= 1) ||
-                        // Aether maps (D68): the writers update the caller's
-                        // map in place; take/put also move a value through a
-                        // variable (the third argument).
-                        ((strcasecmp(calleeName, "aether_map_set") == 0 ||
-                          strcasecmp(calleeName, "aether_map_remove") == 0) && param_index == 0) ||
-                        ((strcasecmp(calleeName, "aether_map_take") == 0 ||
-                          strcasecmp(calleeName, "aether_map_put") == 0) &&
-                         (param_index == 0 || param_index == 2)) ||
-                        (strcasecmp(calleeName, "getmousestate") == 0) ||
-                        (strcasecmp(calleeName, "getscreensize") == 0 && param_index <= 1) ||
-                        (strcasecmp(calleeName, "gettextsize") == 0 && param_index > 0) ||
-                        (strcasecmp(calleeName, "str") == 0 && param_index == 1) ||
-                        (strcasecmp(calleeName, "dosgetdate") == 0) ||
-                        (strcasecmp(calleeName, "dosgettime") == 0) ||
-                        /* Dos' GetFAttr(F, Attr): the file and the result by reference. */
-                        (strcasecmp(calleeName, "getfattr") == 0 && node->child_count == 2) ||
-                        (strcasecmp(calleeName, "getdate") == 0) ||
-                        (strcasecmp(calleeName, "gettime") == 0) ||
-                        ((strcasecmp(calleeName, "mandelbrotrow") == 0 ||
-                          strcasecmp(calleeName, "MandelbrotRow") == 0) && param_index == 5) ||
-                        ((strcasecmp(calleeName, "bouncingballs3dstep") == 0 ||
-                          strcasecmp(calleeName, "BouncingBalls3DStep") == 0) && param_index >= 12) ||
-                        ((strcasecmp(calleeName, "bouncingballs3dstepultra") == 0 ||
-                          strcasecmp(calleeName, "BouncingBalls3DStepUltra") == 0) && param_index >= 12) ||
-                        ((strcasecmp(calleeName, "bouncingballs3dstepadvanced") == 0 ||
-                          strcasecmp(calleeName, "BouncingBalls3DStepAdvanced") == 0) && param_index >= 15) ||
-                        ((strcasecmp(calleeName, "bouncingballs3dstepultraadvanced") == 0 ||
-                          strcasecmp(calleeName, "BouncingBalls3DStepUltraAdvanced") == 0) && param_index >= 15) ||
-                        ((strcasecmp(calleeName, "bouncingballs3daccelerate") == 0 ||
-                          strcasecmp(calleeName, "BouncingBalls3DAccelerate") == 0) && param_index <= 5)
-                    )) {
+                    else if (calleeName && !proc_symbol && !procPtrSignature &&
+                             builtinChangesArgument(calleeName, param_index, node->child_count - receiver_offset, arg_node)) {
                         is_var_param = true;
                     }
                     else if (!proc_symbol && procPtrParams && param_index < procPtrParams->child_count) {
@@ -14823,6 +15452,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                         compileVarArgument(arg_node, chunk, getLine(arg_node), proc_symbol || procPtrParams);
                     } else {
                         compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
+                        if (!proc_symbol && !procPtrSignature) emitPascalTextArgument(calleeName, arg_node, chunk, getLine(arg_node));
                         maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                     }
                 }
@@ -14840,7 +15470,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             if (callee_is_builtin) {
                 if (strcasecmp(calleeName, "exit") == 0) {
                     if (node->child_count > 1) {
-                        fprintf(stderr, "L%d: Exit accepts at most one argument.\n", line);
+                        fprintf(stderr, "%s: Exit accepts at most one argument.\n", pscalLineName(line));
                         compiler_had_error = true;
                         for (int i = 0; i < node->child_count; i++) {
                             writeBytecodeChunk(chunk, POP, line);
@@ -14855,7 +15485,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
 
                     if (node->child_count == 1) {
                         if (!current_function_compiler || !current_function_compiler->returns_value || slot == -1) {
-                            fprintf(stderr, "L%d: Exit(value) is only valid inside functions that return a value.\n", line);
+                            fprintf(stderr, "%s: Exit(value) is only valid inside functions that return a value.\n", pscalLineName(line));
                             compiler_had_error = true;
                             writeBytecodeChunk(chunk, POP, line);
                             break;
@@ -14905,7 +15535,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     } else {
                         // This case handles if a name is in the isBuiltin list but not in getBuiltinType,
                         // which would be an internal inconsistency.
-                        fprintf(stderr, "L%d: Compiler Error: '%s' is not a recognized built-in procedure or function.\n", line, calleeName);
+                        fprintf(stderr, "%s: Compiler Error: '%s' is not a recognized built-in procedure or function.\n", pscalLineName(line), pscalPlainName(calleeName));
                         compiler_had_error = true;
                     }
                 }
@@ -14947,7 +15577,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                 }
 
                 if (!exprToCompile) {
-                    fprintf(stderr, "L%d: Compiler error: Unable to resolve procedure pointer call target.\n", line);
+                    fprintf(stderr, "%s: Compiler error: Unable to resolve procedure pointer call target.\n", pscalLineName(line));
                     compiler_had_error = true;
                     break;
                 }
@@ -15016,7 +15646,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
             break;
         default: {
             // This case should now only be hit for unhandled statement types, not expressions.
-            fprintf(stderr, "L%d: Compiler WARNING: Unhandled AST node type %s in compileStatement's default case.\n", line, astTypeToString(node->type));
+            fprintf(stderr, "%s: Compiler WARNING: Unhandled AST node type %s in compileStatement's default case.\n", pscalLineName(line), astTypeToString(node->type));
             break;
         }
     }
@@ -15074,7 +15704,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             AST* classType = lookupType(lowerClassName);
 
             bool hasVTable = recordTypeHasVTable(classType);
-            int fieldCount = getRecordFieldCount(classType) + (hasVTable ? 1 : 0);
+            int fieldCount = getRecordFieldCount(classType) + slotsBeforeFields(classType);
 
             global_init_new_depth++;
             bool defer_vtable = compiling_global_var_init && global_init_new_depth == 1;
@@ -15103,41 +15733,19 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 writeBytecodeChunk(chunk, SET_INDIRECT, line);
             }
 
-            emitDefaultFieldInitializers(classType, chunk, line, hasVTable);
-            emitArrayFieldInitializers(classType, chunk, line, hasVTable);
+            emitDefaultFieldInitializers(classType, chunk, line);
+            emitArrayFieldInitializers(classType, chunk, line);
 
-            const char* ctorLookupName = resolveConstructorCallName(lowerClassName);
-
-            if (ctorLookupName || node->child_count > 0) {
-                // No constructor but arguments were supplied: keep emitting a call so the
-                // "no such procedure" diagnostic still fires, but name the constructor we
-                // wanted rather than the bare class name, which a same-named free function
-                // would otherwise answer.
-                char missingCtor[MAX_SYMBOL_LENGTH];
-                if (!ctorLookupName) {
-                    const char* simple = strrchr(lowerClassName, '.');
-                    simple = simple ? simple + 1 : lowerClassName;
-                    snprintf(missingCtor, sizeof(missingCtor), "%s.%s", lowerClassName, simple);
-                    ctorLookupName = missingCtor;
-                }
-                writeBytecodeChunk(chunk, DUP, line);
-                for (int i = 0; i < node->child_count; i++) {
-                    compileRValue(node->children[i], chunk, getLine(node->children[i]));
-                }
-                int ctorNameIdx = addStringConstant(chunk, ctorLookupName);
-                writeBytecodeChunk(chunk, CALL_USER_PROC, line);
-                emitShort(chunk, (uint16_t)ctorNameIdx, line);
-                writeBytecodeChunk(chunk, (uint8_t)(node->child_count + 1), line);
-            }
+            emitConstructorCall(node, lowerClassName, chunk, line);
             // Record-literal initializer (`new T { field: value, ... }`): set the
             // named fields on the constructed object, which is left on the stack.
-            emitNewFieldInitializers(node, classType, hasVTable, chunk, line);
+            emitNewFieldInitializers(node, classType, chunk, line);
             global_init_new_depth--;
             break;
         }
         case AST_TYPE_ASSERT: {
             if (!node->left || !node->right) {
-                fprintf(stderr, "L%d: Compiler Error: Type assertion requires an expression and a target type.\n", line);
+                fprintf(stderr, "%s: Compiler Error: Type assertion requires an expression and a target type.\n", pscalLineName(line));
                 compiler_had_error = true;
                 emitConstant(chunk, addNilConstant(chunk), line);
                 break;
@@ -15164,7 +15772,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             }
 
             if (!typeName || !*typeName) {
-                fprintf(stderr, "L%d: Compiler Error: Unable to resolve target type for assertion.\n", line);
+                fprintf(stderr, "%s: Compiler Error: Unable to resolve target type for assertion.\n", pscalLineName(line));
                 compiler_had_error = true;
                 writeBytecodeChunk(chunk, POP, line);
                 emitConstant(chunk, addNilConstant(chunk), line);
@@ -15218,7 +15826,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         case AST_RECORD_LITERAL: {
             AST *recordType = resolveTypeAlias(node->type_def);
             if (!recordType || recordType->type != AST_RECORD_TYPE) {
-                fprintf(stderr, "L%d: Compiler error: record constructor is missing a target record type.\n", line);
+                fprintf(stderr, "%s: Compiler error: record constructor is missing a target record type.\n", pscalLineName(line));
                 compiler_had_error = true;
                 emitConstant(chunk, addNilConstant(chunk), line);
                 break;
@@ -15231,7 +15839,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 if (!fieldAssign || fieldAssign->type != AST_ASSIGN ||
                     !fieldAssign->left || !fieldAssign->right ||
                     !fieldAssign->left->token || !fieldAssign->left->token->value) {
-                    fprintf(stderr, "L%d: Compiler error: malformed record constructor field.\n", line);
+                    fprintf(stderr, "%s: Compiler error: malformed record constructor field.\n", pscalLineName(line));
                     compiler_had_error = true;
                     continue;
                 }
@@ -15245,7 +15853,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         }
         case AST_ARRAY_LITERAL: {
             if (!emitArrayLiteralConstant(node, chunk, line)) {
-                fprintf(stderr, "L%d: Compiler error: array literal must be compile-time evaluable.\n", line);
+                fprintf(stderr, "%s: Compiler error: array literal must be compile-time evaluable.\n", pscalLineName(line));
                 compiler_had_error = true;
                 emitConstant(chunk, addNilConstant(chunk), line);
             }
@@ -15257,12 +15865,16 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (node_token->type == TOKEN_REAL_CONST && node->var_type == TYPE_FLOAT && frontendHasMachineArithmetic()) {
                 Value single = makeFloat((float)atof(node_token->value));
                 constIndex = addConstantToChunk(chunk, &single);
+            } else if (node->var_type == TYPE_LONG_DOUBLE) {
+                Value wide = makeLongDouble(strtold(node_token->value, NULL));
+                constIndex = addConstantToChunk(chunk, &wide);
+                freeValue(&wide);
             } else if (node_token->type == TOKEN_REAL_CONST) {
                 constIndex = addRealConstant(chunk, atof(node_token->value));
             } else if (node_token->type == TOKEN_HEX_CONST) {
                 unsigned long long v = strtoull(node_token->value, NULL, 16);
                 constIndex = addIntConstant(chunk, (long long)v);
-            } else if (node->var_type == TYPE_UINT64 && frontendIsClike()) {
+            } else if (node->var_type == TYPE_UINT64 && (frontendIsClike() || frontendIsRea())) {
                 // C's 5UL is unsigned itself: 5UL - x and 5UL > -1 are unsigned too
                 Value unsignedVal = makeUInt64(strtoull(node_token->value, NULL, 10));
                 constIndex = addConstantToChunk(chunk, &unsignedVal);
@@ -15312,7 +15924,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
              * alone (WriteStr's plain arguments); FORMAT_VALUE16 carries it
              * as 0xFFFF. A real's text differs from its `:0` text. */
             if (width < -1 || decimals < -1 || width > 0xFFFE || decimals > 0xFFFE) {
-                fprintf(stderr, "L%d: Compiler error: field width and precision must be between 0 and 65534.\n", line);
+                fprintf(stderr, "%s: Compiler error: field width and precision must be between 0 and 65534.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -15329,46 +15941,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         }
         case AST_STRING: {
             if (!node_token || !node_token->value) { /* error */ break; }
-
-            size_t len = (node->i_val > 0) ? (size_t)node->i_val
-                                           : strlen(node_token->value);
-            /* A literal holding NUL (Pascal #0 or ^@) is longer than strlen
-             * says; the token keeps its real length. */
-            if (node->i_val <= 0 && node_token->length > len) {
-                len = node_token->length;
-            }
-            uint32_t codepoint = 0;
-            size_t advance = 0;
-            if (len > 1 &&
-                decodeUtf8Codepoint(node_token->value, len, &codepoint, &advance) &&
-                advance == len) {
-                Value val = makeWideChar((int)codepoint);
-                int constIndex = addConstantToChunk(chunk, &val);
-                emitConstant(chunk, constIndex, line);
-                break;
-            }
-            if (len == 1 && !isPascalStringType(node->var_type)) {
-                /* A length-1 literal already typed as a string by the frontend
-                 * parser (rea/aether's double-quoted "x") stays a string; an
-                 * untyped/char-typed one (Pascal/clike 'x') is a Char as before.
-                 * Cast through unsigned char so 128..255 are preserved. */
-                Value val = makeChar((unsigned char)node_token->value[0]);
-                int constIndex = addConstantToChunk(chunk, &val);
-                emitConstant(chunk, constIndex, line);
-                // The temporary char value `val` does not need `freeValue`
-            } else {
-                int constIndex = -1;
-                if (node->var_type == TYPE_UNICODE_STRING ||
-                    (isValidUtf8Bytes(node_token->value, len) &&
-                     utf8CodepointCount(node_token->value, len) < len)) {
-                    Value val = makeUnicodeStringLen(node_token->value, len);
-                    constIndex = addConstantToChunk(chunk, &val);
-                    freeValue(&val);
-                } else {
-                    constIndex = addStringConstantLen(chunk, node_token->value, len);
-                }
-                emitConstant(chunk, constIndex, line);
-            }
+            Value text = literalText(node);
+            emitConstant(chunk, addConstantToChunk(chunk, &text), line);
+            freeValue(&text);
             break;
         }
         case AST_NIL: {
@@ -15378,7 +15953,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         }
         case AST_ADDR_OF: {
             if (!node->left) {
-                fprintf(stderr, "L%d: Compiler error: '@' requires addressable operand.\n", line);
+                fprintf(stderr, "%s: Compiler error: '@' requires addressable operand.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -15432,7 +16007,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         case AST_THREAD_SPAWN: {
             AST *call = node->left;
             if (!call || call->type != AST_PROCEDURE_CALL) {
-                fprintf(stderr, "L%d: Compiler error: spawn expects procedure call.\n", line);
+                fprintf(stderr, "%s: Compiler error: spawn expects procedure call.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -15474,7 +16049,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     writeBytecodeChunk(chunk, (uint8_t)HOST_FN_CREATE_THREAD_ADDR, line);
                     break;
                 }
-                fprintf(stderr, "L%d: Compiler error: Undefined procedure '%s' in spawn.\n", line, calleeName ? calleeName : "<anonymous>");
+                fprintf(stderr, "%s: Compiler error: Undefined procedure '%s' in spawn.\n", pscalLineName(line), pscalPlainName(calleeName ? calleeName : "<anonymous>"));
                 compiler_had_error = true;
                 break;
             }
@@ -15564,7 +16139,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 }
                 if (treat_as_local) {
                     CompilerLocal* local = &current_function_compiler->locals[local_slot];
-                    if (local->decl_node && getLine(local->decl_node) > line) {
+                    if (local->decl_node && pscalIsLineBelow(getLine(local->decl_node), line)) {
                         treat_as_local = false;
                     }
                 }
@@ -15575,9 +16150,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 noteLocalSlotUse(current_function_compiler, local_slot);
                 writeBytecodeChunk(chunk, GET_LOCAL, line);
                 writeBytecodeChunk(chunk, (uint8_t)local_slot, line);
-                if (is_ref && node->var_type != TYPE_ARRAY) {
-                    writeBytecodeChunk(chunk, GET_INDIRECT, line);
-                }
+                if (is_ref) writeBytecodeChunk(chunk, GET_INDIRECT, line);
             } else {
                 // Check if the identifier refers to a local constant recorded in the
                 // symbol table before resolving upvalues or globals. These constants do
@@ -15596,8 +16169,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         writeBytecodeChunk(chunk, (uint8_t)upvalue_slot, line);
                         // A captured VAR parameter holds the referent's
                         // address, read through as for a by-ref local.
-                        if (current_function_compiler->upvalues[upvalue_slot].source_is_ref &&
-                            node->var_type != TYPE_ARRAY) {
+                        if (current_function_compiler->upvalues[upvalue_slot].source_is_ref) {
                             writeBytecodeChunk(chunk, GET_INDIRECT, line);
                         }
                     } else {
@@ -15617,9 +16189,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                                 break;
                             }
                             if (pascalGlobalNameUndeclared(varName, node)) {
-                                fprintf(stderr, "L%d: Undefined %s '%s'.\n", line,
+                                fprintf(stderr, "%s: Undefined %s '%s'.\n", pscalLineName(line),
                                         compiling_call_target ? "procedure or function" : "variable",
-                                        varName);
+                                        pscalPlainName(varName));
                                 compiler_had_error = true;
                                 break;
                             }
@@ -15671,20 +16243,6 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 break;
             }
 
-            // If this field is a compile-time constant, embed its value directly.
-            // An Aether record has no constants: there a field of a constant's name
-            // is the field (D108). `const n = 5;` made every `p.n` 5.
-            if (node->token && node->token->value && !frontendIsAether()) {
-                Value* const_ptr = findCompilerConstant(node->token->value);
-                if (const_ptr) {
-                    if (node->left) {
-                        compileRValue(node->left, chunk, getLine(node->left));
-                        writeBytecodeChunk(chunk, POP, line);
-                    }
-                    emitConstant(chunk, addConstantToChunk(chunk, const_ptr), line);
-                    break;
-                }
-            }
             int fieldOffset = -1;
             AST* fieldRecordType = NULL;
             if (!pushFieldBaseAndResolveOffset(node, chunk, line, &fieldOffset, &fieldRecordType)) {
@@ -15763,7 +16321,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
 
             AST* base = node->left;
             if (!base) {
-                fprintf(stderr, "L%d: Compiler error: Array access missing base expression.\n", line);
+                fprintf(stderr, "%s: Compiler error: Array access missing base expression.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -15786,8 +16344,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                  * ordinary FPC program compiles without this line. */
                 if (rrank > lrank && !frontendHasMachineArithmetic() &&
                     !constantFitsInIntType(rvalue, lvalue->var_type)) {
-                    fprintf(stderr, "L%d: Compiler warning: assigning %s to %s may lose precision.\n",
-                            line, varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
+                    fprintf(stderr, "%s: Compiler warning: assigning %s to %s may lose precision.\n",
+                            pscalLineName(line), varTypeToString(rvalue->var_type), varTypeToString(lvalue->var_type));
                 }
             }
 
@@ -15833,7 +16391,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         writeBytecodeChunk(chunk, SET_LOCAL, line);
                         writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
                     } else {
-                        fprintf(stderr, "L%d: Compiler internal error: could not resolve slot for function return value '%s'.\n", line, current_function_compiler->name);
+                        fprintf(stderr, "%s: Compiler internal error: could not resolve slot for function return value '%s'.\n", pscalLineName(line), pscalPlainName(current_function_compiler->name));
                         compiler_had_error = true;
                     }
                 } else {
@@ -16077,7 +16635,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         case TOKEN_GREATER_EQUAL: writeBytecodeChunk(chunk, GREATER_EQUAL, line); break;
                         case TOKEN_IN:            writeBytecodeChunk(chunk, IN, line); break;
                         default:
-                            fprintf(stderr, "L%d: Compiler error: Unknown binary operator %s\n", line, tokenTypeToString(node_token->type));
+                            fprintf(stderr, "%s: Compiler error: Unknown binary operator %s\n", pscalLineName(line), tokenTypeToString(node_token->type));
                             compiler_had_error = true;
                             break;
                     }
@@ -16091,8 +16649,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 switch (node_token->type) {
                     case TOKEN_MINUS: writeBytecodeChunk(chunk, NEGATE, line); break;
                     case TOKEN_NOT:   writeBytecodeChunk(chunk, NOT, line);    break;
+                    case TOKEN_PLUS:  break;
                     default:
-                        fprintf(stderr, "L%d: Compiler error: Unknown unary operator %s\n", line, tokenTypeToString(node_token->type));
+                        fprintf(stderr, "%s: Compiler error: Unknown unary operator %s\n", pscalLineName(line), tokenTypeToString(node_token->type));
                         compiler_had_error = true;
                         break;
                 }
@@ -16101,7 +16660,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
         }
         case AST_TERNARY: {
             if (!node->left || !node->right || !node->extra) {
-                fprintf(stderr, "L%d: Compiler error: Incomplete ternary expression.\n", line);
+                fprintf(stderr, "%s: Compiler error: Incomplete ternary expression.\n", pscalLineName(line));
                 compiler_had_error = true;
                 break;
             }
@@ -16164,9 +16723,9 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             const char* reaStrMethod = reaStringMethodBuiltin(node);
             if (reaStrMethod) {
                 fprintf(stderr,
-                        "L%d: Compiler error: '%s' changes the string in place and returns nothing; "
+                        "%s: Compiler error: '%s' changes the string in place and returns nothing; "
                         "use %s() for a new string.\n",
-                        line, node->token->value, reaStrMethod);
+                        pscalLineName(line), pscalPlainName(node->token->value), reaStrMethod);
                 compiler_had_error = true;
                 emitConstant(chunk, addNilConstant(chunk), line);
                 break;
@@ -16300,7 +16859,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 node->children[0] && node->children[0]->token && node->children[0]->token->value &&
                 (node->children[0]->type == AST_VARIABLE ||
                  (node->children[0]->type == AST_PROCEDURE_CALL && node->children[0]->child_count == 0)) &&
-                lookupType(node->children[0]->token->value) && !lookupProcedure("high")) {
+                nameMeansTypeHere(node->children[0]) && !lookupProcedure("high")) {
                 Value bound = evaluateCompileTimeValue(node);
                 if (VALUE_TYPE(bound) != TYPE_VOID && VALUE_TYPE(bound) != TYPE_UNKNOWN) {
                     emitConstant(chunk, addConstantToChunk(chunk, &bound), line);
@@ -16317,10 +16876,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 node->token->value && (strcasecmp(node->token->value, "high") == 0 ||
                                        strcasecmp(node->token->value, "low") == 0) &&
                 node->children[0] && node->children[0]->type_def &&
-                !(node->children[0]->token && node->children[0]->token->value &&
-                  (node->children[0]->type == AST_VARIABLE ||
-                   node->children[0]->type == AST_PROCEDURE_CALL) &&
-                  lookupType(node->children[0]->token->value)) &&
+                !((node->children[0]->type == AST_VARIABLE || node->children[0]->type == AST_PROCEDURE_CALL) &&
+                  nameMeansTypeHere(node->children[0])) &&
                 !lookupProcedure("high")) {
                 bool is_high = strcasecmp(node->token->value, "high") == 0;
                 AST* td = node->children[0]->type_def;
@@ -16401,8 +16958,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                                        strcasecmp(node->token->value, "low") == 0) &&
                 node->children[0] && node->children[0]->type != AST_STRING &&
                 isPascalStringType(node->children[0]->var_type) &&
-                !(node->children[0]->type == AST_VARIABLE && node->children[0]->token &&
-                  lookupType(node->children[0]->token->value)) &&
+                !(node->children[0]->type == AST_VARIABLE && nameMeansTypeHere(node->children[0])) &&
                 !lookupProcedure("high")) {
                 bool is_high = strcasecmp(node->token->value, "high") == 0;
                 AST* td = node->children[0]->type_def;
@@ -16467,7 +17023,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 methodIdentifier = node->token->value;
                 isCallQualified = false;
             } else {
-                fprintf(stderr, "L%d: Compiler error: Invalid callee in AST_PROCEDURE_CALL (expression).\n", line);
+                fprintf(stderr, "%s: Compiler error: Invalid callee in AST_PROCEDURE_CALL (expression).\n", pscalLineName(line));
                 compiler_had_error = true;
                 emitConstant(chunk, addNilConstant(chunk), line);
                 break;
@@ -16532,7 +17088,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 // New signature: CreateThread(procAddr, argPtr). If only 1 arg, default arg=nil.
                 if (node->child_count < 1 || node->child_count > 2) {
-                    fprintf(stderr, "L%d: Compiler Error: CreateThread expects 1 or 2 arguments.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: CreateThread expects 1 or 2 arguments.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 if (node->child_count >= 1) {
@@ -16557,7 +17113,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 // Expects 1 arg: integer thread id
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: WaitForThread expects 1 argument (thread id).\n", line);
+                    fprintf(stderr, "%s: Compiler Error: WaitForThread expects 1 argument (thread id).\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -16569,7 +17125,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (strcasecmp(functionName, "mutex") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
-                    fprintf(stderr, "L%d: Compiler Error: mutex expects no arguments.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: mutex expects no arguments.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, MUTEX_CREATE, line);
@@ -16578,7 +17134,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (strcasecmp(functionName, "rcmutex") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 0) {
-                    fprintf(stderr, "L%d: Compiler Error: rcmutex expects no arguments.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: rcmutex expects no arguments.\n", pscalLineName(line));
                     compiler_had_error = true;
                 }
                 writeBytecodeChunk(chunk, RCMUTEX_CREATE, line);
@@ -16593,7 +17149,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (strcasecmp(functionName, "lock") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: lock expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: lock expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -16604,7 +17160,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (strcasecmp(functionName, "unlock") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: unlock expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: unlock expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -16616,7 +17172,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (strcasecmp(functionName, "destroy") == 0 &&
                 !(frontendIsPascal() && resolveProcedureSymbolInScope(functionName, node, gCurrentProgramRoot))) {
                 if (node->child_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: destroy expects 1 argument.\n", line);
+                    fprintf(stderr, "%s: Compiler Error: destroy expects 1 argument.\n", pscalLineName(line));
                     compiler_had_error = true;
                 } else {
                     compileRValue(node->children[0], chunk, getLine(node->children[0]));
@@ -16781,7 +17337,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         if (is_var_param) {
                             compileVarArgument(arg_node, chunk, getLine(arg_node), true);
                         } else {
-                            compileCallArgumentRValue(arg_node, chunk, getLine(arg_node));
+                            compileRValue(arg_node, chunk, getLine(arg_node));
                         }
                         writeBytecodeChunk(chunk, SWAP, line);
                     }
@@ -16809,8 +17365,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
 
                 if (!methodSignature) {
                     fprintf(stderr,
-                            "L%d: Compiler Error: Unable to resolve interface method '%s'.\n",
-                            line, functionName ? functionName : "<anonymous>");
+                            "%s: Compiler Error: Unable to resolve interface method '%s'.\n",
+                            pscalLineName(line), pscalPlainName(functionName ? functionName : "<anonymous>"));
                     compiler_had_error = true;
                     emitConstant(chunk, addNilConstant(chunk), line);
                     break;
@@ -16833,8 +17389,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 }
                 if (method_slot < 0) {
                     fprintf(stderr,
-                            "L%d: Compiler Error: Interface method '%s' missing slot index.\n",
-                            line, functionName ? functionName : "<anonymous>");
+                            "%s: Compiler Error: Interface method '%s' missing slot index.\n",
+                            pscalLineName(line), pscalPlainName(functionName ? functionName : "<anonymous>"));
                     compiler_had_error = true;
                     emitConstant(chunk, addNilConstant(chunk), line);
                     break;
@@ -16962,7 +17518,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 char buf[32];
 
                 if (arg0->type == AST_VARIABLE && arg0->token && arg0->token->value) {
-                    AST* td = lookupType(arg0->token->value);
+                    AST* td = nameMeansTypeHere(arg0) ? lookupType(arg0->token->value) : NULL;
                     if (td) {
                         VarType tv = td->var_type;
                         if (tv == TYPE_INTEGER) tv = TYPE_INT32;
@@ -16978,6 +17534,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         } else {
                             tname = arg0->token->value;
                         }
+                    } else if (nameIsDeclaredHere(arg0)) {
+                        /* A variable that has a standard type's name. */
                     } else if (frontendIsPascal() && strcasecmp(arg0->token->value, "longint") == 0) {
                         /* By name: the builtin gives Free Pascal's 32-bit bounds. */
                         tname = arg0->token->value;
@@ -17113,6 +17671,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                             compileVarArgument(arg_node, chunk, getLine(arg_node), func_symbol != NULL);
                         } else {
                             compileCallArgumentRValueForParam(arg_node, param_type_hint, is_const_param, chunk, getLine(arg_node));
+                            if (!func_symbol && !pv_param) emitPascalTextArgument(functionName, arg_node, chunk, getLine(arg_node));
                             maybeAutoBoxInterfaceForType(param_type_hint, arg_node, chunk, getLine(arg_node), true, false);
                         }
                     }
@@ -17140,8 +17699,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     AST* resolvedCast = resolveTypeAlias(castType);
                     if (resolvedCast && resolvedCast->var_type == TYPE_INTERFACE) {
                         if (call_arg_count != 1) {
-                            fprintf(stderr, "L%d: Compiler Error: Interface cast '%s' expects exactly 1 argument (got %d).\n",
-                                    line, functionName, call_arg_count);
+                            fprintf(stderr, "%s: Compiler Error: Interface cast '%s' expects exactly 1 argument (got %d).\n",
+                                    pscalLineName(line), pscalPlainName(functionName), call_arg_count);
                             compiler_had_error = true;
                             for (uint8_t i = 0; i < call_arg_count; ++i) {
                                 writeBytecodeChunk(chunk, POP, line);
@@ -17165,8 +17724,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                         break;
                     }
                     if (call_arg_count != 1) {
-                        fprintf(stderr, "L%d: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
-                                line, functionName, call_arg_count);
+                        fprintf(stderr, "%s: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
+                                pscalLineName(line), pscalPlainName(functionName), call_arg_count);
                         compiler_had_error = true;
                         for (uint8_t i = 0; i < call_arg_count; ++i) {
                             writeBytecodeChunk(chunk, POP, line);
@@ -17241,19 +17800,19 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
                 VarType from = argNode ? argNode->var_type : TYPE_VOID;
                 if (call_arg_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
-                            line, functionName, call_arg_count);
+                    fprintf(stderr, "%s: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
+                            pscalLineName(line), pscalPlainName(functionName), call_arg_count);
                     compiler_had_error = true;
                     break;
                 }
                 if (from == TYPE_CHAR || from == TYPE_WIDECHAR) {
                     emitConstant(chunk, addStringConstant(chunk, ""), line);
                     writeBytecodeChunk(chunk, ADD, line);
-                } else if (from == TYPE_POINTER) {
+                } else if (from == TYPE_POINTER || pascalIsCharArrayExpr(argNode)) {
                     emitPascalCastBuiltin(chunk, "__pas_pchar_to_string", 1, line);
                 } else if (!isPascalStringType(from) && from != TYPE_VOID && from != TYPE_UNKNOWN) {
-                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs a Char, a string or a PChar, got %s.\n",
-                            line, functionName, varTypeToString(from));
+                    fprintf(stderr, "%s: Compiler Error: Type cast '%s' needs a Char, a string or a PChar, got %s.\n",
+                            pscalLineName(line), pscalPlainName(functionName), varTypeToString(from));
                     compiler_had_error = true;
                 }
                 break;
@@ -17270,8 +17829,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 !isRealType(pascalCastTargetType(functionName)) &&
                 receiver_offset < node->child_count && node->children[receiver_offset] &&
                 isRealType(node->children[receiver_offset]->var_type)) {
-                fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs an ordinal value, got %s. Use Trunc or Round to turn a real into an integer.\n",
-                        line, functionName, varTypeToString(node->children[receiver_offset]->var_type));
+                fprintf(stderr, "%s: Compiler Error: Type cast '%s' needs an ordinal value, got %s. Use Trunc or Round to turn a real into an integer.\n",
+                        pscalLineName(line), pscalPlainName(functionName), varTypeToString(node->children[receiver_offset]->var_type));
                 compiler_had_error = true;
                 break;
             }
@@ -17281,8 +17840,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 AST* argNode = (receiver_offset < node->child_count) ? node->children[receiver_offset] : NULL;
                 VarType from = argNode ? argNode->var_type : TYPE_VOID;
                 if (call_arg_count != 1) {
-                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
-                            line, functionName, call_arg_count);
+                    fprintf(stderr, "%s: Compiler Error: Type cast '%s' expects exactly 1 argument (got %d).\n",
+                            pscalLineName(line), pscalPlainName(functionName), call_arg_count);
                     compiler_had_error = true;
                     for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
                     emitConstant(chunk, addNilConstant(chunk), line);
@@ -17298,8 +17857,8 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 }
                 bool from_ordinal = isOrdinalType(from) || from == TYPE_VOID || from == TYPE_UNKNOWN;
                 if (!from_ordinal && !(isRealType(target) && isRealType(from))) {
-                    fprintf(stderr, "L%d: Compiler Error: Type cast '%s' needs %s value, got %s.%s\n",
-                            line, functionName,
+                    fprintf(stderr, "%s: Compiler Error: Type cast '%s' needs %s value, got %s.%s\n",
+                            pscalLineName(line), pscalPlainName(functionName),
                             isRealType(target) ? "a number or another ordinal" : "an ordinal",
                             varTypeToString(from),
                             isRealType(from) ? " Use Trunc or Round to turn a real into an integer." : "");
@@ -17371,7 +17930,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (!func_symbol && isBuiltin(functionName)) {
                 BuiltinRoutineType type = getBuiltinType(functionName);
                 if (type == BUILTIN_TYPE_PROCEDURE) {
-                    fprintf(stderr, "L%d: Compiler Error: Built-in procedure '%s' cannot be used as a function in an expression.\n", line, functionName);
+                    fprintf(stderr, "%s: Compiler Error: Built-in procedure '%s' cannot be used as a function in an expression.\n", pscalLineName(line), pscalPlainName(functionName));
                     compiler_had_error = true;
                     for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
                     emitConstant(chunk, addNilConstant(chunk), line);
@@ -17379,15 +17938,21 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     /* {$R+}: Chr's argument must be a Char's ordinal. */
                     if (call_arg_count == 1 && pascalRangeChecked(node) && strcasecmp(functionName, "chr") == 0 &&
                         pascalStoreNeedsRangeCheck(node->children[0], 0, 255, 0)) {
-                        emitConstant(chunk, addIntConstant(chunk, 0), line);
-                        emitConstant(chunk, addIntConstant(chunk, 255), line);
-                        emitConstant(chunk, addIntConstant(chunk, 0), line);
-                        emitPascalCastBuiltin(chunk, "__pas_range", 4, line);
+                        emitPascalRange(0, 255, 0, chunk, line);
                     }
                     int nameIndex = ensureBuiltinStringConstants(chunk, functionName, NULL);
                     writeBytecodeChunk(chunk, CALL_BUILTIN, line);
                     emitShort(chunk, (uint16_t)nameIndex, line);
                     writeBytecodeChunk(chunk, (uint8_t)call_arg_count, line);
+                    /* {$R+}: Succ and Pred stay in the type of what they are given. */
+                    long long first = 0, last = 0;
+                    int kind = 0;
+                    if (call_arg_count == 1 && pascalRangeChecked(node) &&
+                        (strcasecmp(functionName, "succ") == 0 || strcasecmp(functionName, "pred") == 0) &&
+                        pascalStoreRange(node->children[0]->type_def, node->children[0]->var_type, &first, &last, &kind) &&
+                        (kind == 0 || kind == 3)) {
+                        emitPascalRange(first, last, kind, chunk, line);
+                    }
                 } else {
                     // Fallback to indirect function pointer call: use variable's value as address.
                     AST tmpVar; memset(&tmpVar, 0, sizeof(AST));
@@ -17418,7 +17983,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                 if (func_symbol) {
 
                     if (func_symbol->type == TYPE_VOID) {
-                        fprintf(stderr, "L%d: Compiler Error: Procedure '%s' cannot be used as a function.\n", line, original_display_name);
+                        fprintf(stderr, "%s: Compiler Error: Procedure '%s' cannot be used as a function.\n", pscalLineName(line), original_display_name);
                         compiler_had_error = true;
                         for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
                         emitConstant(chunk, addNilConstant(chunk), line);
@@ -17428,11 +17993,11 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                                : (func_symbol->arity != call_arg_count)) {
                         if (!func_symbol && isBuiltin(functionName) &&
                             (strcasecmp(functionName, "inc") == 0 || strcasecmp(functionName, "dec") == 0)) {
-                            fprintf(stderr, "L%d: Compiler Error: '%s' expects 1 or 2 argument(s) but %d were provided.\n",
-                                    line, original_display_name, call_arg_count);
+                            fprintf(stderr, "%s: Compiler Error: '%s' expects 1 or 2 argument(s) but %d were provided.\n",
+                                    pscalLineName(line), original_display_name, call_arg_count);
                         } else {
-                            fprintf(stderr, "L%d: Compiler Error: Function '%s' expects %d arguments, got %d.\n",
-                                    line, original_display_name, func_symbol->arity, call_arg_count);
+                            fprintf(stderr, "%s: Compiler Error: Function '%s' expects %d arguments, got %d.\n",
+                                    pscalLineName(line), original_display_name, func_symbol->arity, call_arg_count);
                         }
                         compiler_had_error = true;
                         for (uint8_t i = 0; i < call_arg_count; ++i) writeBytecodeChunk(chunk, POP, line);
@@ -17459,7 +18024,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             break;
         }
         default:
-            fprintf(stderr, "L%d: Compiler warning: Unhandled AST node type %s in compileRValue.\n", line, astTypeToString(node->type));
+            fprintf(stderr, "%s: Compiler warning: Unhandled AST node type %s in compileRValue.\n", pscalLineName(line), astTypeToString(node->type));
             emitConstant(chunk, addIntConstant(chunk, 0), line); // Push dummy 0
             break;
     }
@@ -17510,7 +18075,25 @@ static void compilePascalUnitVarDecl(AST* decl, BytecodeChunk* chunk) {
     }
 }
 
-void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
+/* The variables of a unit's interface or implementation, and its constants that the parser has no value for: arrays. */
+static void compileUnitDeclarations(AST* section, BytecodeChunk* chunk) {
+    if (!section || section->type != AST_COMPOUND) return;
+    for (int i = 0; i < section->child_count; i++) {
+        AST* decl = section->children[i];
+        if (!decl) continue;
+        if (decl->type == AST_CONST_DECL && decl->token && decl->token->value) {
+            if (!findCompilerConstant(decl->token->value)) compileNode(decl, chunk, getLine(decl));
+        } else {
+            compilePascalUnitVarDecl(decl, chunk);
+        }
+    }
+}
+
+static void compileUnitPart(AST* unit_ast, BytecodeChunk* outputChunk, bool implementation) {
+    if (!unit_ast || !outputChunk || unit_ast->type != AST_UNIT) return;
+    AST* impl_block = unit_ast->extra;
+    if (implementation && (!impl_block || impl_block->type != AST_COMPOUND)) return;
+
     bool vtable_state_pushed = false;
     if (tracked_vtable_chunk != NULL) {
         vtable_state_pushed = pushVTableTrackerState(outputChunk);
@@ -17518,16 +18101,8 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
         initializeVTableTracker(outputChunk);
     }
 
-    if (!unit_ast || !outputChunk || unit_ast->type != AST_UNIT) {
-        goto vtable_cleanup;
-    }
-    AST* impl_block = unit_ast->extra;
-    if (!impl_block || impl_block->type != AST_COMPOUND) {
-        goto vtable_cleanup;
-    }
-
-
     // Set the compilation context for qualified lookups
+    const char* outer_unit = current_compilation_unit_name;
     current_compilation_unit_name = unit_ast->token ? unit_ast->token->value : NULL;
     compiler_had_error = false;
 
@@ -17536,18 +18111,10 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
      * the program's, so the unit's routines and the program both reach them. */
     if (frontendIsPascal()) {
         exportUnitEnumMembers(unit_ast);
-        AST* sections[2] = { unit_ast->left, impl_block };
-        for (int sct = 0; sct < 2; sct++) {
-            AST* section = sections[sct];
-            if (!section || section->type != AST_COMPOUND) continue;
-            for (int i = 0; i < section->child_count; i++) {
-                AST* decl = section->children[i];
-                if (decl) compilePascalUnitVarDecl(decl, outputChunk);
-            }
-        }
+        compileUnitDeclarations(implementation ? impl_block : unit_ast->left, outputChunk);
     }
 
-    for (int i = 0; i < impl_block->child_count; i++) {
+    for (int i = 0; implementation && i < impl_block->child_count; i++) {
         AST* decl_node = impl_block->children[i];
         if (decl_node && (decl_node->type == AST_PROCEDURE_DECL || decl_node->type == AST_FUNCTION_DECL)) {
             compileNode(decl_node, outputChunk, getLine(decl_node));
@@ -17556,24 +18123,28 @@ void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
 
     /* The unit's initialization block runs here too: after its variables are
      * defined and before the program's own code, as in Free Pascal. */
-    if (frontendIsPascal() && unit_ast->right && unit_ast->right->type == AST_COMPOUND &&
+    if (implementation && frontendIsPascal() && unit_ast->right && unit_ast->right->type == AST_COMPOUND &&
         unit_ast->right->child_count > 0) {
         compileNode(unit_ast->right, outputChunk, getLine(unit_ast->right));
     }
 
-    if (compiler_had_error) {
-        /* The program's own compile starts with a clean slate; the front end looks at this count. */
-        fprintf(stderr, "Unit '%s' has errors.\n", current_compilation_unit_name ? current_compilation_unit_name : "?");
-        pascal_semantic_error_count++;
-    }
+    /* The program's own compile starts with a clean slate; the front end looks at this count. */
+    if (compiler_had_error) pascal_semantic_error_count++;
 
     // Reset the context after finishing the unit
-    current_compilation_unit_name = NULL;
+    current_compilation_unit_name = outer_unit;
 
-vtable_cleanup:
     if (vtable_state_pushed) {
         popVTableTrackerState();
     }
+}
+
+void compileUnitInterface(AST* unit_ast, BytecodeChunk* outputChunk) {
+    compileUnitPart(unit_ast, outputChunk, false);
+}
+
+void compileUnitImplementation(AST* unit_ast, BytecodeChunk* outputChunk) {
+    compileUnitPart(unit_ast, outputChunk, true);
 }
 
 void finalizeBytecode(BytecodeChunk* chunk) {
@@ -17633,7 +18204,7 @@ void finalizeBytecode(BytecodeChunk* chunk) {
                     // Patch the address in place. The address occupies bytes offset+3..offset+6.
                     patchInt32(chunk, offset + 3, (uint32_t)symbol_to_patch->bytecode_address);
                 } else {
-                    fprintf(stderr, "Compiler Error: Procedure '%s' was called but never defined.\n", proc_name);
+                    fprintf(stderr, "Compiler Error: Procedure '%s' was called but never defined.\n", pscalPlainName(proc_name));
                     compiler_had_error = true;
                 }
             }

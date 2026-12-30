@@ -55,11 +55,10 @@ PSCAL_THREAD_LOCAL bool gCurrentTextUnderline = false;   // Default underline st
 PSCAL_THREAD_LOCAL bool gCurrentTextBlink     = false;   // Default blink state.
 PSCAL_THREAD_LOCAL bool gConsoleAttrDirty     = false;   // Start with host terminal colors.
 PSCAL_THREAD_LOCAL bool gConsoleAttrDirtyFromReset = false; // Track resets that need a reapply of custom colors.
-PSCAL_THREAD_LOCAL bool gTextAttrInitialized  = false;   // Tracks if CRT.TextAttr has been explicitly set.
 PSCAL_THREAD_LOCAL int gWindowLeft            = 1;
 PSCAL_THREAD_LOCAL int gWindowTop             = 1;
-PSCAL_THREAD_LOCAL int gWindowRight           = 80;
-PSCAL_THREAD_LOCAL int gWindowBottom          = 24;
+PSCAL_THREAD_LOCAL int gWindowRight           = 0;    // 0: no window, up to the screen's edges
+PSCAL_THREAD_LOCAL int gWindowBottom          = 0;
 // --- End CRT State Variables ---
 
 void crtAttributesCapture(CrtAttributes *out) {
@@ -72,7 +71,6 @@ void crtAttributesCapture(CrtAttributes *out) {
     out->textBlink = gCurrentTextBlink;
     out->attrDirty = gConsoleAttrDirty;
     out->attrDirtyFromReset = gConsoleAttrDirtyFromReset;
-    out->textAttrInitialized = gTextAttrInitialized;
     out->windowLeft = gWindowLeft;
     out->windowTop = gWindowTop;
     out->windowRight = gWindowRight;
@@ -89,7 +87,6 @@ void crtAttributesApply(const CrtAttributes *in) {
     gCurrentTextBlink = in->textBlink;
     gConsoleAttrDirty = in->attrDirty;
     gConsoleAttrDirtyFromReset = in->attrDirtyFromReset;
-    gTextAttrInitialized = in->textAttrInitialized;
     gWindowLeft = in->windowLeft;
     gWindowTop = in->windowTop;
     gWindowRight = in->windowRight;

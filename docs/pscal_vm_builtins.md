@@ -2,7 +2,7 @@
 
 This document lists the built-in procedures and functions provided by the Pscal
 VM. For instructions on adding your own routines, see
-[`extended_builtins.md`](extended_builtins.md).
+[`extended_builtins.md`](https://github.com/emkey1/pscal/blob/main/Docs/extended_builtins.md).
 
 ## General
 
@@ -52,7 +52,7 @@ VM. For instructions on adding your own routines, see
 | cursoroff / hidecursor | () | void | Hide cursor. |
 | savecursor | () | void | Save cursor position. |
 | restorecursor | () | void | Restore cursor position. |
-| window | (left: Integer, top: Integer, right: Integer, bottom: Integer) | void | Set output window. |
+| window | (left: Integer, top: Integer, right: Integer, bottom: Integer) | void | Make a part of the screen the text window, see below. |
 | keypressed | () | Boolean | True if key waiting. |
 | readkey | ([var c: Char]) | Char | Read key. Optionally stores into VAR char. Gives `#0` when the input has ended. |
 | write | ([file: File,] ...) | void | Write values to file or console (all integer sizes, boolean, and float types incl. 80-bit). |
@@ -78,6 +78,11 @@ A program that names a call for single keys or for a place on the screen (`readk
 terminal out of line mode while it runs: what is typed isn't shown, and a key needs no Enter. Its `read` and `readln`
 take a line as usual. In any other program the terminal stays in line mode all the time: what is typed while the
 program works is shown and can be corrected, and Ctrl-D ends the input.
+
+`window` makes a part of the screen the text window. `gotoxy`, `wherex` and `wherey` count from its corner, `clrscr`
+and `clreol` clear only inside it, text scrolls in its rows, and `writeln` begins the next line at its left edge. Text
+that is too long for it isn't wrapped there. `window(1, 1, screencols, screenrows)` makes it the whole screen again,
+and so does the end of the program.
 
 ## File I/O
 
@@ -303,15 +308,17 @@ cores.
 | DnsLookup | (host: String) | String | Resolve hostname to IPv4 address or empty string on error. |
 | SocketCreate | (kind: Integer) | Integer | Create TCP (0) or UDP (1) socket. Returns handle or -1. |
 | SocketConnect | (s: Integer, host: String, port: Integer) | Integer | Connect socket to remote host/port. Returns 0 or -1. |
-| SocketBind | (s: Integer, port: Integer) | Integer | Bind socket to local port. Returns 0 or -1. |
+| SocketBind | (s: Integer, port: Integer) | Integer | Bind socket to a local port, on every network address of the machine. Returns 0 or -1. |
+| SocketBindAddr | (s: Integer, address: String, port: Integer) | Integer | Bind socket to a port of one address: `127.0.0.1` keeps other machines out. Returns 0 or -1. |
 | SocketListen | (s: Integer, backlog: Integer) | Integer | Begin listening for connections. Returns 0 or -1. |
 | SocketAccept | (s: Integer) | Integer | Accept connection; returns new socket or -1. |
+| SocketPeerAddr | (s: Integer) | String | The address of the other end of a connection; empty when it is gone. |
 | SocketSend | (s: Integer, data: String\|MStream) | Integer | Send data; returns bytes sent or -1. |
 | SocketReceive | (s: Integer, maxLen: Integer) | MStream | Receive up to maxLen bytes. Returns memory stream or nil. |
 | SocketClose | (s: Integer) | void | Close socket. SocketLastError is 0 if that worked. |
 | SocketSetBlocking | (s: Integer, blocking: Boolean) | void | Let calls on the socket wait, or not; CLike passes 1 or 0. SocketLastError is 0 if that worked. A call that would have to wait then gives -1 (SocketReceive nil), and SocketLastError stays 0. |
 | SocketPoll | (s: Integer, timeoutMs: Integer, flags: Integer) | Integer | Poll for read (1) or write (2); returns bitmask or -1. |
-| SocketLastError | () | Integer | Last socket/DNS error code. |
+| SocketLastError | () | Integer | What went wrong in the last socket or DNS call: 0 nothing, 3 it took too long, 5 there is no such host, 6 the other side refused or can't be reached, 1 anything else. |
 
 ## SDL graphics and audio
 

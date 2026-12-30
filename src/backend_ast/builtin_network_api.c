@@ -123,6 +123,11 @@ static int valueIsStringLike(const Value* value) {
     return 0;
 }
 
+/* As vmArgIsText, and a pointer to a text will do. */
+static int argIsTextLike(Value* arg) {
+    return vmArgIsText(arg) || valueIsStringLike(arg);
+}
+
 static const char* valueToCStringLike(const Value* value) {
     if (!value) return NULL;
     if (isPascalStringType(VALUE_TYPE(*value))) return AS_STRING(*value) ? AS_STRING(*value) : "";
@@ -345,7 +350,8 @@ static int socketConnectTo(VM *vm, int fd, const struct sockaddr *addr, socklen_
     return error == 0 ? 0 : -1;
 }
 
-/* The other side may have left: that is an error to report, and no reason for the program to die of SIGPIPE. */
+/* The other side may have left: that is an error to report, and no reason for the program to die of SIGPIPE.
+ * Apple's systems have an option of the socket for it, see vmBuiltinSocketCreate(). */
 #if defined(MSG_NOSIGNAL) && !defined(__APPLE__)
 #define SOCKET_SEND_FLAGS MSG_NOSIGNAL
 #else
@@ -353,10 +359,6 @@ static int socketConnectTo(VM *vm, int fd, const struct sockaddr *addr, socklen_
 #endif
 
 static ssize_t socketSendAll(VM *vm, int fd, const char *data, size_t len) {
-#if defined(SO_NOSIGPIPE)
-    const int on = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#endif
     int flags;
     if (!socketWaits(fd, &flags)) {
         return send(fd, data, len, SOCKET_SEND_FLAGS);
@@ -990,7 +992,7 @@ static int httpAllocSession(VM* vm) {
         }
         g_http_sessions[i].timeout_ms = 15000; // default 15s
         g_http_sessions[i].follow_redirects = 1;
-        g_http_sessions[i].user_agent = strdup("PscalInterpreter/1.0");
+        g_http_sessions[i].user_agent = strdup("PSCAL/1.0");
         g_http_sessions[i].last_status = 0;
         g_http_sessions[i].active = 1;
         g_http_sessions[i].verify_peer = 1;
@@ -1156,7 +1158,7 @@ static int httpCurlErrorCode(CURLcode res) {
 // httpSetHeader(session, name, value): void
 static Value httpSetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 3 || !IS_INTLIKE(args[0]) ||
-        !isPascalStringType(VALUE_TYPE(args[1])) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+        !vmArgIsText(&args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "httpSetHeader expects (session:int, name:string, value:string).");
         return makeVoid();
     }
@@ -1185,7 +1187,7 @@ static Value httpClearHeadersUnlocked(VM* vm, int arg_count, Value* args) {
 
 // httpSetOption(session, key, value): void (value can be int or string)
 static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "httpSetOption expects (session:int, key:string, value:int|string).");
         return makeVoid();
     }
@@ -1196,25 +1198,25 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
         s->timeout_ms = (long)AS_INTEGER(args[2]);
     } else if (strcasecmp(key, "follow_redirects") == 0 && IS_INTLIKE(args[2])) {
         s->follow_redirects = (long)AS_INTEGER(args[2]) ? 1L : 0L;
-    } else if (strcasecmp(key, "user_agent") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "user_agent") == 0 && vmArgIsText(&args[2])) {
         if (s->user_agent) free(s->user_agent);
         s->user_agent = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "ca_path") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "ca_path") == 0 && vmArgIsText(&args[2])) {
         if (s->ca_path) free(s->ca_path);
         s->ca_path = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "client_cert") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "client_cert") == 0 && vmArgIsText(&args[2])) {
         if (s->client_cert) free(s->client_cert);
         s->client_cert = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "client_key") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "client_key") == 0 && vmArgIsText(&args[2])) {
         if (s->client_key) free(s->client_key);
         s->client_key = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "proxy") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "proxy") == 0 && vmArgIsText(&args[2])) {
         if (s->proxy) free(s->proxy);
         s->proxy = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "proxy_userpwd") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "proxy_userpwd") == 0 && vmArgIsText(&args[2])) {
         if (s->proxy_userpwd) free(s->proxy_userpwd);
         s->proxy_userpwd = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "proxy_type") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "proxy_type") == 0 && vmArgIsText(&args[2])) {
         const char* v = AS_STRING(args[2]) ? AS_STRING(args[2]) : "";
         if (strcasecmp(v, "http") == 0) s->proxy_type = (long)CURLPROXY_HTTP;
         else if (strcasecmp(v, "https") == 0) s->proxy_type = (long)CURLPROXY_HTTPS;
@@ -1234,15 +1236,15 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
             return makeVoid();
         }
         s->tls_max = (long)version;
-    } else if (strcasecmp(key, "ciphers") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "ciphers") == 0 && vmArgIsText(&args[2])) {
         if (s->ciphers) free(s->ciphers);
         s->ciphers = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
     } else if (strcasecmp(key, "alpn") == 0 && IS_INTLIKE(args[2])) {
         s->alpn = (long)AS_INTEGER(args[2]) ? 1L : 0L;
-    } else if (strcasecmp(key, "pin_sha256") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "pin_sha256") == 0 && vmArgIsText(&args[2])) {
         if (s->pinned_pubkey) free(s->pinned_pubkey);
         s->pinned_pubkey = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "resolve_add") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "resolve_add") == 0 && vmArgIsText(&args[2])) {
         s->resolve = curl_slist_append(s->resolve, AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
     } else if (strcasecmp(key, "resolve_clear") == 0) {
         if (s->resolve) { curl_slist_free_all(s->resolve); s->resolve = NULL; }
@@ -1252,10 +1254,10 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
         s->verify_host = (long)AS_INTEGER(args[2]) ? 1L : 0L;
     } else if (strcasecmp(key, "http2") == 0 && IS_INTLIKE(args[2])) {
         s->force_http2 = (long)AS_INTEGER(args[2]) ? 1L : 0L;
-    } else if (strcasecmp(key, "basic_auth") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "basic_auth") == 0 && vmArgIsText(&args[2])) {
         if (s->basic_auth) free(s->basic_auth);
         s->basic_auth = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "out_file") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "out_file") == 0 && vmArgIsText(&args[2])) {
         if (s->out_file) free(s->out_file);
         s->out_file = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
     } else if (strcasecmp(key, "accept_encoding") == 0) {
@@ -1266,7 +1268,7 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
             free(s->accept_encoding);
             s->accept_encoding = NULL;
         }
-        if (isPascalStringType(VALUE_TYPE(args[2]))) {
+        if (vmArgIsText(&args[2])) {
             s->accept_encoding = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
             s->accept_encoding_disabled = 0;
         } else if (IS_INTLIKE(args[2])) {
@@ -1274,10 +1276,10 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
         } else {
             runtimeError(vm, "httpSetOption: accept_encoding expects string or int.");
         }
-    } else if (strcasecmp(key, "cookie_file") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "cookie_file") == 0 && vmArgIsText(&args[2])) {
         if (s->cookie_file) free(s->cookie_file);
         s->cookie_file = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    } else if (strcasecmp(key, "cookie_jar") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "cookie_jar") == 0 && vmArgIsText(&args[2])) {
         if (s->cookie_jar) free(s->cookie_jar);
         s->cookie_jar = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
     } else if (strcasecmp(key, "retry_max") == 0 && IS_INTLIKE(args[2])) {
@@ -1288,7 +1290,7 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
         s->max_recv_speed = (curl_off_t)AS_INTEGER(args[2]);
     } else if (strcasecmp(key, "max_send_speed") == 0 && IS_INTLIKE(args[2])) {
         s->max_send_speed = (curl_off_t)AS_INTEGER(args[2]);
-    } else if (strcasecmp(key, "upload_file") == 0 && isPascalStringType(VALUE_TYPE(args[2]))) {
+    } else if (strcasecmp(key, "upload_file") == 0 && vmArgIsText(&args[2])) {
         if (s->upload_file) free(s->upload_file);
         s->upload_file = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
     } else {
@@ -1300,7 +1302,7 @@ static Value httpSetOptionUnlocked(VM* vm, int arg_count, Value* args) {
 // httpRequest(session, method, url, bodyStrOrMStreamOrNil, outMStream): Integer (status)
 static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 5 || !IS_INTLIKE(args[0]) ||
-        !isPascalStringType(VALUE_TYPE(args[1])) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+        !vmArgIsText(&args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "httpRequest expects (session:int, method:string, url:string, body:string|mstream|nil, out:mstream).");
         return makeInt(-1);
     }
@@ -1311,7 +1313,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
     const char* url = AS_STRING(args[2]);
     const char* body_ptr = NULL;
     size_t body_len = 0;
-    if (isPascalStringType(VALUE_TYPE(args[3])) && AS_STRING(args[3])) {
+    if (vmArgIsText(&args[3]) && AS_STRING(args[3])) {
         body_ptr = AS_STRING(args[3]); body_len = strlen(AS_STRING(args[3]));
     } else if (VALUE_TYPE(args[3]) == TYPE_MEMORYSTREAM && AS_MSTREAM(args[3])) {
         body_ptr = (const char*)AS_MSTREAM(args[3])->buffer; body_len = (size_t)AS_MSTREAM(args[3])->size;
@@ -1675,7 +1677,7 @@ static Value httpRequestUnlocked(VM* vm, int arg_count, Value* args) {
 // httpRequestToFile(session, method, url, bodyStrOrMStreamOrNil, outFilename): Integer (status)
 static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 5 || !IS_INTLIKE(args[0]) ||
-        !isPascalStringType(VALUE_TYPE(args[1])) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+        !vmArgIsText(&args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "httpRequestToFile expects (session:int, method:string, url:string, body:string|mstream|nil, out:string).");
         return makeInt(-1);
     }
@@ -1686,7 +1688,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
     const char* url = AS_STRING(args[2]);
     const char* body_ptr = NULL;
     size_t body_len = 0;
-    if (isPascalStringType(VALUE_TYPE(args[3])) && AS_STRING(args[3])) {
+    if (vmArgIsText(&args[3]) && AS_STRING(args[3])) {
         body_ptr = AS_STRING(args[3]); body_len = strlen(AS_STRING(args[3]));
     } else if (VALUE_TYPE(args[3]) == TYPE_MEMORYSTREAM && AS_MSTREAM(args[3])) {
         body_ptr = (const char*)AS_MSTREAM(args[3])->buffer; body_len = (size_t)AS_MSTREAM(args[3])->size;
@@ -1696,7 +1698,7 @@ static Value httpRequestToFileUnlocked(VM* vm, int arg_count, Value* args) {
         runtimeError(vm, "httpRequestToFile: body must be string, mstream or nil.");
         return makeInt(-1);
     }
-    if (!isPascalStringType(VALUE_TYPE(args[4])) || !AS_STRING(args[4])) {
+    if (!vmArgIsText(&args[4]) || !AS_STRING(args[4])) {
         runtimeError(vm, "httpRequestToFile: out must be a filename string.");
         return makeInt(-1);
     }
@@ -1953,7 +1955,7 @@ static Value apiSendWork(VM* vm, int arg_count, Value* args) {
     }
 
     // Arg 0: URL (String)
-    if (!isPascalStringType(VALUE_TYPE(args[0])) || AS_STRING(args[0]) == NULL) {
+    if (!vmArgIsText(&args[0]) || AS_STRING(args[0]) == NULL) {
         runtimeError(vm, "apiSend: URL argument must be a non-null string.");
         return makeVoid();
     }
@@ -1962,7 +1964,7 @@ static Value apiSendWork(VM* vm, int arg_count, Value* args) {
     // Arg 1: RequestBody (String or MStream)
     const char* request_body_content = NULL;
     size_t request_body_length = 0;
-    if (isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (vmArgIsText(&args[1])) {
         request_body_content = AS_STRING(args[1]) ? AS_STRING(args[1]) : "";
         request_body_length = strlen(request_body_content);
     } else if (VALUE_TYPE(args[1]) == TYPE_MEMORYSTREAM && AS_MSTREAM(args[1]) != NULL) {
@@ -2010,7 +2012,7 @@ static Value apiSendWork(VM* vm, int arg_count, Value* args) {
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PscalInterpreter/1.0"); // Custom User-Agent
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PSCAL/1.0"); // Custom User-Agent
 
     // Check if request_body_content is provided; if so, assume POST.
     // If it's an empty string or NULL, it defaults to GET.
@@ -2118,6 +2120,12 @@ Value vmBuiltinSocketCreate(VM* vm, int arg_count, Value* args) {
 #endif
         return makeInt(-1);
     }
+#if defined(SO_NOSIGPIPE)
+    /* A socket that accept() makes takes it from the listening one. Later is too late: no option can be set
+     * once the other side has broken off, and a client that did ended a server so. */
+    const int no_signal = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &no_signal, sizeof(no_signal));
+#endif
 #ifdef AF_INET6
     if (family == AF_INET6) {
 #ifdef IPV6_V6ONLY
@@ -2154,7 +2162,7 @@ Value vmBuiltinSocketClose(VM* vm, int arg_count, Value* args) {
 }
 
 Value vmBuiltinSocketConnect(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !valueIsStringLike(&args[1]) || !IS_INTLIKE(args[2])) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !argIsTextLike(&args[1]) || !IS_INTLIKE(args[2])) {
         runtimeError(vm, "socketConnect expects (socket, host, port).");
         return makeInt(-1);
     }
@@ -2344,7 +2352,7 @@ Value vmBuiltinSocketBind(VM* vm, int arg_count, Value* args) {
 
 // socketBindAddr(socket, host:string, port:int)
 Value vmBuiltinSocketBindAddr(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !valueIsStringLike(&args[1]) || !IS_INTLIKE(args[2])) {
+    if (arg_count != 3 || !IS_INTLIKE(args[0]) || !argIsTextLike(&args[1]) || !IS_INTLIKE(args[2])) {
         runtimeError(vm, "socketBindAddr expects (socket:int, host:string, port:int).");
         return makeInt(-1);
     }
@@ -2481,7 +2489,7 @@ Value vmBuiltinSocketAccept(VM* vm, int arg_count, Value* args) {
 Value vmBuiltinSocketPeerAddr(VM* vm, int arg_count, Value* args) {
     if (arg_count != 1 || !IS_INTLIKE(args[0])) {
         runtimeError(vm, "socketPeerAddr expects (socket).");
-        return makeNil();
+        return makeString("");
     }
     int s = (int)AS_INTEGER(args[0]);
     struct sockaddr_storage addr;
@@ -2493,7 +2501,7 @@ Value vmBuiltinSocketPeerAddr(VM* vm, int arg_count, Value* args) {
 #else
         setSocketError(errno);
 #endif
-        return makeNil();
+        return makeString("");
     }
     char host[INET6_ADDRSTRLEN] = {0};
     void *src = NULL;
@@ -2508,7 +2516,7 @@ Value vmBuiltinSocketPeerAddr(VM* vm, int arg_count, Value* args) {
 #else
         setSocketError(errno);
 #endif
-        return makeNil();
+        return makeString("");
     }
     g_socket_last_error = 0;
     return makeString(host);
@@ -2522,7 +2530,7 @@ Value vmBuiltinSocketSend(VM* vm, int arg_count, Value* args) {
     int s = (int)AS_INTEGER(args[0]);
     const char* data = NULL;
     size_t len = 0;
-    if (valueIsStringLike(&args[1])) {
+    if (argIsTextLike(&args[1])) {
         if (valueIsNullCharPointer(&args[1])) {
             runtimeError(vm, "socketSend data pointer is NULL.");
             return makeInt(-1);
@@ -2701,7 +2709,7 @@ static void markDnsLookupFailure(VM* vm) {
 }
 
 Value vmBuiltinDnsLookup(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 1 || !isPascalStringType(VALUE_TYPE(args[0]))) {
+    if (arg_count != 1 || !vmArgIsText(&args[0])) {
         runtimeError(vm, "dnsLookup expects (hostname).");
         return makeString("");
     }
@@ -3448,7 +3456,7 @@ static void httpAsyncWork(VM* threadVm, void* user_data) {
 // HttpRequestAsync(session, method, url, bodyStrOrMStreamOrNil): Integer (async id)
 static Value httpRequestAsyncUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 4 || !IS_INTLIKE(args[0]) ||
-        !isPascalStringType(VALUE_TYPE(args[1])) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+        !vmArgIsText(&args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "httpRequestAsync expects (session:int, method:string, url:string, body:string|mstream|nil).");
         return makeNil();
     }
@@ -3457,7 +3465,7 @@ static Value httpRequestAsyncUnlocked(VM* vm, int arg_count, Value* args) {
     job->session = (int)AS_INTEGER(args[0]);
     job->method = strdup(AS_STRING(args[1]) ? AS_STRING(args[1]) : "GET");
     job->url = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    if (isPascalStringType(VALUE_TYPE(args[3])) && AS_STRING(args[3])) {
+    if (vmArgIsText(&args[3]) && AS_STRING(args[3])) {
         job->body_len = strlen(AS_STRING(args[3]));
         job->body = (char*)malloc(job->body_len + 1);
         if (job->body) { memcpy(job->body, AS_STRING(args[3]), job->body_len + 1); }
@@ -3532,7 +3540,7 @@ static Value httpRequestAsyncUnlocked(VM* vm, int arg_count, Value* args) {
 // HttpRequestAsyncToFile(session, method, url, bodyStrOrMStreamOrNil, outPath): Integer (async id)
 static Value httpRequestAsyncToFileUnlocked(VM* vm, int arg_count, Value* args) {
     if (arg_count != 5 || !IS_INTLIKE(args[0]) ||
-        !isPascalStringType(VALUE_TYPE(args[1])) || !isPascalStringType(VALUE_TYPE(args[2]))) {
+        !vmArgIsText(&args[1]) || !vmArgIsText(&args[2])) {
         runtimeError(vm, "httpRequestAsyncToFile expects (session:int, method:string, url:string, body:string|mstream|nil, out:string).");
         return makeNil();
     }
@@ -3541,7 +3549,7 @@ static Value httpRequestAsyncToFileUnlocked(VM* vm, int arg_count, Value* args) 
     job->session = (int)AS_INTEGER(args[0]);
     job->method = strdup(AS_STRING(args[1]) ? AS_STRING(args[1]) : "GET");
     job->url = strdup(AS_STRING(args[2]) ? AS_STRING(args[2]) : "");
-    if (isPascalStringType(VALUE_TYPE(args[3])) && AS_STRING(args[3])) {
+    if (vmArgIsText(&args[3]) && AS_STRING(args[3])) {
         job->body_len = strlen(AS_STRING(args[3]));
         job->body = (char*)malloc(job->body_len + 1);
         if (job->body) { memcpy(job->body, AS_STRING(args[3]), job->body_len + 1); }
@@ -3553,7 +3561,7 @@ static Value httpRequestAsyncToFileUnlocked(VM* vm, int arg_count, Value* args) 
             job->body[job->body_len] = '\0';
         }
     }
-    if (!isPascalStringType(VALUE_TYPE(args[4])) || !AS_STRING(args[4])) {
+    if (!vmArgIsText(&args[4]) || !AS_STRING(args[4])) {
         runtimeError(vm, "httpRequestAsyncToFile: out must be a filename string.");
         httpAsyncJobFree(job);
         return makeNil();
@@ -3830,7 +3838,7 @@ static Value httpErrorCodeUnlocked(VM* vm, int arg_count, Value* args) {
 
 // HttpGetHeader(session, name): String (value from last response headers; empty if not found)
 static Value httpGetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 2 || !IS_INTLIKE(args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "httpGetHeader expects (session:int, name:string).");
         return makeString("");
     }
@@ -3896,7 +3904,7 @@ static Value httpGetHeaderUnlocked(VM* vm, int arg_count, Value* args) {
 // -------------------- Minimal JSON helper --------------------
 // JsonGet(jsonStr, key) -> returns value as string for flat JSON (string/number/bool)
 Value vmBuiltinJsonGet(VM* vm, int arg_count, Value* args) {
-    if (arg_count != 2 || !isPascalStringType(VALUE_TYPE(args[0])) || !isPascalStringType(VALUE_TYPE(args[1]))) {
+    if (arg_count != 2 || !vmArgIsText(&args[0]) || !vmArgIsText(&args[1])) {
         runtimeError(vm, "JsonGet expects (json:string, key:string).");
         return makeString("");
     }

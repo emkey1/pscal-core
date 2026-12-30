@@ -16,7 +16,6 @@
 #include "common/frontend_kind.h"
 #include "common/stack_guard.h"
 #include "ast/ast.h"
-#include "core/documented_units.h"
 #include "compiler/compiler.h"
 #include "compiler/bytecode.h" // isPointerSentinel
 #include <stdio.h>
@@ -25,6 +24,7 @@
 #include "backend_ast/builtin.h"
 #include "common/runtime_tty.h"
 #include "vm/string_sentinels.h"
+#include "vm/vm.h" // vmOwnCellForWrite
 #include <sys/ioctl.h> // Make sure this is included
 #include <unistd.h>    // For STDOUT_FILENO
 #include <sys/stat.h>  // For stat
@@ -2418,6 +2418,120 @@ static void internPlace(InternTable *t, const char *entry, uint64_t h) {
     t->count++;
 }
 
+const char *pscalPlainName(const char *name) {
+    if (!name || !strchr(name, '$')) return name;
+    char plain[MAX_SYMBOL_LENGTH * 2 + 2];
+    size_t length = 0;
+    bool cut = false;
+    for (const char *p = name; *p && length + 1 < sizeof(plain); p++) {
+        /* A name that starts with it is no such name. */
+        if (*p == '$' && p != name && p[-1] != '.') cut = true;
+        else if (*p == '.') cut = false;
+        if (!cut) plain[length++] = *p;
+    }
+    plain[length] = '\0';
+    return pscalInternName(plain);
+}
+
+#define LINE_BITS 22
+#define LINE_MASK ((1 << LINE_BITS) - 1)
+#define MAX_LINE_FILES 510
+static PSCAL_THREAD_LOCAL const char **gLineFiles = NULL;
+static PSCAL_THREAD_LOCAL int gLineFileCount = 0;
+
+void pscalForgetLineFiles(void) {
+    free(gLineFiles);
+    gLineFiles = NULL;
+    gLineFileCount = 0;
+}
+
+int pscalLineIn(const char *path, int line) {
+    if (line > LINE_MASK) line = LINE_MASK;
+    if (!path) return line;
+    path = pscalInternName(path);
+    int file = 0;
+    while (file < gLineFileCount && gLineFiles[file] != path) file++;
+    if (file == gLineFileCount) {
+        if (file == MAX_LINE_FILES) return line;
+        if (file % 16 == 0) {
+            const char **grown = realloc(gLineFiles, sizeof(*grown) * (size_t)(file + 16));
+            if (!grown) return line;
+            gLineFiles = grown;
+        }
+        gLineFiles[gLineFileCount++] = path;
+    }
+    return (file + 1) << LINE_BITS | line;
+}
+
+int pscalNextLine(int line) { return (line & LINE_MASK) == LINE_MASK ? line : line + 1; }
+
+bool pscalLinesNameFiles(void) { return gLineFileCount > 0; }
+
+const char *pscalFileOfLine(int line) {
+    int file = line >> LINE_BITS;
+    return file > 0 && file <= gLineFileCount ? gLineFiles[file - 1] : NULL;
+}
+
+int pscalPlainLine(int line) { return pscalFileOfLine(line) ? line & LINE_MASK : line; }
+
+bool pscalIsLineBelow(int line, int other) { return line > other && pscalFileOfLine(line) == pscalFileOfLine(other); }
+
+static const char *lastComponent(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+const char *pscalLineName(int line) {
+    char name[PATH_MAX + 16];
+    const char *file = pscalFileOfLine(line);
+    if (file) snprintf(name, sizeof(name), "%s:%d", lastComponent(file), pscalPlainLine(line));
+    else snprintf(name, sizeof(name), "L%d", line);
+    return pscalInternName(name);
+}
+
+const char *pscalPlaceName(int line, int column) {
+    char name[PATH_MAX + 48], where[24] = "";
+    const char *file = pscalFileOfLine(line);
+    if (column > 0) snprintf(where, sizeof(where), ", column %d", column);
+    snprintf(name, sizeof(name), "line %d%s%s%s", pscalPlainLine(line), where, file ? " of " : "", file ? lastComponent(file) : "");
+    return pscalInternName(name);
+}
+
+void pscalPlaceMark(char mark[PSCAL_PLACE_MARK_SIZE], int line, int column) {
+    snprintf(mark, PSCAL_PLACE_MARK_SIZE, "%c%d:%d%c", PSCAL_PLACE_MARK, line, column, PSCAL_PLACE_MARK);
+}
+
+/* Behind the number at `text`, or NULL when there is none that an int holds. */
+static const char *readCount(const char *text, int *number) {
+    long long value = 0;
+    const char *end = text;
+    while (isdigit((unsigned char)*end) && value <= INT_MAX) value = value * 10 + (*end++ - '0');
+    if (end == text || value > INT_MAX) return NULL;
+    *number = (int)value;
+    return end;
+}
+
+size_t pscalReadPlaceMark(const char *text, int *line, int *column) {
+    int marked_line, marked_column;
+    const char *end = *text == PSCAL_PLACE_MARK ? readCount(text + 1, &marked_line) : NULL;
+    if (end) end = *end == ':' ? readCount(end + 1, &marked_column) : NULL;
+    if (!end || *end != PSCAL_PLACE_MARK) return 0;
+    *line = marked_line;
+    *column = marked_column;
+    return (size_t)(end + 1 - text);
+}
+
+void pscalDropPlaceMarks(char *text) {
+    char *to = text;
+    int line, column;
+    for (const char *from = text; *from;) {
+        size_t mark = pscalReadPlaceMark(from, &line, &column);
+        if (mark) from += mark;
+        else *to++ = *from++;
+    }
+    *to = '\0';
+}
+
 const char *pscalInternName(const char *name) {
     if (!name) return NULL;
     uint64_t h = internHash(name);
@@ -2780,6 +2894,7 @@ static void arrayObjDestroy(ObjHeader *header) {
         }
         free(a->elements);
     }
+    if (a->cut_off) pscalObjRelease(&a->cut_off->header);
     free(a->lower_bounds);
     free(a->upper_bounds);
     free(a);
@@ -3203,7 +3318,11 @@ static int getRecordSlotCount(AST* recordType) {
     return count;
 }
 
+// A slot before the first field for the table of the type's methods. A class of Rea
+// declares that field itself (`__vtable`, in the class that extends no other one), so
+// it needs none; the compiler counts the same way (slotsBeforeFields in compiler.c).
 static bool recordTypeNeedsVTableSlot(AST* recordType) {
+    if (frontendIsRea()) return false;
     recordType = resolveTypeAliasForRecord(recordType);
     if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) {
         return false;
@@ -3609,7 +3728,7 @@ static bool buildRecordLayoutFields(RecordLayoutBuilder *b, AST *recordType, int
                                    ? recordType->token->value : "<anonymous>";
         fprintf(stderr, "Error in createEmptyRecord: record type nesting exceeded %d levels "
                         "while building '%s'; embedded record definitions likely form a cycle.\n",
-                PSCAL_MAX_RECORD_EMBED_DEPTH, typeName);
+                PSCAL_MAX_RECORD_EMBED_DEPTH, pscalPlainName(typeName));
         b->diagnosed = true;
         return false;
     }
@@ -4018,7 +4137,7 @@ RecordObj *pscalRecordObjCreateForType(AST *recordType) {
                                    ? resolved->token->value : "<anonymous>";
         fprintf(stderr, "Error in createEmptyRecord: record type nesting exceeded %d levels "
                         "while building '%s'; embedded record definitions likely form a cycle.\n",
-                PSCAL_MAX_RECORD_EMBED_DEPTH, typeName);
+                PSCAL_MAX_RECORD_EMBED_DEPTH, pscalPlainName(typeName));
         recordTypeLayoutRelease(layout);
         return NULL;
     }
@@ -4265,6 +4384,39 @@ Value makeUnicodeStringLen(const char *val, size_t len) {
     v.type = TYPE_UNICODE_STRING;
     PSCAL_VALUE_PTR(v, StringObj)->header.type = TYPE_UNICODE_STRING; // keep ObjHeader.type accurate
     return v;
+}
+
+const char *valueText(const Value *v, char letter[5]) {
+    if (isPascalStringType(VALUE_TYPE(*v))) return AS_STRING(*v) ? AS_STRING(*v) : "";
+    if (!isPascalCharType(VALUE_TYPE(*v))) return NULL;
+    memset(letter, 0, 5);
+    if (VALUE_TYPE(*v) == TYPE_CHAR) letter[0] = (char)AS_CHAR(*v);
+    else encodeUtf8Codepoint((uint32_t)AS_CHAR(*v), letter);
+    return letter;
+}
+
+bool valueLetter(const Value *v, int *letter) {
+    if (isPascalCharType(VALUE_TYPE(*v))) {
+        *letter = AS_CHAR(*v);
+        return true;
+    }
+    const char *text = isPascalStringType(VALUE_TYPE(*v)) ? AS_STRING(*v) : NULL;
+    size_t bytes = text ? strlen(text) : 0, taken = 0;
+    uint32_t codepoint = 0;
+    if (bytes == 0) return false;
+    if (bytes == 1) codepoint = (unsigned char)text[0];
+    else if (!decodeUtf8Codepoint(text, bytes, &codepoint, &taken) || taken != bytes) return false;
+    *letter = (int)codepoint;
+    return true;
+}
+
+bool vmArgIsText(Value *arg) {
+    if (isPascalStringType(VALUE_TYPE(*arg))) return true;
+    char letter[5];
+    const char *text = valueText(arg, letter);
+    if (!text) return false;
+    *arg = VALUE_TYPE(*arg) == TYPE_CHAR ? makeString(text) : makeUnicodeString(text);
+    return true;
 }
 
 Value makeChar(int c) {
@@ -4536,16 +4688,15 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
         }
     }
 
-    // If the resolved type definition is an enum, ensure the value type reflects that.
+    // If the resolved type definition is an enum, ensure the value type reflects that,
+    // unless it is what a pointer points to (a global `p: ^TColor` comes with TColor).
     // The enum's own definition node is stamped onto v.enum_val->enum_type_def
     // down in the switch's TYPE_ENUM case (using this same actual_type_def),
     // once the wrapper exists -- setting it here would be a chicken-and-egg
     // write into a wrapper that isn't allocated yet.
-    if (actual_type_def && actual_type_def->type == AST_ENUM_TYPE) {
-        if (type != TYPE_ENUM) {
-            type = TYPE_ENUM;
-            v.type = TYPE_ENUM;
-        }
+    if (actual_type_def && actual_type_def->type == AST_ENUM_TYPE && type != TYPE_POINTER) {
+        type = TYPE_ENUM;
+        v.type = TYPE_ENUM;
     }
 
     // VM 2.0 Phase 4i: base_type_node now lives inside PointerObj, which
@@ -4651,7 +4802,7 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
                           fprintf(stderr, "[DEBUG makeValueForType] Found constant '%s' with value %lld.\n", const_name, parsed_len);
                           #endif
                      } else {
-                          fprintf(stderr, "Warning: Identifier '%s' used for string length is not a defined integer constant. Using dynamic.\n", const_name);
+                          fprintf(stderr, "Warning: Identifier '%s' used for string length is not a defined integer constant. Using dynamic.\n", pscalPlainName(const_name));
                      }
                  }
                  else {
@@ -4745,7 +4896,7 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
                 AST* resolved_type_ast = lookupType(definition_node_for_array->token->value);
                 if (!resolved_type_ast) {
                      fprintf(stderr, "Error: Could not resolve array type reference '%s' in makeValueForType for array initialization.\n",
-                             definition_node_for_array->token ? definition_node_for_array->token->value : "?");
+                             pscalPlainName(definition_node_for_array->token ? definition_node_for_array->token->value : "?"));
                 } else {
                     definition_node_for_array = resolved_type_ast;
                 }
@@ -4863,6 +5014,10 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
              EnumObj *e = pscalEnumObjCreate();
              pscalValueSetHeapPtrBits(&v, e);
              e->ordinal = 0;
+             /* A subrange names the enumeration it is a part of. */
+             if (actual_type_def && actual_type_def->type == AST_SUBRANGE && actual_type_def->token) {
+                 actual_type_def = lookupType(actual_type_def->token->value);
+             }
              e->enum_name = pscalInternName((actual_type_def && actual_type_def->token && actual_type_def->token->value)
                                                 ? actual_type_def->token->value
                                                 : "<unknown_enum>");
@@ -4927,8 +5082,9 @@ Value makeValueForType(VarType type, AST *type_def_param, Symbol* context_symbol
         default:
             /* An Aether list that was empty when it was read from a map has no element
              * type, and its slots are written at once (setLengthSlotValue): the program
-             * cannot act on this. */
-            if (type == TYPE_UNKNOWN && frontendIsAether()) break;
+             * cannot act on this. Nor on a variable of a type parameter in Rea, which takes
+             * the type of whatever is stored in it. */
+            if (type == TYPE_UNKNOWN && (frontendIsAether() || frontendIsRea())) break;
             fprintf(stderr, "Warning: makeValueForType called with unhandled type %d (%s)\n", type, varTypeToString(type));
             break;
     }
@@ -4960,18 +5116,123 @@ Value makePointer(void* address, AST* base_type_node) {
     return v;
 }
 
+// Orders a pin's two counts against pscalStorageShares. Nothing else is locked
+// and nothing is released while it is held.
+static pthread_mutex_t storage_pin_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t storagePins(ObjHeader *storage) {
+    switch (storage->type) {
+        case TYPE_STRING:
+        case TYPE_UNICODE_STRING:
+            return atomic_load_explicit(&((StringObj *)storage)->pins, memory_order_relaxed);
+        case TYPE_RECORD:
+            return atomic_load_explicit(&((RecordObj *)storage)->pins, memory_order_relaxed);
+        case TYPE_ARRAY:
+            return atomic_load_explicit(&((ArrayObj *)storage)->pins, memory_order_relaxed);
+        default:
+            return 0; // no address leads into it
+    }
+}
+
+static void storagePinsAdd(ObjHeader *storage, int by) {
+    switch (storage->type) {
+        case TYPE_STRING:
+        case TYPE_UNICODE_STRING:
+            atomic_fetch_add_explicit(&((StringObj *)storage)->pins, (uint32_t)by, memory_order_relaxed);
+            break;
+        case TYPE_RECORD:
+            atomic_fetch_add_explicit(&((RecordObj *)storage)->pins, (uint16_t)by, memory_order_relaxed);
+            break;
+        case TYPE_ARRAY:
+            atomic_fetch_add_explicit(&((ArrayObj *)storage)->pins, (uint32_t)by, memory_order_relaxed);
+            break;
+        default:
+            break;
+    }
+}
+
+void pscalStoragePin(ObjHeader *storage) {
+    if (!storage) return;
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&storage_pin_mutex);
+    pscalObjRetain(storage);
+    storagePinsAdd(storage, 1);
+    if (lock) pthread_mutex_unlock(&storage_pin_mutex);
+}
+
+void pscalStorageUnpin(ObjHeader *storage) {
+    if (!storage) return;
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&storage_pin_mutex);
+    storagePinsAdd(storage, -1);
+    uint32_t refs = atomic_load_explicit(&storage->refcount, memory_order_relaxed);
+    while (refs > 1u && !atomic_compare_exchange_weak_explicit(&storage->refcount, &refs, refs - 1u,
+                                                               memory_order_release, memory_order_relaxed)) {
+    }
+    if (lock) pthread_mutex_unlock(&storage_pin_mutex);
+    // The last reference: what goes with the storage may be pinned as well.
+    if (refs <= 1u) pscalObjRelease(storage);
+}
+
+void pscalStorageCountAsPin(ObjHeader *storage) {
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&storage_pin_mutex);
+    storagePinsAdd(storage, 1);
+    if (lock) pthread_mutex_unlock(&storage_pin_mutex);
+}
+
+uint32_t pscalStorageShares(ObjHeader *storage) {
+    if (!storage || atomic_load_explicit(&storage->refcount, memory_order_acquire) <= 1u) return 0;
+    bool lock = pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&storage_pin_mutex);
+    uint32_t others = 1u + storagePins(storage);
+    uint32_t refs = atomic_load_explicit(&storage->refcount, memory_order_acquire);
+    if (lock) pthread_mutex_unlock(&storage_pin_mutex);
+    return refs > others ? refs - others : 0;
+}
+
 void pscalPointerRetainArray(ArrayObj* owner) {
     if (!owner) return;
-    pthread_mutex_lock(&dynamic_array_refcount_mutex);
-    pscalObjRetain(&owner->header);
-    pthread_mutex_unlock(&dynamic_array_refcount_mutex);
-    if (!owner->is_dynamic) atomic_fetch_add_explicit(&owner->pins, 1u, memory_order_release);
+    // SetLength, which holds this, counts the addresses into a dynamic array.
+    bool lock = owner->is_dynamic && pscalCellLocksNeeded();
+    if (lock) pthread_mutex_lock(&dynamic_array_refcount_mutex);
+    pscalStoragePin(&owner->header);
+    if (lock) pthread_mutex_unlock(&dynamic_array_refcount_mutex);
 }
 
 void pscalPointerReleaseArray(ArrayObj* owner) {
-    if (!owner) return;
-    if (!owner->is_dynamic) atomic_fetch_sub_explicit(&owner->pins, 1u, memory_order_release);
-    pscalObjRelease(&owner->header);
+    if (owner) pscalStorageUnpin(&owner->header);
+}
+
+long long pscalPointerElement(const PointerObj* po, long long* total) {
+    const ArrayObj* a = po->inside_element ? NULL : po->retained_array;
+    if (!a || !a->elements || !po->address || a->dimensions < 1 || !a->lower_bounds || !a->upper_bounds) return -1;
+    long long count = 1;
+    for (int d = 0; d < a->dimensions; d++) {
+        long long span = (long long)a->upper_bounds[d] - a->lower_bounds[d] + 1;
+        count *= span > 0 ? span : 0;
+    }
+    const char* first = (const char*)a->elements;   // and a->raw: they are one pointer
+    const char* at = (const char*)po->address;
+    if (at < first) return -1;
+    long long pos = (long long)((size_t)(at - first) / (a->is_packed ? 1u : sizeof(Value)));
+    if (pos >= count && a->kept_to > count) count = a->kept_to;
+    *total = count;
+    return pos <= count ? pos : -1;
+}
+
+long long pscalPointerExtent(const PointerObj* po) {
+    long long total;
+    long long pos = pscalPointerElement(po, &total);
+    if (pos >= 0) return total - pos;
+    if (po->retained_array && !po->inside_element) return 0;
+    if (!po->extent_known) return -1;
+    return po->extent > 0 ? po->extent : 0;
+}
+
+void pscalPointerSetExtent(PointerObj* po, long long extent) {
+    po->extent = extent;
+    po->extent_known = true;
 }
 
 Value makeRetainedArrayElementPointer(void* address, AST* base_type_node, ArrayObj* owner) {
@@ -4986,6 +5247,22 @@ Value makeRetainedArrayElementPointer(void* address, AST* base_type_node, ArrayO
     return v;
 }
 
+Value makeInnerElementPointer(void* address, AST* base_type_node, ArrayObj* owner) {
+    Value v = makeRetainedArrayElementPointer(address, base_type_node, owner);
+    if (owner) {
+        /* An element of a row lies among the elements of the whole array. */
+        const char* first = owner->is_packed ? (const char*)owner->raw : (const char*)owner->elements;
+        size_t bytes = owner->is_packed ? 1 : sizeof(Value);
+        for (int d = 0; d < owner->dimensions && owner->lower_bounds && owner->upper_bounds; d++) {
+            long long span = (long long)owner->upper_bounds[d] - owner->lower_bounds[d] + 1;
+            bytes *= (size_t)(span > 0 ? span : 0);
+        }
+        PSCAL_VALUE_PTR(v, PointerObj)->inside_element =
+            !first || (const char*)address < first || (const char*)address >= first + bytes;
+    }
+    return v;
+}
+
 Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codepoint, char* address) {
     Value v = makePointer(address, STRING_CHAR_PTR_SENTINEL);
     StringObj *s = (string_val && isPascalStringType(string_val->type))
@@ -4993,8 +5270,7 @@ Value makeStringCharPointer(Value* string_val, size_t index, bool index_is_codep
                        : NULL;
     if (s) {
         PointerObj *po = PSCAL_VALUE_PTR(v, PointerObj);
-        pscalObjRetain(&s->header);
-        atomic_fetch_add_explicit(&s->pins, 1u, memory_order_relaxed);
+        pscalStoragePin(&s->header);
         po->retained_string = s;
         po->string_index = index;
         po->string_index_is_codepoint = index_is_codepoint;
@@ -5009,20 +5285,12 @@ Value makeStringObjCharPointer(StringObj* s, size_t index) {
     Value v = makePointer(address, STRING_CHAR_PTR_SENTINEL);
     if (s) {
         PointerObj *po = PSCAL_VALUE_PTR(v, PointerObj);
-        pscalObjRetain(&s->header);
-        atomic_fetch_add_explicit(&s->pins, 1u, memory_order_relaxed);
+        pscalStoragePin(&s->header);
         po->retained_string = s;
         po->string_index = index;
         po->string_index_is_codepoint = false;
     }
     return v;
-}
-
-// Drops a character pointer's pin and reference (see StringObj.pins).
-static void releaseStringCharPin(StringObj *s) {
-    if (!s) return;
-    atomic_fetch_sub_explicit(&s->pins, 1u, memory_order_relaxed);
-    pscalObjRelease(&s->header);
 }
 
 // Drops a variant field pointer's pin and reference (PointerObj.overlay_record).
@@ -5031,8 +5299,7 @@ void pscalPointerReleaseOverlay(PointerObj *po) {
     if (!r) return;
     po->overlay_record = NULL;
     po->overlay_field = 0;
-    atomic_fetch_sub_explicit(&r->pins, 1u, memory_order_relaxed);
-    pscalObjRelease(&r->header);
+    pscalStorageUnpin(&r->header);
 }
 
 // Makes `po` point at variant field `index` (1-based) of r, retained and
@@ -5047,8 +5314,7 @@ static void pscalPointerTakeOverlay(PointerObj *po, RecordObj *r, uint16_t index
     // A pin count that would wrap leaves the pointer untagged: it then sees
     // the arms only as fieldValueStorage keeps them.
     if (atomic_load_explicit(&r->pins, memory_order_relaxed) >= 0xFFF0u) return;
-    pscalObjRetain(&r->header);
-    atomic_fetch_add_explicit(&r->pins, 1u, memory_order_relaxed);
+    pscalStoragePin(&r->header);
     po->overlay_record = r;
     po->overlay_field = index;
 }
@@ -5071,6 +5337,7 @@ void pscalPointerOverlayClaim(PointerObj *po) {
 
 Value makeFieldAddressPointer(FieldValue *field, AST *base_type_node, ArrayObj *owner) {
     Value v = makeRetainedArrayElementPointer(fieldValueStorage(field), base_type_node, owner);
+    PSCAL_VALUE_PTR(v, PointerObj)->inside_element = owner != NULL;
     if (field && field->overlay_index) {
         FieldValue *first = field - (field->overlay_index - 1);
         RecordObj *r = (RecordObj *)(void *)((char *)first - offsetof(RecordObj, field_block));
@@ -5083,18 +5350,17 @@ void pscalPointerDropOwners(PointerObj *po) {
     if (!po) return;
     pscalPointerReleaseOverlay(po);
     if (po->retained_array) {
-        pthread_mutex_lock(&dynamic_array_refcount_mutex);
-        pscalObjRelease(&po->retained_array->header);
-        pthread_mutex_unlock(&dynamic_array_refcount_mutex);
+        pscalPointerReleaseArray(po->retained_array);
         po->retained_array = NULL;
     }
+    po->inside_element = false;
     if (po->retained_string) {
-        releaseStringCharPin(po->retained_string);
+        pscalStorageUnpin(&po->retained_string->header);
         po->retained_string = NULL;
     }
     po->string_index = 0;
     po->string_index_is_codepoint = false;
-    po->extent = 0;
+    po->extent_known = false;
     po->view_type = 0;
 }
 
@@ -5500,7 +5766,7 @@ void freeValue(Value *v) {
                     pscalPointerReleaseArray(retained);
                 }
                 if (po->retained_string) {
-                    releaseStringCharPin(po->retained_string);
+                    pscalStorageUnpin(&po->retained_string->header);
                     po->retained_string = NULL;
                 }
                 pscalPointerReleaseOverlay(po);
@@ -5794,15 +6060,6 @@ void debugASTFile(AST *node) {
     dumpAST(node, 0);
 }
 
-bool isUnitDocumented(const char *unit_name) {
-    for (size_t i = 0; i < documented_units_count; i++) {
-        if (strcmp(unit_name, documented_units[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool pscalLibDirBesideExecutable(const char *language, char *out, size_t out_size) {
     char exe[PATH_MAX];
 #if defined(__APPLE__)
@@ -5895,121 +6152,50 @@ static char *findLocalUnitFile(const char *unit_name) {
     return NULL;
 }
 
-char *findUnitFile(const char *unit_name) {
-    if (unit_name && *unit_name && !strchr(unit_name, '/')) {
+/* Adds a line about a folder to the list: it hasn't got the unit, or it isn't there (without a unit's name). */
+static void noteFolderWithoutUnit(char **list, const char *folder, const char *unit_name) {
+    size_t length = *list ? strlen(*list) : 0;
+    size_t more = strlen(folder) + (unit_name ? strlen(unit_name) : 0) + sizeof("  -  (directory not found)\n");
+    char *longer = realloc(*list, length + more);
+    if (!longer) return;   /* It is for a message only. */
+    if (unit_name) snprintf(longer + length, more, "  - %s (missing %s.pl)\n", folder, unit_name);
+    else snprintf(longer + length, more, "  - %s (directory not found)\n", folder);
+    *list = longer;
+}
+
+static char *searchUnitFile(const char *unit_name, char **looked_in) {
+    if (*unit_name && !strchr(unit_name, '/')) {
         char *local = findLocalUnitFile(unit_name);
         if (local) return local;
     }
-    const char *default_install_dir = PSCAL_PASCAL_LIB_DIR;
-    const char *relative_fallbacks[] = {
-        "./lib/pascal",
-        "../lib/pascal",
-        "../../lib/pascal",
-        "../../../lib/pascal",
-        "../../../../lib/pascal"
-    };
-    const size_t relative_count = sizeof(relative_fallbacks) / sizeof(relative_fallbacks[0]);
-
-    const char *candidates[3 + sizeof(relative_fallbacks) / sizeof(relative_fallbacks[0])];
-    size_t candidate_count = 0;
-
-    const char *env_path = getenv("PASCAL_LIB_DIR");
-    if (env_path && *env_path) {
-        candidates[candidate_count++] = env_path;
-    }
-
     char beside_binary[PATH_MAX];
-    if (pscalLibDirBesideExecutable("pascal", beside_binary, sizeof(beside_binary))) {
-        candidates[candidate_count++] = beside_binary;
-    }
-
-    candidates[candidate_count++] = default_install_dir;
-    for (size_t i = 0; i < relative_count; ++i) {
-        candidates[candidate_count++] = relative_fallbacks[i];
-    }
-
-    size_t error_buf_size = (PATH_MAX + 64) * candidate_count;
-    char *error_buf = malloc(error_buf_size);
-    if (!error_buf) {
-        fprintf(stderr, "Memory allocation error in findUnitFile\n");
-        EXIT_FAILURE_HANDLER();
-    }
-    error_buf[0] = '\0';
-    size_t error_len = 0;
-
-    for (size_t i = 0; i < candidate_count; ++i) {
-        const char *base_dir = candidates[i];
-        if (!base_dir || !*base_dir) {
+    if (!pscalLibDirBesideExecutable("pascal", beside_binary, sizeof(beside_binary))) beside_binary[0] = '\0';
+    const char *const folders[] = {
+        getenv("PASCAL_LIB_DIR"), beside_binary, PSCAL_PASCAL_LIB_DIR, "./lib/pascal", "../lib/pascal",
+        "../../lib/pascal", "../../../lib/pascal", "../../../../lib/pascal"
+    };
+    char *list = NULL;
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); ++i) {
+        const char *folder = folders[i];
+        if (!folder || !*folder) continue;
+        struct stat info;
+        if (stat(folder, &info) != 0 || !S_ISDIR(info.st_mode)) {
+            noteFolderWithoutUnit(&list, folder, NULL);
             continue;
         }
-
-        struct stat dir_info;
-        if (stat(base_dir, &dir_info) != 0 || !S_ISDIR(dir_info.st_mode)) {
-            char status[PATH_MAX + 64];
-            int written = snprintf(status, sizeof(status), "  - %s (directory not found)\n", base_dir);
-            if (written > 0) {
-                size_t copy_len = (size_t)written;
-                if (copy_len >= sizeof(status)) {
-                    copy_len = sizeof(status) - 1; // snprintf truncated
-                }
-                if (error_len + copy_len >= error_buf_size) {
-                    if (error_len + 1 >= error_buf_size) {
-                        copy_len = 0;
-                    } else {
-                        copy_len = error_buf_size - error_len - 1;
-                    }
-                }
-                if (copy_len > 0) {
-                    memcpy(error_buf + error_len, status, copy_len);
-                    error_len += copy_len;
-                    error_buf[error_len] = '\0';
-                }
-            }
-            continue;
-        }
-
-        size_t dir_len = strlen(base_dir);
-        size_t required_len = dir_len + 1 + strlen(unit_name) + 3 + 1;
-        char *file_name = malloc(required_len);
+        size_t size = strlen(folder) + strlen(unit_name) + sizeof("/.pl");
+        char *file_name = malloc(size);
         if (!file_name) {
-            free(error_buf);
             fprintf(stderr, "Memory allocation error in findUnitFile\n");
             EXIT_FAILURE_HANDLER();
         }
-
-        if (dir_len > 0 && base_dir[dir_len - 1] == '/') {
-            snprintf(file_name, required_len, "%s%s.pl", base_dir, unit_name);
-        } else {
-            snprintf(file_name, required_len, "%s/%s.pl", base_dir, unit_name);
-        }
-
+        snprintf(file_name, size, "%s%s%s.pl", folder, folder[strlen(folder) - 1] == '/' ? "" : "/", unit_name);
         if (access(file_name, F_OK) == 0) {
-            free(error_buf);
+            free(list);
             return file_name;
         }
-
-        char status[PATH_MAX + 64];
-        int written = snprintf(status, sizeof(status), "  - %s (missing %s.pl)\n", base_dir, unit_name);
-        if (written > 0) {
-            size_t copy_len = (size_t)written;
-            if (copy_len >= sizeof(status)) {
-                copy_len = sizeof(status) - 1; // snprintf truncated
-            }
-            if (error_len + copy_len >= error_buf_size) {
-                if (error_len + 1 >= error_buf_size) {
-                    copy_len = 0;
-                } else {
-                    copy_len = error_buf_size - error_len - 1;
-                }
-            }
-            if (copy_len > 0) {
-                memcpy(error_buf + error_len, status, copy_len);
-                error_len += copy_len;
-                error_buf[error_len] = '\0';
-            }
-        }
-
         free(file_name);
+        noteFolderWithoutUnit(&list, folder, unit_name);
     }
 
     /* Not an error here: most of what a Free Pascal program takes from
@@ -6017,12 +6203,21 @@ char *findUnitFile(const char *unit_name) {
      * there is no file for (with a warning unless it knows the name). The
      * list of places looked in is for PSCAL_UNIT_DEBUG. */
     if (getenv("PSCAL_UNIT_DEBUG")) {
-        fprintf(stderr, "Pascal unit '%s' not found. Searched paths:\n%s",
-                unit_name,
-                error_len > 0 ? error_buf : "  (no search paths available)\n");
+        fprintf(stderr, "Pascal unit '%s' not found. Searched paths:\n%s", unit_name, list ? list : "");
     }
-    free(error_buf);
+    if (looked_in) *looked_in = list;
+    else free(list);
     return NULL;
+}
+
+char *findUnitFile(const char *unit_name) {
+    return searchUnitFile(unit_name, NULL);
+}
+
+char *pascalUnitFolders(const char *unit_name) {
+    char *folders = NULL;
+    free(searchUnitFile(unit_name, &folders));
+    return folders;
 }
 
 static void ensureEnumMemberExported(AST* enum_type_node, AST* value_node, const char* unit_name) {
@@ -6052,10 +6247,10 @@ static void ensureEnumMemberExported(AST* enum_type_node, AST* value_node, const
                 }
                 fprintf(stderr,
                         "Error: Enum member '%s' from unit '%s' conflicts with existing symbol from %s%s%s.\n",
-                        member_name,
+                        pscalPlainName(member_name),
                         unit_name ? unit_name : "(unknown)",
                         other_enum_name ? "enum '" : "unit ",
-                        other_enum_name ? other_enum_name : "(unknown)",
+                        pscalPlainName(other_enum_name ? other_enum_name : "(unknown)"),
                         other_enum_name ? "'" : "");
                 EXIT_FAILURE_HANDLER();
                 return;
@@ -6140,11 +6335,8 @@ void exportUnitEnumMembers(AST *unit_ast) {
 void linkUnit(AST *unit_ast, int recursion_depth) {
     if (!unit_ast) return;
 
-    // The unit parser should have built a temporary (unit-scoped) symbol list.
-    if (!unit_ast->symbol_table) {
-        fprintf(stderr, "Error: Symbol table for unit is missing.\n");
-        EXIT_FAILURE_HANDLER();
-    }
+    // The unit parser has built a temporary (unit-scoped) symbol list, unless the interface declares
+    // types only, or the list has been entered by an earlier call.
 
     const char* unit_name_original = unit_ast->token ? unit_ast->token->value : NULL;
 
@@ -6212,7 +6404,7 @@ void linkUnit(AST *unit_ast, int recursion_depth) {
         Symbol *g = lookupGlobalSymbol(unit_symbol->name);
         if (!g) {
             fprintf(stderr, "Internal Error: Failed to find global '%s' after insertion.\n",
-                    unit_symbol->name);
+                    pscalPlainName(unit_symbol->name));
             EXIT_FAILURE_HANDLER();
         }
         DEBUG_PRINT("[DEBUG] linkUnit: Successfully inserted '%s'.\n", g->name);
@@ -6287,7 +6479,7 @@ void linkUnit(AST *unit_ast, int recursion_depth) {
 
                 const char* unit_name = unit_ast->token ? unit_ast->token->value : NULL;
                 if (!unit_name) {
-                    fprintf(stderr, "[ERROR] linkUnit: Cannot determine unit name for aliasing '%s'.\n", unq_orig);
+                    fprintf(stderr, "[ERROR] linkUnit: Cannot determine unit name for aliasing '%s'.\n", pscalPlainName(unq_orig));
                     continue;
                 }
 
@@ -6356,7 +6548,13 @@ Symbol *buildUnitSymbolTable(AST *interface_ast) {
         switch(decl->type) {
             case AST_CONST_DECL: {
                 if (!decl->token) break;
-                Value v = evaluateCompileTimeValue(decl->left); // evaluated constant expression
+                // The constant's value, of its declared type: `X: Real = 3` is 3.0.
+                Value v = evaluateTypedConstant(decl->left, decl->right);
+                if (v.type == TYPE_VOID || v.type == TYPE_UNKNOWN) {
+                    // An array's value: compileUnitInterface() enters it.
+                    freeValue(&v);
+                    break;
+                }
                 sym = malloc(sizeof(Symbol)); /* null check */
                 if (!sym) { fprintf(stderr, "Malloc failed (Symbol) in buildUnitSymbolTable\n"); freeValue(&v); EXIT_FAILURE_HANDLER(); }
 
@@ -6532,20 +6730,47 @@ void toLowerString(char *str) {
 #define PRINT_POINTER_MAX_DEPTH 4
 static PSCAL_PER_THREAD int s_printPointerDepth = 0;
 
-/* The name an enumeration value's ordinal has in its declaration, spelled as
- * the source spells it (Token.display), or NULL when the value has no
- * declaration to look in or the ordinal is outside it. */
-const char *pscalEnumValueName(const Value *v) {
+/* The declaration of the enumeration a value belongs to, or NULL. */
+static AST *enumDeclarationOf(const Value *v) {
     if (!v || VALUE_TYPE(*v) != TYPE_ENUM) return NULL;
     EnumObj *eo = PSCAL_VALUE_PTR(*v, EnumObj);
     if (!eo) return NULL;
     const char *type_name = eo->enum_name ? eo->enum_name
                                           : (eo->enum_meta ? eo->enum_meta->name : NULL);
-    AST *enum_ast = eo->enum_type_def;
-    if (!enum_ast && type_name) enum_ast = lookupType(type_name);
-    int ordinal = eo->ordinal;
-    if (!enum_ast || enum_ast->type != AST_ENUM_TYPE || ordinal < 0 || ordinal >= enum_ast->child_count)
-        return NULL;
+    AST *type = eo->enum_type_def;
+    if (!type && type_name) type = lookupType(type_name);
+    for (int hops = 0; type && type->type != AST_ENUM_TYPE && hops < 8; hops++) {
+        type = type->type != AST_TYPE_DECL && type->type != AST_TYPE_REFERENCE ? NULL : type->left ? type->left : type->right;
+    }
+    return type && type->type == AST_ENUM_TYPE ? type : NULL;
+}
+
+/* How many members the value's enumeration has, or -1 when that isn't known. */
+int pscalEnumMemberCount(const Value *v) {
+    if (v && VALUE_TYPE(*v) == TYPE_ENUM && ENUM_META(*v)) return ENUM_META(*v)->member_count;
+    AST *type = enumDeclarationOf(v);
+    return type ? type->child_count : -1;
+}
+
+int pscalEnumOrdinalOf(const Value *v, const char *name, size_t length) {
+    AST *enum_ast = enumDeclarationOf(v);
+    for (int i = 0; enum_ast && i < enum_ast->child_count; i++) {
+        AST *member = enum_ast->children[i];
+        if (!member || !member->token || !member->token->value) continue;
+        const char *plain = pscalPlainName(member->token->value);
+        if (strlen(plain) == length && strncasecmp(plain, name, length) == 0) return i;
+    }
+    return -1;
+}
+
+/* The name an enumeration value's ordinal has in its declaration, spelled as
+ * the source spells it (Token.display), or NULL when the value has no
+ * declaration to look in or the ordinal is outside it. */
+const char *pscalEnumValueName(const Value *v) {
+    AST *enum_ast = enumDeclarationOf(v);
+    if (!enum_ast) return NULL;
+    int ordinal = PSCAL_VALUE_PTR(*v, EnumObj)->ordinal;
+    if (ordinal < 0 || ordinal >= enum_ast->child_count) return NULL;
     AST *val_node = enum_ast->children[ordinal];
     if (!val_node || !val_node->token || !val_node->token->value) return NULL;
     return val_node->token->display ? val_node->token->display : val_node->token->value;
@@ -7131,6 +7356,7 @@ Value makeCopyOfValue(const Value *src) {
             // field was -- must propagate explicitly.
             po->base_type_node = src_base_type_node;
             po->extent = src_po ? src_po->extent : 0;
+            po->extent_known = src_po && src_po->extent_known;
             po->view_type = src_po ? src_po->view_type : 0;
             if (src_address && src_base_type_node == SERIALIZED_CHAR_PTR_SENTINEL) {
                 const char *text = (const char *)src_address;
@@ -7155,12 +7381,12 @@ Value makeCopyOfValue(const Value *src) {
             if (src_retained_array) {
                 pscalPointerRetainArray(src_retained_array);
                 po->retained_array = src_retained_array;
+                po->inside_element = src_po->inside_element;
             }
             // Same for a pinned string character pointer
             // (PointerObj.retained_string): each copy holds its own pin.
             if (src_po && src_po->retained_string) {
-                pscalObjRetain(&src_po->retained_string->header);
-                atomic_fetch_add_explicit(&src_po->retained_string->pins, 1u, memory_order_relaxed);
+                pscalStoragePin(&src_po->retained_string->header);
                 po->retained_string = src_po->retained_string;
                 po->string_index = src_po->string_index;
                 po->string_index_is_codepoint = src_po->string_index_is_codepoint;
@@ -7213,19 +7439,14 @@ Value makeCopyOfValue(const Value *src) {
 // every one of these structs embeds `ObjHeader header` as its first member
 // (verified: StringObj/SetObj/RecordObj/EnumObj/ArrayObj), so `&x->header`
 // is always a valid ObjHeader*.
-// The CoW header of `target`'s payload, or NULL when it is not CoW-eligible;
-// `*out_pins` gets the payload's character-pointer pins (strings only).
-static ObjHeader *valueCowHeader(const Value *target, uint32_t *out_pins) {
+// The CoW header of `target`'s payload, or NULL when it is not CoW-eligible.
+static ObjHeader *valueCowHeader(const Value *target) {
     ObjHeader *hdr = NULL;
-    uint32_t pins = 0;
     switch (target->type) {
         case TYPE_STRING:
         case TYPE_UNICODE_STRING: {
             StringObj *s = PSCAL_VALUE_PTR(*target, StringObj);
-            if (s) {
-                hdr = &s->header;
-                pins = atomic_load_explicit(&s->pins, memory_order_acquire);
-            }
+            if (s) hdr = &s->header;
             break;
         }
         case TYPE_SET: {
@@ -7235,10 +7456,7 @@ static ObjHeader *valueCowHeader(const Value *target, uint32_t *out_pins) {
         }
         case TYPE_RECORD: {
             RecordObj *r = PSCAL_VALUE_PTR(*target, RecordObj);
-            if (r) {
-                hdr = &r->header;
-                pins = atomic_load_explicit(&r->pins, memory_order_acquire);
-            }
+            if (r) hdr = &r->header;
             break;
         }
         case TYPE_ENUM: {
@@ -7260,10 +7478,7 @@ static ObjHeader *valueCowHeader(const Value *target, uint32_t *out_pins) {
             // CoW-cloning a dynamic array on write would silently turn
             // that into value semantics -- a regression, not a fix.
             ArrayObj *a = PSCAL_VALUE_PTR(*target, ArrayObj);
-            if (a && !a->is_dynamic) {
-                hdr = &a->header;
-                pins = atomic_load_explicit(&a->pins, memory_order_acquire);
-            }
+            if (a && !a->is_dynamic) hdr = &a->header;
             break;
         }
         // Permanent exemption: TYPE_FILE's OS handle is identity-bearing
@@ -7283,7 +7498,6 @@ static ObjHeader *valueCowHeader(const Value *target, uint32_t *out_pins) {
             break;
     }
 
-    *out_pins = pins;
     return hdr;
 }
 
@@ -7323,14 +7537,12 @@ void valueEnsureUnique(Value *target) {
     // independently decide "still shared, clone it", then stomp on each
     // other's install/release (confirmed as a real heap-corruption crash
     // under a multithreaded stress test before this lock was added).
-    // Character pointers into a string (`pins`) keep it alive without
-    // owning its text; only another Value sharing it forces the clone.
+    // Addresses into it (`pins`) keep the payload alive without owning its
+    // value; only another Value sharing it forces the clone.
     bool lock = pscalCellLocksNeeded();
     if (lock) pthread_mutex_lock(&value_cell_mutex);
 
-    uint32_t pins = 0;
-    ObjHeader *hdr = valueCowHeader(target, &pins);
-    if (hdr && atomic_load_explicit(&hdr->refcount, memory_order_acquire) > 1u + pins) {
+    if (pscalStorageShares(valueCowHeader(target))) {
         Value fresh = makeCopyOfValue(target);
         freeValue(target);
         *target = fresh;
@@ -7353,14 +7565,34 @@ static bool valueTypeIsImmediate(VarType t) {
     }
 }
 
+// A string of fixed length keeps its characters' places, for addresses of them
+// that are about (a VAR parameter for r.name[1]), as vmStoreFixedString does it
+// for the string by itself. False if there are none.
+static bool assignPinnedText(struct VM_s *vm, Value *dst, const Value *src) {
+    if (dst->type != TYPE_STRING || src->type != TYPE_STRING) return false;
+    StringObj *to = PSCAL_VALUE_PTR(*dst, StringObj), *from = PSCAL_VALUE_PTR(*src, StringObj);
+    if (!to || !from || !to->buffer || !from->buffer || to->max_length <= 0 ||
+        atomic_load_explicit(&to->pins, memory_order_acquire) == 0) {
+        return false;
+    }
+    if (to == from) return true;
+    vmOwnCellForWrite(vm, dst);
+    to = PSCAL_VALUE_PTR(*dst, StringObj);
+    size_t room = (size_t)to->max_length;
+    strncpy(to->buffer, from->buffer, room);
+    to->buffer[room] = '\0';
+    return true;
+}
+
 // One leaf of an in-place aggregate assignment: *dst becomes a copy of *src.
 // Same locking as vm.c's replaceValueCell (a reader on another thread may be
 // snapshotting this cell).
-static void assignAggregateLeaf(Value *dst, const Value *src) {
+static void assignAggregateLeaf(struct VM_s *vm, Value *dst, const Value *src) {
     if (dst->type == src->type && valueTypeIsImmediate(dst->type)) {
         dst->bits = src->bits;
         return;
     }
+    if (vm && assignPinnedText(vm, dst, src)) return;
     Value copy = makeCopyOfValue(src);
     pthread_mutex_lock(&value_cell_mutex);
     pthread_mutex_lock(&dynamic_array_refcount_mutex);
@@ -7407,19 +7639,23 @@ static bool arrayShapesMatch(const ArrayObj *a, const ArrayObj *b, size_t *out_t
     return true;
 }
 
-static void assignArrayElements(ArrayObj *dst, const ArrayObj *src, size_t total) {
+static void assignArrayElements(struct VM_s *vm, ArrayObj *dst, const ArrayObj *src, size_t total) {
     if (dst->is_packed) {
         if (total > 0) memmove(dst->raw, src->raw, total);
         return;
     }
     for (size_t i = 0; i < total; i++) {
-        if (!valueAssignAggregateInPlace(&dst->elements[i], &src->elements[i])) {
-            assignAggregateLeaf(&dst->elements[i], &src->elements[i]);
+        if (!valueAssignAggregateInPlaceFor(vm, &dst->elements[i], &src->elements[i])) {
+            assignAggregateLeaf(vm, &dst->elements[i], &src->elements[i]);
         }
     }
 }
 
 bool valueAssignAggregateInPlace(Value *target, const Value *src) {
+    return valueAssignAggregateInPlaceFor(NULL, target, src);
+}
+
+bool valueAssignAggregateInPlaceFor(struct VM_s *vm, Value *target, const Value *src) {
     if (!target || !src || target->type != src->type) return false;
 
     if (target->type == TYPE_RECORD) {
@@ -7428,13 +7664,15 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
         if (!dst || !from) return false;
         if (dst == from) return true; // r := r
         // Retain-shared (copyValueForStack) or otherwise aliased storage must
-        // be cloned, not written: the caller's replacement path does that.
+        // be cloned, not written: the caller's replacement path does that,
+        // or vmOwnCellForWrite.
         // Pointers to its variant fields (pins) are not sharers: they are
         // to see what is assigned.
-        if (atomic_load_explicit(&dst->header.refcount, memory_order_acquire) !=
-                1u + atomic_load_explicit(&dst->pins, memory_order_acquire) ||
-            !recordShapesMatch(dst->fields, from->fields)) {
-            return false;
+        if (!recordShapesMatch(dst->fields, from->fields)) return false;
+        if (pscalStorageShares(&dst->header)) {
+            if (!vm) return false;
+            vmOwnCellForWrite(vm, target);
+            dst = PSCAL_VALUE_PTR(*target, RecordObj);
         }
         RecordOverlay *dov = recordOverlayOf(dst), *sov = recordOverlayOf(from);
         if ((dov == NULL) != (sov == NULL) ||
@@ -7454,8 +7692,8 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
             Value *dv = d->storage ? d->storage : &d->value;
             const Value *sv = fieldValueStorageConst(s);
             if (!dv || !sv) continue;
-            if (!valueAssignAggregateInPlace(dv, sv)) {
-                assignAggregateLeaf(dv, sv);
+            if (!valueAssignAggregateInPlaceFor(vm, dv, sv)) {
+                assignAggregateLeaf(vm, dv, sv);
             }
         }
         return true;
@@ -7468,21 +7706,22 @@ bool valueAssignAggregateInPlace(Value *target, const Value *src) {
         if (!dst || !from || dst->is_dynamic || from->is_dynamic) return false;
         if (dst == from) return true;
         size_t total = 0;
+        if (!arrayShapesMatch(dst, from, &total)) return false;
         /* A pin is not a share: a pointer into the array (p := @a[k]) is to
          * see what is assigned to it. */
-        if (atomic_load_explicit(&dst->header.refcount, memory_order_acquire) >
-                1u + atomic_load_explicit(&dst->pins, memory_order_acquire) ||
-            !arrayShapesMatch(dst, from, &total)) {
-            return false;
+        if (pscalStorageShares(&dst->header)) {
+            if (!vm) return false;
+            vmOwnCellForWrite(vm, target);
+            dst = PSCAL_VALUE_PTR(*target, ArrayObj);
         }
-        assignArrayElements(dst, from, total);
+        assignArrayElements(vm, dst, from, total);
         return true;
     }
 
     return false;
 }
 
-bool valueAssignArrayElementsInPlace(Value *target, const Value *src) {
+bool valueAssignArrayElementsInPlaceFor(struct VM_s *vm, Value *target, const Value *src) {
     if (!target || !src || target->type != TYPE_ARRAY || src->type != TYPE_ARRAY) return false;
     ArrayObj *dst = PSCAL_VALUE_PTR(*target, ArrayObj);
     ArrayObj *from = PSCAL_VALUE_PTR(*src, ArrayObj);
@@ -7490,7 +7729,7 @@ bool valueAssignArrayElementsInPlace(Value *target, const Value *src) {
     if (dst == from) return true;
     size_t total = 0;
     if (!arrayShapesMatch(dst, from, &total)) return false;
-    assignArrayElements(dst, from, total);
+    assignArrayElements(vm, dst, from, total);
     return true;
 }
 
@@ -7526,33 +7765,19 @@ Value copyDynamicArraySnapshotValue(const Value *src) {
  * covers), so when a caller has fewer indices than `src->dimensions`, the
  * VM must treat them as selecting a sub-array rather than a final scalar.
  *
- * Two distinct storage shapes can both report dimensions > 1, and they need
- * different handling:
+ * The storage is one contiguous buffer over all dimensions (a static
+ * array[a..b, c..d] of T, T an array or not; the rows of an `array of array`
+ * are arrays of their own, each with one dimension). The view shares (does
+ * not copy) lower_bounds/upper_bounds and the elements with `src` via pointer
+ * arithmetic -- dims [consumed_dims, dims) are a contiguous suffix of src's
+ * own bounds arrays, and the sub-array's data is a contiguous sub-range of
+ * src's own flat buffer -- and shares src's refcount (incrementing it) so the
+ * underlying storage stays alive exactly as long as any alias of it does.
  *
- *  - Jagged (`src->element_type == TYPE_ARRAY`, i.e. a declared
- *    `array of array of X`): resizeDynamicArrayValue's multi-arg SetLength
- *    cascade gives the outer array_val exactly `lengths[0]` slots, each
- *    already an independent, fully-formed nested array Value. A partial
- *    index here can only ever consume exactly the outer dimension (there is
- *    no flat index space spanning jagged levels to combine further indices
- *    into) -- the result is simply that slot, shared via the same
- *    snapshot/refcount convention as any other read of a dynamic array
- *    field (copyDynamicArraySnapshotValue).
- *
- *  - Genuinely flat multi-dimensional storage (e.g. a static
- *    array[a..b, c..d] of Scalar): array_val is one contiguous buffer over
- *    all dims. The view shares (does not copy) lower_bounds/upper_bounds
- *    and array_val/array_raw with `src` via pointer arithmetic -- dims
- *    [consumed_dims, dims) are a contiguous suffix of src's own bounds
- *    arrays, and the sub-array's data is a contiguous sub-range of src's
- *    own flat buffer -- and shares src's refcount (incrementing it) so the
- *    underlying storage stays alive exactly as long as any alias of it does.
- *
- * Returns false if the src/out arguments are unusable, or (for the jagged
- * case) if consumed_dims != 1 -- callers should treat either as an internal
- * error. On a false return with *out_of_bounds set, one of the consumed
- * indices was outside its dimension's bounds (caller should raise the
- * normal "array index out of bounds" runtime error). */
+ * Returns false if the src/out arguments are unusable -- callers should treat
+ * that as an internal error. On a false return with *out_of_bounds set, one
+ * of the consumed indices was outside its dimension's bounds (caller should
+ * raise the normal "array index out of bounds" runtime error). */
 bool makeDynamicArraySliceValue(const Value *src, int consumed_dims, const int *indices,
                                  Value *out, bool *out_of_bounds) {
     if (out_of_bounds) *out_of_bounds = false;
@@ -7561,22 +7786,6 @@ bool makeDynamicArraySliceValue(const Value *src, int consumed_dims, const int *
         consumed_dims >= s->dimensions ||
         !s->lower_bounds || !s->upper_bounds) {
         return false;
-    }
-
-    if (s->element_type == TYPE_ARRAY) {
-        if (consumed_dims != 1) {
-            return false;
-        }
-        if (indices[0] < s->lower_bounds[0] || indices[0] > s->upper_bounds[0]) {
-            if (out_of_bounds) *out_of_bounds = true;
-            return false;
-        }
-        if (!s->elements) {
-            return false;
-        }
-        int slot = indices[0] - s->lower_bounds[0];
-        *out = copyDynamicArraySnapshotValue(&s->elements[slot]);
-        return true;
     }
 
     long long inner_size = 1;
@@ -7992,13 +8201,6 @@ void resetTextAttributes(FILE* stream) {
     }
 }
 
-static Symbol* lookupTextAttrSymbol(void) {
-    if (!globalSymbols) {
-        return NULL;
-    }
-    return hashTableLookup(globalSymbols, "textattr");
-}
-
 uint8_t computeCurrentTextAttr(void) {
     uint8_t fg = (uint8_t)(gCurrentTextColor & 0x0F);
 
@@ -8013,15 +8215,6 @@ uint8_t computeCurrentTextAttr(void) {
         attr |= 0x80;
     }
     return attr;
-}
-
-void syncTextAttrSymbol(void) {
-    Symbol* sym = lookupTextAttrSymbol();
-    if (!sym || !sym->value) {
-        return;
-    }
-    sym->value->type = TYPE_BYTE;
-    SET_INT_VALUE(sym->value, computeCurrentTextAttr());
 }
 
 void markTextAttrDirty(void) {
@@ -8040,8 +8233,5 @@ void setCurrentTextAttrFromByte(uint8_t attr) {
     gCurrentTextBackground = bg;
     gCurrentBgIsExt = false;
     gCurrentTextBlink = blink;
-    gTextAttrInitialized = true;
-
     markTextAttrDirty();
-    syncTextAttrSymbol();
 }

@@ -28,7 +28,6 @@ typedef struct {
     bool gCurrentTextBlink;
     bool gConsoleAttrDirty;
     bool gConsoleAttrDirtyFromReset;
-    bool gTextAttrInitialized;
     int gWindowLeft;
     int gWindowTop;
     int gWindowRight;

@@ -125,7 +125,17 @@
 /* format_ver 8: each serialized token carries a second string, an
  * identifier's source spelling (Token.display), so an enumeration value
  * prints as declared. A format-7 reader would take it for the next field. */
-#define PSB3_FORMAT_VERSION 8u
+/* format_ver 9: an object of Rea has one slot for its methods' table and not two
+ * (its class declares the field, and a hidden one stood before it), so a field's
+ * number in a format-8 file means the field before it to this VM, and the other way
+ * round. INIT_FIELD_ARRAY16 is new in 9 as well.
+ * Also in 9: a routine declared inside others names all of them, and not only the
+ * one it is in, which the reader took for the first routine of that name. */
+#define PSB3_FORMAT_VERSION 9u
+
+unsigned pscalBytecodeFileFormat(void) {
+    return PSB3_FORMAT_VERSION;
+}
 
 /* Header `flags` layout. Bits 11..31 are still reserved and written 0.
  *
@@ -170,7 +180,7 @@
 #define PSB3_SEC_TYPE  PSB3_FOURCC('T', 'Y', 'P', 'E')
 #define PSB3_SEC_BMAP  PSB3_FOURCC('B', 'M', 'A', 'P')
 #define PSB3_SEC_META  PSB3_FOURCC('M', 'E', 'T', 'A')
-#define PSB3_SEC_FILE  PSB3_FOURCC('F', 'I', 'L', 'E') /* optional, cache only */
+#define PSB3_SEC_FILE  PSB3_FOURCC('F', 'I', 'L', 'E') /* optional */
 /* Optional: variables the compiler entered in the global table itself, with
  * no DEFINE_GLOBAL in the code -- a Pascal unit's interface variables and the
  * exception globals a raising unit adds. A run straight after the compile finds
@@ -773,7 +783,7 @@ static bool readPointerValue(Cursor* in, Value* out);
 static bool writeRecordValue(ByteBuf* out, const Value* v);
 static bool readRecordValue(Cursor* in, Value* out);
 static void countProceduresRecursive(HashTable* table, int* count);
-static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table);
+static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table, const ByteBuf* inside);
 static void writeShallowTypeAst(ByteBuf* out, const AST* node, int depth);
 static AST* readShallowTypeAst(Cursor* in, int depth);
 static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_version);
@@ -885,7 +895,6 @@ static void resetChunk(BytecodeChunk* chunk, int read_consts) {
     }
     pscalReleaseChunkCode(chunk);
     free(chunk->lines);
-    for (int i = 0; i < chunk->file_span_count; ++i) free(chunk->file_spans[i].path);
     free(chunk->file_spans);
     free(chunk->constants);
     free(chunk->builtin_lowercase_indices);
@@ -1329,12 +1338,8 @@ static AST* readShallowTypeAst(Cursor* in, int depth) {
 }
 
 /* Value payloads, little-endian (VM 2.0 plan §5.2: "reals as IEEE754 bits").
- * TYPE_LONG_DOUBLE is stored as a plain f64: every deployment target in the
- * fleet already has sizeof(long double) == sizeof(double) (ARM64 macOS and
- * Linux), so this is lossless there; on a hypothetical 80-bit-extended-double
- * host it truncates precision, which is the accepted risk-register trade
- * documented in Docs/pscal_vm2_plan.md §9 (TYPE_LONG_DOUBLE is rare in
- * generated code per Phase 4's own note). */
+ * TYPE_LONG_DOUBLE has 53, 64 or 113 bits, by the machine: it is stored as
+ * C's hexadecimal text, which keeps them all and is read anywhere. */
 
 // How many elements the codec stores for an array with these bounds: the
 // product of the dimension spans, and 0 for an array with no dimensions (an
@@ -1377,8 +1382,12 @@ static bool writeValue(ByteBuf* out, const Value* v) {
             bufF32LE(out, VAL_REAL32(*v)); break;
         case TYPE_REAL:
             bufF64LE(out, VAL_REAL64(*v)); break;
-        case TYPE_LONG_DOUBLE:
-            bufF64LE(out, (double)VAL_REAL_LD(*v)); break;
+        case TYPE_LONG_DOUBLE: {
+            char text[64];
+            int length = snprintf(text, sizeof(text), "%La", VAL_REAL_LD(*v));
+            bufLenPrefixedBytes(out, text, (size_t)length);
+            break;
+        }
         case TYPE_CHAR:
         case TYPE_WIDECHAR:
             bufU32LE(out, (uint32_t)AS_CHAR(*v)); break;
@@ -1395,12 +1404,14 @@ static bool writeValue(ByteBuf* out, const Value* v) {
         case TYPE_STRING:
         case TYPE_UNICODE_STRING: {
             /* varint length prefix; NULL vs empty string distinguished by a
-             * leading presence byte (varint length alone can't represent -1). */
+             * leading presence byte (varint length alone can't represent -1),
+             * which is 2 with the room of a Pascal string[N] behind it. */
             StringObj *str_obj = PSCAL_VALUE_PTR(*v, StringObj);
             const char *buf = (str_obj && str_obj->buffer) ? str_obj->buffer : NULL;
-            uint8_t present = buf ? 1 : 0;
-            bufU8(out, present);
-            if (present) bufLenPrefixedBytes(out, buf, strlen(buf));
+            bool limited = buf && str_obj->max_length > 0;
+            bufU8(out, limited ? 2 : buf ? 1 : 0);
+            if (limited) bufVarint(out, (uint64_t)str_obj->max_length);
+            if (buf) bufLenPrefixedBytes(out, buf, strlen(buf));
             break;
         }
         case TYPE_NIL:
@@ -1607,43 +1618,59 @@ static bool readLinesSection(Cursor* in, BytecodeChunk* chunk) {
     return true;
 }
 
-/* FILE: where the code of each module starts, and its path (empty: the
- * program's own file). `names_only` keeps just each file's name, for a bundle:
- * its run-time errors name the module a stop is in, and the directories are
- * the writer's machine's. */
+/* FILE: the paths of the files that the code comes from, and where each file's code starts: how far behind the start
+ * before, and which path, 0 for the program's own file. `names_only` keeps just each file's name, for whatever may go
+ * to another machine: its run-time errors name the module a stop is in, and the directories are the writer's. */
 static void writeFileSection(ByteBuf* out, const BytecodeChunk* chunk, bool names_only) {
-    bufVarint(out, (uint64_t)chunk->file_span_count);
-    for (int i = 0; i < chunk->file_span_count; ++i) {
-        const char* path = chunk->file_spans[i].path ? chunk->file_spans[i].path : "";
-        if (names_only) {
-            const char* slash = strrchr(path, '/');
-            if (slash) path = slash + 1;
-        }
-        bufVarint(out, (uint64_t)chunk->file_spans[i].start);
+    int count = chunk->file_span_count;
+    const char** paths = (const char**)malloc(sizeof(*paths) * (size_t)count);
+    int* which = (int*)malloc(sizeof(*which) * (size_t)count);
+    int path_count = 0;
+    if (!paths || !which) count = 0;
+    for (int i = 0; i < count; ++i) {
+        const char* path = chunk->file_spans[i].path; /* interned, so the pointer tells them apart */
+        int at = 0;
+        while (path && at < path_count && paths[at] != path) at++;
+        if (path && at == path_count) paths[path_count++] = path;
+        which[i] = path ? at + 1 : 0;
+    }
+    bufVarint(out, (uint64_t)path_count);
+    for (int i = 0; i < path_count; ++i) {
+        const char* slash = names_only ? strrchr(paths[i], '/') : NULL;
+        const char* path = slash ? slash + 1 : paths[i];
         bufLenPrefixedBytes(out, path, strlen(path));
     }
+    bufVarint(out, (uint64_t)count);
+    for (int i = 0; i < count; ++i) {
+        bufVarint(out, (uint64_t)(chunk->file_spans[i].start - (i ? chunk->file_spans[i - 1].start : 0)));
+        bufVarint(out, (uint64_t)which[i]);
+    }
+    free(paths);
+    free(which);
 }
 
 static void readFileSection(Cursor* in, BytecodeChunk* chunk) {
-    uint64_t n = curVarint(in);
-    if (in->error || n > (uint64_t)chunk->count) return;
-    struct BytecodeFileSpan* spans = (struct BytecodeFileSpan*)calloc((size_t)n + 1, sizeof(*spans));
-    if (!spans) return;
-    int got = 0;
-    for (; (uint64_t)got < n; ++got) {
-        uint64_t start = curVarint(in);
+    uint64_t path_count = curVarint(in);
+    if (in->error || path_count > (uint64_t)chunk->count) return;
+    const char** paths = (const char**)calloc((size_t)path_count + 1, sizeof(*paths));
+    for (uint64_t i = 0; paths && i < path_count && !in->error; ++i) {
         char* path = curLenPrefixedString(in, NULL);
-        if (in->error || !path || start > (uint64_t)chunk->count) {
-            free(path);
-            break;
-        }
-        if (!path[0]) {
-            free(path);
-            path = NULL;
-        }
-        spans[got].start = (int)start;
-        spans[got].path = path;
+        paths[i + 1] = path ? pscalInternName(path) : NULL;
+        free(path);
     }
+    uint64_t n = curVarint(in);
+    struct BytecodeFileSpan* spans = NULL;
+    if (paths && !in->error && n <= (uint64_t)chunk->count) spans = calloc((size_t)n + 1, sizeof(*spans));
+    uint64_t start = 0;
+    int got = 0;
+    for (; spans && (uint64_t)got < n; ++got) {
+        uint64_t step = curVarint(in), which = curVarint(in);
+        if (in->error || step > (uint64_t)chunk->count - start || which > path_count) break;
+        start += step;
+        spans[got].start = (int)start;
+        spans[got].path = paths[which];
+    }
+    free(paths);
     chunk->file_spans = spans;
     chunk->file_span_count = got;
 }
@@ -1759,7 +1786,7 @@ static bool writeProcsSection(ByteBuf* out) {
     int proc_count = 0;
     countProceduresRecursive(procedure_table, &proc_count);
     bufVarint(out, (uint64_t)proc_count);
-    writeProcedureEntriesRecursive(out, procedure_table);
+    writeProcedureEntriesRecursive(out, procedure_table, NULL);
 
     int const_sym_count = 0;
     if (globalSymbols) {
@@ -2277,8 +2304,8 @@ static void hashValue(uint64_t* hash, const Value* v, ChunkHashContext* ctx) {
             break;
         }
         case TYPE_LONG_DOUBLE: {
-            long double r_val = VAL_REAL_LD(*v);
-            fnv1aUpdate(hash, &r_val, sizeof(r_val));
+            double d_val = (double)VAL_REAL_LD(*v); /* the same on every machine, with no padding in it */
+            fnv1aUpdate(hash, &d_val, sizeof(d_val));
             break;
         }
         case TYPE_CHAR: {
@@ -2472,8 +2499,10 @@ static bool readValueNested(Cursor* in, Value* out) {
             SET_REAL_VALUE(out, tmp);
             break; }
         case TYPE_LONG_DOUBLE: {
-            double tmp = curF64LE(in);
-            SET_REAL_VALUE(out, (long double)tmp);
+            char* text = curLenPrefixedString(in, NULL);
+            if (!text) return false;
+            SET_REAL_VALUE(out, strtold(text, NULL));
+            free(text);
             break; }
         case TYPE_CHAR: {
             char c_val = (char)curU32LE(in);
@@ -2499,13 +2528,19 @@ static bool readValueNested(Cursor* in, Value* out) {
         case TYPE_STRING:
         case TYPE_UNICODE_STRING: {
             uint8_t present = curU8(in);
-            if (in->error) return false;
-            StringObj *str_obj = pscalStringObjCreate(-1, out->type);
+            uint64_t room = present == 2 ? curVarint(in) : 0;
+            if (in->error || present > 2 || (present == 2 && (room == 0 || room > 255))) return false;
+            StringObj *str_obj = pscalStringObjCreate(room ? (int)room : -1, out->type);
             pscalValueSetHeapPtrBits(out, str_obj);
             if (present) {
                 size_t len = 0;
                 str_obj->buffer = curLenPrefixedString(in, &len);
-                if (in->error || !str_obj->buffer) return false;
+                if (in->error || !str_obj->buffer || (room && len > room)) return false;
+                if (room) {
+                    char *wider = realloc(str_obj->buffer, (size_t)room + 1);
+                    if (!wider) return false;
+                    str_obj->buffer = wider;
+                }
             } else {
                 str_obj->buffer = NULL;
             }
@@ -2744,82 +2779,91 @@ typedef struct {
     char* parent_name;
 } EnclosingFixup;
 
-static Symbol* findProcedureSymbolDeep(HashTable* table, const char* name) {
+/* The symbol a cached procedure entry describes: the non-alias routine of exactly
+ * that name in `table`, or NULL when there is none.
+ *
+ * The writer skips aliases, so every entry was written from a real routine under
+ * its own name. By the time a cache is loaded the frontend has already parsed the
+ * source and registered its routines, aliases included, and an alias can sit under
+ * the entry's name in front of the routine (hashTableInsert prepends) or instead of
+ * it. Following that alias applied the entry to whatever it points at: a free
+ * function `gadget` landed on class Gadget's constructor `gadget.gadget`,
+ * overwriting its address, type and arity. When no routine of the name exists --
+ * nothing was parsed (pscalvm), or the compiler made the routine after parsing, as
+ * compileDefinedFunction does for a definition the parse did not register -- the
+ * caller creates it, at the head of the bucket just as the compiler did. */
+static Symbol* findCachedRoutineSymbol(HashTable* table, const char* name) {
     if (!table || !name) return NULL;
-    Symbol* sym = hashTableLookup(table, name);
-    if (sym) {
-        return resolveSymbolAlias(sym);
-    }
-    for (int i = 0; i < HASHTABLE_SIZE; i++) {
-        for (Symbol* iter = table->buckets[i]; iter; iter = iter->next) {
-            if (iter->type_def && iter->type_def->symbol_table) {
-                HashTable* nested = (HashTable*)iter->type_def->symbol_table;
-                Symbol* found = findProcedureSymbolDeep(nested, name);
-                if (found) {
-                    return resolveSymbolAlias(found);
-                }
-            }
+    char lower[MAX_SYMBOL_LENGTH];
+    strncpy(lower, name, sizeof(lower) - 1);
+    lower[sizeof(lower) - 1] = '\0';
+    toLowerString(lower);
+    for (Symbol* sym = table->buckets[hashFunctionName(lower)]; sym; sym = sym->next) {
+        if (!sym->is_alias && sym->name && strcmp(sym->name, lower) == 0) {
+            return sym;
         }
     }
     return NULL;
 }
 
-static HashTable* findProcedureScope(HashTable* table,
-                                     const char* parent_name,
-                                     Symbol** out_parent) {
-    if (out_parent) {
-        *out_parent = NULL;
+/* The routine that `path` names (routinePath), or NULL. */
+static Symbol* findRoutineByPath(const char* path) {
+    HashTable* table = procedure_table;
+    Symbol* found = NULL;
+    while (*path) {
+        char name[MAX_SYMBOL_LENGTH];
+        size_t length = strcspn(path, "\n");
+        snprintf(name, sizeof(name), "%.*s", (int)length, path);
+        found = findCachedRoutineSymbol(table, name);
+        if (!found) return NULL;
+        table = found->type_def ? (HashTable*)found->type_def->symbol_table : NULL;
+        path += length;
+        if (*path) path++;
     }
-    if (!table) {
-        return NULL;
-    }
-    if (!parent_name || parent_name[0] == '\0') {
-        return table;
-    }
+    return found;
+}
 
-    Symbol* parent = findProcedureSymbolDeep(table, parent_name);
-    if (!parent) {
-        return NULL;
-    }
+/* The table of the routines declared inside `routine`, made if there is none. */
+static HashTable* routineScope(Symbol* routine) {
+    if (!routine) return NULL;
+    if (!routine->type_def) routine->type_def = newASTNode(AST_PROCEDURE_DECL, NULL);
+    if (routine->type_def && !routine->type_def->symbol_table) routine->type_def->symbol_table = (Symbol*)createScopeTable();
+    return routine->type_def ? (HashTable*)routine->type_def->symbol_table : NULL;
+}
 
-    if (!parent->type_def) {
-        parent->type_def = newASTNode(AST_PROCEDURE_DECL, NULL);
-        if (!parent->type_def) {
-            return NULL;
-        }
-    }
-    if (!parent->type_def->symbol_table) {
-        HashTable* nested = createScopeTable();
-        if (!nested) {
-            return NULL;
-        }
-        parent->type_def->symbol_table = (Symbol*)nested;
-    }
-    if (!parent->type_def->symbol_table) {
-        return NULL;
-    }
-
-    if (out_parent) {
-        *out_parent = parent;
-    }
-    return (HashTable*)parent->type_def->symbol_table;
+/* The routines declared inside `routine`, or NULL. Not those of one without code: a
+ * method of a module's class is in the table as `c.go`, compiled, and as `m.c.go`,
+ * declared, and both have the same table of routines inside. */
+static HashTable* routinesInside(const Symbol* routine) {
+    return routine->is_defined && routine->type_def ? (HashTable*)routine->type_def->symbol_table : NULL;
 }
 
 static void countProceduresRecursive(HashTable* table, int* count) {
     if (!table || !count) return;
     for (int i = 0; i < HASHTABLE_SIZE; i++) {
         for (Symbol* sym = table->buckets[i]; sym; sym = sym->next) {
-            if (!sym || sym->is_alias) continue;
+            if (sym->is_alias) continue;
             (*count)++;
-            if (sym->type_def && sym->type_def->symbol_table) {
-                HashTable* nested = (HashTable*)sym->type_def->symbol_table;
-                countProceduresRecursive(nested, count);
-            }
+            countProceduresRecursive(routinesInside(sym), count);
         }
     }
 }
 
-static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table) {
+/* The routine and those around it, outermost first, a line feed between: the
+ * name alone is not enough, as two routines may each have their own `x`. */
+static void routinePath(ByteBuf* path, Symbol* routine) {
+    Symbol* around = resolveSymbolAlias(routine->enclosing);
+    if (around && around->name) {
+        routinePath(path, around);
+        bufU8(path, '\n');
+    }
+    bufBytes(path, routine->name, strlen(routine->name));
+}
+
+enum { ENCLOSING_NONE, ENCLOSING_HAS_IT, ENCLOSING_ELSEWHERE };
+
+/* `inside` is the path of the routine whose table this is, NULL for the table of all. */
+static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table, const ByteBuf* inside) {
     if (!table) return true;
     for (int i = 0; i < HASHTABLE_SIZE; i++) {
         for (Symbol* sym = table->buckets[i]; sym; sym = sym->next) {
@@ -2840,10 +2884,18 @@ static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table) {
             bufU8(out, sym->closure_captures ? 1 : 0);
             bufU8(out, sym->closure_escapes ? 1 : 0);
             Symbol* enclosing = resolveSymbolAlias(sym->enclosing);
-            uint8_t has_enclosing = (enclosing && enclosing->name) ? 1 : 0;
-            bufU8(out, has_enclosing);
-            if (has_enclosing) {
-                bufLenPrefixedBytes(out, enclosing->name, strlen(enclosing->name));
+            /* A method of a type declared inside a routine (`fn label() { type Tag
+             * { fn shout() ... } }`) is in the top table, with that routine as its
+             * enclosing one, and may come before it. */
+            bool elsewhere = !inside && enclosing && enclosing->name;
+            bufU8(out, inside ? ENCLOSING_HAS_IT : elsewhere ? ENCLOSING_ELSEWHERE : ENCLOSING_NONE);
+            if (inside) bufLenPrefixedBytes(out, inside->data, inside->len);
+            if (elsewhere) {
+                ByteBuf path;
+                bufInit(&path);
+                routinePath(&path, enclosing);
+                bufLenPrefixedBytes(out, path.data, path.len);
+                bufFree(&path);
             }
             for (int uv = 0; uv < sym->upvalue_count; uv++) {
                 bufU8(out, sym->upvalues[uv].index);
@@ -2866,9 +2918,18 @@ static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table) {
                     writeShallowTypeAst(out, param ? param->right : NULL, 0);
                 }
             }
-            if (sym->type_def && sym->type_def->symbol_table) {
-                HashTable* nested = (HashTable*)sym->type_def->symbol_table;
-                if (!writeProcedureEntriesRecursive(out, nested)) return false;
+            HashTable* nested = routinesInside(sym);
+            if (nested) {
+                ByteBuf path;
+                bufInit(&path);
+                if (inside) {
+                    bufBytes(&path, inside->data, inside->len);
+                    bufU8(&path, '\n');
+                }
+                bufBytes(&path, sym->name, strlen(sym->name));
+                bool written = writeProcedureEntriesRecursive(out, nested, &path);
+                bufFree(&path);
+                if (!written) return false;
             }
         }
     }
@@ -2993,33 +3054,6 @@ void restoreProcedureConstructorAliases(HashTable* table) {
     restoreConstructorAliasesImpl(table);
 }
 
-/* The symbol a cached procedure entry describes: the non-alias routine of exactly
- * that name in `table`, or NULL when there is none.
- *
- * The writer skips aliases, so every entry was written from a real routine under
- * its own name. By the time a cache is loaded the frontend has already parsed the
- * source and registered its routines, aliases included, and an alias can sit under
- * the entry's name in front of the routine (hashTableInsert prepends) or instead of
- * it. Following that alias applied the entry to whatever it points at: a free
- * function `gadget` landed on class Gadget's constructor `gadget.gadget`,
- * overwriting its address, type and arity. When no routine of the name exists --
- * nothing was parsed (pscalvm), or the compiler made the routine after parsing, as
- * compileDefinedFunction does for a definition the parse did not register -- the
- * caller creates it, at the head of the bucket just as the compiler did. */
-static Symbol* findCachedRoutineSymbol(HashTable* table, const char* name) {
-    if (!table || !name) return NULL;
-    char lower[MAX_SYMBOL_LENGTH];
-    strncpy(lower, name, sizeof(lower) - 1);
-    lower[sizeof(lower) - 1] = '\0';
-    toLowerString(lower);
-    for (Symbol* sym = table->buckets[hashFunctionName(lower)]; sym; sym = sym->next) {
-        if (!sym->is_alias && sym->name && strcmp(sym->name, lower) == 0) {
-            return sym;
-        }
-    }
-    return NULL;
-}
-
 static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_version) {
     (void)chunk_version; /* PSB3 hard cutover: no pre-PSB3 procedure layouts to branch on. */
     EnclosingFixup* fixups = NULL;
@@ -3064,23 +3098,13 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
 
         Symbol* parent_sym = NULL;
         HashTable* scope_table = procedure_table;
-        if (has_enclosing) {
-            /* A method of a type declared inside a routine (`fn label() { type Tag
-             * { fn shout() ... } }`) sits in the top table with that routine as its
-             * enclosing one, and may come before it. With nothing parsed (a bundle,
-             * pscalvm) the routine is not there yet: the load stopped, "PROC
-             * section: malformed data". File it at the top, as written, and set
-             * its enclosing routine by name with the other fixups below. A routine
-             * in another's own table always comes after it. */
-            if (!findProcedureSymbolDeep(procedure_table, enclosing_name)) {
-                scope_table = procedure_table;
-                parent_sym = NULL;
-            } else {
-                scope_table = findProcedureScope(procedure_table, enclosing_name, &parent_sym);
-            }
-            if (!scope_table || (!parent_sym && scope_table != procedure_table)) {
+        if (has_enclosing == ENCLOSING_HAS_IT) {
+            /* Those around a routine come before it. */
+            parent_sym = findRoutineByPath(enclosing_name);
+            scope_table = routineScope(parent_sym);
+            if (!scope_table) {
                 free(name);
-                if (enclosing_name) free(enclosing_name);
+                free(enclosing_name);
                 ok = false;
                 break;
             }
@@ -3209,10 +3233,7 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
         for (int i = 0; i < fixup_count; ++i) {
             Symbol* parent = fixups[i].parent;
             if (!parent && fixups[i].parent_name) {
-                parent = findProcedureSymbolDeep(procedure_table, fixups[i].parent_name);
-                if (parent && parent->is_alias && parent->real_symbol) {
-                    parent = parent->real_symbol;
-                }
+                parent = findRoutineByPath(fixups[i].parent_name);
             }
             fixups[i].symbol->enclosing = parent;
             free(fixups[i].parent_name);
@@ -3230,7 +3251,7 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
 /* ============ Top-level PSB3 container (VM 2.0 plan §5.2) =============
  *
  * [magic u32le 'PSB3'] [format_ver u16] [vm_ver u16] [flags u32] [section_count u32]
- *   flags bits 0..7: FrontendKind (PSB3_FLAG_FRONTEND_MASK); bits 8..31 reserved
+ *   flags bits 0..7: FrontendKind (PSB3_FLAG_FRONTEND_MASK); bits 8..10: Pascal's layout switches; bits 11..31 reserved
  * section_count * { id:u32  offset:u32  length:u32 }      -- directory
  * section bodies, each starting on an 8-byte boundary
  *
@@ -3459,12 +3480,13 @@ static bool psb3ReadMeta(const Psb3File* pf, MetaSection* meta) {
 }
 
 /* Shared writer for both the bytecode cache (include_meta=true: embeds
- * source path + integrity hashes, cache-only) and explicit .bc files
- * (include_meta=false: no local-path leakage in distributable artifacts). */
+ * source path + integrity hashes, cache-only) and explicit .bc files and
+ * bundles (include_meta=false: no local-path leakage in distributable
+ * artifacts, so of the modules only the file names). */
 static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
                       const char* source_path,
                       uint64_t source_hash, uint64_t combined_hash,
-                      bool include_meta, bool file_names) {
+                      bool include_meta) {
     ByteBuf code_buf, lines_buf, const_buf, bmap_buf, procs_buf, types_buf, meta_buf, file_buf, gvar_buf;
     bufInit(&code_buf); bufInit(&lines_buf); bufInit(&const_buf);
     bufInit(&bmap_buf); bufInit(&procs_buf); bufInit(&types_buf); bufInit(&meta_buf);
@@ -3483,10 +3505,8 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     g_astCacheVersion = prev_version;
     if (include_meta) {
         writeMetaSection(&meta_buf, source_path, source_hash, combined_hash);
-        if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk, false);
-    } else if (file_names && chunk->file_span_count > 0) {
-        writeFileSection(&file_buf, chunk, true);
     }
+    if (chunk->file_span_count > 0) writeFileSection(&file_buf, chunk, !include_meta);
 
     struct { uint32_t id; ByteBuf* buf; } sections[9];
     int n = 0;
@@ -3502,7 +3522,7 @@ static bool psb3Write(FILE* f, const BytecodeChunk* chunk,
     if (include_meta) {
         sections[n].id = PSB3_SEC_META; sections[n++].buf = &meta_buf;
     }
-    if ((include_meta || file_names) && chunk->file_span_count > 0) {
+    if (chunk->file_span_count > 0) {
         sections[n].id = PSB3_SEC_FILE; sections[n++].buf = &file_buf;
     }
 
@@ -3918,16 +3938,6 @@ bool loadBytecodeFromFileUnlinked(const char* file_path, BytecodeChunk* chunk) {
     return ok;
 }
 
-static bool serializeBytecodeChunk(FILE* f,
-                                   const char* source_path,
-                                   const BytecodeChunk* chunk,
-                                   uint64_t source_hash,
-                                   uint64_t combined_hash,
-                                   bool include_meta) {
-    if (!f) return false;
-    return psb3Write(f, chunk, source_path, source_hash, combined_hash, include_meta, false);
-}
-
 void saveBytecodeToCache(const char* source_path, const char* compiler_id, const BytecodeChunk* chunk) {
     saveBytecodeToCacheWithDependencies(source_path, compiler_id, NULL, 0, chunk);
 }
@@ -3980,7 +3990,7 @@ void saveBytecodeToCacheWithDependencies(const char* source_path,
         return;
     }
     (void)chmod(tmp_path, 0600);
-    bool ok = serializeBytecodeChunk(f, source_path, chunk, source_hash, combined_hash, true);
+    bool ok = psb3Write(f, chunk, source_path, source_hash, combined_hash, true);
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp_path, cache_path) != 0) {
         unlink(tmp_path);
@@ -3994,19 +4004,14 @@ bool saveBytecodeToStream(FILE* f, const char* source_path, const BytecodeChunk*
     uint64_t source_hash = 0, combined_hash = 0;
     computeSourceHash(source_path, false, &source_hash);
     combined_hash = computeCombinedHash(source_hash, chunk);
-    /* A bundle's container: module file names, no directories, no META. */
-    return psb3Write(f, chunk, source_path, source_hash, combined_hash, false, true);
+    return psb3Write(f, chunk, source_path, source_hash, combined_hash, false);
 }
 
 bool saveBytecodeToFile(const char* file_path, const char* source_path, const BytecodeChunk* chunk) {
     if (!chunk) return false;
-    uint64_t source_hash = 0, combined_hash = 0;
-    computeSourceHash(source_path, false, &source_hash);
-    combined_hash = computeCombinedHash(source_hash, chunk);
-
     FILE* f = fopen(file_path, "wb");
     if (!f) return false;
-    bool ok = serializeBytecodeChunk(f, source_path, chunk, source_hash, combined_hash, false);
+    bool ok = saveBytecodeToStream(f, source_path, chunk);
     if (fclose(f) != 0) ok = false;
     if (!ok) unlink(file_path);  // as saveBytecodeToCache: no truncated file left behind
     return ok;
