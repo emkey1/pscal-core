@@ -1,5 +1,4 @@
 /* Auto-generated include: command assembly helpers and metadata parsing. Included from shell.c. */
-#include "common/env_snapshot.h"
 #include "shell/runner.h"
 #include <stdatomic.h>
 #include <sys/utsname.h>
@@ -106,14 +105,14 @@ void shellCwdScopeLeave(ShellCwdScope *scope) {
     vprocSetSubshellPid(scope->saved_subshell_pid);
 #endif
     if (scope->pwd) {
-        setenv("PWD", scope->pwd, 1);
+        pscalEnvSet("PWD", scope->pwd);
     } else {
-        unsetenv("PWD");
+        pscalEnvUnset("PWD");
     }
     if (scope->oldpwd) {
-        setenv("OLDPWD", scope->oldpwd, 1);
+        pscalEnvSet("OLDPWD", scope->oldpwd);
     } else {
-        unsetenv("OLDPWD");
+        pscalEnvUnset("OLDPWD");
     }
     free(scope->cwd);
     free(scope->pwd);
@@ -1357,11 +1356,26 @@ static ShellFunctionEntry *shellFindFunctionEntryUnlocked(const char *name) {
     if (!name) {
         return NULL;
     }
-    for (size_t i = 0; i < gShellFunctionCount; ++i) {
-        ShellFunctionEntry *entry = &gShellFunctions[i];
-        if (entry->name && strcmp(entry->name, name) == 0) {
-            return entry;
+    ShellFunctionEntry *functions = gShellFunctions;
+    const size_t count = gShellFunctionCount;
+    NameIndex *index = &gShellFunctionIndex;
+    if ((size_t)index->count != count) {
+        nameIndexFree(index);
+        for (size_t i = 0; i < count; ++i) {
+            if (!nameIndexAdd(index, functions[i].name, strlen(functions[i].name))) {
+                nameIndexFree(index);
+                break;
+            }
         }
+    }
+    if ((size_t)index->count == count) {
+        for (int i = nameIndexNewest(index, name, strlen(name)); i >= 0; i = nameIndexOlder(index, i)) {
+            if (strcmp(functions[i].name, name) == 0) return &functions[i];
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(functions[i].name, name) == 0) return &functions[i];
     }
     return NULL;
 }
@@ -1462,10 +1476,10 @@ static void shellFunctionPutInEnvironment(const char *name) {
     char *variable = shellFunctionEnvironmentName(name);
     char *value = NULL;
     if (variable && look.exported && look.text && asprintf(&value, "() %s", look.text) >= 0) {
-        setenv(variable, value, 1);
+        pscalEnvSet(variable, value);
         free(value);
     } else if (variable) {
-        unsetenv(variable);
+        pscalEnvUnset(variable);
     }
     free(variable);
     shellFunctionLookFree(&look);
@@ -1484,6 +1498,7 @@ static void shellRemoveFunction(const char *name) {
         size_t index = (size_t)(entry - gShellFunctions);
         memmove(entry, entry + 1, (gShellFunctionCount - index - 1) * sizeof(ShellFunctionEntry));
         gShellFunctionCount--;
+        nameIndexFree(&gShellFunctionIndex);
         gShellFunctionChanges++;
     }
     pthread_mutex_unlock(&gShellFunctionTableMutex);
@@ -1548,6 +1563,9 @@ static bool shellStoreFunction(const char *name, const char *param_meta, ShellCo
     ShellFunctionEntry *entry = &gShellFunctions[gShellFunctionCount++];
     memset(entry, 0, sizeof(*entry));
     entry->name = name_copy;
+    if ((size_t)gShellFunctionIndex.count + 1 == gShellFunctionCount) {
+        (void)nameIndexAdd(&gShellFunctionIndex, name_copy, strlen(name_copy)); /* Without memory: made anew when asked */
+    }
     entry->parameter_metadata = meta_copy;
     entry->compiled = compiled;
     entry->source = source_copy;
@@ -4066,7 +4084,7 @@ static void shellArrayKeepText(const char *name, const ShellArrayVariable *var) 
     if (shellLocalScopeFind(name)) {
         shellLocalScopeAssignExisting(name, literal ? literal : "", true);
     } else {
-        setenv(name, literal ? literal : "", 1);
+        pscalEnvSet(name, literal ? literal : "");
         if (gShellVariableAttributeCount > 0) {
             shellVariableSetAttribute(name, 0, SHELL_VAR_ATTR_DECLARED);
         }
@@ -4468,7 +4486,7 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
             }
             if (strcmp(name, "EXSH_LAST_STATUS") == 0) {
                 const char *text = value ? value : "";
-                if (setenv(name, text, 1) != 0) {
+                if (pscalEnvSet(name, text) != 0) {
                     return false;
                 }
             }
@@ -4483,7 +4501,7 @@ static bool shellSetTrackedVariable(const char *name, const char *value, bool is
     }
     const char *current = shellSafeGetenv(name);
     bool is_new = current == NULL;
-    if ((is_new || strcmp(current, text) != 0) && setenv(name, text, 1) != 0) {
+    if ((is_new || strcmp(current, text) != 0) && pscalEnvSet(name, text) != 0) {
         return false;
     }
     shellDebugSwitchesNoteName(name);
@@ -4558,7 +4576,7 @@ static void shellUnsetTrackedVariable(const char *name) {
     if (shellLocalScopeUnset(name)) {
         return;
     }
-    unsetenv(name);
+    pscalEnvUnset(name);
     if (strcmp(name, "GLOBIGNORE") == 0) {
         shellNoteGlobIgnore(NULL);
     } else if (strcmp(name, "BASH_XTRACEFD") == 0) {

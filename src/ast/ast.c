@@ -1,7 +1,9 @@
 #include "core/types.h"
+#include "core/type_registry.h"
 #include "core/utils.h"
 #include "core/list.h"
 #include "ast.h"
+#include "common/name_index.h"
 #include "core/globals.h"
 #include "symbol/symbol.h"
 #include "backend_ast/builtin.h"
@@ -13,19 +15,7 @@
 #include <string.h>
 
 bool isNodeInTypeTable(AST* nodeToFind) {
-    if (!nodeToFind || !type_table) return false; // No node or no table
-    TypeEntry *entry = type_table;
-    while (entry) {
-        if (entry->typeAST == nodeToFind) {
-            #ifdef DEBUG
-            fprintf(stderr, "[DEBUG_FREE_CHECK] Node %p (Type: %s) found in type_table (Entry: %s).\n",
-                    (void*)nodeToFind, astTypeToString(nodeToFind->type), entry->name);
-            #endif
-            return true; // Found the exact node pointer
-        }
-        entry = entry->next;
-    }
-    return false; // Not found
+    return typeEntryOf(nodeToFind) != NULL;
 }
 
 // Resolve type references to their concrete definitions.
@@ -385,6 +375,9 @@ static bool verifyProcPointerTypesCompatible(AST* lhsProcPtr, AST* rhsProcPtr) {
     return true;
 }
 
+static PSCAL_THREAD_LOCAL unsigned routineChanges;
+unsigned astRoutineChanges(void) { return routineChanges; }
+
 AST *newASTNode(ASTNodeType type, Token *token) {
     // Zeroed, so that a field added to the struct starts out false, 0 or NULL without a line here.
     AST *node = calloc(1, sizeof(AST));
@@ -399,6 +392,7 @@ AST *newASTNode(ASTNodeType type, Token *token) {
     }
 
     node->type = type;
+    if (type == AST_FUNCTION_DECL || type == AST_PROCEDURE_DECL) routineChanges++;
     setTypeAST(node, TYPE_VOID);
     node->depth = 1;
     node->pas_checks = pscalLexerNodeChecks();
@@ -534,11 +528,28 @@ void astTakeDepth(AST *to, const AST *from) {
     if (to && from && to->depth < from->depth) to->depth = from->depth;
 }
 
+typedef struct AstDeclIndex {
+    AST **children; /* What the list was when this was made, and with what addChild has added since */
+    int count;
+    int entered;     /* How many of the children have their names in the index */
+    NameIndex names;
+    int *at;         /* The place of each name in the list */
+    int at_capacity;
+    int *any; /* Places that can hold any name (modules), from the first to the last */
+    int any_count, any_capacity;
+} AstDeclIndex;
+
+static bool declIndexIsCurrent(const AST *list) {
+    const AstDeclIndex *index = list->decl_index;
+    return index && index->children == list->children && index->count == list->child_count;
+}
+
 void addChild(AST *parent, AST *child) {
     if (!parent) {
         return;
     }
     if (!astMayTake(parent, child)) return;
+    bool indexed = declIndexIsCurrent(parent);
 
     if (parent->child_capacity == 0) {
         parent->child_capacity = 4;
@@ -553,10 +564,173 @@ void addChild(AST *parent, AST *child) {
         for (int i = old_capacity; i < parent->child_capacity; ++i) parent->children[i] = NULL;
     }
 
-    parent->children[parent->child_count++] = child;
+    /* A name added to a declaration that stands in a list already. */
+    if (parent->parent && (parent->type == AST_VAR_DECL || parent->type == AST_COMPOUND)) astListChanged(parent);
     if (child) {
+        child->slot = parent->child_count;
         child->parent = parent;
     }
+    parent->children[parent->child_count++] = child;
+    if (indexed && parent->decl_index) { /* Its names enter the index with the next lookup */
+        parent->decl_index->children = parent->children;
+        parent->decl_index->count = parent->child_count;
+    }
+}
+
+/* Lists shorter than this are walked. */
+#define DECL_INDEX_FROM 24
+
+static void freeDeclIndex(AST *list) {
+    AstDeclIndex *index = list->decl_index;
+    if (!index) return;
+    list->decl_index = NULL;
+    nameIndexFree(&index->names);
+    free(index->at);
+    free(index->any);
+    free(index);
+}
+
+/* Also for a declaration in a list: the list is that of the nearest compound that isn't itself a
+ * group of variables (int a, b;), which is a child of one. */
+void astListChanged(AST *list) {
+    while (list) {
+        if (list->decl_index) freeDeclIndex(list);
+        bool part = list->type == AST_VAR_DECL ||
+                    (list->type == AST_COMPOUND && list->token && list->token->type == TOKEN_VAR);
+        if (!part) return;
+        list = list->parent;
+    }
+}
+
+static bool mayDeclare(const AST *node) {
+    return node && (node->type == AST_VAR_DECL || node->type == AST_CONST_DECL || node->type == AST_FUNCTION_DECL ||
+                    node->type == AST_PROCEDURE_DECL || node->type == AST_MODULE || node->type == AST_COMPOUND);
+}
+
+void astPutChild(AST *list, int at, AST *child) {
+    if (list->decl_index && (mayDeclare(list->children[at]) || mayDeclare(child))) freeDeclIndex(list);
+    list->children[at] = child;
+    if (child) child->slot = at;
+}
+
+int astSlotInParent(AST *node) {
+    AST *parent = node ? node->parent : NULL;
+    if (!parent) return -1;
+    if (node->slot >= 0 && node->slot < parent->child_count && parent->children[node->slot] == node) return node->slot;
+    for (int i = 0; i < parent->child_count; i++) {
+        if (parent->children[i] == node) return node->slot = i;
+    }
+    return -1;
+}
+
+static bool growPlaces(int **places, int count, int *capacity) {
+    if (count < *capacity) return true;
+    int wider = *capacity ? *capacity * 2 : 64;
+    int *grown = realloc(*places, (size_t)wider * sizeof(int));
+    if (!grown) return false;
+    *places = grown;
+    *capacity = wider;
+    return true;
+}
+
+static bool indexName(AstDeclIndex *index, const Token *token, int at) {
+    if (!token || !token->value) return true;
+    if (!growPlaces(&index->at, index->names.count, &index->at_capacity)) return false;
+    index->at[index->names.count] = at;
+    return nameIndexAdd(&index->names, token->value, strlen(token->value));
+}
+
+static bool indexAny(AstDeclIndex *index, int at) {
+    if (index->any_count && index->any[index->any_count - 1] == at) return true;
+    if (!growPlaces(&index->any, index->any_count, &index->any_capacity)) return false;
+    index->any[index->any_count++] = at;
+    return true;
+}
+
+/* The names that the child `node` at `at` declares; false without memory. */
+static bool indexDeclaration(AstDeclIndex *index, AST *node, int at) {
+    if (!node) return true;
+    switch (node->type) {
+        case AST_VAR_DECL:
+            for (int i = 0; i < node->child_count; i++) {
+                AST *name = node->children[i];
+                if (name && name->type == AST_ASSIGN) name = name->left;
+                if (name && name->type == AST_VARIABLE && !indexName(index, name->token, at)) return false;
+            }
+            return true;
+        case AST_CONST_DECL:
+        case AST_FUNCTION_DECL:
+        case AST_PROCEDURE_DECL:
+            return indexName(index, node->token, at);
+        case AST_MODULE:
+            return indexAny(index, at);
+        case AST_COMPOUND:
+            if (!node->token || node->token->type != TOKEN_VAR) return true;
+            if (astNoRoomFor(node)) return indexAny(index, at);
+            for (int i = 0; i < node->child_count; i++) {
+                if (!indexDeclaration(index, node->children[i], at)) return false;
+            }
+            return true;
+        default:
+            return true;
+    }
+}
+
+/* The index of a long list as it is now; NULL for a short one, or without memory. */
+static AstDeclIndex *declIndexOf(AST *list) {
+    AstDeclIndex *index = list->decl_index;
+    if (!declIndexIsCurrent(list)) {
+        freeDeclIndex(list);
+        if (list->child_count < DECL_INDEX_FROM) return NULL;
+        index = calloc(1, sizeof(AstDeclIndex));
+        if (!index) return NULL;
+        list->decl_index = index;
+        index->children = list->children;
+        index->count = list->child_count;
+    }
+    for (; index->entered < index->count; index->entered++) {
+        if (!indexDeclaration(index, list->children[index->entered], index->entered)) {
+            freeDeclIndex(list);
+            return NULL;
+        }
+    }
+    return index;
+}
+
+#ifdef PSCAL_CHECK_DECL_INDEX
+static bool declaresName(AST *node, const char *name) {
+    AstDeclIndex one = {0};
+    indexDeclaration(&one, node, 0);
+    bool found = one.any_count || nameIndexNewest(&one.names, name, strlen(name)) >= 0;
+    nameIndexFree(&one.names);
+    free(one.at);
+    free(one.any);
+    return found;
+}
+#endif
+
+int astNextDeclaring(AST *list, const char *name, int from) {
+    AstDeclIndex *index = declIndexOf(list);
+    if (!index) return from;
+    int found = list->child_count;
+    for (int i = nameIndexNewest(&index->names, name, strlen(name)); i >= 0; i = nameIndexOlder(&index->names, i)) {
+        if (index->at[i] < from) break;
+        found = index->at[i];
+    }
+    int low = 0, high = index->any_count; /* How many of the places for any name are before `from` */
+    while (low < high) {
+        int middle = low + (high - low) / 2;
+        if (index->any[middle] < from) low = middle + 1; else high = middle;
+    }
+    if (low < index->any_count && index->any[low] < found) found = index->any[low];
+#ifdef PSCAL_CHECK_DECL_INDEX
+    for (int i = from; i < found; i++) {
+        if (!declaresName(list->children[i], name)) continue;
+        fprintf(stderr, "the index of a list with %d entries misses '%s' at %d\n", list->child_count, name, i);
+        abort();
+    }
+#endif
+    return found;
 }
 
 void setLeft(AST *parent, AST *child) {
@@ -629,6 +803,7 @@ void freeAST(AST *node) {
     }
 
     node->freed = true;
+    if (node->type == AST_FUNCTION_DECL || node->type == AST_PROCEDURE_DECL) routineChanges++;
 
     bool skip_left_free = (node->type == AST_TYPE_DECL);
     bool skip_right_free = (node->type == AST_TYPE_REFERENCE);
@@ -661,6 +836,7 @@ void freeAST(AST *node) {
         extra_walked = true;
         node->extra = NULL;
     }
+    freeDeclIndex(node);
     if (node->children) {
         for (int i = 0; i < node->child_count; i++) {
             AST *child = node->children[i];
@@ -807,9 +983,10 @@ AST* findDeclarationInScope(const char* varName, AST* currentScopeNode, AST* ref
     while (node && node != currentScopeNode) {
         AST* parent = node->parent;
         if (parent && parent->type == AST_COMPOUND) {
-            for (int i = 0; i < parent->child_count; i++) {
+            int end = astSlotInParent(node);
+            if (end < 0) end = parent->child_count;
+            for (int i = astNextDeclaring(parent, varName, 0); i < end; i = astNextDeclaring(parent, varName, i + 1)) {
                 AST* sibling = parent->children[i];
-                if (sibling == node) break;
                 if (!sibling) continue;
                 AST* found = matchSiblingDeclaration(sibling, varName);
                 if (found) {
@@ -865,7 +1042,8 @@ AST* findDeclarationInScope(const char* varName, AST* currentScopeNode, AST* ref
     if (blockNode && blockNode->type == AST_BLOCK && blockNode->child_count > 0) {
         AST* declarationsNode = blockNode->children[0];
         if (declarationsNode && declarationsNode->type == AST_COMPOUND) {
-            for (int i = 0; i < declarationsNode->child_count; i++) {
+            for (int i = astNextDeclaring(declarationsNode, varName, 0); i < declarationsNode->child_count;
+                 i = astNextDeclaring(declarationsNode, varName, i + 1)) {
                 AST* varDeclGroup = declarationsNode->children[i];
                 if (!varDeclGroup) continue;
                 if (varDeclGroup->type == AST_VAR_DECL) {
@@ -983,7 +1161,8 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
             currentScopeNode->right->child_count > 0) {
             AST* declarationsNode = currentScopeNode->right->children[0];
             if (declarationsNode && declarationsNode->type == AST_COMPOUND) {
-                for (int i = 0; i < declarationsNode->child_count && !foundDecl; i++) {
+                for (int i = astNextDeclaring(declarationsNode, varName, 0);
+                     i < declarationsNode->child_count && !foundDecl; i = astNextDeclaring(declarationsNode, varName, i + 1)) {
                     AST* varDeclGroup = declarationsNode->children[i];
                     if (!varDeclGroup) continue;
                     if (varDeclGroup->type == AST_VAR_DECL) {
@@ -1026,11 +1205,12 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
         AST* ancestor = referenceNode->parent;
         while (ancestor && ancestor != currentScopeNode) {
             if (ancestor->type == AST_COMPOUND) {
-                for (int i = 0; i < ancestor->child_count && !foundDecl; i++) {
+                /* Only the list that holds the reference itself ends there. */
+                int end = ancestor == referenceNode->parent ? astSlotInParent(referenceNode) : -1;
+                if (end < 0) end = ancestor->child_count;
+                for (int i = astNextDeclaring(ancestor, varName, 0); i < end && !foundDecl;
+                     i = astNextDeclaring(ancestor, varName, i + 1)) {
                     AST* sibling = ancestor->children[i];
-                    if (sibling == referenceNode) {
-                        break;
-                    }
                     if (!sibling) continue;
                     AST* m = matchSiblingDeclaration(sibling, varName);
                     if (m) {
@@ -1076,7 +1256,8 @@ static AST* findStaticDeclarationInASTWithRef(const char* varName, AST* currentS
               for (int part = 0; part < 2 && part < globalProgramNode->right->child_count; part++) {
               AST* globalDeclarationsNode = globalProgramNode->right->children[part];
               if (globalDeclarationsNode && globalDeclarationsNode->type == AST_COMPOUND) {
-                   for (int i = 0; i < globalDeclarationsNode->child_count; i++) {
+                   for (int i = astNextDeclaring(globalDeclarationsNode, varName, 0); i < globalDeclarationsNode->child_count;
+                        i = astNextDeclaring(globalDeclarationsNode, varName, i + 1)) {
                        AST* declGroup = globalDeclarationsNode->children[i];
                        if (declGroup && declGroup->type == AST_VAR_DECL) {
                            for (int j = 0; j < declGroup->child_count; j++) {
@@ -4411,7 +4592,7 @@ void freeTypeTableASTNodes(void) {
               * out there and that root is freed on its own iteration instead of
               * being freed twice. */
              AST *typeAST = entry->typeAST;
-             entry->typeAST = NULL;
+             typeEntryTakes(entry, NULL);
              freeAST(typeAST);
          }
          entry = entry->next;

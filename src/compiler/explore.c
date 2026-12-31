@@ -353,7 +353,8 @@ static void writeOperandText(BytecodeChunk *chunk, int offset, HashTable *proced
 static void writeInstruction(BytecodeChunk *chunk, int offset, int length, HashTable *procedures) {
     FILE *out = s_explore.out;
     const uint8_t *code = chunk->code;
-    const OpcodeInfo *info = pscalOpcodeInfo(code[offset]);
+    const bool wide = code[offset] == WIDE_LOCAL && length > 2; // shown as the instruction it holds
+    const OpcodeInfo *info = pscalOpcodeInfo(code[wide ? offset + 2 : offset]);
     fprintf(out, "{\"at\":%d,\"op\":\"%s\"", offset, info ? info->name : "?");
     if (chunk->lines && chunk->lines[offset] > 0) fprintf(out, ",\"line\":%d", chunk->lines[offset]);
     fputs(",\"bytes\":\"", out);
@@ -361,7 +362,7 @@ static void writeInstruction(BytecodeChunk *chunk, int offset, int length, HashT
     fputc('"', out);
     writeOperandText(chunk, offset, procedures);
     // A displacement counts from the next instruction; an address is one already.
-    if (info && length == 5 && (info->operands[0] == 'j' || info->operands[0] == 'W')) {
+    if (info && !wide && length == 5 && (info->operands[0] == 'j' || info->operands[0] == 'W')) {
         uint32_t word = (uint32_t)code[offset + 1] << 24 | (uint32_t)code[offset + 2] << 16 |
                         (uint32_t)code[offset + 3] << 8 | code[offset + 4];
         fprintf(out, ",\"to\":%d", info->operands[0] == 'j' ? offset + 5 + (int32_t)word : (int)word);

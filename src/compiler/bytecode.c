@@ -580,6 +580,24 @@ static const char* findProcedureNameByAddress(HashTable* procedureTable, uint32_
     }
     return NULL;
 }
+bool pscalOpcodeHasSlot(uint8_t opcode) {
+    switch (opcode) {
+        case GET_LOCAL:
+        case SET_LOCAL:
+        case INC_LOCAL:
+        case DEC_LOCAL:
+        case RESET_LOCAL:
+        case GET_LOCAL_ADDRESS:
+        case INIT_LOCAL_ARRAY:
+        case INIT_LOCAL_FILE:
+        case INIT_LOCAL_POINTER:
+        case INIT_LOCAL_STRING:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Shared decode logic for instruction length, used by both getInstructionLength()
 // (disassembler, existing callers) and the Phase 1e verifier (bytecode_verify.c).
 // Fixed-length opcodes are driven by the operand-spec table generated from
@@ -603,6 +621,14 @@ bool pscalDecodeInstructionLength(const BytecodeChunk* chunk, int offset, int* o
     if (chunk && offset >= 0 && offset < chunk->count) {
         uint8_t instruction = chunk->code[offset];
         switch (instruction) {
+            case WIDE_LOCAL: {
+                int inner = 0;
+                if (offset + 2 < chunk->count && pscalOpcodeHasSlot(chunk->code[offset + 2])) {
+                    ok = pscalDecodeInstructionLength(chunk, offset + 2, &inner);
+                    length = 2 + inner;
+                }
+                break;
+            }
             case INIT_FIELD_ARRAY:
             case INIT_FIELD_ARRAY16:
             case INIT_LOCAL_ARRAY: {
@@ -1119,7 +1145,7 @@ static uint32_t readU32BE(const BytecodeChunk* chunk, int offset) {
 // Mnemonics and operand widths come from the compiler/opcodes.def metadata
 // table; formatting that needs constant-pool context stays hand-written per
 // opcode group below.
-static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable);
+static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable, int slot_high);
 
 int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
     fprintf(disasmOut(), "%04d ", offset);
@@ -1128,11 +1154,12 @@ int disassembleInstruction(BytecodeChunk* chunk, int offset, HashTable* procedur
     } else {
         fprintf(disasmOut(), "%4d ", chunk->lines[offset]);
     }
-    return printInstruction(chunk, offset, procedureTable);
+    return printInstruction(chunk, offset, procedureTable, 0);
 }
 
 // An instruction without its offset and line. Returns the next one's offset.
-static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
+// slot_high: the high byte of its local slot, shifted, when WIDE_LOCAL holds it.
+static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedureTable, int slot_high) {
     // A prepared chunk's fused opcode prints as the instruction it replaced
     // (opcodes.def, "Load-time fused").
     uint8_t instruction = pscalFusedFirstOpcode(chunk->code[offset]);
@@ -1458,6 +1485,12 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
             return current_offset;
         }
 
+        case WIDE_LOCAL: // Shown as the instruction it holds, with the whole slot
+            if (offset + 2 < chunk->count && pscalOpcodeHasSlot(chunk->code[offset + 2])) {
+                return printInstruction(chunk, offset + 2, procedureTable, chunk->code[offset + 1] << 8);
+            }
+            fprintf(disasmOut(), "%s\n", info->name);
+            return offset + 1;
         case GET_LOCAL:
         case SET_LOCAL:
         case INC_LOCAL:
@@ -1467,7 +1500,7 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
         case GET_UPVALUE_ADDRESS:
         case RESET_LOCAL:
         case GET_LOCAL_ADDRESS: {
-            uint8_t slot = chunk->code[offset + 1];
+            int slot = (slot_high | chunk->code[offset + 1]);
             fprintf(disasmOut(), "%-16s %4d (slot)\n", info->name, slot);
             return offset + 2;
         }
@@ -1476,7 +1509,7 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
         case INIT_FIELD_ARRAY16:
         case INIT_LOCAL_ARRAY: {
             bool wide = instruction == INIT_FIELD_ARRAY16;
-            int target = wide ? readU16BE(chunk, offset + 1) : chunk->code[offset + 1];
+            int target = wide ? readU16BE(chunk, offset + 1) : (slot_high | chunk->code[offset + 1]);
             if (wide) offset++;
             uint8_t dim_count = chunk->code[offset + 2];
             fprintf(disasmOut(), "%-16s %s:%d Dims:%d", info->name,
@@ -1504,7 +1537,7 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
             return next_offset;
         }
         case INIT_LOCAL_FILE: {
-            uint8_t slot = chunk->code[offset + 1];
+            int slot = (slot_high | chunk->code[offset + 1]);
             VarType elem_type = (VarType)chunk->code[offset + 2];
             uint16_t name_idx = readU16BE(chunk, offset + 3);
             fprintf(disasmOut(), "%-16s %4d (slot) %-8s", "INIT_LOCAL_FILE", slot, varTypeToString(elem_type));
@@ -1519,13 +1552,13 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
             return offset + 5;
         }
         case INIT_LOCAL_STRING: {
-            uint8_t slot = chunk->code[offset + 1];
+            int slot = (slot_high | chunk->code[offset + 1]);
             uint8_t length = chunk->code[offset + 2];
             fprintf(disasmOut(), "%-16s %4d (slot) %4d (len)\n", "INIT_LOCAL_STRING", slot, length);
             return offset + 3;
         }
         case INIT_LOCAL_POINTER: {
-            uint8_t slot = chunk->code[offset + 1];
+            int slot = (slot_high | chunk->code[offset + 1]);
             uint16_t name_idx = readU16BE(chunk, offset + 2);
             fprintf(disasmOut(), "%-16s %4d (slot) %4d", "INIT_LOCAL_POINTER", slot, name_idx);
             if (name_idx < chunk->constants_count &&
@@ -1733,7 +1766,7 @@ static int printInstruction(BytecodeChunk* chunk, int offset, HashTable* procedu
 void pscalPrintInstruction(FILE* out, BytecodeChunk* chunk, int offset, HashTable* procedureTable) {
     FILE* before = s_disasm_out;
     s_disasm_out = out;
-    printInstruction(chunk, offset, procedureTable);
+    printInstruction(chunk, offset, procedureTable, 0);
     s_disasm_out = before;
 }
 

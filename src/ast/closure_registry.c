@@ -14,6 +14,16 @@ void closureRegistryInit(ClosureCaptureRegistry *registry) {
     registry->escapes = NULL;
     registry->count = 0;
     registry->capacity = 0;
+    memset(&registry->index, 0, sizeof(registry->index));
+}
+
+/* The function's place in the lists, or -1. */
+static long placeOf(const ClosureCaptureRegistry *registry, const struct AST *func) {
+    const NameIndex *index = &registry->index;
+    for (int i = nameIndexNewest(index, (const char *)&func, sizeof(func)); i >= 0; i = nameIndexOlder(index, i)) {
+        if (registry->functions[i] == func) return i;
+    }
+    return -1;
 }
 
 void closureRegistryReset(ClosureCaptureRegistry *registry) {
@@ -29,6 +39,7 @@ void closureRegistryReset(ClosureCaptureRegistry *registry) {
         registry->functions[i] = NULL;
     }
     registry->count = 0;
+    nameIndexCut(&registry->index, 0);
 }
 
 void closureRegistryDestroy(ClosureCaptureRegistry *registry) {
@@ -36,6 +47,7 @@ void closureRegistryDestroy(ClosureCaptureRegistry *registry) {
         return;
     }
     closureRegistryReset(registry);
+    nameIndexFree(&registry->index);
     free(registry->functions);
     free(registry->descriptors);
     free(registry->descriptor_counts);
@@ -160,24 +172,24 @@ bool closureRegistryRecord(ClosureCaptureRegistry *registry,
         return false;
     }
 
-    for (size_t i = 0; i < registry->count; i++) {
-        if (registry->functions[i] == func) {
-            if (captures_outer_scope) {
-                registry->captures_outer_scope[i] = true;
-            }
-            if (descriptors || descriptor_count == 0) {
-                if (!storeDescriptors(registry, i, descriptors, descriptor_count)) {
-                    return false;
-                }
-            }
-            if (escapes) {
-                registry->escapes[i] = true;
-            }
-            return true;
+    long i = placeOf(registry, func);
+    if (i >= 0) {
+        if (captures_outer_scope) {
+            registry->captures_outer_scope[i] = true;
         }
+        if (descriptors || descriptor_count == 0) {
+            if (!storeDescriptors(registry, (size_t)i, descriptors, descriptor_count)) {
+                return false;
+            }
+        }
+        if (escapes) {
+            registry->escapes[i] = true;
+        }
+        return true;
     }
 
-    if (!ensureClosureRegistryCapacity(registry, registry->count + 1)) {
+    if (!ensureClosureRegistryCapacity(registry, registry->count + 1) ||
+        !nameIndexAdd(&registry->index, (const char *)&func, sizeof(func))) {
         return false;
     }
 
@@ -201,24 +213,16 @@ bool closureRegistryCaptures(const ClosureCaptureRegistry *registry, const struc
     if (!registry || !func) {
         return false;
     }
-    for (size_t i = 0; i < registry->count; i++) {
-        if (registry->functions[i] == func) {
-            return registry->captures_outer_scope[i];
-        }
-    }
-    return false;
+    long i = placeOf(registry, func);
+    return i >= 0 && registry->captures_outer_scope[i];
 }
 
 bool closureRegistryEscapes(const ClosureCaptureRegistry *registry, const struct AST *func) {
     if (!registry || !func) {
         return false;
     }
-    for (size_t i = 0; i < registry->count; i++) {
-        if (registry->functions[i] == func) {
-            return registry->escapes[i];
-        }
-    }
-    return false;
+    long i = placeOf(registry, func);
+    return i >= 0 && registry->escapes[i];
 }
 
 const ClosureCaptureDescriptor *closureRegistryGetDescriptors(const ClosureCaptureRegistry *registry,
@@ -230,13 +234,12 @@ const ClosureCaptureDescriptor *closureRegistryGetDescriptors(const ClosureCaptu
         }
         return NULL;
     }
-    for (size_t i = 0; i < registry->count; i++) {
-        if (registry->functions[i] == func) {
-            if (out_count) {
-                *out_count = registry->descriptor_counts[i];
-            }
-            return registry->descriptors[i];
+    long i = placeOf(registry, func);
+    if (i >= 0) {
+        if (out_count) {
+            *out_count = registry->descriptor_counts[i];
         }
+        return registry->descriptors[i];
     }
     if (out_count) {
         *out_count = 0;

@@ -1502,9 +1502,16 @@ static void shellHandleSignalCommon(int signo, bool from_status) {
         gShellEndingOnSignal = true;
         vprocTaskDiesOf(shellRuntimeOwnPid(), signo);
         /* Before the request, which holds on to the status. */
-        if (vprocTaskHalting(shellRuntimeOwnPid())) {
-            shellUpdateStatus(0);
-        }
+        const int ending = vprocTaskHalting(shellRuntimeOwnPid()) ? 0 : 128 + signo;
+        /* The EXIT trap runs first, with $? as it was, and has no say in it. */
+        const int text_depth = gShellTextDepth;
+        gShellTextDepth = 0;
+        const bool broken_off = status_before == 128 + SIGKILL || status_before == 128 + signo;
+        gShellRuntime.last_status = broken_off ? gShellRuntime.status_before_command : status_before;
+        shellRuntimeRunExitTrapInPlace();
+        gShellTextDepth = text_depth;
+        gShellExitRequested = false;
+        shellUpdateStatus(ending);
         shellEndWithRequest();
     }
 #endif
@@ -1776,6 +1783,13 @@ static int shellRuntimeSignalEndingWait(void) {
     }
 #endif
     return signo;
+}
+
+/* What runs is a script, and not lines somebody types. */
+void shellRuntimeIsScript(void) {
+#if defined(PSCAL_TARGET_IOS)
+    vprocSetEndsItself(shellRuntimeOwnPid());
+#endif
 }
 
 void shellRuntimeSetExitOnSignal(bool enabled) {
@@ -3297,6 +3311,7 @@ static void shellBodyScopeEnter(ShellBodyState *state, ShellBodyScope *scope) {
     if (self) {
         vprocSetSubshellPid(vprocPid(self));
         vprocSetShellTask(vprocPid(self), true);
+        vprocSetEndsItself(vprocPid(self));
     }
     if (state->cwd[0]) {
         (void)vprocChdirShim(state->cwd);

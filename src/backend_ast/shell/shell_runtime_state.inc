@@ -1,9 +1,11 @@
 /* Auto-generated include: runtime state and globals. Included from shell.c. */
+#include "common/env_snapshot.h"
 #include "backend_ast/builtin.h"
 #include "core/utils.h"
 #include "shell/word_encoding.h"
 #include "shell/quote_markers.h"
 #include "common/stack_guard.h"
+#include "common/name_index.h"
 /* What a function, eval, source, a trap and `$( )` run, they run on the stack of the command that
  * called them, and each can call itself without end. With less room than this left it is refused, in
  * bash's words for a call past FUNCNEST, and everything that is running goes. */
@@ -898,6 +900,7 @@ typedef struct ShellRuntimeState {
     unsigned pseudo_traps_running; /* SHELL_PSEUDO_... */
     int script_depth;
     bool ending_on_signal; /* what this shell is dying of, whatever its EXIT trap says */
+    int status_before_command; /* $? as the last command began, for the trap if a signal breaks that off (in the apps) */
     int return_scope_depth; /* functions and sourced files around what runs: where `return` means something */
     int text_depth; /* eval, source and a trap's text around what runs; a substitution counts as one */
     int condition_depth;
@@ -944,6 +947,7 @@ typedef struct ShellRuntimeState {
     bool has_private_tables;
     struct ShellFunctionEntry *private_functions;
     size_t private_function_count;
+    NameIndex private_function_index;
     ShellAlias *private_aliases;
     size_t private_alias_count;
     struct ShellOptionEntry *private_options;
@@ -1031,6 +1035,7 @@ typedef struct ShellFunctionEntry {
 static pthread_mutex_t gShellFunctionTableMutex = PTHREAD_MUTEX_INITIALIZER;
 static ShellFunctionEntry *gShellFunctionTable = NULL;
 static size_t gShellFunctionTableCount = 0;
+static NameIndex gShellFunctionTableIndex; /* Of its names; out of use when it has another count (after a removal) */
 /* Counts definitions and `unset -f`, in every table, so a loop need not look a name up each pass. */
 static _Atomic unsigned gShellFunctionChanges = 1;
 static ShellAlias *gShellAliasTable = NULL;
@@ -1038,9 +1043,11 @@ static size_t gShellAliasTableCount = 0;
 #if defined(PSCAL_TARGET_IOS)
 #define gShellFunctions (*(SC()->has_private_tables ? &SC()->private_functions : &gShellFunctionTable))
 #define gShellFunctionCount (*(SC()->has_private_tables ? &SC()->private_function_count : &gShellFunctionTableCount))
+#define gShellFunctionIndex (*(SC()->has_private_tables ? &SC()->private_function_index : &gShellFunctionTableIndex))
 #else
 #define gShellFunctions gShellFunctionTable
 #define gShellFunctionCount gShellFunctionTableCount
+#define gShellFunctionIndex gShellFunctionTableIndex
 #endif
 
 static int shellParseEnvBool(const char *value) {
@@ -4443,7 +4450,7 @@ static void shellMirrorLastStatus(int status) {
         if (current) {
             shellReadonlySetErrorName(NULL);
             if (strcmp(current, buffer) != 0) {
-                setenv(name, buffer, 1);
+                pscalEnvSet(name, buffer);
             }
             return;
         }
@@ -4599,6 +4606,7 @@ void shellRuntimeKeepLineState(ShellRuntimeState *line_ctx) {
     KEEP_OWNED(has_private_tables);
     KEEP_OWNED(private_functions);
     KEEP_OWNED(private_function_count);
+    KEEP_OWNED(private_function_index);
     KEEP_OWNED(private_aliases);
     KEEP_OWNED(private_alias_count);
     KEEP_OWNED(private_options);
@@ -5714,10 +5722,10 @@ void shellRuntimeSetPosixMode(bool enabled) {
     if (enabled) {
         const char *current = shellSafeGetenv("POSIXLY_CORRECT");
         if (!current) {
-            setenv("POSIXLY_CORRECT", "y", 1);
+            pscalEnvSet("POSIXLY_CORRECT", "y");
         }
     } else {
-        unsetenv("POSIXLY_CORRECT");
+        pscalEnvUnset("POSIXLY_CORRECT");
     }
 }
 
@@ -6414,6 +6422,7 @@ static void shellFreeDefinitions(ShellRuntimeState *ctx) {
     free(ctx->private_functions);
     ctx->private_functions = NULL;
     ctx->private_function_count = 0;
+    nameIndexFree(&ctx->private_function_index);
     for (size_t i = 0; i < ctx->private_alias_count; ++i) {
         free(ctx->private_aliases[i].name);
         free(ctx->private_aliases[i].value);
@@ -6678,6 +6687,7 @@ static ShellRuntimeState *shellRuntimeCreateContextFrom(const ShellRuntimeState 
     ctx->has_private_tables = false;
     ctx->private_functions = NULL;
     ctx->private_function_count = 0;
+    memset(&ctx->private_function_index, 0, sizeof(ctx->private_function_index));
     ctx->private_aliases = NULL;
     ctx->private_alias_count = 0;
     ctx->private_options = NULL;
@@ -7773,6 +7783,9 @@ static void shellJobControlSetForeground(pid_t pgid) {
 }
 
 static void shellJobControlRestoreForeground(void) {
+#if defined(PSCAL_TARGET_IOS)
+    const int given_to = gShellJobControlCtx.fg_pgid;
+#endif
     gShellJobControlCtx.fg_pgid = 0;
     if (gShellLeavesTerminal) {
         return;
@@ -7792,6 +7805,10 @@ static void shellJobControlRestoreForeground(void) {
      * L20 SIGTTIN on its reads), and Ctrl-C stopped reaching its commands. */
     const int own_pid = shellRuntimeOwnPid();
     const int live_pgid = (own_pid > 0) ? vprocGetPgid(own_pid) : -1;
+    /* Killed where it had stopped, it goes on to its end, and the prompt has the terminal. */
+    if (sid > 0 && vprocWasAskedToEnd(own_pid) && vprocGetForegroundPgid(sid) != given_to) {
+        return;
+    }
     if (live_pgid > 0) {
         gShellRuntime.shell_pgid = live_pgid;
     }

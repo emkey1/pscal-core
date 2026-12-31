@@ -43,6 +43,7 @@
 // used the name-addressed opcode family to begin with.
 
 #include "compiler/bytecode_link.h"
+#include "common/name_index.h"
 #include "core/globals.h"
 #include "core/types.h"
 #include "core/utils.h"
@@ -70,18 +71,20 @@ typedef struct {
     SlotEntry* items;
     int count;
     int capacity;
+    NameIndex index;
 } SlotList;
 
 static void slotListFree(SlotList* list) {
     for (int i = 0; i < list->count; i++) free(list->items[i].name);
     free(list->items);
+    nameIndexFree(&list->index);
     list->items = NULL;
     list->count = 0;
     list->capacity = 0;
 }
 
 static int slotListFind(SlotList* list, const char* lname) {
-    for (int i = 0; i < list->count; i++) {
+    for (int i = nameIndexNewest(&list->index, lname, strlen(lname)); i >= 0; i = nameIndexOlder(&list->index, i)) {
         if (strcmp(list->items[i].name, lname) == 0) return i;
     }
     return -1;
@@ -103,7 +106,10 @@ static int slotListIntern(SlotList* list, const char* lname, bool is_const) {
         list->capacity = new_cap;
     }
     char* copy = strdup(lname);
-    if (!copy) return -1;
+    if (!copy || !nameIndexAdd(&list->index, copy, strlen(copy))) {
+        free(copy);
+        return -1;
+    }
     list->items[list->count].name = copy;
     list->items[list->count].is_const = is_const;
     return list->count++;

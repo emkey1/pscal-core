@@ -55,6 +55,15 @@ typedef struct AST {
     // (PSCAL_LEXER_CHECK_* in lexer/lexer.h). Arithmetic, assignments and
     // calls read them; nodes made after the parse have none.
     unsigned char pas_checks;
+    // Where this node was last found among its parent's children: a hint, for
+    // astSlotInParent only, which looks before it believes it.
+    int slot;
+    // Which names a long list of declarations and statements declares, made by
+    // astNextDeclaring when it is first asked. Owned by this node; not copied.
+    struct AstDeclIndex *decl_index;
+    // The entry of a type table that has this node as its type: see
+    // typeEntryTakes in core/type_registry.h. Not copied.
+    struct TypeEntry_s *type_entry;
 } AST;
 
 /* i_val on an AST_CASE: C's switch. Every branch runs on into the next until a break leaves the
@@ -71,6 +80,25 @@ typedef struct AST {
 
 AST *newASTNode(ASTNodeType type, Token *token);
 void addChild(AST *parent, AST *child);
+
+/* Looking a name up in a list of declarations and statements (a compound's children, a program's
+ * declarations). astNextDeclaring gives the first place at or after `from` whose child may declare
+ * `name` (a variable, a constant, a routine, or a group of variables), or child_count: the caller
+ * still has to look at that child. In a short list it is `from` itself. A walk through a long list
+ * for each name in it made the time to compile grow with the square of the program's size.
+ *
+ * Code that changes such a list other than by addChild, and keeps its length, says so: with
+ * astPutChild for a child that takes another's place, with astListChanged after moving or removing
+ * children or giving a declaration another name. A build with PSCAL_CHECK_DECL_INDEX walks the list
+ * as well and stops at the first name that the index misses. */
+int astNextDeclaring(AST *list, const char *name, int from);
+/* The place of `node` among its parent's children, or -1. */
+int astSlotInParent(AST *node);
+void astListChanged(AST *list);
+void astPutChild(AST *list, int at, AST *child);
+/* Another number after each routine node that this thread has made or freed: as long as it stays the same, so do
+ * the routines of a tree. */
+unsigned astRoutineChanges(void);
 void freeAST(AST *node);
 void setLeft(AST *parent, AST *child);
 /* A method call holds its receiver in `left` and again as its first child. A walk over all parts of

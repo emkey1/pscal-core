@@ -3167,9 +3167,9 @@ static void shellApplyWindowSize(int rows, int cols) {
     }
     char buffer[16];
     snprintf(buffer, sizeof(buffer), "%d", rows);
-    setenv("LINES", buffer, 1);
+    pscalEnvSet("LINES", buffer);
     snprintf(buffer, sizeof(buffer), "%d", cols);
-    setenv("COLUMNS", buffer, 1);
+    pscalEnvSet("COLUMNS", buffer);
     printf("\x1b[8;%d;%dt", rows, cols);
     fflush(stdout);
 }

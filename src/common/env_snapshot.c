@@ -1,9 +1,13 @@
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* putenv */
 #endif
 
 #include "common/env_snapshot.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +16,145 @@
 #endif
 
 extern char **environ;
+
+#if defined(PSCAL_TARGET_IOS)
+int pscalEnvSet(const char *name, const char *value) {
+    return setenv(name, value, 1);
+}
+
+int pscalEnvUnset(const char *name) {
+    return unsetenv(name);
+}
+#else
+/* The NAME=VALUE strings in the environment that are from here, by address: open addressing, a power of
+ * two of places. One that something else has replaced or removed stays listed, and is never freed. */
+static char **ownedEntries;
+static size_t ownedCount, ownedRoom;
+
+/* Those that are out of it, oldest first from retiredAt, in a ring. */
+#define RETIRED_MAX 4096
+#define RETIRED_MIN 64 /* These stay however much they hold */
+#define RETIRED_BYTES (1024 * 1024)
+static struct {
+    char *entry;
+    size_t size;
+} retired[RETIRED_MAX];
+static size_t retiredAt, retiredCount, retiredBytes;
+
+static pthread_mutex_t environmentLock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t ownedPlace(char *const *places, size_t room, const char *entry) {
+    size_t at = (size_t)(((uintptr_t)entry >> 4) * 0x9E3779B97F4A7C15ull) & (room - 1);
+    while (places[at] && places[at] != entry) {
+        at = (at + 1) & (room - 1);
+    }
+    return at;
+}
+
+static bool ownedReserve(void) {
+    if ((ownedCount + 1) * 2 <= ownedRoom) {
+        return true;
+    }
+    const size_t room = ownedRoom ? ownedRoom * 2 : 64;
+    char **places = (char **)calloc(room, sizeof(char *));
+    if (!places) {
+        return false;
+    }
+    for (size_t i = 0; i < ownedRoom; ++i) {
+        if (ownedEntries[i]) {
+            places[ownedPlace(places, room, ownedEntries[i])] = ownedEntries[i];
+        }
+    }
+    free(ownedEntries);
+    ownedEntries = places;
+    ownedRoom = room;
+    return true;
+}
+
+static void ownedForget(size_t at) {
+    ownedEntries[at] = NULL;
+    ownedCount--;
+    for (size_t next = (at + 1) & (ownedRoom - 1); ownedEntries[next]; next = (next + 1) & (ownedRoom - 1)) {
+        char *moved = ownedEntries[next];
+        ownedEntries[next] = NULL;
+        ownedEntries[ownedPlace(ownedEntries, ownedRoom, moved)] = moved;
+    }
+}
+
+/* `entry` has left the environment. */
+static void retireEntry(char *entry) {
+    if (!entry || ownedRoom == 0) {
+        return;
+    }
+    const size_t at = ownedPlace(ownedEntries, ownedRoom, entry);
+    if (!ownedEntries[at]) {
+        return;
+    }
+    ownedForget(at);
+    const size_t size = strlen(entry) + 1;
+    while (retiredCount == RETIRED_MAX || (retiredCount > RETIRED_MIN && retiredBytes + size > RETIRED_BYTES)) {
+        free(retired[retiredAt].entry);
+        retiredBytes -= retired[retiredAt].size;
+        retiredAt = (retiredAt + 1) % RETIRED_MAX;
+        retiredCount--;
+    }
+    const size_t last = (retiredAt + retiredCount++) % RETIRED_MAX;
+    retired[last].entry = entry;
+    retired[last].size = size;
+    retiredBytes += size;
+}
+
+static char *entryOf(const char *name, size_t length) {
+    for (char **at = environ; at && *at; ++at) {
+        if (strncmp(*at, name, length) == 0 && (*at)[length] == '=') {
+            return *at;
+        }
+    }
+    return NULL;
+}
+
+int pscalEnvSet(const char *name, const char *value) {
+    const size_t length = name ? strlen(name) : 0;
+    if (length == 0 || strchr(name, '=')) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t value_size = strlen(value) + 1;
+    char *entry = (char *)malloc(length + 1 + value_size);
+    if (!entry) {
+        return -1;
+    }
+    memcpy(entry, name, length);
+    entry[length] = '=';
+    memcpy(entry + length + 1, value, value_size);
+
+    pthread_mutex_lock(&environmentLock);
+    char *before = entryOf(name, length);
+    const bool set = ownedReserve() && putenv(entry) == 0;
+    if (set) {
+        ownedEntries[ownedPlace(ownedEntries, ownedRoom, entry)] = entry;
+        ownedCount++;
+        retireEntry(before);
+    }
+    pthread_mutex_unlock(&environmentLock);
+    if (!set) {
+        free(entry);
+        return -1;
+    }
+    return 0;
+}
+
+int pscalEnvUnset(const char *name) {
+    pthread_mutex_lock(&environmentLock);
+    char *before = name && *name ? entryOf(name, strlen(name)) : NULL;
+    const int result = unsetenv(name);
+    if (result == 0) {
+        retireEntry(before);
+    }
+    pthread_mutex_unlock(&environmentLock);
+    return result;
+}
+#endif
 
 char **pscalEnvironWalkBegin(void **walk) {
 #if defined(PSCAL_TARGET_IOS)
@@ -140,7 +283,7 @@ bool pscalEnvSnapshotRestore(PscalEnvSnapshot *snapshot) {
             continue;
         }
         char *name = strndup(entry, (size_t)(eq - entry));
-        if (!name || unsetenv(name) != 0) {
+        if (!name || pscalEnvUnset(name) != 0) {
             ok = false;
         }
         free(name);
@@ -158,7 +301,7 @@ bool pscalEnvSnapshotRestore(PscalEnvSnapshot *snapshot) {
             continue;
         }
         char *name = strndup(entry, (size_t)(eq - entry));
-        if (!name || setenv(name, eq + 1, 1) != 0) {
+        if (!name || pscalEnvSet(name, eq + 1) != 0) {
             ok = false;
         }
         free(name);

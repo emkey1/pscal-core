@@ -655,6 +655,7 @@ const volatile bool *shellRuntimePendingExitFlag(void);
 void shellRuntimeSetInteractive(bool interactive);
 void shellRuntimeNoteIgnoredSignals(void);
 bool shellRuntimeIsInteractive(void);
+void shellRuntimeIsScript(void);
 void shellRuntimeSetExitOnSignal(bool enabled);
 bool shellRuntimeExitOnSignal(void);
 size_t shellRuntimeHistoryCount(void);

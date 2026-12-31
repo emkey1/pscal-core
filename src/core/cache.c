@@ -128,7 +128,8 @@
 /* format_ver 9: an object of Rea has one slot for its methods' table and not two
  * (its class declares the field, and a hidden one stood before it), so a field's
  * number in a format-8 file means the field before it to this VM, and the other way
- * round. INIT_FIELD_ARRAY16 is new in 9 as well.
+ * round. INIT_FIELD_ARRAY16 and WIDE_LOCAL are new in 9 as well, and a captured
+ * local's isLocal byte has the high bits of its slot above bit 0.
  * Also in 9: a routine declared inside others names all of them, and not only the
  * one it is in, which the reader took for the first routine of that name. */
 #define PSB3_FORMAT_VERSION 9u
@@ -2898,8 +2899,9 @@ static bool writeProcedureEntriesRecursive(ByteBuf* out, HashTable* table, const
                 bufFree(&path);
             }
             for (int uv = 0; uv < sym->upvalue_count; uv++) {
-                bufU8(out, sym->upvalues[uv].index);
-                bufU8(out, sym->upvalues[uv].isLocal ? 1 : 0);
+                /* A slot's high bits go with the flag, so that this reads as it did when a slot had one byte. */
+                bufU8(out, (uint8_t)sym->upvalues[uv].index);
+                bufU8(out, (uint8_t)((sym->upvalues[uv].index >> 8) << 1 | (sym->upvalues[uv].isLocal ? 1 : 0)));
                 bufU8(out, sym->upvalues[uv].is_ref ? 1 : 0);
             }
             {
@@ -3164,8 +3166,8 @@ static bool loadProceduresFromStream(Cursor* in, int proc_count, uint32_t chunk_
                 upvalues_ok = false;
                 break;
             }
-            sym->upvalues[uv].index = idx;
-            sym->upvalues[uv].isLocal = (bool)isLocal;
+            sym->upvalues[uv].index = (uint16_t)((isLocal >> 1) << 8 | idx);
+            sym->upvalues[uv].isLocal = isLocal & 1;
             sym->upvalues[uv].is_ref = (bool)isRef;
         }
 

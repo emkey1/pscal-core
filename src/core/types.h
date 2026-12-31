@@ -36,6 +36,7 @@ typedef struct TypeEntry_s { // Use a named tag for robustness
     struct AST *typeAST; // Uses forward-declared struct AST
     struct TypeEntry_s *next;
     int levels;          // Records and arrays a value of it holds inside each other (type_registry.c)
+    struct TypeNames *names; // The first entry of a table has an index of all its names (type_registry.c)
 } TypeEntry;
 
 /* Deepest legitimate nesting of embedded records (fields embedding records

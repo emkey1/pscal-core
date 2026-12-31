@@ -18,6 +18,7 @@
 #include "core/types.h"
 #include "core/globals.h"
 #include "core/type_registry.h"
+#include "common/name_index.h"
 #include "common/frontend_kind.h"
 #include "common/stack_guard.h"
 #include "ast/ast.h"
@@ -32,7 +33,7 @@
 static PSCAL_THREAD_LOCAL int compiler_debug = 0;
 #define DBG_PRINTF(...) do { if (compiler_debug) fprintf(stderr, __VA_ARGS__); } while(0)
 
-#define MAX_LOCALS 256 // A local's slot is one byte in the bytecode
+#define MAX_LOCALS 32768 // A slot has 15 bits in a saved capture (core/cache.c)
 #define NO_VTABLE_ENTRY -1
 
 static PSCAL_THREAD_LOCAL bool compiler_had_error = false;
@@ -487,16 +488,18 @@ static PSCAL_THREAD_LOCAL int loop_control_capacity = 0;
 static PSCAL_THREAD_LOCAL int loop_control_depth = 0;
 
 typedef struct {
-    uint8_t index;
+    uint16_t index;
     bool isLocal;
     bool is_ref;
     bool source_is_ref;
 } CompilerUpvalue;
 
-#define MAX_UPVALUES 256
+#define MAX_UPVALUES 255 // Symbol.upvalue_count is a uint8_t
 
 typedef struct FunctionCompilerState {
-    CompilerLocal locals[MAX_LOCALS];
+    CompilerLocal* locals;
+    int local_capacity;
+    NameIndex local_names; // Of locals, but may still have some past local_count
     int local_count;
     int max_local_count;
     int max_slot_used;
@@ -518,7 +521,8 @@ static PSCAL_THREAD_LOCAL int* inline_routine_exit_jumps = NULL;
 static PSCAL_THREAD_LOCAL int inline_routine_exit_count = 0;
 static PSCAL_THREAD_LOCAL int inline_routine_exit_capacity = 0;
 
-static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bool is_ref, bool source_is_ref);
+static int addUpvalue(FunctionCompilerState* fc, uint16_t index, bool isLocal, bool is_ref, bool source_is_ref);
+static void emitLocalOp(BytecodeChunk* chunk, uint8_t opcode, int slot, int line);
 static void emitPascalLocalBoxes(BytecodeChunk* chunk, int line);
 
 /* Captures for nested routines reached from below their enclosing routine.
@@ -614,12 +618,12 @@ static bool captureListIsFixed(const Symbol* sym) {
     return false;
 }
 
-static int findCapture(const Symbol* sym, bool isLocal, uint8_t index) {
+static int findCapture(const Symbol* sym, bool isLocal, uint16_t index) {
     FunctionCompilerState* fc = liveFunctionCompilerFor(sym);
     int count = fc ? fc->upvalue_count : sym->upvalue_count;
     for (int i = 0; i < count; i++) {
         bool up_local = fc ? fc->upvalues[i].isLocal : sym->upvalues[i].isLocal;
-        uint8_t up_index = fc ? fc->upvalues[i].index : sym->upvalues[i].index;
+        uint16_t up_index = fc ? fc->upvalues[i].index : sym->upvalues[i].index;
         if (up_local == isLocal && up_index == index) {
             return i;
         }
@@ -628,7 +632,7 @@ static int findCapture(const Symbol* sym, bool isLocal, uint8_t index) {
 }
 
 // Adds (isLocal, index) to the capture list of `sym`; -1 when it cannot grow.
-static int addCapture(Symbol* sym, bool isLocal, uint8_t index, bool source_is_ref) {
+static int addCapture(Symbol* sym, bool isLocal, uint16_t index, bool source_is_ref) {
     FunctionCompilerState* fc = liveFunctionCompilerFor(sym);
     if (fc) {
         if (fc->upvalue_count >= NESTED_CAPTURE_LIST_MAX) {
@@ -674,7 +678,7 @@ static int lexicalPathTo(Symbol* routine, const Symbol* home, Symbol** path) {
 // directly in `home` captures as (isLocal, index), where path[] is from
 // lexicalPathTo(path[0], home). Adds it to each routine on the way that lacks
 // it; -1 when one of them cannot take it.
-static int captureThroughPath(Symbol* const* path, int depth, bool isLocal, uint8_t index, bool source_is_ref) {
+static int captureThroughPath(Symbol* const* path, int depth, bool isLocal, uint16_t index, bool source_is_ref) {
     for (int level = depth - 1; level >= 0; --level) {
         int at = findCapture(path[level], isLocal, index);
         if (at < 0) {
@@ -699,7 +703,7 @@ static void captureCalleeVariables(Symbol* caller, Symbol* callee) {
     int count = live ? live->upvalue_count : callee->upvalue_count;
     for (int i = 0; i < count; i++) {
         bool isLocal = live ? live->upvalues[i].isLocal : callee->upvalues[i].isLocal;
-        uint8_t index = live ? live->upvalues[i].index : callee->upvalues[i].index;
+        uint16_t index = live ? live->upvalues[i].index : callee->upvalues[i].index;
         bool source_is_ref = live ? live->upvalues[i].source_is_ref : callee->upvalues[i].source_is_ref;
         if (captureThroughPath(path, depth, isLocal, index, source_is_ref) < 0) {
             return;
@@ -775,13 +779,13 @@ static void captureForLiteralCallees(Symbol* literal) {
         FunctionCompilerState* calleeFc = liveFunctionCompilerFor(callee);
         FunctionCompilerState* encl = calleeFc ? calleeFc->enclosing : NULL;
         if (!encl || !callee->enclosing || encl->function_symbol != callee->enclosing) continue;
-        for (int l = 0; l < encl->local_count && l < 256; l++) {
+        for (int l = 0; l < encl->local_count && calleeFc->upvalue_count < NESTED_CAPTURE_LIST_MAX; l++) {
             if (!encl->locals[l].name) continue;
-            if (findCapture(callee, true, (uint8_t)l) >= 0) continue;
+            if (findCapture(callee, true, (uint16_t)l) >= 0) continue;
             encl->locals[l].is_captured = true;
-            if (addUpvalue(calleeFc, (uint8_t)l, true, false, encl->locals[l].is_ref) < 0) break;
+            if (addUpvalue(calleeFc, (uint16_t)l, true, false, encl->locals[l].is_ref) < 0) break;
         }
-        for (int u = 0; u < encl->upvalue_count; u++) {
+        for (int u = 0; u < encl->upvalue_count && calleeFc->upvalue_count < NESTED_CAPTURE_LIST_MAX; u++) {
             if (findCapture(callee, false, (uint8_t)u) >= 0) continue;
             if (addUpvalue(calleeFc, (uint8_t)u, false, false, encl->upvalues[u].source_is_ref) < 0) break;
         }
@@ -931,8 +935,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
         }
 
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, INIT_LOCAL_ARRAY, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, INIT_LOCAL_ARRAY, slot, line);
         writeBytecodeChunk(chunk, (uint8_t)dimension_count, line);
 
         for (int dim = 0; dim < dimension_count; dim++) {
@@ -978,8 +981,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
     if (actual_type_def_node->type == AST_RECORD_TYPE) {
         emitDefaultValue(chunk, TYPE_RECORD, actual_type_def_node, line);
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, SET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, SET_LOCAL, slot, line);
         return;
     }
 
@@ -1002,16 +1004,14 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
         }
 
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, INIT_LOCAL_STRING, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, INIT_LOCAL_STRING, slot, line);
         writeBytecodeChunk(chunk, (uint8_t)len, line);
         return;
     }
 
     if (actual_type_def_node->var_type == TYPE_FILE) {
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, INIT_LOCAL_FILE, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, INIT_LOCAL_FILE, slot, line);
         writeBytecodeChunk(chunk, (uint8_t)TYPE_VOID, line);
         emitConstantIndex16(chunk, addStringConstant(chunk, ""), line);
         return;
@@ -1019,8 +1019,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
 
     if (actual_type_def_node->var_type == TYPE_POINTER) {
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, INIT_LOCAL_POINTER, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, INIT_LOCAL_POINTER, slot, line);
 
         const char* type_name = "";
         AST* ptr_ast = type_specifier_node ? type_specifier_node : actual_type_def_node;
@@ -1054,8 +1053,7 @@ static void emitRoutineResultSlotInit(AST* type_specifier_node,
                                isIntegerFamilyType(actual_type_def_node->var_type))) {
         emitDefaultValue(chunk, actual_type_def_node->var_type, actual_type_def_node, line);
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, SET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, SET_LOCAL, slot, line);
     }
 }
 
@@ -1071,8 +1069,7 @@ static void emitInlineParamSlotInit(AST* type_specifier_node,
     if (by_ref) {
         const char* type_name = ensureSerializableTypeName(type_specifier_node);
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, INIT_LOCAL_POINTER, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, INIT_LOCAL_POINTER, slot, line);
         emitConstantIndex16(chunk, addStringConstant(chunk, type_name ? type_name : ""), line);
         return;
     }
@@ -1094,6 +1091,7 @@ static PSCAL_THREAD_LOCAL bool postpone_global_initializers = false;
 static PSCAL_THREAD_LOCAL AST** deferred_global_initializers = NULL;
 static PSCAL_THREAD_LOCAL int deferred_global_initializer_count = 0;
 static PSCAL_THREAD_LOCAL int deferred_global_initializer_capacity = 0;
+static PSCAL_THREAD_LOCAL NameIndex deferred_global_initializer_index; // By the node's address
 
 // Global declarations a C-like frontend left in the program's statement list
 // rather than its declaration section, because there they interleave with
@@ -1544,12 +1542,10 @@ static int beginMyselfSave(BytecodeChunk* chunk, int line) {
     if (current_function_compiler->local_count <= slot) return -1;
     int myself_idx = ensureMyselfGlobalNameIndex(chunk);
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, RESET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, RESET_LOCAL, slot, line);
     emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, myself_idx, line);
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, SET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, SET_LOCAL, slot, line);
     return slot;
 }
 
@@ -1557,8 +1553,7 @@ static void endMyselfSave(BytecodeChunk* chunk, int slot, int line) {
     if (slot < 0 || !current_function_compiler) return;
     int myself_idx = ensureMyselfGlobalNameIndex(chunk);
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, GET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, GET_LOCAL, slot, line);
     emitGlobalNameIdx(chunk, SET_GSLOT, SET_GSLOT, myself_idx, line);
 }
 
@@ -2230,14 +2225,15 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
     appendCaptureSymbol(&fixed_capture_lists, &fixed_capture_list_count, &fixed_capture_list_capacity, psym);
 
     for (int i = 0; i < capture_count; i++) {
-        uint8_t slot_index = psym->upvalues[i].index;
+        uint16_t slot_index = psym->upvalues[i].index;
         bool isLocal = psym->upvalues[i].isLocal;
         bool source_is_ref = psym->upvalues[i].source_is_ref;
 
         if (depth > 0) {
             int via = captureThroughPath(path, depth, isLocal, slot_index, source_is_ref);
             if (via < 0) {
-                fprintf(stderr, "%s: Compiler error: Too many upvalues in function.\n", pscalLineName(line));
+                fprintf(stderr, "%s: Compiler error: a routine here uses more than %d variables of the routines around it.\n",
+                        pscalLineName(line), MAX_UPVALUES);
                 compiler_had_error = true;
                 return false;
             }
@@ -2246,14 +2242,12 @@ static bool emitClosureLiteral(Symbol *psym, BytecodeChunk *chunk, int line) {
         } else if (isLocal && psym->upvalues[i].is_ref) {
             // A boxed local: its slot holds the cell's address, which the
             // closure binds to (vmFindCaptureCell).
-            writeBytecodeChunk(chunk, GET_LOCAL, line);
-            writeBytecodeChunk(chunk, slot_index, line);
+            emitLocalOp(chunk, GET_LOCAL, slot_index, line);
         } else if (isLocal) {
             // The slot itself, also for a VAR parameter: the routine's code
             // reads such an upvalue as the slot holding the reference, as a
             // direct call binds it.
-            writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
-            writeBytecodeChunk(chunk, slot_index, line);
+            emitLocalOp(chunk, GET_LOCAL_ADDRESS, slot_index, line);
         } else {
             writeBytecodeChunk(chunk, GET_UPVALUE_ADDRESS, line);
             writeBytecodeChunk(chunk, slot_index, line);
@@ -2351,7 +2345,9 @@ static void markClosureLiteralEscapes(Symbol *psym) {
 
 static void queueDeferredGlobalInitializer(AST* var_decl) {
     if (!var_decl) return;
-    for (int i = 0; i < deferred_global_initializer_count; i++) {
+    nameIndexCut(&deferred_global_initializer_index, deferred_global_initializer_count);
+    for (int i = nameIndexNewest(&deferred_global_initializer_index, (const char*)&var_decl, sizeof(var_decl)); i >= 0;
+         i = nameIndexOlder(&deferred_global_initializer_index, i)) {
         if (deferred_global_initializers[i] == var_decl) {
             return;
         }
@@ -2368,6 +2364,7 @@ static void queueDeferredGlobalInitializer(AST* var_decl) {
         deferred_global_initializers = resized;
         deferred_global_initializer_capacity = new_cap;
     }
+    if (!nameIndexAdd(&deferred_global_initializer_index, (const char*)&var_decl, sizeof(var_decl))) EXIT_FAILURE_HANDLER();
     deferred_global_initializers[deferred_global_initializer_count++] = var_decl;
 }
 
@@ -2986,6 +2983,7 @@ static void emitDeferredGlobalInitializers(BytecodeChunk* chunk) {
         }
     }
     deferred_global_initializer_count = 0;
+    nameIndexFree(&deferred_global_initializer_index);
     if (deferred_global_initializers) {
         free(deferred_global_initializers);
         deferred_global_initializers = NULL;
@@ -3478,13 +3476,11 @@ static const char* typeDefaultName(VarType type, AST* type_node) {
         return NULL;
     }
 
-    for (TypeEntry* entry = type_table; entry; entry = entry->next) {
-        AST* entry_ast = entry->typeAST;
-        if (entry_ast == resolved ||
-            (entry_ast && entry_ast->type == AST_TYPE_DECL && entry_ast->left == resolved)) {
-            return entry->name;
-        }
+    const TypeEntry* entry = typeEntryOf(resolved);
+    if (!entry && resolved->parent && resolved->parent->type == AST_TYPE_DECL && resolved->parent->left == resolved) {
+        entry = typeEntryOf(resolved->parent);
     }
+    if (entry) return entry->name;
     // A reference that did not resolve names nothing the VM could look up.
     if (resolved->type == AST_TYPE_REFERENCE || resolved->type == AST_VARIABLE) {
         return NULL;
@@ -4744,8 +4740,7 @@ static bool emitArrayLiteralRuntimeInto(AST* arrayLiteral, Value arrVal, Bytecod
     // Cannot assign ARRAY to integer." RESET_LOCAL clears the slot to Nil
     // first so SET_LOCAL takes its untyped/general path instead.
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, RESET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, RESET_LOCAL, slot, line);
 
     // Store the backing array, its elements at their default values, into the
     // scratch local.
@@ -4753,8 +4748,7 @@ static bool emitArrayLiteralRuntimeInto(AST* arrayLiteral, Value arrVal, Bytecod
     freeValue(&arrVal);
     emitConstant(chunk, constIdx, line);
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, SET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, SET_LOCAL, slot, line);
 
     // Fill each element at runtime:  arr[i] := <element i>
     for (int i = 0; i < count; i++) {
@@ -4764,8 +4758,7 @@ static bool emitArrayLiteralRuntimeInto(AST* arrayLiteral, Value arrVal, Bytecod
         // The array's address, then that of the i-th element it holds, in
         // whatever number of dimensions.
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, elem_line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, elem_line);
+        emitLocalOp(chunk, GET_LOCAL_ADDRESS, slot, elem_line);
         writeBytecodeChunk(chunk, GET_ELEMENT_ADDRESS_CONST, elem_line);
         emitInt32(chunk, (uint32_t)i, elem_line);
 
@@ -4776,8 +4769,7 @@ static bool emitArrayLiteralRuntimeInto(AST* arrayLiteral, Value arrVal, Bytecod
 
     // Leave the finished array on the stack as the literal's value.
     noteLocalSlotUse(current_function_compiler, slot);
-    writeBytecodeChunk(chunk, GET_LOCAL, line);
-    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+    emitLocalOp(chunk, GET_LOCAL, slot, line);
     return true;
 }
 
@@ -5388,10 +5380,8 @@ static AST* getRecordTypeFromExpr(AST* expr) {
 
 // Find the canonical name for a type AST node.
 static const char* getTypeNameFromAST(AST* typeAst) {
-    for (TypeEntry* entry = type_table; entry; entry = entry->next) {
-        if (entry->typeAST == typeAst) return entry->name;
-    }
-    return NULL;
+    const TypeEntry* entry = typeEntryOf(typeAst);
+    return entry ? entry->name : NULL;
 }
 
 static bool buildReceiverMethodName(AST* receiverExpr, const char* memberName,
@@ -5495,6 +5485,60 @@ static void compileMethodReceiverReference(AST* receiverExpr, BytecodeChunk* chu
     }
 }
 
+// The virtual methods in the procedure table by the name before each dot of theirs, as the table was at
+// virtual_methods_generation. Every insertion into a table moves that on.
+static PSCAL_THREAD_LOCAL NameIndex virtual_method_classes;
+static PSCAL_THREAD_LOCAL Symbol** virtual_methods = NULL;
+static PSCAL_THREAD_LOCAL int virtual_method_capacity = 0;
+static PSCAL_THREAD_LOCAL HashTable* virtual_methods_table = NULL;
+static PSCAL_THREAD_LOCAL uint64_t virtual_methods_generation = 0;
+
+static void forgetVirtualMethods(void) {
+    nameIndexFree(&virtual_method_classes);
+    free(virtual_methods);
+    virtual_methods = NULL;
+    virtual_method_capacity = 0;
+    virtual_methods_table = NULL;
+}
+
+static void noteVirtualMethods(void) {
+    uint64_t generation = pscalTypeTablesGeneration();
+    if (virtual_methods_table == procedure_table && virtual_methods_generation == generation) return;
+    nameIndexCut(&virtual_method_classes, 0);
+    for (int b = 0; b < HASHTABLE_SIZE; b++) {
+        for (Symbol* sym = procedure_table->buckets[b]; sym; sym = sym->next) {
+            Symbol* base = sym->is_alias ? sym->real_symbol : sym;
+            if (!base || !base->name || !base->type_def || !base->type_def->is_virtual) continue;
+            for (const char* dot = strchr(base->name, '.'); dot; dot = strchr(dot + 1, '.')) {
+                int at = virtual_method_classes.count;
+                if (at == virtual_method_capacity) {
+                    int capacity = at ? at * 2 : 64;
+                    Symbol** grown = realloc(virtual_methods, sizeof(Symbol*) * (size_t)capacity);
+                    if (!grown) EXIT_FAILURE_HANDLER();
+                    virtual_methods = grown;
+                    virtual_method_capacity = capacity;
+                }
+                virtual_methods[at] = base;
+                if (!nameIndexAdd(&virtual_method_classes, base->name, (size_t)(dot - base->name))) EXIT_FAILURE_HANDLER();
+            }
+        }
+    }
+    virtual_methods_table = procedure_table;
+    virtual_methods_generation = generation;
+}
+
+static bool isMethodOfRecord(Symbol* method, const char* name, size_t len) {
+    if (!method || !method->name || !method->type_def || !method->type_def->is_virtual ||
+        strncasecmp(method->name, name, len) != 0 || method->name[len] != '.' || method->type_def->child_count <= 0) {
+        return false;
+    }
+    AST* firstParam = method->type_def->children[0];
+    AST* paramType = resolveTypeAlias(firstParam ? firstParam->right : NULL);
+    if (!paramType || paramType->type != AST_POINTER_TYPE) return false;
+    const char* targetName = getTypeNameFromAST(resolveTypeAlias(paramType->right));
+    return targetName && strcasecmp(targetName, name) == 0;
+}
+
 // Check if a record type defines methods and therefore reserves a vtable slot.
 static bool recordTypeHasVTable(AST* recordType) {
     recordType = resolveTypeAlias(recordType);
@@ -5506,7 +5550,7 @@ static bool recordTypeHasVTable(AST* recordType) {
 
     if (!recordType || recordType->type != AST_RECORD_TYPE) return false;
 
-    if (!ensureProcedureTableInitialized()) {
+    if (frontendIsClike() || !ensureProcedureTableInitialized()) { // CLike's records have no methods
         return false;
     }
 
@@ -5522,28 +5566,22 @@ static bool recordTypeHasVTable(AST* recordType) {
     const char* name = getTypeNameFromAST(recordType);
     if (!name) return false;
     size_t len = strlen(name);
-    for (int b = 0; b < HASHTABLE_SIZE; b++) {
-        Symbol* sym = procedure_table->buckets[b];
-        while (sym) {
-            Symbol* base = sym->is_alias ? sym->real_symbol : sym;
-            if (base && base->name && base->type_def && base->type_def->is_virtual &&
-                strncasecmp(base->name, name, len) == 0 && base->name[len] == '.') {
-                AST* func = base->type_def;
-                if (func->child_count > 0) {
-                    AST* firstParam = func->children[0];
-                    AST* paramType = resolveTypeAlias(firstParam ? firstParam->right : NULL);
-                    if (paramType && paramType->type == AST_POINTER_TYPE) {
-                        AST* target = resolveTypeAlias(paramType->right);
-                        const char* targetName = getTypeNameFromAST(target);
-                        if (targetName && strcasecmp(targetName, name) == 0) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            sym = sym->next;
+    noteVirtualMethods();
+    bool found = false;
+    for (int i = nameIndexNewest(&virtual_method_classes, name, len); i >= 0 && !found;
+         i = nameIndexOlder(&virtual_method_classes, i)) {
+        found = isMethodOfRecord(virtual_methods[i], name, len);
+    }
+#ifdef PSCAL_CHECK_DECL_INDEX
+    for (int b = 0; b < HASHTABLE_SIZE && !found; b++) {
+        for (Symbol* sym = procedure_table->buckets[b]; sym; sym = sym->next) {
+            if (!isMethodOfRecord(sym->is_alias ? sym->real_symbol : sym, name, len)) continue;
+            fprintf(stderr, "the index of virtual methods misses one of '%s'\n", name);
+            abort();
         }
     }
+#endif
+    if (found) return true;
     // A record that `inherit`s one with virtual methods has them too, even
     // when it declares none of its own.
     AST* parent = recordType->extra;
@@ -6473,6 +6511,7 @@ static PSCAL_THREAD_LOCAL size_t declared_global_capacity = 0; // a power of two
 
 static PSCAL_THREAD_LOCAL CompilerConstant* compilerConstants = NULL;
 static PSCAL_THREAD_LOCAL int compilerConstantCount = 0;
+static PSCAL_THREAD_LOCAL NameIndex compilerConstantIndex;
 static PSCAL_THREAD_LOCAL int compilerConstantCapacity = 0;
 
 /* The source file whose constants are being declared or read. Two modules, or a
@@ -6517,10 +6556,38 @@ void compilerConstantsLeaveRoutine(int outer) {
         freeValue(&compilerConstants[compilerConstantCount].value);
         freeAST(compilerConstants[compilerConstantCount].text);
     }
+    nameIndexCut(&compilerConstantIndex, compilerConstantCount);
     compilerConstantRoutineBase = outer < compilerConstantCount ? outer : compilerConstantCount;
 }
 
+/* An instruction on a local slot. Behind slot 255 WIDE_LOCAL and the slot's high byte come before it. */
+static void emitLocalOp(BytecodeChunk* chunk, uint8_t opcode, int slot, int line) {
+    if (slot > UINT8_MAX) {
+        writeBytecodeChunk(chunk, WIDE_LOCAL, line);
+        writeBytecodeChunk(chunk, (uint8_t)(slot >> 8), line);
+    }
+    writeBytecodeChunk(chunk, opcode, line);
+    writeBytecodeChunk(chunk, (uint8_t)slot, line);
+}
+
+static void freeFunctionCompiler(FunctionCompilerState* fc) {
+    for (int i = 0; i < fc->local_count; i++) free(fc->locals[i].name);
+    free(fc->locals);
+    fc->locals = NULL;
+    fc->local_count = fc->local_capacity = 0;
+    nameIndexFree(&fc->local_names);
+}
+
+/* The newest local that may have this name, and the next older one; -1 at the end. */
+static int newestLocalLike(FunctionCompilerState* fc, const char* name) {
+    nameIndexCut(&fc->local_names, fc->local_count);
+    return nameIndexNewest(&fc->local_names, name, strlen(name));
+}
+
 static void initFunctionCompiler(FunctionCompilerState* fc) {
+    fc->locals = NULL;
+    fc->local_capacity = 0;
+    memset(&fc->local_names, 0, sizeof(fc->local_names));
     fc->local_count = 0;
     fc->max_local_count = 0;
     fc->max_slot_used = 0;
@@ -6548,7 +6615,7 @@ static void compilerEndScope(FunctionCompilerState* fc) {
 
 static int findLocalByName(FunctionCompilerState* fc, const char* name) {
     if (!fc || !name) return -1;
-    for (int i = fc->local_count - 1; i >= 0; i--) {
+    for (int i = newestLocalLike(fc, name); i >= 0; i = nameIndexOlder(&fc->local_names, i)) {
         CompilerLocal* local = &fc->locals[i];
         if (local->name && strcasecmp(local->name, name) == 0) {
             return i;
@@ -7112,13 +7179,11 @@ static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, bool is_dow
         // A recycled slot keeps its old type tag; RESET_LOCAL clears it so
         // SET_LOCAL takes the bound's own type (see __array_literal_tmp).
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, RESET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, RESET_LOCAL, slot, line);
         compileRValue(end_node, chunk, getLine(end_node));
         if (!checked) forBoundInType(var_node, end_node, !is_downto, chunk, line);
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, SET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, SET_LOCAL, slot, line);
         b->mode = 1;
         b->slot = slot;
         return true;
@@ -7143,8 +7208,7 @@ static bool forBoundSetup(ForBound* b, AST* var_node, AST* end_node, bool is_dow
 static void forBoundLoad(const ForBound* b, BytecodeChunk* chunk, int line) {
     if (b->mode == 1) {
         noteLocalSlotUse(current_function_compiler, b->slot);
-        writeBytecodeChunk(chunk, GET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)b->slot, line);
+        emitLocalOp(chunk, GET_LOCAL, b->slot, line);
     } else if (b->mode == 2) {
         emitGlobalNameIdx(chunk, GET_GSLOT, GET_GSLOT, b->name_idx, line);
     } else {
@@ -7230,6 +7294,15 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
         compiler_had_error = true;
         return;
     }
+    if (fc->local_count == fc->local_capacity) {
+        int capacity = fc->local_capacity ? fc->local_capacity * 2 : 32;
+        CompilerLocal* grown = realloc(fc->locals, sizeof(CompilerLocal) * (size_t)capacity);
+        if (!grown) EXIT_FAILURE_HANDLER();
+        fc->locals = grown;
+        fc->local_capacity = capacity;
+    }
+    nameIndexCut(&fc->local_names, fc->local_count);
+    if (!nameIndexAdd(&fc->local_names, name, strlen(name))) EXIT_FAILURE_HANDLER();
     CompilerLocal* local = &fc->locals[fc->local_count++];
     if (fc->local_count > fc->max_local_count) {
         fc->max_local_count = fc->local_count;
@@ -7248,7 +7321,7 @@ static void addLocal(FunctionCompilerState* fc, const char* name, int line, bool
 
 static int resolveLocal(FunctionCompilerState* fc, const char* name) {
     if (!fc) return -1;
-    for (int i = fc->local_count - 1; i >= 0; i--) {
+    for (int i = newestLocalLike(fc, name); i >= 0; i = nameIndexOlder(&fc->local_names, i)) {
         CompilerLocal* local = &fc->locals[i];
         if (local->depth < 0) continue;
         if (strcasecmp(name, local->name) == 0) {
@@ -7285,6 +7358,11 @@ static void updateMaxSlotFromBytecode(FunctionCompilerState* fc, BytecodeChunk* 
         uint8_t opcode = chunk->code[offset];
         int slot = -1;
         switch (opcode) {
+            case WIDE_LOCAL:
+                if (offset + 3 < end_offset) {
+                    slot = chunk->code[offset + 1] << 8 | chunk->code[offset + 3];
+                }
+                break;
             case GET_LOCAL:
             case SET_LOCAL:
             case GET_LOCAL_ADDRESS:
@@ -7314,7 +7392,7 @@ static void updateMaxSlotFromBytecode(FunctionCompilerState* fc, BytecodeChunk* 
     }
 }
 
-static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bool is_ref, bool source_is_ref) {
+static int addUpvalue(FunctionCompilerState* fc, uint16_t index, bool isLocal, bool is_ref, bool source_is_ref) {
     // A boxed local of the enclosing routine: its slot holds the address of
     // the cell, which the upvalue is bound to (is_ref marks the descriptor
     // for the VM), so the routine reads it like any other upvalue.
@@ -7330,7 +7408,10 @@ static int addUpvalue(FunctionCompilerState* fc, uint8_t index, bool isLocal, bo
         }
     }
     if (fc->upvalue_count >= MAX_UPVALUES) {
-        fprintf(stderr, "Compiler error: Too many upvalues in function.\n");
+        if (!compiler_had_error) {
+            fprintf(stderr, "Compiler error: '%s' uses more than %d variables of the routines around it.\n",
+                    fc->name ? pscalPlainName(fc->name) : "a routine", MAX_UPVALUES);
+        }
         compiler_had_error = true;
         return 0;
     }
@@ -7353,7 +7434,7 @@ static int resolveUpvalue(FunctionCompilerState* fc, const char* name) {
     if (localIndex != -1) {
         fc->enclosing->locals[localIndex].is_captured = true;
         bool source_is_ref = fc->enclosing->locals[localIndex].is_ref;
-        return addUpvalue(fc, (uint8_t)localIndex, true, false, source_is_ref);
+        return addUpvalue(fc, (uint16_t)localIndex, true, false, source_is_ref);
     }
 
     int upvalueIndex = resolveUpvalue(fc->enclosing, name);
@@ -7653,7 +7734,8 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
     const char* scope = strchr(canonical_name, '.') ? NULL : compilerConstantScope;
     /* In a routine, only its own constants can be redefined; one outside it
      * is hidden by a new entry. */
-    for (int i = compilerConstantRoutineBase; i < compilerConstantCount; i++) {
+    for (int i = nameIndexNewest(&compilerConstantIndex, canonical_name, strlen(canonical_name));
+         i >= compilerConstantRoutineBase; i = nameIndexOlder(&compilerConstantIndex, i)) {
         if (compilerConstants[i].name && strcmp(compilerConstants[i].name, canonical_name) == 0 &&
             sameConstantScope(compilerConstants[i].scope, scope)) {
             /* Aether reports a const declared twice itself (NAME-001); two
@@ -7676,7 +7758,14 @@ void addCompilerConstant(const char* name_original_case, const Value* value, int
     }
 
     // This block handles adding a NEW constant.
-    compilerConstants[compilerConstantCount].name = strdup(canonical_name);
+    char* name = strdup(canonical_name);
+    if (!name || !nameIndexAdd(&compilerConstantIndex, name, strlen(name))) {
+        free(name);
+        fprintf(stderr, "%s: Compiler error: Out of memory for a constant.\n", pscalLineName(line));
+        compiler_had_error = true;
+        return;
+    }
+    compilerConstants[compilerConstantCount].name = name;
     compilerConstants[compilerConstantCount].scope = scope ? strdup(scope) : NULL;
     
     // <<<< FIX: Pass 'value' directly, not its address. >>>>
@@ -7701,7 +7790,7 @@ static CompilerConstant* findConstantEntry(const char* name) {
     constantKey(name, key);
     CompilerConstant *any = NULL, *shared = NULL;
     /* Newest first: a routine's constant hides an outer one. */
-    for (int i = compilerConstantCount - 1; i >= 0; --i) {
+    for (int i = nameIndexNewest(&compilerConstantIndex, key, strlen(key)); i >= 0; i = nameIndexOlder(&compilerConstantIndex, i)) {
         CompilerConstant* constant = &compilerConstants[i];
         if (!constant->name || strcmp(constant->name, key) != 0) continue;
         if (sameConstantScope(constant->scope, compilerConstantScope)) return constant;
@@ -8657,6 +8746,7 @@ void resetCompilerConstants(void) {
         freeAST(compilerConstants[i].text);
     }
     compilerConstantCount = 0;
+    nameIndexFree(&compilerConstantIndex);
     free(compilerConstants);
     compilerConstants = NULL;
     compilerConstantCapacity = 0;
@@ -10314,12 +10404,10 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                 // For by-ref locals, the slot holds an address already.
                 if (is_ref) {
                     noteLocalSlotUse(current_function_compiler, local_slot);
-                    writeBytecodeChunk(chunk, GET_LOCAL, line);
-                    writeBytecodeChunk(chunk, (uint8_t)local_slot, line);
+                    emitLocalOp(chunk, GET_LOCAL, local_slot, line);
                 } else {
                     noteLocalSlotUse(current_function_compiler, local_slot);
-                    writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
-                    writeBytecodeChunk(chunk, (uint8_t)local_slot, line);
+                    emitLocalOp(chunk, GET_LOCAL_ADDRESS, local_slot, line);
                 }
             } else {
                 int upvalue_slot = -1;
@@ -10538,15 +10626,12 @@ static void compileLValue(AST* node, BytecodeChunk* chunk, int current_line_appr
                     addLocal(current_function_compiler, "__recv_tmp", line, false);
                     if (current_function_compiler->local_count > slot) {
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, RESET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        emitLocalOp(chunk, RESET_LOCAL, slot, line);
                         compileRValue(node, chunk, line);
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        emitLocalOp(chunk, SET_LOCAL, slot, line);
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
-                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        emitLocalOp(chunk, GET_LOCAL_ADDRESS, slot, line);
                         break;
                     }
                 } else {
@@ -10617,8 +10702,7 @@ static bool emitDirectStoreForVariable(AST* lvalue, BytecodeChunk* chunk, int li
                 return false;
             }
             noteLocalSlotUse(current_function_compiler, local_slot);
-            writeBytecodeChunk(chunk, SET_LOCAL, line);
-            writeBytecodeChunk(chunk, (uint8_t)local_slot, line);
+            emitLocalOp(chunk, SET_LOCAL, local_slot, line);
             return true;
         }
 
@@ -11164,6 +11248,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
         deferred_global_initializers = NULL;
     }
     deferred_global_initializer_count = 0;
+    nameIndexFree(&deferred_global_initializer_index);
     deferred_global_initializer_capacity = 0;
     resetOrderedGlobalSlotDecls();
     resetTopLevelBlockScopes();
@@ -11216,6 +11301,7 @@ bool compileASTToBytecode(AST* rootNode, BytecodeChunk* outputChunk) {
     if (vtable_state_pushed) {
         popVTableTrackerState();
     }
+    forgetVirtualMethods();
     pscalNoteTypeTablesChanged();
     return compilerSucceeded();
 }
@@ -11252,6 +11338,7 @@ bool compileModuleAST(AST* rootNode, BytecodeChunk* outputChunk) {
         deferred_global_initializers = NULL;
     }
     deferred_global_initializer_count = 0;
+    nameIndexFree(&deferred_global_initializer_index);
     deferred_global_initializer_capacity = 0;
     resetOrderedGlobalSlotDecls();
     resetTopLevelBlockScopes();
@@ -11357,6 +11444,7 @@ void compilerResetState(void) {
         deferred_global_initializers = NULL;
     }
     deferred_global_initializer_count = 0;
+    nameIndexFree(&deferred_global_initializer_index);
     deferred_global_initializer_capacity = 0;
     resetOrderedGlobalSlotDecls();
     freeTopLevelBlockScopes();
@@ -11797,8 +11885,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                      * held a different scoped variable.
                      */
                     noteLocalSlotUse(current_function_compiler, slot);
-                    writeBytecodeChunk(chunk, RESET_LOCAL, getLine(varNameNode));
-                    writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                    emitLocalOp(chunk, RESET_LOCAL, slot, getLine(varNameNode));
 
                     AST* resolved_local_type = resolveTypeAlias(actual_type_def_node);
                     if (resolved_local_type && resolved_local_type->type == AST_TYPE_DECL && resolved_local_type->left) {
@@ -11820,8 +11907,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                         }
 
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, INIT_LOCAL_ARRAY, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, INIT_LOCAL_ARRAY, slot, getLine(varNameNode));
                         writeBytecodeChunk(chunk, (uint8_t)dimension_count, getLine(varNameNode));
 
                         for (int dim = 0; dim < dimension_count; dim++) {
@@ -11864,8 +11950,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     } else if (is_record_type) {
                         emitDefaultValue(chunk, TYPE_RECORD, resolved_local_type, getLine(varNameNode));
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, SET_LOCAL, slot, getLine(varNameNode));
                     } else if (node->var_type == TYPE_STRING) {
                         int len = 0;
                         if (actual_type_def_node->right) {
@@ -11884,13 +11969,11 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                             freeValue(&len_val);
                         }
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, INIT_LOCAL_STRING, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, INIT_LOCAL_STRING, slot, getLine(varNameNode));
                         writeBytecodeChunk(chunk, (uint8_t)len, getLine(varNameNode));
                     } else if (node->var_type == TYPE_FILE) {
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, INIT_LOCAL_FILE, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, INIT_LOCAL_FILE, slot, getLine(varNameNode));
 
                         VarType file_element_type = TYPE_VOID;
                         const char *file_element_name = "";
@@ -11909,8 +11992,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                         }
                     } else if (node->var_type == TYPE_POINTER) {
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, INIT_LOCAL_POINTER, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, INIT_LOCAL_POINTER, slot, getLine(varNameNode));
 
                         const char* type_name = getSerializablePointerBaseTypeName(type_specifier_node ? type_specifier_node
                                                                                                        : actual_type_def_node);
@@ -11925,8 +12007,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                     } else if (!isReaTypeParameter(actual_type_def_node)) { // whose variable stays nil
                         emitDefaultValue(chunk, node->var_type, actual_type_def_node, getLine(varNameNode));
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, SET_LOCAL, slot, getLine(varNameNode));
                     }
 
                     // Handle optional initializer for local variables.
@@ -11989,8 +12070,7 @@ static void compileNode(AST* node, BytecodeChunk* chunk, int current_line_approx
                             maybeAutoBoxInterfaceForType(actual_type_def_node, node->left, chunk, getLine(node->left), true, false);
                         }
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, getLine(varNameNode));
-                        writeBytecodeChunk(chunk, (uint8_t)slot, getLine(varNameNode));
+                        emitLocalOp(chunk, SET_LOCAL, slot, getLine(varNameNode));
                     }
                 }
             }
@@ -12472,7 +12552,7 @@ static void pascalBoxEscapingLocals(FunctionCompilerState* fc, AST* blockNode, i
         boxCollectNames(work.items[w], &decls, &work, &names);
     }
     bool any = false;
-    for (int l = 0; l < first_boxable_end && l < fc->local_count && l < 256; l++) {
+    for (int l = 0; l < first_boxable_end && l < fc->local_count; l++) {
         CompilerLocal* local = &fc->locals[l];
         if (!local->name || l == result_slot || strcasecmp(local->name, "result") == 0) continue;
         /* A VAR (or by-reference const) parameter is not boxed: its slot
@@ -12497,8 +12577,7 @@ static void emitPascalLocalBoxes(BytecodeChunk* chunk, int line) {
     FunctionCompilerState* fc = current_function_compiler;
     for (int l = 0; l < fc->local_count; l++) {
         if (!fc->locals[l].boxed || fc->locals[l].is_ref) continue;
-        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
-        writeBytecodeChunk(chunk, (uint8_t)l, line);
+        emitLocalOp(chunk, GET_LOCAL_ADDRESS, l, line);
         writeBytecodeChunk(chunk, CALL_HOST, line);
         writeBytecodeChunk(chunk, (uint8_t)HOST_FN_BOX_LOCAL, line);
         writeBytecodeChunk(chunk, POP, line);
@@ -12636,6 +12715,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
         current_class_const_table = saved_class_const_table;
         current_class_record_type = saved_class_record_type;
         current_function_compiler = NULL;
+        freeFunctionCompiler(&fc);
         compilerConstantsLeaveRoutine(outer_constants);
         restoreLocalEnv(&env_snap);
         return;
@@ -12689,6 +12769,10 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                 }
             }
         }
+    }
+    if (fc.local_count > UINT8_MAX) {
+        fprintf(stderr, "%s: Compiler error: A routine can have at most %d parameters.\n", pscalLineName(line), UINT8_MAX);
+        compiler_had_error = true;
     }
     proc_symbol->arity = fc.local_count;
 
@@ -12771,13 +12855,11 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
                 AST* v = param->children[j];
                 if (!v || !v->token || !v->token->value) continue;
                 int slot = resolveLocal(&fc, v->token->value);
-                if (slot < 0 || slot > UINT8_MAX || fc.locals[slot].boxed) continue;
+                if (slot < 0 || fc.locals[slot].boxed) continue;
                 noteLocalSlotUse(&fc, slot);
-                writeBytecodeChunk(chunk, GET_LOCAL, line);
-                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                emitLocalOp(chunk, GET_LOCAL, slot, line);
                 emitPascalCastBuiltin(chunk, "__pas_open_array_value", 1, line);
-                writeBytecodeChunk(chunk, SET_LOCAL, line);
-                writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                emitLocalOp(chunk, SET_LOCAL, slot, line);
             }
         }
     }
@@ -12912,8 +12994,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
     // Step 5: Emit the return instruction.
     if (func_decl_node->type == AST_FUNCTION_DECL) {
         noteLocalSlotUse(&fc, return_value_slot);
-        writeBytecodeChunk(chunk, GET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)return_value_slot, line);
+        emitLocalOp(chunk, GET_LOCAL, return_value_slot, line);
     }
     writeBytecodeChunk(chunk, RETURN, line);
     
@@ -12934,9 +13015,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
         patchInt32(chunk, jump_over_body_operand_offset, offset_to_skip_body);
     }
 
-    for(int i = 0; i < fc.local_count; i++) {
-        free(fc.locals[i].name);
-    }
+    freeFunctionCompiler(&fc);
     current_class_const_table = saved_class_const_table;
     current_class_record_type = saved_class_record_type;
     current_function_compiler = fc.enclosing;
@@ -12951,8 +13030,7 @@ static void compileDefinedFunction(AST* func_decl_node, BytecodeChunk* chunk, in
 }
 
 /* The routines being inlined right now, innermost last: a routine is never
- * inlined into itself (a recursive `inline` function expanded without end:
- * "Too many local variables in one function"). */
+ * inlined into itself (a recursive `inline` function expanded without end). */
 #define MAX_INLINE_NESTING 16
 static PSCAL_THREAD_LOCAL Symbol* inline_routine_stack[MAX_INLINE_NESTING];
 static PSCAL_THREAD_LOCAL int inline_routine_depth = 0;
@@ -13217,8 +13295,7 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
         binding_slots[i] = current_function_compiler->local_count - 1;
         current_function_compiler->locals[binding_slots[i]].decl_node = bindings[i].decl_node;
         noteLocalSlotUse(current_function_compiler, binding_slots[i]);
-        writeBytecodeChunk(chunk, RESET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)binding_slots[i], line);
+        emitLocalOp(chunk, RESET_LOCAL, binding_slots[i], line);
         emitInlineParamSlotInit(bindings[i].type_node, binding_slots[i], bindings[i].by_ref, chunk, line);
         insertLocalSymbol(bindings[i].name,
                           bindings[i].var_type,
@@ -13232,8 +13309,7 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
             continue;
         }
         noteLocalSlotUse(current_function_compiler, slot);
-        writeBytecodeChunk(chunk, SET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+        emitLocalOp(chunk, SET_LOCAL, slot, line);
     }
 
     free(bindings);
@@ -13247,8 +13323,7 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
         result_slot = current_function_compiler->local_count - 1;
         inline_routine_result_slot = result_slot;
         noteLocalSlotUse(current_function_compiler, result_slot);
-        writeBytecodeChunk(chunk, RESET_LOCAL, line);
-        writeBytecodeChunk(chunk, (uint8_t)result_slot, line);
+        emitLocalOp(chunk, RESET_LOCAL, result_slot, line);
         emitRoutineResultSlotInit(decl->right, result_slot, chunk, line);
         insertLocalSymbol(decl->token->value,
                           decl->right ? decl->right->var_type : TYPE_UNKNOWN,
@@ -13283,8 +13358,7 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
     if (push_result && decl->type == AST_FUNCTION_DECL) {
         if (result_slot != -1) {
             noteLocalSlotUse(current_function_compiler, result_slot);
-            writeBytecodeChunk(chunk, GET_LOCAL, line);
-            writeBytecodeChunk(chunk, (uint8_t)result_slot, line);
+            emitLocalOp(chunk, GET_LOCAL, result_slot, line);
         } else {
             emitConstant(chunk, addNilConstant(chunk), line);
         }
@@ -13309,6 +13383,7 @@ static void compileInlineRoutineBody(Symbol* proc_symbol, AST* call_node, Byteco
 
     // Restore previous compiler state if we created a temporary one
     if (!saved_fc) {
+        freeFunctionCompiler(&temp_fc);
         current_function_compiler = NULL;
     } else {
         current_function_compiler = saved_fc;
@@ -13677,8 +13752,7 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     maybeAutoBoxInterfaceForType(return_type, node->left, chunk, getLine(node->left), true, false);
                     if (inline_routine_result_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, inline_routine_result_slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)inline_routine_result_slot, line);
+                        emitLocalOp(chunk, SET_LOCAL, inline_routine_result_slot, line);
                     } else {
                         writeBytecodeChunk(chunk, POP, line);
                     }
@@ -14325,14 +14399,12 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                     if (return_slot != -1 && pascalResultIsRoutine(current_function_compiler)) {
                         /* A routine's address is a number, which nil can follow: as in a variable of the type. */
                         noteLocalSlotUse(current_function_compiler, return_slot);
-                        writeBytecodeChunk(chunk, GET_LOCAL_ADDRESS, line);
-                        writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
+                        emitLocalOp(chunk, GET_LOCAL_ADDRESS, return_slot, line);
                         writeBytecodeChunk(chunk, SWAP, line);
                         writeBytecodeChunk(chunk, SET_INDIRECT, line);
                     } else if (return_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, return_slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
+                        emitLocalOp(chunk, SET_LOCAL, return_slot, line);
                         // The POP instruction that was here has been removed.
                     } else {
                         fprintf(stderr, "%s: Compiler internal error: could not resolve slot for function return value '%s'.\n", pscalLineName(line), pscalPlainName(current_function_compiler->name));
@@ -15632,18 +15704,15 @@ static void compileStatementBody(AST* node, BytecodeChunk* chunk, int current_li
                         if (return_type) pascalTakesValue("the function's result", return_type->var_type, node->children[0], line);
                         maybeAutoBoxInterfaceForType(return_type, node->children[0], chunk, getLine(node->children[0]), true, false);
                         noteLocalSlotUse(current_function_compiler, slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                        emitLocalOp(chunk, SET_LOCAL, slot, line);
                         if (!inline_routine_active) {
                             noteLocalSlotUse(current_function_compiler, slot);
-                            writeBytecodeChunk(chunk, GET_LOCAL, line);
-                            writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                            emitLocalOp(chunk, GET_LOCAL, slot, line);
                         }
                     } else if (slot != -1) {
                         if (!inline_routine_active) {
                             noteLocalSlotUse(current_function_compiler, slot);
-                            writeBytecodeChunk(chunk, GET_LOCAL, line);
-                            writeBytecodeChunk(chunk, (uint8_t)slot, line);
+                            emitLocalOp(chunk, GET_LOCAL, slot, line);
                         }
                     }
                     if (inline_routine_active) {
@@ -16280,8 +16349,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
             if (treat_as_local) {
                 DBG_PRINTF("[dbg] RV %s -> local[%d] line=%d\n", varName, local_slot, line);
                 noteLocalSlotUse(current_function_compiler, local_slot);
-                writeBytecodeChunk(chunk, GET_LOCAL, line);
-                writeBytecodeChunk(chunk, (uint8_t)local_slot, line);
+                emitLocalOp(chunk, GET_LOCAL, local_slot, line);
                 if (is_ref) writeBytecodeChunk(chunk, GET_INDIRECT, line);
             } else {
                 // Check if the identifier refers to a local constant recorded in the
@@ -16521,8 +16589,7 @@ static void compileRValueBody(AST* node, BytecodeChunk* chunk, int current_line_
                     int return_slot = resolveFunctionResultLocal(current_function_compiler);
                     if (return_slot != -1) {
                         noteLocalSlotUse(current_function_compiler, return_slot);
-                        writeBytecodeChunk(chunk, SET_LOCAL, line);
-                        writeBytecodeChunk(chunk, (uint8_t)return_slot, line);
+                        emitLocalOp(chunk, SET_LOCAL, return_slot, line);
                     } else {
                         fprintf(stderr, "%s: Compiler internal error: could not resolve slot for function return value '%s'.\n", pscalLineName(line), pscalPlainName(current_function_compiler->name));
                         compiler_had_error = true;

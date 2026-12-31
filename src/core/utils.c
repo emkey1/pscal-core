@@ -3,6 +3,7 @@
 
 #include "utils.h"
 #include "core/globals.h"
+#include "core/type_registry.h"
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3266,11 +3267,8 @@ static bool recordAstSameMembers(const AST* a, const AST* b) {
 }
 
 static const char* getTypeNameForRecord(AST* typeAst) {
-    for (TypeEntry* entry = type_table; entry; entry = entry->next) {
-        if (entry->typeAST == typeAst) {
-            return entry->name;
-        }
-    }
+    const TypeEntry* own = typeEntryOf(typeAst);
+    if (own) return own->name;
     /* A copy of a registered record (a cached chunk's pointer type holds its
      * target by value, not the type table's node): the entry with the same
      * members. Without it a cached run's record lost its vtable slot and each
@@ -3324,7 +3322,7 @@ static int getRecordSlotCount(AST* recordType) {
 // declares that field itself (`__vtable`, in the class that extends no other one), so
 // it needs none; the compiler counts the same way (slotsBeforeFields in compiler.c).
 static bool recordTypeNeedsVTableSlot(AST* recordType) {
-    if (frontendIsRea()) return false;
+    if (frontendIsRea() || frontendIsClike()) return false; // CLike's records have no methods
     recordType = resolveTypeAliasForRecord(recordType);
     if (!recordType || astNoRoomFor(recordType) || recordType->type != AST_RECORD_TYPE) {
         return false;
@@ -5700,6 +5698,7 @@ void freeProcedureTable(void) {
 }
 
 void freeTypeTable(void) {
+    typeTableForget();
     TypeEntry *entry = type_table;
     while (entry) {
         TypeEntry *next = entry->next;

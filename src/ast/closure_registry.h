@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "common/name_index.h"
+
 struct AST;
 
 typedef struct {
@@ -20,6 +22,7 @@ typedef struct {
     bool *escapes;
     size_t count;
     size_t capacity;
+    NameIndex index; /* By the function's address */
 } ClosureCaptureRegistry;
 
 void closureRegistryInit(ClosureCaptureRegistry *registry);

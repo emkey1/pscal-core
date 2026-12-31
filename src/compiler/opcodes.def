@@ -420,3 +420,8 @@ OP(CONST_ELEM_LOAD,            0x94, "k",    0,  1)
 // --- Bytecode again ---
 // INIT_FIELD_ARRAY for a field behind place 255: its place takes two bytes.
 OP(INIT_FIELD_ARRAY16,         0x95, "?",   -1,  1)
+// A local slot behind 255: its high byte, and then one of the instructions that
+// begin with a slot (GET_LOCAL to INIT_LOCAL_STRING, GET_LOCAL_ADDRESS,
+// RESET_LOCAL) with the low byte. One instruction, whose effect on the stack is
+// that of the one it holds.
+OP(WIDE_LOCAL,                 0x96, "?",   -1,  0)

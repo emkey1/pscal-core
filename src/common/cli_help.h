@@ -23,6 +23,10 @@
     "                            system's C compiler, keep the result and run it; if\n" \
     "                            that fails, run the program in the VM.\n"
 
+#define PSCAL_HELP_NATIVE_SHELL \
+    "      --native              Accepted and without effect: a script's time goes into\n" \
+    "                            its commands, which are compiled already.\n"
+
 #define PSCAL_HELP_CACHE \
     "      --no-cache            Compile anew; don't read or keep compiled programs.\n" \
     "      --prune-cache         Remove kept programs whose source is gone, and stop.\n" \
@@ -38,6 +42,12 @@
     "                            name without its extension if left out.\n" \
     "      --build [-o FILE]     The same with the source translated to C and\n" \
     "                            compiled; no C compiler is needed to run it.\n"
+
+#define PSCAL_HELP_BUNDLE_SHELL \
+    "      --bundle [-o FILE]    Write one executable out of the script and this\n" \
+    "                            program instead of running it. FILE is the script's\n" \
+    "                            name without its extension if left out.\n" \
+    "      --build [-o FILE]     The same.\n"
 
 #define PSCAL_HELP_EFFECTS \
     "      --deny LIST           Refuse built-in functions of these kinds: io, net,\n" \

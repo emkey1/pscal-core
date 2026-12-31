@@ -398,7 +398,7 @@ static void shellOwnVariablesExported(char *values[SHELL_OWN_COUNT]) {
 static void shellOwnVariablesToEnvironment(char *values[SHELL_OWN_COUNT]) {
     for (int own = 0; own < SHELL_OWN_COUNT; ++own) {
         if (values[own]) {
-            setenv(kShellOwnVariables[own].name, values[own], 1);
+            pscalEnvSet(kShellOwnVariables[own].name, values[own]);
             free(values[own]);
         }
     }
@@ -432,7 +432,7 @@ static void shellChangeLevel(int by) {
     }
     char number[24];
     snprintf(number, sizeof(number), "%ld", level);
-    setenv("SHLVL", number, 1);
+    pscalEnvSet("SHLVL", number);
 }
 
 void shellRuntimeTakeEnvironment(const char *invoked_as) {
@@ -440,7 +440,7 @@ void shellRuntimeTakeEnvironment(const char *invoked_as) {
     /* The program that this one is, until a command has been run. No program gets the caller's. */
     const char *program = getenv("_");
     shellNoteLastWord(program ? program : invoked_as);
-    unsetenv("_");
+    pscalEnvUnset("_");
     shellChangeLevel(1);
     shellTakeOptionNames(getenv("SHELLOPTS"), true);
     shellTakeOptionNames(getenv("BASHOPTS"), false);
@@ -467,7 +467,7 @@ char *shellRuntimeTakeFunction(char **text) {
     pscalEnvironWalkEnd(walk);
     char *variable = name ? shellFunctionEnvironmentName(name) : NULL;
     if (variable) {
-        unsetenv(variable);
+        pscalEnvUnset(variable);
         free(variable);
     }
     return name;

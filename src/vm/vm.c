@@ -4037,7 +4037,7 @@ static bool vmThreadCaptureUpvaluesForJob(VM* vm, ThreadJob* job) {
         if (use_through) {
             slot_ptr = through[i];
         } else if (proc_symbol->upvalues[i].isLocal) {
-            uint8_t slot_index = proc_symbol->upvalues[i].index;
+            uint16_t slot_index = proc_symbol->upvalues[i].index;
             if (parent_frame->slots && slot_index < parent_frame->slotCount) {
                 slot_ptr = parent_frame->slots + slot_index;
                 if (proc_symbol->upvalues[i].is_ref && VALUE_TYPE(*slot_ptr) == TYPE_POINTER &&
@@ -11526,7 +11526,7 @@ static bool vmBindCallUpvalues(VM* vm, CallFrame* frame, const CallFrame* parent
         parent_slots = parent_frame->slotCount;
     }
     for (int i = 0; i < proc_symbol->upvalue_count; i++) {
-        uint8_t index = proc_symbol->upvalues[i].index;
+        uint16_t index = proc_symbol->upvalues[i].index;
         if (proc_symbol->upvalues[i].isLocal) {
             if (index < parent_slots) {
                 Value* slot = parent_frame->slots + index;
@@ -12062,7 +12062,7 @@ static bool vmStackHasOperands(VM* vm, uint8_t opcode, int depth) {
 // (compiler.c) pushes an inlined routine's locals onto it as it goes, so its
 // slots are whatever is on the stack. Neither reaches past stackTop, where a
 // slot already popped can still hold a stale copy of a value since freed.
-static inline __attribute__((always_inline)) bool vmLocalSlotInFrame(VM* vm, uint8_t slot) {
+static inline __attribute__((always_inline)) bool vmLocalSlotInFrame(VM* vm, unsigned slot) {
     CallFrame* frame = &vm->frames[vm->frameCount - 1];
     size_t declared_window = frame->slotCount;
     ptrdiff_t live = vm->stackTop - frame->slots;
@@ -15512,7 +15512,7 @@ static inline __attribute__((always_inline)) bool vmCallUserProcAt(VM* vm, size_
 
 // INIT_LOCAL_POINTER: the local becomes a nil pointer typed from the named
 // type (shared with translated programs).
-static void vmInitLocalPointer(VM* vm, uint8_t slot, uint16_t type_name_idx) {
+static void vmInitLocalPointer(VM* vm, unsigned slot, uint16_t type_name_idx) {
     AST* type_def = NULL;
     Value type_name_val = vm->chunk->constants[type_name_idx];
     if (VALUE_TYPE(type_name_val) == TYPE_STRING && AS_STRING(type_name_val) && AS_STRING(type_name_val)[0] != '\0') {
@@ -15813,7 +15813,7 @@ native_step_resume:;
     static _Thread_local bool step_exit_flag_ready = false;
     static _Thread_local const volatile bool *step_exit_flag_cached = NULL;
     if (step_profile_cached < 0) step_profile_cached = vmOpcodeProfileIsEnabled() ? 1 : 0;
-    if (!step_exit_flag_ready || vm->native_step == 5) {
+    if (!step_exit_flag_ready) {
         step_exit_flag_cached = shellRuntimePendingExitFlag();
         step_exit_flag_ready = true;
     }
@@ -15824,9 +15824,8 @@ native_step_resume:;
     const volatile bool *pending_exit_flag = shellRuntimePendingExitFlag();
 #endif
 #if VM_STEP_MODE
-    // native_step 2 (pscalNativeAttend): only the loop-top checks. 5
-    // (nativeAfterShellCall) starts with them, as after any call.
-    if (vm->native_step == 2 || vm->native_step == 5) goto native_attend_top;
+    // native_step 2 (pscalNativeAttend): only the loop-top checks.
+    if (vm->native_step == 2) goto native_attend_top;
     goto fetch_instruction;
 #endif
 
@@ -16438,6 +16437,7 @@ native_step_resume:;
     }
 #endif
     uint8_t instruction_val;
+    unsigned wide_slot = 0; // WIDE_LOCAL's byte, for the instruction it holds
     for (;;) {
 #if VM_STEP_MODE
 native_attend_top:;
@@ -16555,14 +16555,7 @@ native_attend_top:;
         }
 fetch_instruction:
 #if VM_STEP_MODE
-        if (vm->native_step == 5) {
-            // nativeAfterShellCall: run until the shell has settled what a
-            // failed command does.
-            if (!pending_exit_flag || !*pending_exit_flag) {
-                vm->native_step_done = 1;
-                return INTERPRET_OK;
-            }
-        } else if (vm->native_step == 4) {
+        if (vm->native_step == 4) {
             ptrdiff_t at_ = vm->ip - vm->chunk->code;
             if (vm->chunk != gPscalNativeChunk || at_ < (ptrdiff_t)gNativeRunLo || at_ >= (ptrdiff_t)gNativeRunHi) {
                 vm->native_step_done = 1;
@@ -16845,7 +16838,11 @@ dispatch_switch:
                 break;
             }
             case GET_LOCAL_ADDRESS: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_GET_LOCAL_ADDRESS:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19495,7 +19492,11 @@ comparison_error_label:
                 break;
             }
             case GET_LOCAL: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_GET_LOCAL:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19517,8 +19518,30 @@ comparison_error_label:
                 VM_NEXT_SIMPLE();
                 break;
             }
+            case WIDE_LOCAL: {
+                wide_slot = (unsigned)READ_BYTE() << 8;
+                switch (READ_BYTE()) {
+                    case GET_LOCAL: goto wide_GET_LOCAL;
+                    case SET_LOCAL: goto wide_SET_LOCAL;
+                    case GET_LOCAL_ADDRESS: goto wide_GET_LOCAL_ADDRESS;
+                    case RESET_LOCAL: goto wide_RESET_LOCAL;
+                    case INC_LOCAL: goto wide_INC_LOCAL;
+                    case DEC_LOCAL: goto wide_DEC_LOCAL;
+                    case INIT_LOCAL_ARRAY: goto wide_INIT_LOCAL_ARRAY;
+                    case INIT_LOCAL_FILE: goto wide_INIT_LOCAL_FILE;
+                    case INIT_LOCAL_POINTER: goto wide_INIT_LOCAL_POINTER;
+                    case INIT_LOCAL_STRING: goto wide_INIT_LOCAL_STRING;
+                    default:
+                        runtimeError(vm, "VM Error: WIDE_LOCAL before an instruction without a local slot.");
+                        return INTERPRET_RUNTIME_ERROR;
+                }
+            }
             case RESET_LOCAL: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_RESET_LOCAL:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19529,7 +19552,11 @@ comparison_error_label:
                 break;
             }
             case SET_LOCAL: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_SET_LOCAL:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19679,7 +19706,11 @@ comparison_error_label:
                 break;
             }
             case INC_LOCAL: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_INC_LOCAL:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19692,7 +19723,11 @@ comparison_error_label:
                 break;
             }
             case DEC_LOCAL: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_DEC_LOCAL:
+                    slot = wide_slot | READ_BYTE();
+                }
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
                 }
@@ -19801,7 +19836,11 @@ comparison_error_label:
                 break;
             }
             case INIT_LOCAL_ARRAY: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_INIT_LOCAL_ARRAY:
+                    slot = wide_slot | READ_BYTE();
+                }
                 uint8_t dimension_count = READ_BYTE();
                 uint16_t *lower_idx = NULL;
                 uint16_t *upper_idx = NULL;
@@ -20058,7 +20097,11 @@ comparison_error_label:
                 break;
             }
             case INIT_LOCAL_FILE: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_INIT_LOCAL_FILE:
+                    slot = wide_slot | READ_BYTE();
+                }
                 VarType element_type = (VarType)READ_BYTE();
                 uint16_t type_name_index = READ_SHORT(vm);
                 if (!vmLocalSlotInFrame(vm, slot)) {
@@ -20091,7 +20134,11 @@ comparison_error_label:
                 break;
             }
             case INIT_LOCAL_POINTER: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_INIT_LOCAL_POINTER:
+                    slot = wide_slot | READ_BYTE();
+                }
                 uint16_t type_name_idx = READ_SHORT(vm);
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;
@@ -20100,7 +20147,11 @@ comparison_error_label:
                 break;
             }
             case INIT_LOCAL_STRING: {
-                uint8_t slot = READ_BYTE();
+                unsigned slot = READ_BYTE();
+                if (0) {
+                wide_INIT_LOCAL_STRING:
+                    slot = wide_slot | READ_BYTE();
+                }
                 uint8_t length = READ_BYTE();
                 if (!vmLocalSlotInFrame(vm, slot)) {
                     return INTERPRET_RUNTIME_ERROR;

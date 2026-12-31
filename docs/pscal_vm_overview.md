@@ -365,6 +365,9 @@ disassembles.
 * **`INIT_LOCAL_STRING`**:
     * **Operands:** 1-byte slot index, 1-byte fixed length.
     * **Action:** Initializes a local fixed-length string variable at the specified slot with the given maximum length. Allocates a buffer of `length + 1` bytes (null-terminated). Used for Pascal-style `string[N]` declarations.
+* **`WIDE_LOCAL`**:
+    * **Operands:** 1-byte high part of a slot index, then a whole instruction that begins with a slot: `GET_LOCAL`, `SET_LOCAL`, `GET_LOCAL_ADDRESS`, `INC_LOCAL`, `DEC_LOCAL`, `RESET_LOCAL` or one of `INIT_LOCAL_*`.
+    * **Action:** That instruction, on the local whose index has the two parts. The compiler emits it for a local behind the 256th; a routine can have 32,768.
 * **`INIT_FIELD_ARRAY`** / **`INIT_FIELD_ARRAY16`**:
     * **Operands:** 1-byte or 2-byte field index, 1-byte dimension count, then pairs of `[lower_idx][upper_idx]` per dimension.
     * **Action:** Initializes an array field within an existing object/record. Similar to `INIT_LOCAL_ARRAY` but targets a specific field by index rather than a local slot.
@@ -579,7 +582,7 @@ end.
 | **Comparison** | `EQUAL`, `NOT_EQUAL`, `GREATER`, `GREATER_EQUAL`, `LESS`, `LESS_EQUAL` |
 | **Control Flow** | `JUMP`, `JUMP_IF_FALSE` |
 | **Global Variables** | `DEFINE_GLOBAL_SLOT`, `GET_GSLOT`, `SET_GSLOT`, `GET_GSLOT_ADDRESS` |
-| **Local Variables** | `GET_LOCAL`, `SET_LOCAL`, `GET_LOCAL_ADDRESS`, `INC_LOCAL`, `DEC_LOCAL`, `RESET_LOCAL` |
+| **Local Variables** | `GET_LOCAL`, `SET_LOCAL`, `GET_LOCAL_ADDRESS`, `INC_LOCAL`, `DEC_LOCAL`, `RESET_LOCAL`, `WIDE_LOCAL` |
 | **Upvalues (Closures)** | `GET_UPVALUE`, `SET_UPVALUE`, `GET_UPVALUE_ADDRESS` |
 | **Initialization** | `INIT_LOCAL_ARRAY`, `INIT_LOCAL_FILE`, `INIT_LOCAL_POINTER`, `INIT_LOCAL_STRING`, `INIT_FIELD_ARRAY`, `INIT_FIELD_ARRAY16`, `PUSH_TYPE_DEFAULT` |
 | **Objects** | `ALLOC_OBJECT`, `ALLOC_OBJECT16`, `GET_FIELD_ADDRESS`, `GET_FIELD_ADDRESS16`, `GET_FIELD_ADDRESS_KEEP`, `GET_FIELD_ADDRESS_KEEP16`, `GET_FIELD_OFFSET`, `GET_FIELD_OFFSET16`, `LOAD_FIELD_VALUE`, `LOAD_FIELD_VALUE16`, `LOAD_FIELD_VALUE_BY_NAME`, `LOAD_FIELD_VALUE_BY_NAME16` |

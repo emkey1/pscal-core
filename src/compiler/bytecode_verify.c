@@ -212,8 +212,9 @@ static bool walkVariablePayload(VCtx* ctx, int pc, int* out_dynamic_dims) {
 static bool verifyOperands(VCtx* ctx) {
     const BytecodeChunk* chunk = ctx->chunk;
     const uint8_t* code = chunk->code;
-    for (int pc = 0; pc < chunk->count; pc++) {
-        if (!ctx->boundary[pc]) continue;
+    for (int at = 0; at < chunk->count; at++) {
+        if (!ctx->boundary[at]) continue;
+        int pc = code[at] == WIDE_LOCAL ? at + 2 : at; // the instruction it holds
         uint8_t opcode = code[pc];
         const OpcodeInfo* info = pscalOpcodeInfo(opcode);
         int len = 0;
@@ -509,6 +510,8 @@ static bool classifyInstruction(VCtx* ctx, int pc, int len, const OpcodeInfo* in
     eff->unknown_after = false;
 
     switch (opcode) {
+        case WIDE_LOCAL:
+            return classifyInstruction(ctx, pc + 2, len - 2, pscalOpcodeInfo(code[pc + 2]), entry_symbol, eff);
         case RETURN:
         case EXIT: {
             bool is_function = entry_symbol && entry_symbol->type != TYPE_VOID;

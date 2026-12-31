@@ -4,15 +4,38 @@
 #include <string.h>
 #include <strings.h>
 
+#include "common/name_index.h"
 #include "core/utils.h"
 
 #include <stdint.h>
+
+/* A table is a list with its newest entry first. The names of all its entries are found through the first one, which
+ * hands the index on when another comes before it, so tables that a front end swaps in and out keep theirs. */
+typedef struct TypeNames {
+    NameIndex index;
+    TypeEntry **entries;
+    int capacity;
+} TypeNames;
+
+static void freeTypeNames(TypeNames *names) {
+    if (!names) return;
+    nameIndexFree(&names->index);
+    free(names->entries);
+    free(names);
+}
 
 TypeEntry *findTypeEntry(const char *name) {
     if (!name) {
         return NULL;
     }
 
+    const TypeNames *names = type_table ? type_table->names : NULL;
+    if (names) {
+        for (int i = nameIndexNewest(&names->index, name, strlen(name)); i >= 0; i = nameIndexOlder(&names->index, i)) {
+            if (strcasecmp(names->entries[i]->name, name) == 0) return names->entries[i];
+        }
+        return NULL;
+    }
     for (TypeEntry *entry = type_table; entry; entry = entry->next) {
         if (entry->name && strcasecmp(entry->name, name) == 0) {
             return entry;
@@ -20,6 +43,47 @@ TypeEntry *findTypeEntry(const char *name) {
     }
 
     return NULL;
+}
+
+void typeTableAdd(TypeEntry *entry) {
+    TypeNames *names = type_table ? type_table->names : calloc(1, sizeof(TypeNames));
+    if (type_table) type_table->names = NULL;
+    if (names && names->index.count == names->capacity) {
+        int capacity = names->capacity ? names->capacity * 2 : 16;
+        TypeEntry **grown = realloc(names->entries, (size_t)capacity * sizeof(*grown));
+        if (grown) {
+            names->entries = grown;
+            names->capacity = capacity;
+        }
+    }
+    if (names && (names->index.count == names->capacity ||
+                  !nameIndexAdd(&names->index, entry->name, strlen(entry->name)))) {
+        freeTypeNames(names); // No memory: this table is walked from here on
+        names = NULL;
+    }
+    if (names) names->entries[names->index.count - 1] = entry;
+    entry->names = names;
+    entry->next = type_table;
+    type_table = entry;
+    pscalNoteTypeTablesChanged();
+}
+
+void typeEntryTakes(TypeEntry *entry, AST *type) {
+    if (entry->typeAST && entry->typeAST->type_entry == entry) entry->typeAST->type_entry = NULL;
+    entry->typeAST = type;
+    if (type) type->type_entry = entry;
+}
+
+TypeEntry *typeEntryOf(const AST *type) {
+    return type && type->type_entry && type->type_entry->typeAST == type ? type->type_entry : NULL;
+}
+
+void typeTableForget(void) {
+    for (TypeEntry *entry = type_table; entry; entry = entry->next) {
+        typeEntryTakes(entry, NULL);
+        freeTypeNames(entry->names);
+        entry->names = NULL;
+    }
 }
 
 void reserveTypePlaceholder(const char *name, VarType kind) {
@@ -32,7 +96,7 @@ void reserveTypePlaceholder(const char *name, VarType kind) {
         if (!existing->typeAST) {
             AST *placeholder = newASTNode(AST_INTERFACE, NULL);
             setTypeAST(placeholder, kind);
-            existing->typeAST = placeholder;
+            typeEntryTakes(existing, placeholder);
         } else if (existing->typeAST->var_type == TYPE_UNKNOWN && kind != TYPE_UNKNOWN) {
             setTypeAST(existing->typeAST, kind);
         }
@@ -40,7 +104,7 @@ void reserveTypePlaceholder(const char *name, VarType kind) {
         return;
     }
 
-    TypeEntry *entry = malloc(sizeof(TypeEntry));
+    TypeEntry *entry = calloc(1, sizeof(TypeEntry));
     if (!entry) {
         EXIT_FAILURE_HANDLER();
         return;
@@ -62,11 +126,8 @@ void reserveTypePlaceholder(const char *name, VarType kind) {
     }
 
     setTypeAST(placeholder, kind);
-    entry->typeAST = placeholder;
-    entry->levels = 0;
-    entry->next = type_table;
-    type_table = entry;
-    pscalNoteTypeTablesChanged();
+    typeEntryTakes(entry, placeholder);
+    typeTableAdd(entry);
 }
 
 int typeLevels(const AST *type) {
@@ -128,13 +189,13 @@ void insertType(const char *name, AST *typeAST) {
              * redefinitions, traded for not handing out dangling pointers. */
             freeAST(existing->typeAST);
         }
-        existing->typeAST = copy;
+        typeEntryTakes(existing, copy);
         existing->levels = levels;
         pscalNoteTypeTablesChanged();
         return;
     }
 
-    TypeEntry *entry = malloc(sizeof(TypeEntry));
+    TypeEntry *entry = calloc(1, sizeof(TypeEntry));
     if (!entry) {
         freeAST(copy);
         EXIT_FAILURE_HANDLER();
@@ -149,22 +210,14 @@ void insertType(const char *name, AST *typeAST) {
         return;
     }
 
-    entry->typeAST = copy;
+    typeEntryTakes(entry, copy);
     entry->levels = levels;
-    entry->next = type_table;
-    type_table = entry;
-    pscalNoteTypeTablesChanged();
+    typeTableAdd(entry);
 }
 
 AST *lookupType(const char *name) {
-    TypeEntry *entry = type_table;
-    while (entry) {
-        if (entry->name && name && strcasecmp(entry->name, name) == 0) {
-            return entry->typeAST;
-        }
-        entry = entry->next;
-    }
-    return NULL;
+    const TypeEntry *entry = findTypeEntry(name);
+    return entry ? entry->typeAST : NULL;
 }
 
 /* lookupTypeCached: a direct-mapped cache keyed by the name pointer (the VM

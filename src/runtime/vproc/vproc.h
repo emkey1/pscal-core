@@ -746,6 +746,15 @@ int vprocCurrentDyingSignal(void);
 /* The same for the task PID, asked by a thread that watches over it while its own is where a kill has to
  * wait (vprocKillsWait). A task that is there no more was ended with its tab: SIGKILL. */
 int vprocTaskDyingSignal(int pid);
+/* This task is a shell that runs a script, and looks for signals between its commands: one that ends it is left to it
+ * for a while, since it has an EXIT trap to run and memory to give back. */
+void vprocSetEndsItself(int pid);
+/* Has a signal come that ends the calling script, which it has yet to act on? Not Ctrl-C. */
+bool vprocAskedToEnd(void);
+/* The same for any script, and also after it has begun to. */
+bool vprocWasAskedToEnd(int pid);
+/* pthread_join for a stage of the calling shell's pipeline. If the shell is told to end meanwhile, the stage is too. */
+void vprocJoinStage(pthread_t thread);
 /* A shell's task: a signal that would end it waits for vprocDeliverTaskSignals, since cancelling
  * the thread would leave whatever the shell holds, and what started it waiting. */
 void vprocSetUnwindsItself(int pid, bool enabled);
@@ -1354,6 +1363,10 @@ static inline bool vprocTakePendingSignal(int pid, int sig) { (void)pid; (void)s
 static inline bool vprocShellExecs(int pid) { (void)pid; return false; }
 static inline int vprocCurrentDyingSignal(void) { return 0; }
 static inline int vprocTaskDyingSignal(int pid) { (void)pid; return 0; }
+static inline void vprocSetEndsItself(int pid) { (void)pid; }
+static inline bool vprocAskedToEnd(void) { return false; }
+static inline bool vprocWasAskedToEnd(int pid) { (void)pid; return false; }
+static inline void vprocJoinStage(pthread_t thread) { pthread_join(thread, NULL); }
 static inline void vprocSetUnwindsItself(int pid, bool enabled) { (void)pid; (void)enabled; }
 static inline int vprocHaltSession(void) { return -1; }
 static inline bool vprocTaskHalting(int pid) { (void)pid; return false; }

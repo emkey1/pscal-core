@@ -536,7 +536,7 @@ static int shellExecFound(const char *name, char **found, char *const *argv) {
         (void)shellLookupForExec(name, found, true);
     }
     if (environ && environ[0]) { /* exec -c gives none at all */
-        setenv("_", *found ? *found : name, 1);
+        pscalEnvSet("_", *found ? *found : name);
     }
     shellChildSignalAsTold(SIGCHLD); /* No shell ignores it, and what comes now is none. */
     if (*found || strchr(name, '/')) {
@@ -751,7 +751,7 @@ static void shellEnvironmentAddCommandValues(const ShellCommand *cmd, char *own_
         for (size_t i = 0; i < frame->count; ++i) {
             const ShellLocalVariable *var = &frame->variables[i];
             if (var->name && var->value && var->exported && !var->no_value && !var->is_array_literal) {
-                setenv(var->name, var->value, 1);
+                pscalEnvSet(var->name, var->value);
             }
         }
     }
@@ -763,7 +763,7 @@ static void shellEnvironmentAddCommandValues(const ShellCommand *cmd, char *own_
             /* What a reference stands for has its value by now, and is exported. A readonly one was
              * refused. Attributes do not reach a prefix. */
             if (name && !shellVariableHasOwnAttribute(name, SHELL_VAR_ATTR_NAMEREF) && !shellReadonlyContains(name)) {
-                setenv(name, eq + 1, 1);
+                pscalEnvSet(name, eq + 1);
             }
             free(name);
         }
@@ -777,12 +777,12 @@ static void shellEnvironmentForChild(const ShellCommand *cmd) {
     shellOwnVariablesExported(own_values);
     const ShellNameSet *unexported = &shellExportFlagsCurrent()->unexported;
     for (size_t i = 0; i < unexported->count; ++i) {
-        unsetenv(unexported->names[i]);
+        pscalEnvUnset(unexported->names[i]);
     }
     /* Arrays are never exported. */
     for (size_t i = 0; i < gShellArrayVarCount; ++i) {
         if (gShellArrayVars[i].name) {
-            unsetenv(gShellArrayVars[i].name);
+            pscalEnvUnset(gShellArrayVars[i].name);
         }
     }
     shellEnvironmentAddCommandValues(cmd, own_values);
@@ -826,10 +826,10 @@ static VProcEnv *shellProgramEnvCapture(const ShellCommand *cmd) {
         VProcEnv *previous = vprocEnvActivate(env);
         char status[16];
         snprintf(status, sizeof(status), "%d", gShellRuntime.last_status);
-        setenv("EXSH_LAST_STATUS", status, 1);
+        pscalEnvSet("EXSH_LAST_STATUS", status);
         shellEnvironmentAddCommandValues(cmd, own_values);
         if (cmd && cmd->argc > 0 && cmd->argv && cmd->argv[0]) {
-            setenv("_", cmd->argv[0], 1); /* A tool has no path here. */
+            pscalEnvSet("_", cmd->argv[0]); /* A tool has no path here. */
         }
         vprocEnvActivate(previous);
     }
@@ -911,7 +911,7 @@ static void shellEnvironmentClear(void) {
     while (environ && environ[0]) {
         const char *eq = strchr(environ[0], '=');
         char *name = eq ? strndup(environ[0], (size_t)(eq - environ[0])) : strdup(environ[0]);
-        if (!name || unsetenv(name) != 0) {
+        if (!name || pscalEnvUnset(name) != 0) {
             free(name);
             break;
         }
@@ -2360,6 +2360,11 @@ static int shellWaitPidDetailed(pid_t pid, bool allow_stop, ShellWaitResult *out
     do {
 #if defined(PSCAL_TARGET_IOS)
         waited = vprocWaitPidShim(pid, &status, options);
+        if (waited < 0 && errno == EINTR && vprocAskedToEnd()) {
+            vprocKillShim(pid, SIGKILL); /* it may not have begun */
+            shellRuntimeProcessPendingSignals(); /* The shell ends, or the substitution, once this has returned. */
+            return EINTR;
+        }
 #else
         waited = shellWaitPidUntilEnding(pid, &status, options);
         if (waited < 0 && errno == EINTR && shellRuntimeEndingCame()) {
@@ -3499,7 +3504,7 @@ static void shellAbortPipeline(void) {
         }
         for (size_t i = 0; i < ctx->stage_count; ++i) {
             if (ctx->thread_started[i]) {
-                pthread_join(ctx->threads[i], NULL);
+                vprocJoinStage(ctx->threads[i]);
                 ctx->thread_started[i] = false;
             }
         }
@@ -5075,6 +5080,7 @@ static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
     VProcCommandScope vproc_scope;
     memset(&vproc_scope, 0, sizeof(vproc_scope));
     int saved_fg_pgid = -1;
+    int applet_pgid = 0; /* what had the terminal meanwhile */
     int session_sid = -1;
     bool inherit_pgid = !shellMonitorOn();
     bool run_scoped = vprocIsShellSelfThread();
@@ -5110,6 +5116,7 @@ static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
                 saved_fg_pgid = vprocGetPgid(shell_pid);
             }
             (void)vprocSetForegroundPgid(session_sid, scope_pgid);
+            applet_pgid = scope_pgid;
         }
     }
 
@@ -5120,7 +5127,7 @@ static bool shellDispatchSmallclueAppletInProcess(VM *vm, ShellCommand *cmd) {
     if (scoped) {
         vprocCommandScopeEnd(&vproc_scope, sc_status);
     }
-    if (session_sid > 0 && saved_fg_pgid > 0) {
+    if (session_sid > 0 && saved_fg_pgid > 0 && vprocGetForegroundPgid(session_sid) == applet_pgid) {
         (void)vprocSetForegroundPgid(session_sid, saved_fg_pgid);
     }
     shellUpdateStatus(sc_status);
@@ -5485,6 +5492,7 @@ static int shellRunBuiltinInProcess(VM *vm,
                         VProcCommandScope vproc_scope;
                         memset(&vproc_scope, 0, sizeof(vproc_scope));
                         int saved_fg_pgid = -1;
+                        int applet_pgid = 0; /* what had the terminal meanwhile */
                         int session_sid = -1;
                         bool inherit_pgid = !shellMonitorOn();
                         bool run_scoped = vprocIsShellSelfThread();
@@ -5526,6 +5534,7 @@ static int shellRunBuiltinInProcess(VM *vm,
                                     saved_fg_pgid = vprocGetPgid(shell_pid);
                                 }
                                 (void)vprocSetForegroundPgid(session_sid, scope_pgid);
+                                applet_pgid = scope_pgid;
                             }
                         }
 #endif
@@ -5544,7 +5553,7 @@ static int shellRunBuiltinInProcess(VM *vm,
                         if (scoped) {
                             vprocCommandScopeEnd(&vproc_scope, sc_status);
                         }
-                        if (session_sid > 0 && saved_fg_pgid > 0) {
+                        if (session_sid > 0 && saved_fg_pgid > 0 && vprocGetForegroundPgid(session_sid) == applet_pgid) {
                             (void)vprocSetForegroundPgid(session_sid, saved_fg_pgid);
                         }
 #endif
@@ -6827,7 +6836,7 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             if (SHELL_PIPE_DEBUG()) {
                 fprintf(stderr, "[pipe-join] waiting stage=%zu\n", i);
             }
-            pthread_join(ctx->threads[i], NULL);
+            vprocJoinStage(ctx->threads[i]);
             ctx->thread_started[i] = false;
             if (SHELL_PIPE_DEBUG()) {
                 fprintf(stderr, "[pipe-join] joined stage=%zu\n", i);
@@ -7428,7 +7437,7 @@ static Value shellRunLastStageHere(VM *vm, ShellCommand *cmd) {
         ctx->launched = stage + 1;
         for (size_t i = 0; i < stage; ++i) {
             if (ctx->thread_started && ctx->thread_started[i]) {
-                pthread_join(ctx->threads[i], NULL);
+                vprocJoinStage(ctx->threads[i]);
                 ctx->thread_started[i] = false;
             }
         }
@@ -7443,6 +7452,7 @@ static Value shellRunLastStageHere(VM *vm, ShellCommand *cmd) {
 }
 
 static Value shellExecuteCommand(VM *vm, ShellCommand *cmd) {
+    gShellRuntime.status_before_command = gShellRuntime.last_status;
     if (cmd && shellStageRunsHere(cmd->is_pipeline_tail && !cmd->is_subshell)) {
         return shellRunLastStageHere(vm, cmd);
     }
