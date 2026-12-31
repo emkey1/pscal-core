@@ -2880,6 +2880,8 @@ typedef struct {
     ShellCallStack calls;
     bool in_loop;
     bool lists_jobs;
+    bool is_stage; /* of a pipeline: it ends with the shell that started it */
+    bool over; /* that has ended, or this was killed, before it began: nothing of it runs */
 } ShellBodyState;
 
 /* What a thread started by a shell takes from it, beyond the vproc every new thread starts

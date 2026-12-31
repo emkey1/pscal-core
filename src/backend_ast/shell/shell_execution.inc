@@ -885,6 +885,9 @@ static void shellStageCaptureState(ShellCommand *stage, const ShellCommand *cmd,
     if (stage_count > 1 && !stage->body_state) {
         stage->body_state = shellStageStateCapture(stage);
     }
+    if (stage_count > 1 && stage->body_state) {
+        stage->body_state->is_stage = true;
+    }
     if (!stage->body && !stage->body_state) {
         /* exec -c in a substitution has chosen one. */
         if (!stage->program_env) {

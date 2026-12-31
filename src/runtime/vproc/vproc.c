@@ -3493,7 +3493,8 @@ typedef struct {
     bool halting;
     bool shell_task; /* a shell runs under it: what it sends itself waits, as on a thread that unwinds */
     bool ends_itself; /* and that is a script: one from outside waits too, for it to end by itself (vprocAskToEndLocked) */
-    bool ending;      /* it has taken the signal that ends it */
+    int ends_by;      /* the signal that ends it has come to it */
+    bool ending;      /* and it acts on that one, or has: it may be in its EXIT trap */
     uint64_t asked_to_end_ns; /* since when such a signal waits */
     bool silent_to_parent;
     bool not_a_process;
@@ -11218,6 +11219,7 @@ static void vprocClearEntryLocked(VProcTaskEntry *entry) {
     entry->halting = false;
     entry->shell_task = false;
     entry->ends_itself = false;
+    entry->ends_by = 0;
     entry->ending = false;
     entry->asked_to_end_ns = 0;
     entry->silent_to_parent = false;
@@ -11827,8 +11829,9 @@ static void vprocEndStartedLocked(pthread_t started, const VProcTaskEntry *scrip
     for (size_t i = 0; i < gVProcTasks.count; ++i) {
         VProcTaskEntry *entry = &gVProcTasks.items[i];
         if (entry != script && entry->pid > 0 && !entry->exited && entry->tid && pthread_equal(entry->tid, started) &&
-            entry->parent_pid == script->pid && vprocAskToEndLocked(entry, SIGKILL, self)) {
-            return;
+            entry->parent_pid == script->pid &&
+            (entry->asked_to_end_ns != 0 || vprocAskToEndLocked(entry, SIGKILL, self))) {
+            return; /* One that was asked before may be in its EXIT trap. */
         }
     }
     vprocCancelListedLocked(started);
@@ -12050,9 +12053,7 @@ void vprocJoinStage(pthread_t thread) {
     pthread_mutex_lock(&gVProcTasks.mu);
     for (;;) {
         VProcTaskEntry *shell = vp ? vprocSignalTargetLocked(vprocTaskFindLocked(vprocPid(vp))) : NULL;
-        if (!shell || !vprocThreadRunsOtherTaskLocked(thread, shell)) {
-            break;
-        }
+        /* First this: a thread that hasn't begun runs no task yet. */
         if (!told && vprocShellIsToEndLocked(shell)) {
             told = true;
             for (size_t i = 0; i < gVProcTasks.count; ++i) {
@@ -12063,6 +12064,9 @@ void vprocJoinStage(pthread_t thread) {
             }
             pthread_cond_broadcast(&gVProcTasks.cv);
             continue;
+        }
+        if (!shell || !vprocThreadRunsOtherTaskLocked(thread, shell)) {
+            break;
         }
         if (vprocEndOverdueKilledLocked()) {
             struct timespec deadline;
@@ -15313,7 +15317,7 @@ int vprocDeliverTaskSignals(int pid) {
                 entry->pending_signals &= ~vprocSigMask(sig);
                 entry->pending_counts[sig] = 0;
                 fatal = sig;
-                entry->ending = entry->ends_itself;
+                entry->ends_by = entry->ends_itself ? sig : 0;
             }
         }
     }
@@ -15351,6 +15355,7 @@ bool vprocTakeCaughtSignal(int pid, int sig) {
     if (entry && entry->tid && pthread_equal(entry->tid, pthread_self()) &&
         (entry->caught_signals & vprocSigMask(sig))) {
         entry->caught_signals &= ~vprocSigMask(sig);
+        entry->ending = entry->ending || (sig != 0 && sig == entry->ends_by);
         taken = true;
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
@@ -15434,13 +15439,28 @@ bool vprocSetShellTask(int pid, bool enabled) {
     return previous;
 }
 
-void vprocSetEndsItself(int pid) {
+bool vprocSetEndsItself(int pid, bool with_its_shell) {
+    const pthread_t self = pthread_self();
     pthread_mutex_lock(&gVProcTasks.mu);
     VProcTaskEntry *entry = vprocTaskFindLocked(pid);
+    const bool killed = entry && vprocEntryKilledLocked(entry);
     if (entry) {
-        entry->ends_itself = true;
+        entry->ends_itself = !killed;
+    }
+    bool over = killed;
+    const VProcTaskEntry *shell = entry;
+    for (int depth = 0; shell && !over && depth < 64; ++depth) {
+        shell = vprocSignalTargetLocked(vprocTaskFindLocked(shell->parent_pid));
+        if (!shell || !((shell->tid && pthread_equal(shell->tid, self)) || (with_its_shell && depth == 0))) {
+            break;
+        }
+        over = vprocEntryKilledLocked(shell) || (shell->asked_to_end_ns != 0 && !shell->ending);
     }
     pthread_mutex_unlock(&gVProcTasks.mu);
+    if (killed) {
+        pthread_testcancel(); /* The kill may have cancelled this thread. */
+    }
+    return !over;
 }
 
 void vprocSetUnwindsItself(int pid, bool enabled) {

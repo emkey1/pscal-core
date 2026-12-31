@@ -1788,7 +1788,7 @@ static int shellRuntimeSignalEndingWait(void) {
 /* What runs is a script, and not lines somebody types. */
 void shellRuntimeIsScript(void) {
 #if defined(PSCAL_TARGET_IOS)
-    vprocSetEndsItself(shellRuntimeOwnPid());
+    (void)vprocSetEndsItself(shellRuntimeOwnPid(), false);
 #endif
 }
 
@@ -3271,6 +3271,8 @@ static void shellBodyScopeEnter(ShellBodyState *state, ShellBodyScope *scope) {
     scope->saved_params = gParamValues;
     scope->saved_param_count = gParamCount;
     scope->saved_params_owned = gShellPositionalOwned;
+    /* On this shell's own thread: a signal may have ended it while it started the pipeline. */
+    const bool shell_ends = gShellExitRequested;
     if (!state) {
         return;
     }
@@ -3311,7 +3313,7 @@ static void shellBodyScopeEnter(ShellBodyState *state, ShellBodyScope *scope) {
     if (self) {
         vprocSetSubshellPid(vprocPid(self));
         vprocSetShellTask(vprocPid(self), true);
-        vprocSetEndsItself(vprocPid(self));
+        state->over = !vprocSetEndsItself(vprocPid(self), state->is_stage) || shell_ends;
     }
     if (state->cwd[0]) {
         (void)vprocChdirShim(state->cwd);
@@ -3385,8 +3387,17 @@ static bool shellRunBody(VM *vm, ShellCommand *cmd) {
     gShellCallersLoops = gShellLoopStackSize;
     gShellRuntime.loops_around = 0;
     size_t redirect_scope_depth = shellRuntimeRedirectScopeDepth();
-    InterpretResult result = interpretBytecode(body_vm, &cmd->body->chunk,
-                                               globalSymbols, constGlobalSymbols, procedure_table, 0);
+    InterpretResult result = INTERPRET_OK;
+#if defined(PSCAL_TARGET_IOS)
+    const bool over = state && state->over;
+#else
+    const bool over = false;
+#endif
+    if (over) {
+        shellUpdateStatus(128 + SIGKILL);
+    } else {
+        result = interpretBytecode(body_vm, &cmd->body->chunk, globalSymbols, constGlobalSymbols, procedure_table, 0);
+    }
     shellRuntimeFinishChunk(body_vm);
     shellRuntimeUnwindRedirectScopes(redirect_scope_depth);
     /* Whatever ended the body ends with it: it may run on the shell's own thread. */
@@ -3537,8 +3548,8 @@ static bool shellRunShellCodeStage(VM *vm, ShellCommand *cmd) {
                          (strcmp(cmd->argv[0], "break") == 0 || strcmp(cmd->argv[0], "continue") == 0);
     shellBodyScopeEnter(state, &scope);
     bool ran = true;
-    if (leaves_itself) {
-        shellUpdateStatus(0);
+    if (leaves_itself || state->over) {
+        shellUpdateStatus(state->over ? 128 + SIGKILL : 0);
     } else {
         for (size_t i = 0; i < cmd->stage_fd_var_count; ++i) {
             shellFdVarAssign(cmd->stage_fd_vars[i].name, cmd->stage_fd_vars[i].fd);
