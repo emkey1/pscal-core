@@ -24,8 +24,8 @@
     "                            that fails, run the program in the VM.\n"
 
 #define PSCAL_HELP_NATIVE_SHELL \
-    "      --native              Accepted and without effect: a script's time goes into\n" \
-    "                            its commands, which are compiled already.\n"
+    "      --native              Accepted and without effect: a script's time goes\n" \
+    "                            into its commands, which are compiled already.\n"
 
 #define PSCAL_HELP_CACHE \
     "      --no-cache            Compile anew; don't read or keep compiled programs.\n" \
