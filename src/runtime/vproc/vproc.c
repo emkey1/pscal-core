@@ -4852,6 +4852,17 @@ static bool vprocConsumePendingSignalLocked(VProcTaskEntry *entry, int sig) {
 
 static bool vprocCurrentIsEntryLocked(const VProcTaskEntry *entry);
 
+/* The first signal waiting for a task that ends it, or 0. */
+static int vprocEndingSignalLocked(VProcTaskEntry *entry) {
+    for (int sig = 1; entry->pending_signals && sig < 32; ++sig) {
+        if ((entry->pending_signals & vprocSigMask(sig)) && !vprocSignalBlockedLocked(entry, sig) &&
+            vprocEffectiveSignalActionLocked(entry, sig) == VPROC_SIG_KILL) {
+            return sig;
+        }
+    }
+    return 0;
+}
+
 static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
     VProcSignalAction action = vprocEffectiveSignalActionLocked(entry, sig);
 
@@ -4876,7 +4887,7 @@ static void vprocApplySignalLocked(VProcTaskEntry *entry, int sig) {
         return;
     }
     if (action == VPROC_SIG_STOP) {
-        if (entry->asked_to_end_ns != 0) {
+        if (entry->asked_to_end_ns != 0 || (entry->ends_itself && vprocEndingSignalLocked(entry))) {
             return; /* It is on its way out, and whoever waits for that would wait for ever. */
         }
         if (entry->stop_unsupported) {
@@ -12009,14 +12020,8 @@ static bool vprocKillDeliverEntryLocked(VProcTaskEntry *entry,
 
 /* It was asked to end and didn't: its thread is in something that doesn't look. */
 static void vprocCutOffLocked(VProcTaskEntry *entry) {
-    int sig = SIGKILL;
-    for (int one = 1; one < 32; ++one) {
-        if ((entry->pending_signals & vprocSigMask(one)) && !vprocSignalBlockedLocked(entry, one) &&
-            vprocEffectiveSignalActionLocked(entry, one) == VPROC_SIG_KILL) {
-            sig = one;
-            break;
-        }
-    }
+    const int waiting = vprocEndingSignalLocked(entry);
+    const int sig = waiting ? waiting : SIGKILL;
     bool die_here = false;
     entry->ends_itself = false;
     entry->asked_to_end_ns = 0;

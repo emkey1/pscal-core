@@ -1581,7 +1581,7 @@ static bool shellRuntimeSignalEndsSubstitution(int signo) {
 #if defined(PSCAL_TARGET_IOS)
     if (shellRuntimeInSubstitution() && shellRuntimeGetSignalTrapAction(signo) == SHELL_TRAP_ACTION_DEFAULT &&
         signo != SIGQUIT && signo != SIGTSTP) {
-        return signo != SIGTERM || !shellRuntimeIsInteractive();
+        return signo != SIGTERM || !shellRuntimeIsInteractive() || gShellRuntime.in_subshell;
     }
 #endif
     return false;
