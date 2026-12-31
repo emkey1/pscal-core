@@ -418,6 +418,13 @@ bool pscalSetReserve(SetObj *s, int capacity); // room for capacity members; fal
 // every member is in 0..255 and none is listed twice, 2 otherwise. Sets are
 // shared between threads once built; two threads building the same set's
 // bits store the same words.
+//
+// The words are good for a list when bits_state, bits_for and bits_n all say
+// so, and each may be left from an earlier list. A builder stores the words
+// first and then those three in this order, each with release; a reader loads
+// them in the opposite order, each with acquire. So a reader that takes any of
+// the three from the builder has the words too, and the state that goes with
+// them.
 void pscalSetMaterialize(SetObj *s);
 
 // s with its list built, if it was known by its bits alone. Call before
@@ -427,15 +434,22 @@ static inline SetObj *pscalSetList(SetObj *s) {
     return s;
 }
 
+// bits_state (1 or 2) if s's bits are those of the n members at vals, else 0.
+static inline int pscalSetBitsFor(SetObj *s, const long long *vals, int n) {
+    if (atomic_load_explicit(&s->bits_n, memory_order_acquire) != n ||
+        atomic_load_explicit(&s->bits_for, memory_order_acquire) != vals) {
+        return 0;
+    }
+    return atomic_load_explicit(&s->bits_state, memory_order_acquire);
+}
+
 static inline int pscalSetBitsState(SetObj *s) {
     int st = atomic_load_explicit(&s->bits_state, memory_order_acquire);
     if (st >= 3) return 1;   // an operation's result: its bits are all of it
     const long long *vals = s->set_values;
     int n = vals ? s->set_size : 0;
-    if (st && atomic_load_explicit(&s->bits_for, memory_order_relaxed) == vals &&
-        atomic_load_explicit(&s->bits_n, memory_order_relaxed) == n) {
-        return st;
-    }
+    st = pscalSetBitsFor(s, vals, n);
+    if (st) return st;
     uint64_t w[4] = { 0, 0, 0, 0 };
     st = 1;
     for (int i = 0; i < n; i++) {
@@ -447,9 +461,9 @@ static inline int pscalSetBitsState(SetObj *s) {
     }
     atomic_store_explicit(&s->bits_n, -1, memory_order_relaxed);
     for (int i = 0; i < 4; i++) atomic_store_explicit(&s->bits[i], w[i], memory_order_relaxed);
-    atomic_store_explicit(&s->bits_for, vals, memory_order_relaxed);
-    atomic_store_explicit(&s->bits_state, (unsigned char)st, memory_order_relaxed);
-    atomic_store_explicit(&s->bits_n, n, memory_order_relaxed);
+    atomic_store_explicit(&s->bits_state, (unsigned char)st, memory_order_release);
+    atomic_store_explicit(&s->bits_for, vals, memory_order_release);
+    atomic_store_explicit(&s->bits_n, n, memory_order_release);
     return st;
 }
 

@@ -7274,10 +7274,8 @@ Value makeCopyOfValue(const Value *src) {
                 so->set_size = src_set->set_size;
                 so->capacity = src_set->set_size; // exact-fit copy
                 // Its bits too, if the source's are good for its list.
-                int bst = atomic_load_explicit(&src_set->bits_state, memory_order_acquire);
-                if ((bst == 1 || bst == 2) &&
-                    atomic_load_explicit(&src_set->bits_for, memory_order_relaxed) == src_set->set_values &&
-                    atomic_load_explicit(&src_set->bits_n, memory_order_relaxed) == src_set->set_size) {
+                int bst = pscalSetBitsFor(src_set, src_set->set_values, src_set->set_size);
+                if (bst == 1 || bst == 2) {
                     for (int bi = 0; bi < 4; bi++)
                         atomic_store_explicit(&so->bits[bi], atomic_load_explicit(&src_set->bits[bi], memory_order_relaxed), memory_order_relaxed);
                     atomic_store_explicit(&so->bits_for, so->set_values, memory_order_relaxed);
