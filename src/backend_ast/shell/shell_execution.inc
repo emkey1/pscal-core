@@ -6430,7 +6430,11 @@ static bool shellPipelineExecuteStageInProcess(VM *vm,
             /* Nothing to go back to, so the job lets go of what it replaced. */
             bool redirected = shellApplyExecRedirections(cmd, NULL, NULL);
             shellFreeRedirections(cmd);
-            status = redirected ? shellRunBuiltinInProcess(vm, cmd, -1, -1, -1, false) : 1;
+            if (gShellExitRequested) {
+                status = gShellRuntime.last_status; /* A signal has ended the job meanwhile. */
+            } else {
+                status = redirected ? shellRunBuiltinInProcess(vm, cmd, -1, -1, -1, false) : 1;
+            }
         }
         ctx->last_status = status;
         if (ctx->stage_status) {

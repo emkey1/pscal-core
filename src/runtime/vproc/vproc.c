@@ -10349,6 +10349,18 @@ int vprocRegisterTidHint(int pid, pthread_t tid) {
     return pid;
 }
 
+/* A script on this thread is told to end, and the command that it goes on to was not there yet when what the script had
+ * running was ended with it. It would run for as long as it liked. */
+static bool vprocScriptHereIsToEndLocked(void) {
+    for (size_t i = 0; i < gVProcTasks.count; ++i) {
+        if (gVProcTasks.items[i].pid > 0 && !gVProcTasks.items[i].exited &&
+            vprocShellIsToEndLocked(&gVProcTasks.items[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int vprocRegisterThread(VProc *vp, pthread_t tid) {
     if (!vp || vp->pid <= 0) {
         errno = EINVAL;
@@ -10360,6 +10372,11 @@ int vprocRegisterThread(VProc *vp, pthread_t tid) {
     pthread_mutex_lock(&gVProcTasks.mu);
     /* Killed before it had a thread, a task has ended at once, and whoever waited for it may have it already. */
     VProcTaskEntry *entry = vprocTaskFindLocked(vp->pid);
+    if (entry && !entry->exited && !entry->tid && entry->thread_count == 0 && !entry->not_a_process &&
+        pthread_equal(tid, pthread_self()) && vprocScriptHereIsToEndLocked()) {
+        vprocApplySignalLocked(entry, SIGKILL);
+        entry = vprocTaskFindLocked(vp->pid);
+    }
     if (!entry || entry->exited) {
         pthread_mutex_unlock(&gVProcTasks.mu);
         errno = ESRCH;
