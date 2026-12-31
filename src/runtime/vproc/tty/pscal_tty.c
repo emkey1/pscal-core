@@ -1318,7 +1318,8 @@ static ssize_t ttyReadSlaveLocked(struct tty *tty, unsigned char *out, size_t si
             if (waited < 0) {
                 return waited;
             }
-            if (waited == ETIMEDOUT) {
+            /* A byte that is there when this thread is back from the wait starts the timer again, as on Linux. */
+            if (waited == ETIMEDOUT && q->used == timed_from) {
                 return ttyCopyRawLocked(tty, out, size);
             }
         } else {
