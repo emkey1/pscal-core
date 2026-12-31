@@ -604,11 +604,13 @@ void astListChanged(AST *list) {
 
 static bool mayDeclare(const AST *node) {
     return node && (node->type == AST_VAR_DECL || node->type == AST_CONST_DECL || node->type == AST_FUNCTION_DECL ||
-                    node->type == AST_PROCEDURE_DECL || node->type == AST_MODULE || node->type == AST_COMPOUND);
+                    node->type == AST_PROCEDURE_DECL || node->type == AST_MODULE ||
+                    (node->type == AST_COMPOUND && node->token && node->token->type == TOKEN_VAR));
 }
 
+/* The child that was there may be freed already. If the index has its names, they lead to this place for nothing. */
 void astPutChild(AST *list, int at, AST *child) {
-    if (list->decl_index && (mayDeclare(list->children[at]) || mayDeclare(child))) freeDeclIndex(list);
+    if (list->decl_index && mayDeclare(child)) freeDeclIndex(list);
     list->children[at] = child;
     if (child) child->slot = at;
 }
